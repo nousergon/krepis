@@ -2968,7 +2968,7 @@ def resolve_model_structured(
     )
 
 
-def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple:
+def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[ModelSpec, dict[str, str]]:
     """Resolve an explicitly opted-in native Messages route through DLP egress.
 
     This is not an edge-failure fallback. Only entries declaring

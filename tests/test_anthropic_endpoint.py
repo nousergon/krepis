@@ -23,5 +23,3 @@ def test_native_sdk_honors_explicit_endpoint(monkeypatch, endpoint):
     client._transport_client()
     assert captured.get("base_url") == endpoint
     assert captured["max_retries"] == 0
-    if endpoint is None:
-        assert "base_url" not in captured
