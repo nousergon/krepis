@@ -182,7 +182,8 @@ def test_failed_initialization_leaves_no_partial_schema(tmp_path):
     db.set_authorizer(deny_receipts)
     with pytest.raises(sqlite3.DatabaseError):
         m.ReceiptStore(db)
-    db.set_authorizer(None)
+    # Clearing with None is supported only since Python 3.11.
+    db.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
     assert not db.in_transaction
     assert db.execute("SELECT name FROM sqlite_master WHERE name LIKE ?", ("native_receipt%",)).fetchall() == []
 
