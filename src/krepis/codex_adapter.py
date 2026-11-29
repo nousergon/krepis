@@ -250,14 +250,15 @@ def _catalog_snapshot(spec: CodexSpec) -> bytes:
     if len(raw) > _MAX_CATALOG_BYTES or hashlib.sha256(raw).hexdigest() != spec.model_catalog_sha256:
         raise ValueError("catalog digest mismatch or oversized catalog")
     try:
-        value = json.loads(raw)
+        value: object = json.loads(raw)
     except (ValueError, UnicodeError) as exc:
         raise ValueError("invalid catalog JSON") from exc
-    models = value.get("models") if isinstance(value, dict) else None
-    if (not isinstance(models, list) or len(models) != 1
-            or not isinstance(models[0], dict)
-            or models[0].get("slug") != spec.model
-            or models[0].get("tool_mode") != "direct"):
+    models = cast(dict[str, object], value).get("models") if isinstance(value, dict) else None
+    rows = cast(list[object], models) if isinstance(models, list) else []
+    if len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ValueError("catalog must contain only the selected direct-mode model")
+    model = cast(dict[str, object], rows[0])
+    if model.get("slug") != spec.model or model.get("tool_mode") != "direct":
         raise ValueError("catalog must contain only the selected direct-mode model")
     return raw
 
