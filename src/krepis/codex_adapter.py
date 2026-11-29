@@ -12,12 +12,14 @@ adapter; the requested model is never reported as an observed served model.
 Wrap calls in content_dispatch to preserve no-replay semantics on all failures.
 """
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -30,10 +32,11 @@ from .workload_admission import ContentCandidate, ContentRequest
 _DISABLED_FEATURES = (
     "shell_tool", "apps", "plugins", "multi_agent", "view_image",
     "computer_use", "browser_use", "image_generation", "goals", "sleep_tool",
-    "workspace_dependencies", "skill_search", "code_mode_host", "shell_snapshot",
+    "workspace_dependencies", "skill_search", "code_mode", "code_mode_only", "code_mode_host", "shell_snapshot",
     "hooks", "unbounded_connection_retries",
 )
 _MAX_CAPTURE_BYTES = 65_536
+_MAX_CATALOG_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -47,8 +50,17 @@ class CodexSpec:
     upstream_host: str
     adapter_id: str
     qualification_ref: str
+    model_catalog: Optional[Path] = None
+    model_catalog_sha256: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if (self.model_catalog is None) != (self.model_catalog_sha256 is None):
+            raise ValueError("catalog path and SHA256 must be configured together")
+        if self.model_catalog is not None:
+            if (not self.model_catalog.is_absolute()
+                    or not isinstance(self.model_catalog_sha256, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", self.model_catalog_sha256)):
+                raise ValueError("absolute catalog path and SHA256 required")
         for path in (self.binary, self.home, self.credential_home, self.workdir):
             if not path.is_absolute() or path.is_symlink():
                 raise ValueError("absolute non-symlink worker paths required")
@@ -162,12 +174,20 @@ class CodexAdapter:
 
     def _run(self, request: ContentRequest, content: str, directory: Path,
              environment: dict[str, str], deadline: float) -> bytes:
+        command = self.command(request)
+        if self.spec.model_catalog is not None:
+            catalog = directory / "models.json"
+            raw = _catalog_snapshot(self.spec)
+            with catalog.open("xb") as target:
+                os.fchmod(target.fileno(), 0o600)
+                target.write(raw)
+            command[-1:-1] = ["-c", "model_catalog_json=" + json.dumps(str(catalog))]
         # An unlinked private input file avoids stdin/stdout pipe deadlock and
         # keeps content out of argv, environment and persistent session files.
         with tempfile.TemporaryFile(dir=directory) as source:
             _ = source.write(content.encode("utf-8"))
             _ = source.seek(0)
-            process = subprocess.Popen(self.command(request), cwd=directory, env=environment,
+            process = subprocess.Popen(command, cwd=directory, env=environment,
                                        stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        start_new_session=True)
             assert process.stdout is not None and process.stderr is not None
@@ -212,6 +232,34 @@ class CodexAdapter:
                 _ = process.wait()
                 process.stdout.close()
                 process.stderr.close()
+
+
+def _catalog_snapshot(spec: CodexSpec) -> bytes:
+    """Read pinned metadata once; never let the worker open the host source."""
+    assert spec.model_catalog is not None
+    try:
+        # NONBLOCK prevents a substituted FIFO from hanging before fstat.
+        fd = os.open(spec.model_catalog, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > _MAX_CATALOG_BYTES:
+                raise ValueError("bounded regular catalog required")
+            raw = source.read(_MAX_CATALOG_BYTES + 1)
+    except OSError as exc:
+        raise ValueError("catalog unavailable or unsafe") from exc
+    if len(raw) > _MAX_CATALOG_BYTES or hashlib.sha256(raw).hexdigest() != spec.model_catalog_sha256:
+        raise ValueError("catalog digest mismatch or oversized catalog")
+    try:
+        value = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("invalid catalog JSON") from exc
+    models = value.get("models") if isinstance(value, dict) else None
+    if (not isinstance(models, list) or len(models) != 1
+            or not isinstance(models[0], dict)
+            or models[0].get("slug") != spec.model
+            or models[0].get("tool_mode") != "direct"):
+        raise ValueError("catalog must contain only the selected direct-mode model")
+    return raw
 
 
 def _parse(output: bytes, limit: int) -> tuple[str, str]:
