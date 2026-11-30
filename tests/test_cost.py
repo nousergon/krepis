@@ -403,6 +403,14 @@ class TestLoadDefaultPricing:
         # that the packaged YAML actually parsed.
         assert card.input_per_1m == pytest.approx(3.0)
 
+    def test_sonnet_5_5_card_carries_its_half_rate_cache_read(self):
+        """Sonnet 5.5 cache reads are 0.05x input, not the usual 0.10x."""
+        card = load_default_pricing().get("claude-sonnet-5-5", date(2026, 11, 30))
+        assert (card.input_per_1m, card.output_per_1m) == (pytest.approx(2.0), pytest.approx(10.0))
+        assert card.cache_read_per_1m == pytest.approx(0.10)
+        assert card.cache_create_per_1m == pytest.approx(2.50)
+        assert card.cache_create_1h_per_1m == pytest.approx(4.00)
+
 
 class TestDeepSeekDirectCardHistory:
     """Direct DeepSeek cards: a rate change appends a dated card (never edits)."""
