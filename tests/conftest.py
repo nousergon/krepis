@@ -42,3 +42,24 @@ def _no_ssm_master_key_lookup_from_tests(monkeypatch):
         raising=True,
     )
     yield
+
+
+@pytest.fixture(autouse=True)
+def _chat_cooldown_off_unless_asked(request, monkeypatch):
+    """Neutralise the 24h chat cooldown's S3 marker for every test.
+
+    The cooldown reads and writes an S3 marker on each chat-bound publish, and
+    most alert tests run against a fake boto3 that refuses S3 on purpose. Tests
+    of the cooldown itself carry ``@pytest.mark.chat_cooldown`` and patch the
+    two helpers with their own in-memory store.
+    """
+    if request.node.get_closest_marker("chat_cooldown"):
+        yield
+        return
+    monkeypatch.setattr("krepis.alerts._chat_cooldown_check", lambda *a, **k: (False, "stubbed"))
+    monkeypatch.setattr("krepis.alerts._chat_cooldown_write", lambda *a, **k: None)
+    yield
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "chat_cooldown: exercises the 24h chat cooldown")
