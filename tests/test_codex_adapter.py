@@ -1,5 +1,8 @@
 import importlib
 import json
+import hashlib
+import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -52,7 +55,7 @@ def test_launch_forces_subscription_and_disables_retries_and_material_tools(tmp_
     assert 'forced_login_method="chatgpt"' in args
     assert "model_providers.controlled.request_max_retries=0" in args
     assert "model_providers.controlled.stream_max_retries=0" in args
-    for feature in ("shell_tool", "apps", "plugins", "multi_agent", "view_image", "browser_use", "computer_use"):
+    for feature in ("shell_tool", "apps", "plugins", "multi_agent", "view_image", "browser_use", "computer_use", "code_mode", "code_mode_host"):
         assert "features." + feature + "=false" in args
     assert not any("hello" in a for a in args)
 
@@ -123,3 +126,81 @@ def test_receipt_after_overall_deadline_is_not_success(tmp_path, monkeypatch):
     adapter.served_evidence = late
     with pytest.raises(TimeoutError, match="evidence"):
         adapter(request, candidate, "hello")
+
+
+def catalog_spec(adapter, tmp_path, data=None):
+    raw = data if data is not None else b'{"models":[{"slug":"requested-model","tool_mode":"direct"}]}'
+    path = tmp_path / "models.json"
+    path.write_bytes(raw)
+    return replace(adapter.spec, model_catalog=path,
+                   model_catalog_sha256=hashlib.sha256(raw).hexdigest())
+
+
+def test_catalog_is_verified_staged_privately_and_removed_after_launch(tmp_path):
+    marker = tmp_path / "catalog-location"
+    program = f'''#!{sys.executable}
+import json, os, pathlib, sys
+args = sys.argv
+setting = next(a for a in args if a.startswith('model_catalog_json='))
+path = pathlib.Path(json.loads(setting.split('=', 1)[1]))
+assert path.parent == pathlib.Path.cwd()
+assert path.stat().st_mode & 0o777 == 0o600
+assert json.loads(path.read_text())['models'][0]['tool_mode'] == 'direct'
+assert 'features.code_mode_only=false' in args
+pathlib.Path({str(marker)!r}).write_text(str(path))
+sys.stdin.read()
+print('{{"type":"thread.started","thread_id":"thread-fixture"}}')
+print('{{"type":"item.completed","item":{{"type":"agent_message","text":"answer"}}}}')
+print('{{"type":"turn.completed"}}')
+'''
+    _, adapter, request, candidate = setup(tmp_path, program)
+    adapter.spec = catalog_spec(adapter, tmp_path)
+    assert adapter(request, candidate, "hello").text == "answer"
+    staged = Path(marker.read_text())
+    assert staged != adapter.spec.model_catalog
+    assert not staged.exists()
+    assert adapter.spec.model_catalog.exists()
+
+
+@pytest.mark.parametrize("fault", ["changed", "missing", "symlink", "directory", "fifo", "oversized", "wrong-model", "code-mode", "duplicate", "invalid-json"])
+def test_invalid_catalog_never_launches_worker(tmp_path, fault):
+    marker = tmp_path / "launched"
+    _, adapter, request, candidate = setup(tmp_path, f"#!/bin/sh\ntouch {marker}\n")
+    adapter.spec = catalog_spec(adapter, tmp_path)
+    path = adapter.spec.model_catalog
+    if fault == "changed":
+        path.write_text('{}')
+    elif fault == "missing":
+        path.unlink()
+    elif fault == "symlink":
+        target = tmp_path / "target"
+        path.rename(target)
+        path.symlink_to(target)
+    elif fault in {"directory", "fifo"}:
+        import os
+        path.unlink()
+        path.mkdir() if fault == "directory" else os.mkfifo(path)
+    else:
+        raw = {
+            "oversized": b' ' * (1024 * 1024 + 1),
+            "wrong-model": b'{"models":[{"slug":"other","tool_mode":"direct"}]}',
+            "code-mode": b'{"models":[{"slug":"requested-model","tool_mode":"code_mode_only"}]}',
+            "duplicate": b'{"models":[{"slug":"requested-model","tool_mode":"direct"},{"slug":"requested-model","tool_mode":"direct"}]}',
+            "invalid-json": b'broken',
+        }[fault]
+        adapter.spec = catalog_spec(adapter, tmp_path, raw)
+    with pytest.raises(ValueError, match="catalog"):
+        adapter(request, candidate, "hello")
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("fields", [
+    {"model_catalog": Path('/models.json')},
+    {"model_catalog_sha256": "a" * 64},
+    {"model_catalog": Path('relative'), "model_catalog_sha256": "a" * 64},
+    {"model_catalog": Path('/models.json'), "model_catalog_sha256": "invalid"},
+])
+def test_catalog_path_requires_matching_digest_configuration(tmp_path, fields):
+    _, adapter, _, _ = setup(tmp_path)
+    with pytest.raises(ValueError, match="catalog"):
+        replace(adapter.spec, **fields)
