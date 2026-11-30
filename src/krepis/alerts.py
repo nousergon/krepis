@@ -366,6 +366,37 @@ DEFAULT_DEDUP_BUCKET: Final[str] = _dedup.DEFAULT_DEDUP_BUCKET
 DEDUP_MARKER_PREFIX: Final[str] = "_alerts/_dedup"
 DEFAULT_DEDUP_WINDOW_MIN: Final[int] = 60
 
+# ── Chat cooldown: one chat message per condition per 24 hours ───────────
+# Brian, 2026-11-30: "we should cut all alerts to max 1 every 24 hours and
+# all alerts and errors that need fixes should be routed to the evening
+# sweep". The caller's own dedup_key cannot carry that rule: box-health keys
+# a failing timer per RUN, so a 10-minute timer that keeps failing paged
+# every 10 minutes under a fresh key each time. This cooldown is keyed on
+# what the reader SEES instead: the source plus the message with every digit
+# run folded to `#`, so run timestamps, counts and ids cannot make one
+# standing condition look like a new one. A repeat inside the window is
+# demoted to tracked-only: no Telegram, muted SNS topic, still on the bus and
+# so still on /page/incidents for the nightly sweep. Fails OPEN: an
+# unreadable marker sends, because a lost page is worse than a repeat.
+CHAT_COOLDOWN_MIN: Final[int] = 1440
+CHAT_COOLDOWN_PREFIX: Final[str] = "_alerts/_chat_cooldown"
+_DIGITS = re.compile(r"\d+")
+_SPACE = re.compile(r"\s+")
+
+
+def chat_cooldown_key(source: str | None, message: str) -> str:
+    """The identity a reader would call "the same alert again"."""
+    folded = _SPACE.sub(" ", _DIGITS.sub("#", message)).strip().lower()
+    return f"chat24h:{source or ''}:{folded[:2000]}"
+
+
+def _chat_cooldown_check(bucket: str, marker: str) -> tuple[bool, str]:
+    return _dedup.check_marker(bucket, marker, dedup_window_min=CHAT_COOLDOWN_MIN)
+
+
+def _chat_cooldown_write(bucket: str, marker: str, *, cooldown_id: str, preview: str) -> None:
+    _dedup.write_marker(bucket, marker, dedup_key=cooldown_id, message_preview=preview)
+
 # ── Source-keyed suppression (v0.57.0; alpha-engine-config-I<mute-issue>) ───
 # Distinct from dedup: dedup rate-limits a *recurring* alert (resets on any
 # new finding text — a systemd-drift finding for a different unit resets the
@@ -757,6 +788,8 @@ class PublishResult:
     #: from it (alpha-engine-config-I9209).
     event_emitted: bool | None = None
     dedup_skipped: bool = False
+    #: True when the 24h chat cooldown demoted this emission to tracked-only.
+    chat_cooldown_held: bool = False
     dedup_reason: str = ""
     muted: bool = False
     mute_reason: str = ""
@@ -1811,6 +1844,25 @@ def publish(
                     f"human action)"
                 )
 
+    # ── Chat cooldown (24h per visible condition) ────────────────────────
+    # After the tier gate, so it only ever QUIETENS: a page or notify-silent
+    # emission whose condition already reached the chat inside the window is
+    # recorded tracked-only instead. Before the caller's dedup check, which
+    # still suppresses outright exactly as it did.
+    cooldown_marker: str | None = None
+    if telegram and result.tier != alert_tiers.TIER_TRACKED_ONLY:
+        cooldown_id = chat_cooldown_key(source, message)
+        cooldown_marker = _dedup.marker_key(cooldown_id, marker_prefix=CHAT_COOLDOWN_PREFIX)
+        cooled, cooled_reason = _chat_cooldown_check(bucket, cooldown_marker)
+        if cooled:
+            result.tier = alert_tiers.TIER_TRACKED_ONLY
+            result.chat_cooldown_held = True
+            result.tier_reason += (
+                f"; held tracked-only — the same condition reached the chat "
+                f"within {CHAT_COOLDOWN_MIN // 60}h ({cooled_reason})"
+            )
+            cooldown_marker = None
+
     tier = result.tier
 
     # ── Dedup check (pre-publish) ────────────────────────────────────────
@@ -1941,6 +1993,17 @@ def publish(
                         log_thread_id if resolved == DESTINATION_LOG_CHAT else None
                     ),
                 )
+
+    # The cooldown starts only when a chat message actually went out.
+    if (
+        cooldown_marker
+        and result.telegram.ok
+        and result.telegram_destination != DESTINATION_CONSOLE_ONLY
+    ):
+        _chat_cooldown_write(
+            bucket, cooldown_marker,
+            cooldown_id=chat_cooldown_key(source, message), preview=formatted,
+        )
 
     # ── Dedup marker write (post-publish, only if any channel succeeded) ─
     if marker_key and (result.sns.ok or result.telegram.ok):
