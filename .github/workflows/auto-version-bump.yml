@@ -101,5 +101,5 @@ jobs:
   notify-main-failure:
     needs: [bump]
     if: failure() && github.ref == 'refs/heads/main'
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@f8696fd10f3eb7818e0f96184756a3d15ac69c8d # main
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@dee83b63670ec30ebead656064841378298e4a0c # main
     secrets: inherit
