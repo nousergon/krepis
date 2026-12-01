@@ -2853,6 +2853,8 @@ def _resolve_model_json(
         )
 
     _mr.require_api_entry(entry)
+    if entry.get("native_egress") is True:
+        raise ValueError("native-only entry requires resolve_native_egress_spec; no general edge deployment")
     status = entry.get("status")
     if status in _mr.EXCLUDED_STATUSES:
         # R4: the derivation layer filters these out of the proxy config, so
@@ -2964,6 +2966,46 @@ def resolve_model_structured(
         exec_context=exec_context,
         wire=wire,
     )
+
+
+def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[ModelSpec, dict[str, str]]:
+    """Resolve an explicitly opted-in native Messages route through DLP egress.
+
+    This is not an edge-failure fallback. Only entries declaring
+    ``native_egress: true`` are addressable, and no alternative route is tried.
+    """
+    from . import model_registry as mr
+    from .llm_config import ModelSpec
+    from urllib.parse import urlsplit
+
+    path = _find_registry()
+    if not path:
+        raise FileNotFoundError("model registry is required")
+    registry = mr.load_registry(path)
+    entry = registry.models.get(model_id)
+    if not entry or entry.get("native_egress") is not True:
+        raise ValueError("registry entry does not authorize native egress")
+    mr.require_api_entry(entry)
+    if (entry.get("status") != "active" or entry.get("route") != "egress_proxy"
+            or entry.get("provider") != "anthropic"
+            or exec_context not in entry.get("reachable_from", [])):
+        raise ValueError("native egress route is not admissible here")
+    endpoint = _entry_endpoint(entry, "anthropic")
+    address = urlsplit(endpoint)
+    if (address.scheme != "http" or address.hostname != "127.0.0.1" or not address.port
+            or address.username or address.password or address.query or address.fragment
+            or address.path not in ("", "/")):
+        raise ValueError("native egress requires an explicit loopback custodial proxy")
+    if not _probe_egress_proxy(endpoint):
+        raise RuntimeError("native egress proxy unavailable; no fallback")
+    params = entry.get("params", {})
+    spec = ModelSpec(provider="anthropic", model=entry["model"], base_url=endpoint,
+                     api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
+                     max_tokens=params.get("max_tokens", 4096),
+                     registry_id=model_id, supports_prompt_caching=False)
+    return spec, {"registry_id": model_id, "route": "egress_proxy", "provider": "anthropic",
+                  "api_base_url": endpoint, "deployment_id": entry["model"], "wire": "anthropic",
+                  "upstream_host": entry.get("upstream_host", "api.anthropic.com")}
 
 
 def resolve_model_spec(
