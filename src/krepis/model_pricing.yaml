@@ -64,6 +64,16 @@ cards:
     cache_read_per_1m: 0.30
     cache_create_per_1m: 3.75
     cache_create_1h_per_1m: 6.00
+  # claude-sonnet-5-5: Anthropic first-party rates (claude-api reference,
+  # cached 2026-11-03): $2 / $10, cache read $0.10 (0.05x input, not the
+  # usual 0.10x), 5-min write $2.50 (1.25x), 1-hour write $4.00 (2.0x).
+  - model_name: claude-sonnet-5-5
+    effective_from: 2026-01-01
+    input_per_1m: 2.00
+    output_per_1m: 10.00
+    cache_read_per_1m: 0.10
+    cache_create_per_1m: 2.50
+    cache_create_1h_per_1m: 4.00
   - model_name: claude-opus-4-7
     effective_from: 2026-01-01
     input_per_1m: 5.00

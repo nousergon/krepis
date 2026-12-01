@@ -27,6 +27,7 @@ class TestPublishedValues:
             ("claude-fable-5", 512),
             ("claude-opus-5", 512),
             ("claude-opus-4-8", 1024),
+            ("claude-sonnet-5-5", 512),
             ("claude-sonnet-5", 1024),
             ("claude-sonnet-4-6", 1024),
             ("claude-opus-4-7", 2048),
@@ -68,6 +69,9 @@ class TestResolution:
         shorter family key must never swallow a more specific one."""
         assert cache_minimum("claude-opus-4-8") == 1024
         assert cache_minimum("claude-opus-4-5") == 4096
+        # claude-sonnet-5 (1024) must not swallow claude-sonnet-5-5 (512).
+        assert cache_minimum("claude-sonnet-5-5") == 512
+        assert cache_minimum("claude-sonnet-5") == 1024
 
     def test_unknown_model_is_none_not_zero(self):
         assert cache_minimum("deepseek-v4-flash") is None
