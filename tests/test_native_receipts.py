@@ -159,3 +159,55 @@ def test_durable_counts_include_unresolved_sends(tmp_path):
     assert store.counts() == {'authorized':0,'claimed':1,'completed':0}
     store.complete(receipt,served_model='actual',response_id='r')
     assert store.counts() == {'authorized':0,'claimed':0,'completed':1}
+
+
+def test_open_existing_store_does_not_contend_for_writer_lock(tmp_path):
+    m, path, writer, _ = fixture(tmp_path)
+    writer.execute("BEGIN IMMEDIATE")
+    try:
+        with connect(path) as db:
+            reopened = m.ReceiptStore(db)
+            assert reopened.status(EXECUTION) == "authorized"
+    finally:
+        writer.execute("ROLLBACK")
+
+
+def test_failed_initialization_leaves_no_partial_schema(tmp_path):
+    m = api()
+    db = connect(tmp_path / "atomic.sqlite")
+    def deny_receipts(action, name, column, database, source):
+        if action == sqlite3.SQLITE_CREATE_TABLE and name == "native_receipts":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    db.set_authorizer(deny_receipts)
+    with pytest.raises(sqlite3.DatabaseError):
+        m.ReceiptStore(db)
+    # Clearing with None is supported only since Python 3.11.
+    db.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
+    assert not db.in_transaction
+    assert db.execute("SELECT name FROM sqlite_master WHERE name LIKE ?", ("native_receipt%",)).fetchall() == []
+
+
+def test_concurrent_first_open_publishes_complete_schema(tmp_path):
+    import threading
+    m = api()
+    barrier = threading.Barrier(2)
+    path = tmp_path / "new.sqlite"
+    def open_store(_):
+        with sqlite3.connect(str(path), isolation_level=None, timeout=2) as db:
+            barrier.wait(timeout=2)
+            store = m.ReceiptStore(db)
+            assert not db.in_transaction
+            return store.counts()
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(open_store, range(2))) == [{"authorized": 0, "claimed": 0, "completed": 0}] * 2
+
+
+def test_existing_unknown_schema_is_refused_without_write(tmp_path):
+    m, path, db, _ = fixture(tmp_path)
+    db.execute("UPDATE native_receipt_schema SET version=2")
+    with connect(path) as other:
+        with pytest.raises(ValueError, match="unsupported native receipt schema"):
+            m.ReceiptStore(other)
+        assert not other.in_transaction
+    assert db.execute("SELECT version FROM native_receipt_schema").fetchone()[0] == 2
