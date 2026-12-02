@@ -54,20 +54,38 @@ class ReceiptStore:
     def __init__(self, db: sqlite3.Connection, *, initialize: bool = True) -> None:
         self.db = db
         self._durable()
-        if initialize:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS main.native_receipt_schema (
-                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL);
-                INSERT OR IGNORE INTO main.native_receipt_schema VALUES(1,1);
-                CREATE TABLE IF NOT EXISTS main.native_receipts (
-                    execution_id TEXT PRIMARY KEY, adapter_id TEXT NOT NULL,
-                    qualification_ref TEXT NOT NULL, upstream TEXT NOT NULL,
-                    expires_at REAL NOT NULL,
-                    state TEXT NOT NULL CHECK(state IN ('authorized','claimed','completed')),
-                    receipt_id TEXT UNIQUE, thread_id TEXT, served_model TEXT, response_id TEXT);
-            """)
-        if db.execute("SELECT version FROM main.native_receipt_schema WHERE singleton=1").fetchone()[0] != 1:
-            raise ValueError("unsupported native receipt schema")
+        # Opening an existing store must not take the writer lock. Every worker
+        # used to execute INSERT OR IGNORE here, racing claims and other opens.
+        tables = db.execute(
+            "SELECT COUNT(*) FROM main.sqlite_master WHERE type='table' "
+            "AND name IN ('native_receipt_schema','native_receipts')").fetchone()[0]
+        creating = initialize and tables != 2
+        try:
+            if creating:
+                # One transaction publishes both tables and the version together.
+                # BEGIN IMMEDIATE serializes concurrent first-time initializers;
+                # IF NOT EXISTS handles the initializer that won the lock first.
+                db.executescript("""
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE IF NOT EXISTS main.native_receipt_schema (
+                        singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL);
+                    INSERT OR IGNORE INTO main.native_receipt_schema VALUES(1,1);
+                    CREATE TABLE IF NOT EXISTS main.native_receipts (
+                        execution_id TEXT PRIMARY KEY, adapter_id TEXT NOT NULL,
+                        qualification_ref TEXT NOT NULL, upstream TEXT NOT NULL,
+                        expires_at REAL NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN ('authorized','claimed','completed')),
+                        receipt_id TEXT UNIQUE, thread_id TEXT, served_model TEXT, response_id TEXT);
+                """)
+            version = db.execute("SELECT version FROM main.native_receipt_schema WHERE singleton=1").fetchone()
+            if version is None or version[0] != 1:
+                raise ValueError("unsupported native receipt schema")
+            if creating:
+                db.execute("COMMIT")
+        except BaseException:
+            if creating and db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
 
     def _durable(self) -> None:
         if self.db.isolation_level is not None or self.db.in_transaction:
