@@ -212,14 +212,6 @@ what let both laptop identities emit into an IAM-denied channel and report
 success for months while a real regression worsened underneath
 (alpha-engine-config-I9314). Callers with a genuine reason to survive that
 pass ``raise_on_total_failure=False`` with a written rationale.
-
-**Source-keyed suppression** (v0.57.0, alpha-engine-config mute-arc).
-Distinct from dedup: an operator can mute an entire alert *source*
-(e.g. ``"metron"``) for a stated, expiring window via a JSON list in
-SSM (:data:`DEFAULT_MUTE_SSM_PARAM`) — see the :func:`publish`
-``mute_ssm_param`` parameter and :attr:`PublishResult.muted`. Checked
-before dedup; fails open (never suppresses) on any fetch/parse error
-or on a missing/expired ``expires_at``.
 """
 
 from __future__ import annotations
@@ -384,6 +376,136 @@ _DIGITS = re.compile(r"\d+")
 _SPACE = re.compile(r"\s+")
 
 
+# ── Take-down list: a listed alert kind reaches its console record only ────
+# An operator's tooling may publish, in the dedup bucket, a list of alert
+# kinds that an open incident already owns. While a kind is listed, a publish
+# of it is delivered tracked-only: no chat message and the muted SNS topic (no
+# inbox), but the bus event still fires, so the alert stays on the console and
+# the incident keeps its evidence. The list is rebuilt by its publisher on
+# every pass, so a kind leaves it (and alerts again) once its incident closes.
+#
+# A kind is ``(source, alert_class)`` and is matched by :func:`alert_kind_key`.
+# It fails OPEN everywhere: an absent, unreadable, disabled or stale list, or
+# an entry without a key, takes nothing down. An entry is REFUSED (the alert
+# still sends) when the publish is ``critical`` severity, or when its source or
+# class matches a critical pattern: the built-in ones below, plus any the list
+# itself declares under ``critical_patterns``. Set the environment variable
+# ``KREPIS_ALERT_TAKEDOWN=off`` to skip the read entirely.
+TAKEDOWN_KEY: Final[str] = "_alerts/_takedown/active.json"
+TAKEDOWN_ENV: Final[str] = "KREPIS_ALERT_TAKEDOWN"
+#: How long one read of the list is reused within a process.
+TAKEDOWN_TTL_SECONDS: Final[float] = 300.0
+#: A list whose ``at`` is older than this is ignored (its publisher stopped).
+TAKEDOWN_MAX_AGE_SECONDS: Final[float] = 2 * 3600.0
+#: Kinds no take-down may ever silence, whatever the list says.
+TAKEDOWN_CRITICAL_PATTERN: Final[str] = (
+    r"secur|secret|credential|leak|trad(?:e|er|ing)|\border|broker|ledger|"
+    r"payment|billing|money|balance|outage|\bdown\b|unreachable"
+)
+_TakedownEntry = dict[str, object]
+_TAKEDOWN_CACHE: dict[str, tuple[float, dict[str, _TakedownEntry], list[str]]] = {}
+
+
+class _TakedownBody(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _TakedownClient(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _TakedownBody]: ...
+
+
+def alert_kind_key(source: str | None, alert_class: str | None) -> str:
+    """The 16-hex key of an alert kind, ``(source, alert_class)``. A publish
+    with no source is recorded under its origin, ``alerts.publish``."""
+    import hashlib
+
+    kind = f"{source or 'alerts.publish'}\0{alert_class or ''}"
+    return hashlib.sha256(kind.encode()).hexdigest()[:16]
+
+
+def _fetch_takedown_list(bucket: str) -> dict[str, object] | None:
+    """Read the take-down list. ``None`` on any failure: fail-open, nothing is
+    taken down. The failure is logged at WARNING here, which is its record."""
+    try:
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+    except ImportError:
+        return None
+    import json
+
+    try:
+        client = cast("_TakedownClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        doc = cast(object, json.loads(client.get_object(Bucket=bucket, Key=TAKEDOWN_KEY)["Body"].read()))
+    except Exception as exc:  # noqa: BLE001 - absent, denied, network, JSON: fail-open, recorded by this log line
+        absent = "NoSuchKey" in repr(exc) or "Not Found" in repr(exc)
+        (logger.debug if absent else logger.warning)(
+            "alerts.publish: take-down list unreadable (fail-open): %s", exc)
+        return None
+    return cast("dict[str, object]", doc) if isinstance(doc, dict) else None
+
+
+def _takedown_entries(bucket: str, now: float | None = None) -> tuple[dict[str, _TakedownEntry], list[str]]:
+    """The usable list as ``({kind_key: entry}, critical patterns)``, cached for the TTL."""
+    import time
+    from datetime import datetime, timezone
+
+    clock = time.monotonic() if now is None else now
+    cached = _TAKEDOWN_CACHE.get(bucket)
+    if cached is not None and clock - cached[0] < TAKEDOWN_TTL_SECONDS:
+        return cached[1], cached[2]
+    doc = _fetch_takedown_list(bucket) or {}
+    entries: dict[str, _TakedownEntry] = {}
+    patterns = [TAKEDOWN_CRITICAL_PATTERN]
+    try:
+        written = datetime.fromisoformat(str(doc.get("at")).replace("Z", "+00:00"))
+        if written.tzinfo is None:
+            written = written.replace(tzinfo=timezone.utc)
+        age: float | None = (datetime.now(timezone.utc) - written).total_seconds()
+    except ValueError:
+        age = None
+    demoted = doc.get("demoted")
+    if doc.get("enabled") is True and age is not None and age <= TAKEDOWN_MAX_AGE_SECONDS \
+            and isinstance(demoted, list):
+        extra = doc.get("critical_patterns")
+        if isinstance(extra, dict):
+            patterns += [str(v) for v in cast("dict[str, object]", extra).values()]
+        for raw in cast("list[object]", demoted):
+            if not isinstance(raw, dict):
+                continue
+            entry = cast("_TakedownEntry", raw)
+            key = entry.get("kind_key")
+            if not isinstance(key, str):
+                continue
+            text = f"{entry.get('source') or ''} {entry.get('alert_class') or ''}"
+            if any(_safe_search(p, text) for p in patterns):
+                continue  # refused: a critical kind always alerts
+            entries[key] = entry
+    _TAKEDOWN_CACHE[bucket] = (clock, entries, patterns)
+    return entries, patterns
+
+
+def _safe_search(pattern: str, text: str) -> bool:
+    """A pattern that does not compile counts as a match: refusing keeps alerting."""
+    try:
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    except re.error:
+        return True
+
+
+def takedown_for(source: str | None, alert_class: str | None, severity: str, *,
+                 bucket: str) -> _TakedownEntry | None:
+    """The list entry that takes this publish down, or ``None`` (it sends)."""
+    if os.environ.get(TAKEDOWN_ENV, "").lower() == "off" or severity.lower() == "critical":
+        return None
+    entries, patterns = _takedown_entries(bucket)
+    hit = entries.get(alert_kind_key(source, alert_class))
+    if hit is None:
+        return None
+    text = f"{source or ''} {alert_class or ''}"
+    if any(_safe_search(p, text) for p in patterns):
+        return None
+    return hit
+
+
 def chat_cooldown_key(source: str | None, message: str) -> str:
     """The identity a reader would call "the same alert again"."""
     folded = _SPACE.sub(" ", _DIGITS.sub("#", message)).strip().lower()
@@ -396,19 +518,6 @@ def _chat_cooldown_check(bucket: str, marker: str) -> tuple[bool, str]:
 
 def _chat_cooldown_write(bucket: str, marker: str, *, cooldown_id: str, preview: str) -> None:
     _dedup.write_marker(bucket, marker, dedup_key=cooldown_id, message_preview=preview)
-
-# ── Source-keyed suppression (v0.57.0; alpha-engine-config-I<mute-issue>) ───
-# Distinct from dedup: dedup rate-limits a *recurring* alert (resets on any
-# new finding text — a systemd-drift finding for a different unit resets the
-# window even while metron is "muted"); a mute is an operator-declared,
-# time-boxed "stop paging me about this SOURCE" that holds regardless of
-# message content. Config lives in SSM (not a file in alpha-engine-config)
-# because ``publish`` callers span EC2 boxes, Lambdas and CI runners that do
-# not reliably have that private repo checked out, but already reach SSM for
-# every other runtime secret/toggle (mirrors ``krepis.secrets`` /
-# ``krepis.router``'s ``ssm.get_parameter`` pattern). One parameter holds a
-# JSON list so an operator edits one value instead of one-param-per-mute.
-DEFAULT_MUTE_SSM_PARAM: Final[str] = "/alpha-engine/alerts/source_mutes"
 
 # ── Environment-reachable dry-run + ad-hoc provenance (metron-ops-I340) ────
 # THE DEFECT, twice measured. To prove a detector fires, someone forced its
@@ -769,19 +878,13 @@ class PublishResult:
     neither channel is attempted; :attr:`any_ok` still reports True
     (the alert is logically in the operator's hands by virtue of the
     earlier successful publish).
-
-    When the alert's ``source`` matches a live entry in the source-mute
-    list, :attr:`muted` is True and neither channel is attempted;
-    :attr:`any_ok` reports True (an intentional operator-declared skip,
-    not a delivery failure — a Bash caller's ``|| echo '...failed'``
-    fallback must not fire for a mute).
     """
 
     sns: ChannelResult = field(default_factory=lambda: ChannelResult(ok=False, detail="not attempted"))
     telegram: ChannelResult = field(default_factory=lambda: ChannelResult(ok=False, detail="not attempted"))
     #: Did the machine-readable Overseer intake event reach EITHER of its two
     #: transports (EventBridge, then the S3 drop zone)? ``None`` when emission
-    #: was not attempted at all (dry-run, dedup skip, mute, test guard). This
+    #: was not attempted at all (dry-run, dedup skip, test guard). This
     #: is the third delivery surface, and it is recorded here because on
     #: 2026-08-29 it was the only one anybody looked at afterwards — its
     #: failure was a WARNING in a log file and its success was indistinguishable
@@ -790,9 +893,14 @@ class PublishResult:
     dedup_skipped: bool = False
     #: True when the 24h chat cooldown demoted this emission to tracked-only.
     chat_cooldown_held: bool = False
+    #: True when the take-down list (:data:`TAKEDOWN_KEY`) demoted this
+    #: emission to tracked-only: an open incident owns its kind.
+    taken_down: bool = False
     dedup_reason: str = ""
+    #: Always False. The source mute it reported is removed; the take-down
+    #: list (:data:`TAKEDOWN_KEY`, :attr:`taken_down`) is the only way to
+    #: quiet an alert. Kept one release for readers that still test it.
     muted: bool = False
-    mute_reason: str = ""
     #: Condition lifecycle this publish carried (I8105). Echoed back so a
     #: caller that computed it from a set difference can assert on it without
     #: re-deriving, and so a test can tell an ``opened`` from a ``cleared``.
@@ -802,7 +910,7 @@ class PublishResult:
     identity_key: str | None = None
     #: Which Telegram destination this publish resolved to — one of
     #: :data:`ALERT_DESTINATIONS`, or ``None`` when the Telegram leg was not
-    #: reached at all (``telegram=False``, dry-run, mute, dedup-skip, test-env
+    #: reached at all (``telegram=False``, dry-run, dedup-skip, test-env
     #: guard). Machine-readable on purpose: a caller or a test asserting on
     #: routing must not have to parse :attr:`ChannelResult.detail` prose, and
     #: a test that asserts the message TEXT cannot catch a wrong TIER.
@@ -815,8 +923,7 @@ class PublishResult:
     # ── Delivery TIER (alpha-engine-config-I6751 Phase 1) ────────────────
     #: The delivery tier this emission resolved to, from the alert-class
     #: registry keyed on ``source`` — one of :data:`krepis.alert_tiers.TIERS`,
-    #: or ``None`` when the tier gate was not reached (dry-run, test guard,
-    #: mute). This, not ``severity``, is what decided whether Brian's phone
+    #: or ``None`` when the tier gate was not reached (dry-run, test guard). This, not ``severity``, is what decided whether Brian's phone
     #: buzzed and whether his inbox received anything.
     tier: str | None = None
     #: How the tier was derived: the matched registry class, a dynamic-row
@@ -850,7 +957,7 @@ class PublishResult:
 
     @property
     def any_ok(self) -> bool:
-        if self.dedup_skipped or self.muted:
+        if self.dedup_skipped:
             return True
         if self.digest is not None:
             return self.digest.ok
@@ -858,7 +965,7 @@ class PublishResult:
 
     @property
     def all_ok(self) -> bool:
-        if self.dedup_skipped or self.muted:
+        if self.dedup_skipped:
             return True
         if self.digest is not None:
             return self.digest.ok
@@ -1282,99 +1389,6 @@ def _write_dedup_marker(
     )
 
 
-def _fetch_source_mutes(ssm_param: str) -> list[dict]:
-    """Fetch + parse the source-mute list from SSM.
-
-    Fail-*open* throughout: boto3 unavailable, the parameter missing,
-    an SSM error, or unparseable/malformed JSON all resolve to "no
-    mutes" (``[]``) so a fetch failure suppresses nothing — an alert
-    that should have been muted but wasn't is a nuisance page; an alert
-    that should have fired but was silently swallowed by a broken mute
-    fetch is a missed incident. Never raises.
-    """
-    try:
-        import boto3
-        from botocore.exceptions import ClientError
-    except ImportError as exc:
-        logger.debug(
-            "alerts.publish: mute check skipped — boto3 unavailable: %s", exc,
-        )
-        return []
-    from krepis.aws_region import resolve_region
-
-    region = resolve_region()
-    try:
-        client = boto3.client("ssm", region_name=region)
-        resp = client.get_parameter(Name=ssm_param)
-        raw = resp["Parameter"]["Value"]
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "")
-        if code != "ParameterNotFound":
-            logger.debug(
-                "alerts.publish: mute list fetch errored (fail-open, no "
-                "mutes applied): %s", exc,
-            )
-        return []
-    except Exception as exc:  # boto3 missing at call time, network, etc.
-        logger.debug(
-            "alerts.publish: mute list fetch errored (fail-open, no mutes "
-            "applied): %s", exc,
-        )
-        return []
-
-    try:
-        import json
-
-        entries = json.loads(raw)
-    except Exception as exc:
-        logger.warning(
-            "alerts.publish: mute list at %s is not valid JSON (fail-open, "
-            "no mutes applied): %s", ssm_param, exc,
-        )
-        return []
-    if not isinstance(entries, list):
-        logger.warning(
-            "alerts.publish: mute list at %s is not a JSON list (fail-open, "
-            "no mutes applied)", ssm_param,
-        )
-        return []
-    return entries
-
-
-def _find_live_mute(source: str | None, entries: list[dict]) -> dict | None:
-    """Return the first live (non-expired) mute entry matching ``source``.
-
-    An entry is a ``{source_prefix, expires_at, reason}`` dict. Matches
-    when ``source`` starts with ``source_prefix``. "Live" requires an
-    ``expires_at`` that parses as ISO8601 AND is still in the future —
-    a missing, unparseable, or already-past ``expires_at`` does NOT
-    suppress (fail toward alerting: a typo'd or omitted expiry must
-    never become an accidental permanent mute).
-    """
-    if not source:
-        return None
-    from datetime import datetime, timezone
-
-    now = datetime.now(timezone.utc)
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        prefix = entry.get("source_prefix")
-        expires_at = entry.get("expires_at")
-        if not prefix or not expires_at:
-            continue
-        if not source.startswith(prefix):
-            continue
-        try:
-            expires = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if expires <= now:
-            continue
-        return entry
-    return None
-
-
 def publish(
     message: str,
     *,
@@ -1386,7 +1400,6 @@ def publish(
     dedup_key: str | None = None,
     dedup_window_min: int | None = DEFAULT_DEDUP_WINDOW_MIN,
     dedup_bucket: str | None = None,
-    mute_ssm_param: str | None = None,
     dry_run: bool = False,
     state: str = ALERT_STATE_OPENED,
     identity_key: str | None = None,
@@ -1470,18 +1483,6 @@ def publish(
         ``dedup_key`` for the lifetime of the marker bucket).
     :param dedup_bucket: S3 bucket holding the markers. Defaults to
         ``alpha-engine-research`` (the shared corpus bucket).
-    :param mute_ssm_param: Override the SSM parameter holding the
-        source-mute list. Defaults to :data:`DEFAULT_MUTE_SSM_PARAM`
-        (``/alpha-engine/alerts/source_mutes``), a JSON list of
-        ``{source_prefix, expires_at, reason}`` objects maintained by an
-        operator (e.g. via ``aws ssm put-parameter``). Checked BEFORE
-        the dedup step: if ``source`` starts with any entry's
-        ``source_prefix`` and that entry's ``expires_at`` (ISO8601) is
-        still in the future, the alert is suppressed on both channels
-        — logged at DEBUG (never silent), never raised to WARNING/ERROR
-        so a live mute doesn't itself look like a problem. Missing,
-        expired, or malformed entries never suppress (fail toward
-        alerting). See :attr:`PublishResult.muted`.
     :param dry_run: Also turned on, for every ``publish`` in the process,
         by the ``KREPIS_ALERT_DRY_RUN`` environment variable
         (``1``/``true``/``yes``, case-insensitive) — the reachable form for
@@ -1726,7 +1727,7 @@ def publish(
         return result
 
     # ── Environment alert routing (S-20, alpha-engine-config-I12508) ─────
-    # After dry-run and the test guard (both still win), before the mute, the
+    # After dry-run and the test guard (both still win), before the
     # tier gate, dedup and every channel. See resolve_alert_routing: only an
     # explicit registry `digest` leaves the normal path; everything else pages.
     routing, routing_reason, routing_env = resolve_alert_routing()
@@ -1767,32 +1768,10 @@ def publish(
                 raise AlertDeliveryError(detail)
         return result
 
-    # ── Source-mute check (pre-dedup) ────────────────────────────────────
-    # Deliberately runs BEFORE the dedup step: a mute is a coarser,
-    # operator-declared "stop paging about this source" that must hold
-    # regardless of how the message text varies (unlike dedup, which keys
-    # on message content and resets whenever a new finding appears).
-    mute_entries = _fetch_source_mutes(mute_ssm_param or DEFAULT_MUTE_SSM_PARAM)
-    live_mute = _find_live_mute(source, mute_entries)
-    if live_mute is not None:
-        reason = (
-            f"source={source!r} matches muted prefix "
-            f"{live_mute.get('source_prefix')!r} "
-            f"(expires {live_mute.get('expires_at')}, "
-            f"reason: {live_mute.get('reason', '')!r})"
-        )
-        logger.debug("alerts.publish: suppressed alert — %s", reason)
-        result.muted = True
-        result.mute_reason = reason
-        result.sns = ChannelResult(ok=False, detail="suppressed by source mute")
-        result.telegram = ChannelResult(ok=False, detail="suppressed by source mute")
-        return result
-
     bucket = dedup_bucket or DEFAULT_DEDUP_BUCKET
 
     # ── Delivery TIER gate (alpha-engine-config-I6751 Phase 1) ───────────
-    # Runs AFTER the mute (an operator-declared mute outranks everything) and
-    # BEFORE dedup, so a tracked-only emission still writes its dedup marker
+    # Runs BEFORE dedup, so a tracked-only emission still writes its dedup marker
     # and still lands on the bus — the tier changes WHERE it is delivered,
     # never WHETHER it is recorded (observability-policy.md §7.2a).
     #
@@ -1843,6 +1822,17 @@ def publish(
                     f"detections (the emitting job's own next run precedes any "
                     f"human action)"
                 )
+
+    # ── Take-down list (only quietens; never drops the bus event) ────────
+    if result.tier != alert_tiers.TIER_TRACKED_ONLY:
+        down = takedown_for(source, result.alert_class, severity, bucket=bucket)
+        if down is not None:
+            result.tier = alert_tiers.TIER_TRACKED_ONLY
+            result.taken_down = True
+            result.tier_reason += (
+                f"; held tracked-only — taken down while {down.get('sev') or 'its incident'} "
+                f"is open (kind {down.get('kind_key')})"
+            )
 
     # ── Chat cooldown (24h per visible condition) ────────────────────────
     # After the tier gate, so it only ever QUIETENS: a page or notify-silent
@@ -2036,7 +2026,7 @@ def publish(
 
     # ── Total non-delivery is LOUD (alpha-engine-config-I9209) ───────────
     # Reached only when channels were actually attempted: dry-run, the test
-    # guard, a source mute and a dedup skip all return earlier, so none of
+    # guard and a dedup skip all return earlier, so none of
     # them can trip this.
     #
     # "Total" is deliberately strict. Every surface the caller ASKED for has
@@ -2081,7 +2071,6 @@ def publish_clear(
     sns: bool = True,
     telegram: bool = True,
     sns_topic_arn: str | None = None,
-    mute_ssm_param: str | None = None,
     dry_run: bool = False,
     destination: str | None = None,
     console_artifact: str | None = None,
@@ -2143,7 +2132,6 @@ def publish_clear(
         telegram=telegram,
         sns_topic_arn=sns_topic_arn,
         dedup_key=None,
-        mute_ssm_param=mute_ssm_param,
         dry_run=dry_run,
         state=ALERT_STATE_CLEARED,
         identity_key=identity_key,
@@ -2488,12 +2476,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # One-line status to stderr (stdout reserved for structured output if
     # any caller starts parsing it). Bash callers can ignore.
-    if result.muted:
-        print(
-            f"alerts.publish: muted=True ({result.mute_reason})",
-            file=sys.stderr,
-        )
-    elif result.dedup_skipped:
+    if result.dedup_skipped:
         print(
             f"alerts.publish: dedup_skipped=True ({result.dedup_reason})",
             file=sys.stderr,
