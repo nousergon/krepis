@@ -96,7 +96,6 @@ def run(monkeypatch: pytest.MonkeyPatch) -> Run:
     fake = MagicMock()
     fake.client.side_effect = lambda service, **kw: {"sns": sns_client, "sts": sts_client}[service]
     monkeypatch.setenv("AWS_REGION", "us-east-1")
-    monkeypatch.setattr(alerts, "_fetch_source_mutes", lambda *a, **kw: [])
     monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
     monkeypatch.setattr(alerts, "_chat_cooldown_check", lambda b, m: (False, "fresh"))
     monkeypatch.setattr(alerts, "_chat_cooldown_write", lambda *a, **k: None)

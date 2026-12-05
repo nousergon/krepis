@@ -94,7 +94,6 @@ def no_side_channels(monkeypatch):
     Both are network legs irrelevant to message shape; leaving them live makes
     these tests measure the laptop's credentials.
     """
-    monkeypatch.setattr(alerts, "_fetch_source_mutes", lambda *_a, **_k: [])
     monkeypatch.setattr(
         alerts.fleet_events, "emit_alert_event", MagicMock(return_value=True)
     )
@@ -448,7 +447,6 @@ class TestProvenanceChangesNothingElse:
         """
         ad_hoc_env()
         fake, _sts, _sns = fake_boto3
-        monkeypatch.setattr(alerts, "_fetch_source_mutes", lambda *_a, **_k: [])
         emit = MagicMock(return_value=True)
         monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", emit)
         _publish(fake, message="boom", source="metron")
@@ -460,7 +458,6 @@ class TestProvenanceChangesNothingElse:
         """Pins the emit contract; registry_unreadable (I13894) is the latest addition."""
         ad_hoc_env()
         fake, _sts, _sns = fake_boto3
-        monkeypatch.setattr(alerts, "_fetch_source_mutes", lambda *_a, **_k: [])
         emit = MagicMock(return_value=True)
         monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", emit)
         _publish(fake, message="boom", source="metron")
@@ -484,7 +481,6 @@ class TestRegistryUnreadablePropagation:
     def _run(self, monkeypatch, ad_hoc_env, fake_boto3):
         ad_hoc_env()
         fake, _sts, _sns = fake_boto3
-        monkeypatch.setattr(alerts, "_fetch_source_mutes", lambda *_a, **_k: [])
         emit = MagicMock(return_value=True)
         monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", emit)
         result, _tg = _publish(fake, message="boom", source="metron")

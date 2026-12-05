@@ -38,7 +38,6 @@ def run(monkeypatch):
     fake = MagicMock()
     fake.client.side_effect = lambda service, **kw: {"sns": sns_client, "sts": sts_client}[service]
     monkeypatch.setenv("AWS_REGION", "us-east-1")
-    monkeypatch.setattr(alerts, "_fetch_source_mutes", lambda *a, **kw: [])
     monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
     monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **kw: True)
     store: dict[str, int] = {}

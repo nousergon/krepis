@@ -125,7 +125,6 @@ def publish_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("JOURNAL_STREAM", "8:1")  # scheduled: no provenance suffix
     monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
-    monkeypatch.setattr(alerts, "_fetch_source_mutes", lambda *_a, **_k: [])
     monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", MagicMock(return_value=True))
     monkeypatch.setattr(alerts, "_check_dedup_marker", lambda *_a, **_k: (False, ""))
     monkeypatch.setattr(alerts, "_write_dedup_marker", lambda *_a, **_k: None)

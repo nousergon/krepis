@@ -63,8 +63,6 @@ def _stub_transports(monkeypatch, *, sns_ok: bool, telegram_ok: bool, event_ok: 
     monkeypatch.setattr(
         alerts.fleet_events, "emit_alert_event", lambda **kw: event_ok
     )
-    # No mute lookup, no dedup marker I/O.
-    monkeypatch.setattr(alerts, "_check_source_mute", lambda *a, **kw: (False, ""), raising=False)
 
 
 def test_every_surface_failing_raises(monkeypatch):

@@ -68,7 +68,6 @@ def no_page_path(monkeypatch):
     for name in (
         "_publish_sns",
         "_publish_telegram",
-        "_fetch_source_mutes",
         "_resolve_log_chat",
     ):
         monkeypatch.setattr(alerts, name, boom)

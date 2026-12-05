@@ -212,14 +212,6 @@ what let both laptop identities emit into an IAM-denied channel and report
 success for months while a real regression worsened underneath
 (alpha-engine-config-I9314). Callers with a genuine reason to survive that
 pass ``raise_on_total_failure=False`` with a written rationale.
-
-**Source-keyed suppression** (v0.57.0, alpha-engine-config mute-arc).
-Distinct from dedup: an operator can mute an entire alert *source*
-(e.g. ``"metron"``) for a stated, expiring window via a JSON list in
-SSM (:data:`DEFAULT_MUTE_SSM_PARAM`) — see the :func:`publish`
-``mute_ssm_param`` parameter and :attr:`PublishResult.muted`. Checked
-before dedup; fails open (never suppresses) on any fetch/parse error
-or on a missing/expired ``expires_at``.
 """
 
 from __future__ import annotations
@@ -526,19 +518,6 @@ def _chat_cooldown_check(bucket: str, marker: str) -> tuple[bool, str]:
 
 def _chat_cooldown_write(bucket: str, marker: str, *, cooldown_id: str, preview: str) -> None:
     _dedup.write_marker(bucket, marker, dedup_key=cooldown_id, message_preview=preview)
-
-# ── Source-keyed suppression (v0.57.0; alpha-engine-config-I<mute-issue>) ───
-# Distinct from dedup: dedup rate-limits a *recurring* alert (resets on any
-# new finding text — a systemd-drift finding for a different unit resets the
-# window even while metron is "muted"); a mute is an operator-declared,
-# time-boxed "stop paging me about this SOURCE" that holds regardless of
-# message content. Config lives in SSM (not a file in alpha-engine-config)
-# because ``publish`` callers span EC2 boxes, Lambdas and CI runners that do
-# not reliably have that private repo checked out, but already reach SSM for
-# every other runtime secret/toggle (mirrors ``krepis.secrets`` /
-# ``krepis.router``'s ``ssm.get_parameter`` pattern). One parameter holds a
-# JSON list so an operator edits one value instead of one-param-per-mute.
-DEFAULT_MUTE_SSM_PARAM: Final[str] = "/alpha-engine/alerts/source_mutes"
 
 # ── Environment-reachable dry-run + ad-hoc provenance (metron-ops-I340) ────
 # THE DEFECT, twice measured. To prove a detector fires, someone forced its
@@ -899,19 +878,13 @@ class PublishResult:
     neither channel is attempted; :attr:`any_ok` still reports True
     (the alert is logically in the operator's hands by virtue of the
     earlier successful publish).
-
-    When the alert's ``source`` matches a live entry in the source-mute
-    list, :attr:`muted` is True and neither channel is attempted;
-    :attr:`any_ok` reports True (an intentional operator-declared skip,
-    not a delivery failure — a Bash caller's ``|| echo '...failed'``
-    fallback must not fire for a mute).
     """
 
     sns: ChannelResult = field(default_factory=lambda: ChannelResult(ok=False, detail="not attempted"))
     telegram: ChannelResult = field(default_factory=lambda: ChannelResult(ok=False, detail="not attempted"))
     #: Did the machine-readable Overseer intake event reach EITHER of its two
     #: transports (EventBridge, then the S3 drop zone)? ``None`` when emission
-    #: was not attempted at all (dry-run, dedup skip, mute, test guard). This
+    #: was not attempted at all (dry-run, dedup skip, test guard). This
     #: is the third delivery surface, and it is recorded here because on
     #: 2026-08-29 it was the only one anybody looked at afterwards — its
     #: failure was a WARNING in a log file and its success was indistinguishable
@@ -924,8 +897,10 @@ class PublishResult:
     #: emission to tracked-only: an open incident owns its kind.
     taken_down: bool = False
     dedup_reason: str = ""
+    #: Always False. The source mute it reported is removed; the take-down
+    #: list (:data:`TAKEDOWN_KEY`, :attr:`taken_down`) is the only way to
+    #: quiet an alert. Kept one release for readers that still test it.
     muted: bool = False
-    mute_reason: str = ""
     #: Condition lifecycle this publish carried (I8105). Echoed back so a
     #: caller that computed it from a set difference can assert on it without
     #: re-deriving, and so a test can tell an ``opened`` from a ``cleared``.
@@ -935,7 +910,7 @@ class PublishResult:
     identity_key: str | None = None
     #: Which Telegram destination this publish resolved to — one of
     #: :data:`ALERT_DESTINATIONS`, or ``None`` when the Telegram leg was not
-    #: reached at all (``telegram=False``, dry-run, mute, dedup-skip, test-env
+    #: reached at all (``telegram=False``, dry-run, dedup-skip, test-env
     #: guard). Machine-readable on purpose: a caller or a test asserting on
     #: routing must not have to parse :attr:`ChannelResult.detail` prose, and
     #: a test that asserts the message TEXT cannot catch a wrong TIER.
@@ -948,8 +923,7 @@ class PublishResult:
     # ── Delivery TIER (alpha-engine-config-I6751 Phase 1) ────────────────
     #: The delivery tier this emission resolved to, from the alert-class
     #: registry keyed on ``source`` — one of :data:`krepis.alert_tiers.TIERS`,
-    #: or ``None`` when the tier gate was not reached (dry-run, test guard,
-    #: mute). This, not ``severity``, is what decided whether Brian's phone
+    #: or ``None`` when the tier gate was not reached (dry-run, test guard). This, not ``severity``, is what decided whether Brian's phone
     #: buzzed and whether his inbox received anything.
     tier: str | None = None
     #: How the tier was derived: the matched registry class, a dynamic-row
@@ -983,7 +957,7 @@ class PublishResult:
 
     @property
     def any_ok(self) -> bool:
-        if self.dedup_skipped or self.muted:
+        if self.dedup_skipped:
             return True
         if self.digest is not None:
             return self.digest.ok
@@ -991,7 +965,7 @@ class PublishResult:
 
     @property
     def all_ok(self) -> bool:
-        if self.dedup_skipped or self.muted:
+        if self.dedup_skipped:
             return True
         if self.digest is not None:
             return self.digest.ok
@@ -1415,99 +1389,6 @@ def _write_dedup_marker(
     )
 
 
-def _fetch_source_mutes(ssm_param: str) -> list[dict]:
-    """Fetch + parse the source-mute list from SSM.
-
-    Fail-*open* throughout: boto3 unavailable, the parameter missing,
-    an SSM error, or unparseable/malformed JSON all resolve to "no
-    mutes" (``[]``) so a fetch failure suppresses nothing — an alert
-    that should have been muted but wasn't is a nuisance page; an alert
-    that should have fired but was silently swallowed by a broken mute
-    fetch is a missed incident. Never raises.
-    """
-    try:
-        import boto3
-        from botocore.exceptions import ClientError
-    except ImportError as exc:
-        logger.debug(
-            "alerts.publish: mute check skipped — boto3 unavailable: %s", exc,
-        )
-        return []
-    from krepis.aws_region import resolve_region
-
-    region = resolve_region()
-    try:
-        client = boto3.client("ssm", region_name=region)
-        resp = client.get_parameter(Name=ssm_param)
-        raw = resp["Parameter"]["Value"]
-    except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code", "")
-        if code != "ParameterNotFound":
-            logger.debug(
-                "alerts.publish: mute list fetch errored (fail-open, no "
-                "mutes applied): %s", exc,
-            )
-        return []
-    except Exception as exc:  # boto3 missing at call time, network, etc.
-        logger.debug(
-            "alerts.publish: mute list fetch errored (fail-open, no mutes "
-            "applied): %s", exc,
-        )
-        return []
-
-    try:
-        import json
-
-        entries = json.loads(raw)
-    except Exception as exc:
-        logger.warning(
-            "alerts.publish: mute list at %s is not valid JSON (fail-open, "
-            "no mutes applied): %s", ssm_param, exc,
-        )
-        return []
-    if not isinstance(entries, list):
-        logger.warning(
-            "alerts.publish: mute list at %s is not a JSON list (fail-open, "
-            "no mutes applied)", ssm_param,
-        )
-        return []
-    return entries
-
-
-def _find_live_mute(source: str | None, entries: list[dict]) -> dict | None:
-    """Return the first live (non-expired) mute entry matching ``source``.
-
-    An entry is a ``{source_prefix, expires_at, reason}`` dict. Matches
-    when ``source`` starts with ``source_prefix``. "Live" requires an
-    ``expires_at`` that parses as ISO8601 AND is still in the future —
-    a missing, unparseable, or already-past ``expires_at`` does NOT
-    suppress (fail toward alerting: a typo'd or omitted expiry must
-    never become an accidental permanent mute).
-    """
-    if not source:
-        return None
-    from datetime import datetime, timezone
-
-    now = datetime.now(timezone.utc)
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        prefix = entry.get("source_prefix")
-        expires_at = entry.get("expires_at")
-        if not prefix or not expires_at:
-            continue
-        if not source.startswith(prefix):
-            continue
-        try:
-            expires = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if expires <= now:
-            continue
-        return entry
-    return None
-
-
 def publish(
     message: str,
     *,
@@ -1519,7 +1400,6 @@ def publish(
     dedup_key: str | None = None,
     dedup_window_min: int | None = DEFAULT_DEDUP_WINDOW_MIN,
     dedup_bucket: str | None = None,
-    mute_ssm_param: str | None = None,
     dry_run: bool = False,
     state: str = ALERT_STATE_OPENED,
     identity_key: str | None = None,
@@ -1603,18 +1483,6 @@ def publish(
         ``dedup_key`` for the lifetime of the marker bucket).
     :param dedup_bucket: S3 bucket holding the markers. Defaults to
         ``alpha-engine-research`` (the shared corpus bucket).
-    :param mute_ssm_param: Override the SSM parameter holding the
-        source-mute list. Defaults to :data:`DEFAULT_MUTE_SSM_PARAM`
-        (``/alpha-engine/alerts/source_mutes``), a JSON list of
-        ``{source_prefix, expires_at, reason}`` objects maintained by an
-        operator (e.g. via ``aws ssm put-parameter``). Checked BEFORE
-        the dedup step: if ``source`` starts with any entry's
-        ``source_prefix`` and that entry's ``expires_at`` (ISO8601) is
-        still in the future, the alert is suppressed on both channels
-        — logged at DEBUG (never silent), never raised to WARNING/ERROR
-        so a live mute doesn't itself look like a problem. Missing,
-        expired, or malformed entries never suppress (fail toward
-        alerting). See :attr:`PublishResult.muted`.
     :param dry_run: Also turned on, for every ``publish`` in the process,
         by the ``KREPIS_ALERT_DRY_RUN`` environment variable
         (``1``/``true``/``yes``, case-insensitive) — the reachable form for
@@ -1859,7 +1727,7 @@ def publish(
         return result
 
     # ── Environment alert routing (S-20, alpha-engine-config-I12508) ─────
-    # After dry-run and the test guard (both still win), before the mute, the
+    # After dry-run and the test guard (both still win), before the
     # tier gate, dedup and every channel. See resolve_alert_routing: only an
     # explicit registry `digest` leaves the normal path; everything else pages.
     routing, routing_reason, routing_env = resolve_alert_routing()
@@ -1900,32 +1768,10 @@ def publish(
                 raise AlertDeliveryError(detail)
         return result
 
-    # ── Source-mute check (pre-dedup) ────────────────────────────────────
-    # Deliberately runs BEFORE the dedup step: a mute is a coarser,
-    # operator-declared "stop paging about this source" that must hold
-    # regardless of how the message text varies (unlike dedup, which keys
-    # on message content and resets whenever a new finding appears).
-    mute_entries = _fetch_source_mutes(mute_ssm_param or DEFAULT_MUTE_SSM_PARAM)
-    live_mute = _find_live_mute(source, mute_entries)
-    if live_mute is not None:
-        reason = (
-            f"source={source!r} matches muted prefix "
-            f"{live_mute.get('source_prefix')!r} "
-            f"(expires {live_mute.get('expires_at')}, "
-            f"reason: {live_mute.get('reason', '')!r})"
-        )
-        logger.debug("alerts.publish: suppressed alert — %s", reason)
-        result.muted = True
-        result.mute_reason = reason
-        result.sns = ChannelResult(ok=False, detail="suppressed by source mute")
-        result.telegram = ChannelResult(ok=False, detail="suppressed by source mute")
-        return result
-
     bucket = dedup_bucket or DEFAULT_DEDUP_BUCKET
 
     # ── Delivery TIER gate (alpha-engine-config-I6751 Phase 1) ───────────
-    # Runs AFTER the mute (an operator-declared mute outranks everything) and
-    # BEFORE dedup, so a tracked-only emission still writes its dedup marker
+    # Runs BEFORE dedup, so a tracked-only emission still writes its dedup marker
     # and still lands on the bus — the tier changes WHERE it is delivered,
     # never WHETHER it is recorded (observability-policy.md §7.2a).
     #
@@ -2180,7 +2026,7 @@ def publish(
 
     # ── Total non-delivery is LOUD (alpha-engine-config-I9209) ───────────
     # Reached only when channels were actually attempted: dry-run, the test
-    # guard, a source mute and a dedup skip all return earlier, so none of
+    # guard and a dedup skip all return earlier, so none of
     # them can trip this.
     #
     # "Total" is deliberately strict. Every surface the caller ASKED for has
@@ -2225,7 +2071,6 @@ def publish_clear(
     sns: bool = True,
     telegram: bool = True,
     sns_topic_arn: str | None = None,
-    mute_ssm_param: str | None = None,
     dry_run: bool = False,
     destination: str | None = None,
     console_artifact: str | None = None,
@@ -2287,7 +2132,6 @@ def publish_clear(
         telegram=telegram,
         sns_topic_arn=sns_topic_arn,
         dedup_key=None,
-        mute_ssm_param=mute_ssm_param,
         dry_run=dry_run,
         state=ALERT_STATE_CLEARED,
         identity_key=identity_key,
@@ -2632,12 +2476,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # One-line status to stderr (stdout reserved for structured output if
     # any caller starts parsing it). Bash callers can ignore.
-    if result.muted:
-        print(
-            f"alerts.publish: muted=True ({result.mute_reason})",
-            file=sys.stderr,
-        )
-    elif result.dedup_skipped:
+    if result.dedup_skipped:
         print(
             f"alerts.publish: dedup_skipped=True ({result.dedup_reason})",
             file=sys.stderr,
