@@ -443,7 +443,7 @@ def _fetch_takedown_list(bucket: str) -> dict[str, object] | None:
     try:
         client = cast("_TakedownClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
         doc = cast(object, json.loads(client.get_object(Bucket=bucket, Key=TAKEDOWN_KEY)["Body"].read()))
-    except Exception as exc:  # absent, denied, network, JSON: fail-open, recorded by this log line
+    except Exception as exc:  # noqa: BLE001 - absent, denied, network, JSON: fail-open, recorded by this log line
         absent = "NoSuchKey" in repr(exc) or "Not Found" in repr(exc)
         (logger.debug if absent else logger.warning)(
             "alerts.publish: take-down list unreadable (fail-open): %s", exc)
