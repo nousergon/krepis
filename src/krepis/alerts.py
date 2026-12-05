@@ -384,6 +384,136 @@ _DIGITS = re.compile(r"\d+")
 _SPACE = re.compile(r"\s+")
 
 
+# ── Take-down list: a listed alert kind reaches its console record only ────
+# An operator's tooling may publish, in the dedup bucket, a list of alert
+# kinds that an open incident already owns. While a kind is listed, a publish
+# of it is delivered tracked-only: no chat message and the muted SNS topic (no
+# inbox), but the bus event still fires, so the alert stays on the console and
+# the incident keeps its evidence. The list is rebuilt by its publisher on
+# every pass, so a kind leaves it (and alerts again) once its incident closes.
+#
+# A kind is ``(source, alert_class)`` and is matched by :func:`alert_kind_key`.
+# It fails OPEN everywhere: an absent, unreadable, disabled or stale list, or
+# an entry without a key, takes nothing down. An entry is REFUSED (the alert
+# still sends) when the publish is ``critical`` severity, or when its source or
+# class matches a critical pattern: the built-in ones below, plus any the list
+# itself declares under ``critical_patterns``. Set the environment variable
+# ``KREPIS_ALERT_TAKEDOWN=off`` to skip the read entirely.
+TAKEDOWN_KEY: Final[str] = "_alerts/_takedown/active.json"
+TAKEDOWN_ENV: Final[str] = "KREPIS_ALERT_TAKEDOWN"
+#: How long one read of the list is reused within a process.
+TAKEDOWN_TTL_SECONDS: Final[float] = 300.0
+#: A list whose ``at`` is older than this is ignored (its publisher stopped).
+TAKEDOWN_MAX_AGE_SECONDS: Final[float] = 2 * 3600.0
+#: Kinds no take-down may ever silence, whatever the list says.
+TAKEDOWN_CRITICAL_PATTERN: Final[str] = (
+    r"secur|secret|credential|leak|trad(?:e|er|ing)|\border|broker|ledger|"
+    r"payment|billing|money|balance|outage|\bdown\b|unreachable"
+)
+_TakedownEntry = dict[str, object]
+_TAKEDOWN_CACHE: dict[str, tuple[float, dict[str, _TakedownEntry], list[str]]] = {}
+
+
+class _TakedownBody(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _TakedownClient(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _TakedownBody]: ...
+
+
+def alert_kind_key(source: str | None, alert_class: str | None) -> str:
+    """The 16-hex key of an alert kind, ``(source, alert_class)``. A publish
+    with no source is recorded under its origin, ``alerts.publish``."""
+    import hashlib
+
+    kind = f"{source or 'alerts.publish'}\0{alert_class or ''}"
+    return hashlib.sha256(kind.encode()).hexdigest()[:16]
+
+
+def _fetch_takedown_list(bucket: str) -> dict[str, object] | None:
+    """Read the take-down list. ``None`` on any failure: fail-open, nothing is
+    taken down. The failure is logged at WARNING here, which is its record."""
+    try:
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+    except ImportError:
+        return None
+    import json
+
+    try:
+        client = cast("_TakedownClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        doc = cast(object, json.loads(client.get_object(Bucket=bucket, Key=TAKEDOWN_KEY)["Body"].read()))
+    except Exception as exc:  # noqa: BLE001 - absent, denied, network, JSON: fail-open, recorded by this log line
+        absent = "NoSuchKey" in repr(exc) or "Not Found" in repr(exc)
+        (logger.debug if absent else logger.warning)(
+            "alerts.publish: take-down list unreadable (fail-open): %s", exc)
+        return None
+    return cast("dict[str, object]", doc) if isinstance(doc, dict) else None
+
+
+def _takedown_entries(bucket: str, now: float | None = None) -> tuple[dict[str, _TakedownEntry], list[str]]:
+    """The usable list as ``({kind_key: entry}, critical patterns)``, cached for the TTL."""
+    import time
+    from datetime import datetime, timezone
+
+    clock = time.monotonic() if now is None else now
+    cached = _TAKEDOWN_CACHE.get(bucket)
+    if cached is not None and clock - cached[0] < TAKEDOWN_TTL_SECONDS:
+        return cached[1], cached[2]
+    doc = _fetch_takedown_list(bucket) or {}
+    entries: dict[str, _TakedownEntry] = {}
+    patterns = [TAKEDOWN_CRITICAL_PATTERN]
+    try:
+        written = datetime.fromisoformat(str(doc.get("at")).replace("Z", "+00:00"))
+        if written.tzinfo is None:
+            written = written.replace(tzinfo=timezone.utc)
+        age: float | None = (datetime.now(timezone.utc) - written).total_seconds()
+    except ValueError:
+        age = None
+    demoted = doc.get("demoted")
+    if doc.get("enabled") is True and age is not None and age <= TAKEDOWN_MAX_AGE_SECONDS \
+            and isinstance(demoted, list):
+        extra = doc.get("critical_patterns")
+        if isinstance(extra, dict):
+            patterns += [str(v) for v in cast("dict[str, object]", extra).values()]
+        for raw in cast("list[object]", demoted):
+            if not isinstance(raw, dict):
+                continue
+            entry = cast("_TakedownEntry", raw)
+            key = entry.get("kind_key")
+            if not isinstance(key, str):
+                continue
+            text = f"{entry.get('source') or ''} {entry.get('alert_class') or ''}"
+            if any(_safe_search(p, text) for p in patterns):
+                continue  # refused: a critical kind always alerts
+            entries[key] = entry
+    _TAKEDOWN_CACHE[bucket] = (clock, entries, patterns)
+    return entries, patterns
+
+
+def _safe_search(pattern: str, text: str) -> bool:
+    """A pattern that does not compile counts as a match: refusing keeps alerting."""
+    try:
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    except re.error:
+        return True
+
+
+def takedown_for(source: str | None, alert_class: str | None, severity: str, *,
+                 bucket: str) -> _TakedownEntry | None:
+    """The list entry that takes this publish down, or ``None`` (it sends)."""
+    if os.environ.get(TAKEDOWN_ENV, "").lower() == "off" or severity.lower() == "critical":
+        return None
+    entries, patterns = _takedown_entries(bucket)
+    hit = entries.get(alert_kind_key(source, alert_class))
+    if hit is None:
+        return None
+    text = f"{source or ''} {alert_class or ''}"
+    if any(_safe_search(p, text) for p in patterns):
+        return None
+    return hit
+
+
 def chat_cooldown_key(source: str | None, message: str) -> str:
     """The identity a reader would call "the same alert again"."""
     folded = _SPACE.sub(" ", _DIGITS.sub("#", message)).strip().lower()
@@ -790,6 +920,9 @@ class PublishResult:
     dedup_skipped: bool = False
     #: True when the 24h chat cooldown demoted this emission to tracked-only.
     chat_cooldown_held: bool = False
+    #: True when the take-down list (:data:`TAKEDOWN_KEY`) demoted this
+    #: emission to tracked-only: an open incident owns its kind.
+    taken_down: bool = False
     dedup_reason: str = ""
     muted: bool = False
     mute_reason: str = ""
@@ -1843,6 +1976,17 @@ def publish(
                     f"detections (the emitting job's own next run precedes any "
                     f"human action)"
                 )
+
+    # ── Take-down list (only quietens; never drops the bus event) ────────
+    if result.tier != alert_tiers.TIER_TRACKED_ONLY:
+        down = takedown_for(source, result.alert_class, severity, bucket=bucket)
+        if down is not None:
+            result.tier = alert_tiers.TIER_TRACKED_ONLY
+            result.taken_down = True
+            result.tier_reason += (
+                f"; held tracked-only — taken down while {down.get('sev') or 'its incident'} "
+                f"is open (kind {down.get('kind_key')})"
+            )
 
     # ── Chat cooldown (24h per visible condition) ────────────────────────
     # After the tier gate, so it only ever QUIETENS: a page or notify-silent
