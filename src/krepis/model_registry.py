@@ -513,12 +513,12 @@ def load_registry(path: Optional[Path] = None) -> Registry:
 #: Fields every agent row must carry, and nothing else.
 AGENT_FIELDS = frozenset({
     "id", "name", "kind", "family", "provider", "status", "billing",
-    "credential_type", "invocation",
+    "credential_type", "runs_via",
 })
-#: Agent row fields copied into a resolve answer (all but id, kind, status, invocation).
+#: Agent row fields copied into a resolve answer (all but id, kind, status, runs_via).
 AGENT_ANSWER_FIELDS = ("name", "family", "provider", "billing", "credential_type")
-#: Fields of an agent row's ``invocation`` mapping.
-AGENT_INVOCATION_FIELDS = frozenset({"argv", "prompt"})
+#: Fields of an agent row's ``runs_via`` mapping (how to run the CLI).
+AGENT_RUNS_VIA_FIELDS = frozenset({"argv", "prompt"})
 #: How an agent CLI receives its prompt.
 AGENT_PROMPT_CHANNELS = frozenset({"stdin"})
 
@@ -536,7 +536,7 @@ class AgentRegistry:
         if not isinstance(section, dict):
             raise ValueError("agent registry: agent_registry must be a mapping")
         body = cast(Dict[str, object], section)
-        if (set(body) != {"schema_version", "agents", "agent_groups"}
+        if (set(body) - {"plans"} != {"schema_version", "agents", "agent_groups"}
                 or type(body["schema_version"]) is not int or body["schema_version"] != 1):
             raise ValueError("agent registry: schema_version 1 with agents and agent_groups required")
         rows, groups = body["agents"], body["agent_groups"]
@@ -561,6 +561,20 @@ class AgentRegistry:
         clash = sorted(api_names & (set(self.agents) | set(self.groups)))
         if clash:
             raise ValueError(f"agent registry: names also used by API models or groups: {clash}")
+        # Plan name (what is paid for) -> the agent or API name that serves it.
+        raw_plans = body.get("plans", {})
+        if not isinstance(raw_plans, dict):
+            raise ValueError("agent registry: plans must be a mapping")
+        names = api_names | set(self.agents) | set(self.groups)
+        self.plans: Dict[str, str] = {}
+        for plan, target in cast(Dict[object, object], raw_plans).items():
+            plan_name = _identity(plan, "plan name")
+            target_name = _identity(target, f"target of plan {plan_name!r}")
+            if target_name not in names:
+                raise ValueError(f"agent registry: plan {plan_name!r} names unknown target {target_name!r}")
+            if plan_name != target_name and plan_name in names:
+                raise ValueError(f"agent registry: plan name {plan_name!r} is already another registry name")
+            self.plans[plan_name] = target_name
 
     @staticmethod
     def _row(row: object) -> RegistryMapping:
@@ -569,24 +583,24 @@ class AgentRegistry:
         entry = cast(RegistryMapping, row)
         if frozenset(entry) != AGENT_FIELDS:
             raise ValueError(f"agent registry: agent fields must be exactly {sorted(AGENT_FIELDS)}")
-        for key in sorted(AGENT_FIELDS - {"invocation"}):
+        for key in sorted(AGENT_FIELDS - {"runs_via"}):
             _identity(entry[key], f"agent {key}")
         if entry["kind"] != "agent":
             raise ValueError("agent registry: kind must be 'agent'")
-        raw_invocation: object = entry["invocation"]
-        if not isinstance(raw_invocation, dict):
-            raise ValueError("agent registry: invocation needs exactly argv and prompt")
-        invocation = cast(Dict[str, object], raw_invocation)
-        if frozenset(invocation) != AGENT_INVOCATION_FIELDS:
-            raise ValueError("agent registry: invocation needs exactly argv and prompt")
-        argv = invocation["argv"]
+        raw_runs_via: object = entry["runs_via"]
+        if not isinstance(raw_runs_via, dict):
+            raise ValueError("agent registry: runs_via needs exactly argv and prompt")
+        runs_via = cast(Dict[str, object], raw_runs_via)
+        if frozenset(runs_via) != AGENT_RUNS_VIA_FIELDS:
+            raise ValueError("agent registry: runs_via needs exactly argv and prompt")
+        argv = runs_via["argv"]
         if not isinstance(argv, list) or not argv:
-            raise ValueError("agent registry: invocation.argv must be a nonempty list")
+            raise ValueError("agent registry: runs_via.argv must be a nonempty list")
         for arg in cast(List[object], argv):
-            _identity(arg, "invocation.argv item")
-        if invocation["prompt"] not in AGENT_PROMPT_CHANNELS:
+            _identity(arg, "runs_via.argv item")
+        if runs_via["prompt"] not in AGENT_PROMPT_CHANNELS:
             raise ValueError(
-                f"agent registry: invocation.prompt must be one of {sorted(AGENT_PROMPT_CHANNELS)}"
+                f"agent registry: runs_via.prompt must be one of {sorted(AGENT_PROMPT_CHANNELS)}"
             )
         return entry
 

@@ -19,7 +19,7 @@ AGENT_A = {
     "status": "active",
     "billing": "subscription",
     "credential_type": "vendor_a_subscription_login",
-    "invocation": {"argv": ["agent-a", "exec", "-"], "prompt": "stdin"},
+    "runs_via": {"argv": ["agent-a", "exec", "-"], "prompt": "stdin"},
 }
 
 BASE = {
@@ -30,12 +30,13 @@ BASE = {
     "model_groups": {"low": ["api-one"]},
     "agent_registry": {
         "schema_version": 1,
+        "plans": {"plan-agent": "agent-a", "plan-api": "api-one", "agent-b": "agent-b"},
         "agent_groups": {"agents": ["agent-off", "agent-a", "agent-b"]},
         "agents": [
             AGENT_A,
             {**AGENT_A, "id": "agent-b", "name": "Agent B", "family": "family-b",
              "provider": "vendor-b", "credential_type": "vendor_b_subscription_login",
-             "invocation": {"argv": ["agent-b", "-p"], "prompt": "stdin"}},
+             "runs_via": {"argv": ["agent-b", "-p"], "prompt": "stdin"}},
             {**AGENT_A, "id": "agent-off", "status": "unavailable"},
         ],
     },
@@ -49,7 +50,7 @@ def _write(tmp_path, monkeypatch, doc):
     return path
 
 
-def test_agent_id_resolves_to_invocation_and_credential_type(tmp_path, monkeypatch):
+def test_agent_id_resolves_to_runs_via_and_credential_type(tmp_path, monkeypatch):
     _write(tmp_path, monkeypatch, BASE)
     got = router.resolve_agent_structured("agent-a")
     assert got == {
@@ -105,13 +106,16 @@ def test_agents_never_enter_api_derivation(tmp_path, monkeypatch):
 @pytest.mark.parametrize("mutate, match", [
     (lambda d: d["agent_registry"]["agents"][0].update(api_key="x"), "fields must be exactly"),
     (lambda d: d["agent_registry"]["agents"][0].update(kind="api"), "kind must be 'agent'"),
-    (lambda d: d["agent_registry"]["agents"][0]["invocation"].update(argv=[]), "nonempty list"),
-    (lambda d: d["agent_registry"]["agents"][0]["invocation"].update(prompt="file"), "prompt must be"),
+    (lambda d: d["agent_registry"]["agents"][0]["runs_via"].update(argv=[]), "nonempty list"),
+    (lambda d: d["agent_registry"]["agents"][0]["runs_via"].update(prompt="file"), "prompt must be"),
     (lambda d: d["agent_registry"]["agents"].append({**AGENT_A, "id": "api-one"}), "also used by API"),
     (lambda d: d["agent_registry"]["agent_groups"].update(low=["agent-a"]), "also used by API"),
     (lambda d: d["agent_registry"]["agent_groups"].update(bad=["nope"]), "unique known agent ids"),
     (lambda d: d["agent_registry"].update(schema_version=True), "schema_version 1"),
     (lambda d: d["agent_registry"]["agents"].append(dict(AGENT_A)), "duplicate agent id"),
+    (lambda d: d["agent_registry"]["plans"].update(p="nope"), "unknown target"),
+    (lambda d: d["agent_registry"]["plans"].update(low="agent-a"), "already another registry name"),
+    (lambda d: d["agent_registry"].update(plans=["x"]), "plans must be a mapping"),
 ])
 def test_malformed_agent_section_fails_closed(tmp_path, monkeypatch, mutate, match):
     doc = copy.deepcopy(BASE)
@@ -134,4 +138,46 @@ def test_agent_answer_fields_are_exactly_the_allowlist(tmp_path, monkeypatch):
     got = router.resolve_agent_structured("agent-a")
     assert set(got) == {"kind", "registry_id", "group", "argv", "prompt",
                         *mr.AGENT_ANSWER_FIELDS}
-    assert set(mr.AGENT_ANSWER_FIELDS) == mr.AGENT_FIELDS - {"id", "kind", "status", "invocation"}
+    assert set(mr.AGENT_ANSWER_FIELDS) == mr.AGENT_FIELDS - {"id", "kind", "status", "runs_via"}
+
+
+def test_plan_resolves_through_its_target(tmp_path, monkeypatch):
+    _write(tmp_path, monkeypatch, BASE)
+    got = router.resolve_target("plan-agent")
+    assert (got["kind"], got["registry_id"], got["plan"]) == ("agent", "agent-a", "plan-agent")
+    monkeypatch.setattr(router, "resolve_model_structured",
+                        lambda name, **_: {"registry_id": name})
+    assert router.resolve_target("plan-api") == {"kind": "api", "registry_id": "api-one", "plan": "plan-api"}
+    assert router.resolve_target("agent-b")["plan"] == "agent-b"
+
+
+def test_plan_to_native_egress_model_uses_the_native_egress_route(tmp_path, monkeypatch):
+    doc = copy.deepcopy(BASE)
+    doc["models"].append({"id": "credit-route", "model": "fixture", "provider": "anthropic",
+                          "route": "egress_proxy", "status": "active", "native_egress": True,
+                          "reachable_from": ["ec2"]})
+    doc["agent_registry"]["plans"]["api-credit"] = "credit-route"
+    _write(tmp_path, monkeypatch, doc)
+    seen = {}
+
+    def fake(model_id, *, exec_context):
+        seen.update(model_id=model_id, exec_context=exec_context)
+        return None, {"registry_id": model_id, "route": "egress_proxy"}
+
+    monkeypatch.setattr(router, "resolve_native_egress_spec", fake)
+    got = router.resolve_target("api-credit", exec_context="ec2")
+    assert got == {"kind": "api", "registry_id": "credit-route", "route": "egress_proxy",
+                   "plan": "api-credit"}
+    assert seen == {"model_id": "credit-route", "exec_context": "ec2"}
+
+
+def test_list_plans_is_static(tmp_path, monkeypatch, capsys):
+    _write(tmp_path, monkeypatch, BASE)
+    assert router.list_plans() == {
+        "plan-agent": {"target": "agent-a", "kind": "agent"},
+        "plan-api": {"target": "api-one", "kind": "api"},
+        "agent-b": {"target": "agent-b", "kind": "agent"},
+    }
+    monkeypatch.setattr(sys, "argv", ["krepis.router", "plans"])
+    router._cli()
+    assert json.loads(capsys.readouterr().out)["plan-api"]["kind"] == "api"
