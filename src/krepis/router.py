@@ -3043,18 +3043,15 @@ def resolve_agent_structured(name: str) -> dict[str, object]:
             f"{sorted(agents.agents)}; agent groups: {sorted(agents.groups)}"
         )
     row = agents.agents[agent_id]
-    return {
-        "kind": "agent",
-        "registry_id": agent_id,
-        "group": group,
-        "name": row["name"],
-        "family": row["family"],
-        "provider": row["provider"],
-        "billing": row["billing"],
-        "credential_type": row["credential_type"],
-        "argv": list(row["invocation"]["argv"]),
-        "prompt": row["invocation"]["prompt"],
-    }
+    # Copy the row's declared descriptive fields by name from one allowlist,
+    # so the answer can never grow a field the registry schema does not
+    # define. Every value is registry metadata (a CLI name, a vendor, a kind
+    # of sign-in); none is a credential, and the reader rejects extra fields.
+    answer: dict[str, object] = {"kind": "agent", "registry_id": agent_id, "group": group}
+    answer.update({field: row[field] for field in _mr.AGENT_ANSWER_FIELDS})
+    answer.update({field: row["invocation"][field] for field in ("argv", "prompt")})
+    answer["argv"] = list(cast("list[str]", answer["argv"]))
+    return answer
 
 
 def resolve_target(

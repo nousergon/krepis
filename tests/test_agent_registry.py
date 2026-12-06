@@ -127,3 +127,11 @@ def test_cli_resolve_target_prints_agent_json(tmp_path, monkeypatch, capsys):
     router._cli()
     got = json.loads(capsys.readouterr().out)
     assert (got["kind"], got["registry_id"], got["argv"]) == ("agent", "agent-b", ["agent-b", "-p"])
+
+
+def test_agent_answer_fields_are_exactly_the_allowlist(tmp_path, monkeypatch):
+    _write(tmp_path, monkeypatch, BASE)
+    got = router.resolve_agent_structured("agent-a")
+    assert set(got) == {"kind", "registry_id", "group", "argv", "prompt",
+                        *mr.AGENT_ANSWER_FIELDS}
+    assert set(mr.AGENT_ANSWER_FIELDS) == mr.AGENT_FIELDS - {"id", "kind", "status", "invocation"}

@@ -515,6 +515,8 @@ AGENT_FIELDS = frozenset({
     "id", "name", "kind", "family", "provider", "status", "billing",
     "credential_type", "invocation",
 })
+#: Agent row fields copied into a resolve answer (all but id, kind, status, invocation).
+AGENT_ANSWER_FIELDS = ("name", "family", "provider", "billing", "credential_type")
 #: Fields of an agent row's ``invocation`` mapping.
 AGENT_INVOCATION_FIELDS = frozenset({"argv", "prompt"})
 #: How an agent CLI receives its prompt.
