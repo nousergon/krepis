@@ -181,3 +181,16 @@ def test_list_plans_is_static(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["krepis.router", "plans"])
     router._cli()
     assert json.loads(capsys.readouterr().out)["plan-api"]["kind"] == "api"
+
+
+def test_arg_prompt_channel_resolves_and_cli_reports_it(tmp_path, monkeypatch, capsys):
+    doc = copy.deepcopy(BASE)
+    doc["agent_registry"]["agents"].append(
+        {**AGENT_A, "id": "agent-arg", "runs_via": {"argv": ["agent-arg", "-p"], "prompt": "arg"}})
+    _write(tmp_path, monkeypatch, doc)
+    assert mr.AGENT_PROMPT_CHANNELS == {"stdin", "arg"}
+    got = router.resolve_agent_structured("agent-arg")
+    assert (got["argv"], got["prompt"]) == (["agent-arg", "-p"], "arg")
+    monkeypatch.setattr(sys, "argv", ["krepis.router", "resolve-target", "agent-arg"])
+    router._cli()
+    assert json.loads(capsys.readouterr().out)["prompt"] == "arg"
