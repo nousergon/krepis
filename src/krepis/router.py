@@ -3016,7 +3016,9 @@ def resolve_agent_structured(name: str) -> dict[str, object]:
     yields its first ``active`` member in declared order, and a name that is
     not active (R4) or not in ``agent_registry`` raises. The answer says how
     to invoke the CLI and which kind of credential it signs in with; it never
-    carries a credential value or a path to one.
+    carries a credential value or a path to one. ``prompt`` names the channel
+    (``model_registry.AGENT_PROMPT_CHANNELS``): ``stdin``, or ``arg`` for a
+    prompt the caller appends as the final argv item.
     """
     from . import model_registry as _mr
 

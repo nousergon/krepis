@@ -67,8 +67,11 @@ def test_agent_group_skips_inactive_members_in_declared_order(tmp_path, monkeypa
     assert (got["registry_id"], got["group"]) == ("agent-a", "agents")
 
 
-def test_inactive_or_unknown_agent_refuses(tmp_path, monkeypatch):
-    _write(tmp_path, monkeypatch, BASE)
+@pytest.mark.parametrize("status", ["unavailable", "pending", "deprecated"])
+def test_inactive_or_unknown_agent_refuses(tmp_path, monkeypatch, status):
+    doc = copy.deepcopy(BASE)
+    doc["agent_registry"]["agents"][2]["status"] = status
+    _write(tmp_path, monkeypatch, doc)
     with pytest.raises(ValueError, match="R4"):
         router.resolve_agent_structured("agent-off")
     with pytest.raises(ValueError, match="not an agent id"):
@@ -181,3 +184,16 @@ def test_list_plans_is_static(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["krepis.router", "plans"])
     router._cli()
     assert json.loads(capsys.readouterr().out)["plan-api"]["kind"] == "api"
+
+
+def test_arg_prompt_channel_resolves_and_cli_reports_it(tmp_path, monkeypatch, capsys):
+    doc = copy.deepcopy(BASE)
+    doc["agent_registry"]["agents"].append(
+        {**AGENT_A, "id": "agent-arg", "runs_via": {"argv": ["agent-arg", "-p"], "prompt": "arg"}})
+    _write(tmp_path, monkeypatch, doc)
+    assert mr.AGENT_PROMPT_CHANNELS == {"stdin", "arg"}
+    got = router.resolve_agent_structured("agent-arg")
+    assert (got["argv"], got["prompt"]) == (["agent-arg", "-p"], "arg")
+    monkeypatch.setattr(sys, "argv", ["krepis.router", "resolve-target", "agent-arg"])
+    router._cli()
+    assert json.loads(capsys.readouterr().out)["prompt"] == "arg"

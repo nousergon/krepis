@@ -79,10 +79,14 @@ RegistryEntryArg = Any  # pyright: ignore[reportExplicitAny]
 #: reachable depth. Flip back to ``active`` when the entry's own retest note
 #: says so.
 #:
+#: ``pending`` is a row declared before it is proven: named in the registry
+#: (an agent CLI awaiting its first headless probe, for example) but not
+#: reachable until that proof flips it to ``active``.
+#:
 #: Model-router-policy R4 makes this the derivation layer's job specifically:
 #: deprecated rows MAY remain in the registry as documentation, and it is
 #: derivation that must filter them out.
-EXCLUDED_STATUSES = frozenset({"deprecated", "unavailable"})
+EXCLUDED_STATUSES = frozenset({"deprecated", "unavailable", "pending"})
 
 #: Placeholder credential for any route whose real key lives in the egress
 #: proxy (model-router-policy R25 key isolation: the router process holds a
@@ -519,8 +523,13 @@ AGENT_FIELDS = frozenset({
 AGENT_ANSWER_FIELDS = ("name", "family", "provider", "billing", "credential_type")
 #: Fields of an agent row's ``runs_via`` mapping (how to run the CLI).
 AGENT_RUNS_VIA_FIELDS = frozenset({"argv", "prompt"})
-#: How an agent CLI receives its prompt.
-AGENT_PROMPT_CHANNELS = frozenset({"stdin"})
+#: How an agent CLI receives its prompt: ``stdin`` writes it to the CLI's
+#: standard input; ``arg`` appends it as the final argv item, after every
+#: ``runs_via.argv`` entry, for a CLI whose headless mode takes the prompt
+#: only as an argument. An ``arg`` prompt is visible in the host's process
+#: list and bounded by the OS argument-length limit, so prefer ``stdin``
+#: wherever the CLI supports it.
+AGENT_PROMPT_CHANNELS = frozenset({"stdin", "arg"})
 
 
 def _identity(value: object, what: str) -> str:
