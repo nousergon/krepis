@@ -58,7 +58,7 @@ import sys
 import urllib.parse
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 if TYPE_CHECKING:
     from krepis.llm_config import ModelSpec
@@ -3008,6 +3008,86 @@ def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[Mod
                   "upstream_host": entry.get("upstream_host", "api.anthropic.com")}
 
 
+def resolve_agent_structured(name: str) -> dict[str, object]:
+    """Resolve an agent CLI by registry id or agent group.
+
+    An agent is a command-line agent on a subscription, not an API
+    deployment, so there is no edge to probe and no fallback chain: a group
+    yields its first ``active`` member in declared order, and a name that is
+    not active (R4) or not in ``agent_registry`` raises. The answer says how
+    to invoke the CLI and which kind of credential it signs in with; it never
+    carries a credential value or a path to one.
+    """
+    from . import model_registry as _mr
+
+    reg_path = _find_registry()
+    if not reg_path:
+        raise FileNotFoundError("LLM_MODEL_REGISTRY.yaml not found")
+    agents = _mr.load_agents(_mr.load_registry(reg_path))
+    if name in agents.groups:
+        members = [m for m in agents.groups[name]
+                   if agents.agents[m]["status"] not in _mr.EXCLUDED_STATUSES]
+        if not members:
+            raise ValueError(f"agent group {name!r} has no active member")
+        group, agent_id = name, members[0]
+    elif name in agents.agents:
+        group, agent_id = None, name
+        status = agents.agents[name]["status"]
+        if status in _mr.EXCLUDED_STATUSES:
+            raise ValueError(
+                f"agent {name!r} has status {status!r} and is not reachable (model-router-policy R4)"
+            )
+    else:
+        raise ValueError(
+            f"{name!r} is not an agent id or agent group. Agents: "
+            f"{sorted(agents.agents)}; agent groups: {sorted(agents.groups)}"
+        )
+    row = agents.agents[agent_id]
+    return {
+        "kind": "agent",
+        "registry_id": agent_id,
+        "group": group,
+        "name": row["name"],
+        "family": row["family"],
+        "provider": row["provider"],
+        "billing": row["billing"],
+        "credential_type": row["credential_type"],
+        "argv": list(row["invocation"]["argv"]),
+        "prompt": row["invocation"]["prompt"],
+    }
+
+
+def resolve_target(
+    name: str,
+    *,
+    exec_context: str | None = None,
+    wire: str = DEFAULT_WIRE,
+) -> dict[str, object]:
+    """One lookup for any caller: an API model id or group, or an agent CLI.
+
+    Returns ``{"kind": "agent", ...}`` from :func:`resolve_agent_structured`
+    when *name* is in ``agent_registry``, otherwise ``{"kind": "api", ...}``
+    wrapping :func:`resolve_group_structured` (a group) or
+    :func:`resolve_model_structured` (a model id). Agent and API names are
+    disjoint (enforced on load), so the order is not a preference.
+    """
+    from . import model_registry as _mr
+
+    reg_path = _find_registry()
+    if not reg_path:
+        raise FileNotFoundError("LLM_MODEL_REGISTRY.yaml not found")
+    registry = _mr.load_registry(reg_path)
+    if "agent_registry" in registry.doc:
+        agents = _mr.load_agents(registry)
+        if name in agents.agents or name in agents.groups:
+            return resolve_agent_structured(name)
+    if name in registry.groups:
+        info = cast("dict[str, object]", resolve_group_structured(name, exec_context=exec_context, wire=wire))
+    else:
+        info = cast("dict[str, object]", resolve_model_structured(name, exec_context=exec_context, wire=wire))
+    return {"kind": "api", **info}
+
+
 def resolve_model_spec(
     model_id: str,
     *,
@@ -3131,6 +3211,7 @@ def _cli() -> None:
         print("Usage: python3 -m krepis.router <command> [args]", file=sys.stderr)
         print("  resolve <group> [--json]  — print first healthy model for group", file=sys.stderr)
         print("  resolve-shell-env <group> — print KEY=value lines for `eval` (shell consumers)", file=sys.stderr)
+        print("  resolve-target <name>     — JSON for an API model/group (kind api) or agent CLI (kind agent)", file=sys.stderr)
         print("  groups                    — list all model groups", file=sys.stderr)
         print("  models                    — list all models in the Router", file=sys.stderr)
         sys.exit(1)
@@ -3139,6 +3220,20 @@ def _cli() -> None:
 
     if cmd == "resolve-shell-env":
         _resolve_shell_env(sys.argv[2:])
+
+    elif cmd == "resolve-target":
+        if len(sys.argv) < 3:
+            print("Usage: python3 -m krepis.router resolve-target <model-id|group|agent-id|agent-group> "
+                  "[--exec-context <ctx>] [--wire <fmt>]", file=sys.stderr)
+            sys.exit(1)
+        target_context: str | None = None
+        target_wire = DEFAULT_WIRE
+        for i, arg in enumerate(sys.argv):
+            if arg == "--exec-context" and i + 1 < len(sys.argv):
+                target_context = sys.argv[i + 1]
+            elif arg == "--wire" and i + 1 < len(sys.argv):
+                target_wire = sys.argv[i + 1]
+        print(json.dumps(resolve_target(sys.argv[2], exec_context=target_context, wire=target_wire)))
 
     elif cmd == "resolve":
         if len(sys.argv) < 3:

@@ -500,6 +500,102 @@ def load_registry(path: Optional[Path] = None) -> Registry:
     return Registry(resolved, cast("RegistryMapping", doc))
 
 
+# ── Agent CLIs (top-level ``agent_registry``) ────────────────────────────
+#
+# An agent row names a command-line agent run on a subscription (for example
+# a vendor's coding CLI), not an API deployment. It carries how to invoke the
+# CLI and which KIND of credential it signs in with, never a credential value
+# or a path to one. It lives in its own namespace so no API derivation (proxy
+# config, groups, AppConfig publication) and no native content route's
+# snapshot ever sees it. Parsed only on request: a malformed agent section
+# fails agent resolution, never an API resolve.
+
+#: Fields every agent row must carry, and nothing else.
+AGENT_FIELDS = frozenset({
+    "id", "name", "kind", "family", "provider", "status", "billing",
+    "credential_type", "invocation",
+})
+#: Fields of an agent row's ``invocation`` mapping.
+AGENT_INVOCATION_FIELDS = frozenset({"argv", "prompt"})
+#: How an agent CLI receives its prompt.
+AGENT_PROMPT_CHANNELS = frozenset({"stdin"})
+
+
+def _identity(value: object, what: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 512:
+        raise ValueError(f"agent registry: {what} must be a nonblank string")
+    return value
+
+
+class AgentRegistry:
+    """Agent rows by id and agent groups (declared order), validated on load."""
+
+    def __init__(self, section: object, api: Registry) -> None:
+        if not isinstance(section, dict):
+            raise ValueError("agent registry: agent_registry must be a mapping")
+        body = cast(Dict[str, object], section)
+        if (set(body) != {"schema_version", "agents", "agent_groups"}
+                or type(body["schema_version"]) is not int or body["schema_version"] != 1):
+            raise ValueError("agent registry: schema_version 1 with agents and agent_groups required")
+        rows, groups = body["agents"], body["agent_groups"]
+        if not isinstance(rows, list) or not rows or not isinstance(groups, dict):
+            raise ValueError("agent registry: nonempty agents list and agent_groups mapping required")
+        self.agents: Dict[str, RegistryMapping] = {}
+        for row in cast(List[object], rows):
+            entry = self._row(row)
+            if entry["id"] in self.agents:
+                raise ValueError(f"agent registry: duplicate agent id {entry['id']!r}")
+            self.agents[entry["id"]] = entry
+        self.groups: Dict[str, List[str]] = {}
+        for group, members in cast(Dict[object, object], groups).items():
+            name = _identity(group, "agent group name")
+            if not isinstance(members, list) or not members:
+                raise ValueError(f"agent registry: group {name!r} needs a nonempty member list")
+            ids = [_identity(m, f"member of {name!r}") for m in cast(List[object], members)]
+            if len(set(ids)) != len(ids) or not set(ids) <= set(self.agents):
+                raise ValueError(f"agent registry: group {name!r} needs unique known agent ids")
+            self.groups[name] = ids
+        api_names = set(api.models) | set(api.groups)
+        clash = sorted(api_names & (set(self.agents) | set(self.groups)))
+        if clash:
+            raise ValueError(f"agent registry: names also used by API models or groups: {clash}")
+
+    @staticmethod
+    def _row(row: object) -> RegistryMapping:
+        if not isinstance(row, dict):
+            raise ValueError("agent registry: each agent must be a mapping")
+        entry = cast(RegistryMapping, row)
+        if frozenset(entry) != AGENT_FIELDS:
+            raise ValueError(f"agent registry: agent fields must be exactly {sorted(AGENT_FIELDS)}")
+        for key in sorted(AGENT_FIELDS - {"invocation"}):
+            _identity(entry[key], f"agent {key}")
+        if entry["kind"] != "agent":
+            raise ValueError("agent registry: kind must be 'agent'")
+        raw_invocation: object = entry["invocation"]
+        if not isinstance(raw_invocation, dict):
+            raise ValueError("agent registry: invocation needs exactly argv and prompt")
+        invocation = cast(Dict[str, object], raw_invocation)
+        if frozenset(invocation) != AGENT_INVOCATION_FIELDS:
+            raise ValueError("agent registry: invocation needs exactly argv and prompt")
+        argv = invocation["argv"]
+        if not isinstance(argv, list) or not argv:
+            raise ValueError("agent registry: invocation.argv must be a nonempty list")
+        for arg in cast(List[object], argv):
+            _identity(arg, "invocation.argv item")
+        if invocation["prompt"] not in AGENT_PROMPT_CHANNELS:
+            raise ValueError(
+                f"agent registry: invocation.prompt must be one of {sorted(AGENT_PROMPT_CHANNELS)}"
+            )
+        return entry
+
+
+def load_agents(registry: Registry) -> AgentRegistry:
+    """Parse the ``agent_registry`` section of an already-loaded registry."""
+    if "agent_registry" not in registry.doc:
+        raise ValueError(f"registry at {registry.path} declares no agent_registry")
+    return AgentRegistry(registry.doc["agent_registry"], registry)
+
+
 # ── Per-entry derived facts ──────────────────────────────────────────────
 #
 # ROUTE decides the wire format and the credential; PROVIDER only says whose
