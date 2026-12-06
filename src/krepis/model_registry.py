@@ -79,10 +79,14 @@ RegistryEntryArg = Any  # pyright: ignore[reportExplicitAny]
 #: reachable depth. Flip back to ``active`` when the entry's own retest note
 #: says so.
 #:
+#: ``pending`` is a row declared before it is proven: named in the registry
+#: (an agent CLI awaiting its first headless probe, for example) but not
+#: reachable until that proof flips it to ``active``.
+#:
 #: Model-router-policy R4 makes this the derivation layer's job specifically:
 #: deprecated rows MAY remain in the registry as documentation, and it is
 #: derivation that must filter them out.
-EXCLUDED_STATUSES = frozenset({"deprecated", "unavailable"})
+EXCLUDED_STATUSES = frozenset({"deprecated", "unavailable", "pending"})
 
 #: Placeholder credential for any route whose real key lives in the egress
 #: proxy (model-router-policy R25 key isolation: the router process holds a

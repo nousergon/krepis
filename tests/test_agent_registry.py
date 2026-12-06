@@ -67,8 +67,11 @@ def test_agent_group_skips_inactive_members_in_declared_order(tmp_path, monkeypa
     assert (got["registry_id"], got["group"]) == ("agent-a", "agents")
 
 
-def test_inactive_or_unknown_agent_refuses(tmp_path, monkeypatch):
-    _write(tmp_path, monkeypatch, BASE)
+@pytest.mark.parametrize("status", ["unavailable", "pending", "deprecated"])
+def test_inactive_or_unknown_agent_refuses(tmp_path, monkeypatch, status):
+    doc = copy.deepcopy(BASE)
+    doc["agent_registry"]["agents"][2]["status"] = status
+    _write(tmp_path, monkeypatch, doc)
     with pytest.raises(ValueError, match="R4"):
         router.resolve_agent_structured("agent-off")
     with pytest.raises(ValueError, match="not an agent id"):
