@@ -36,6 +36,10 @@ _DISABLED_FEATURES = (
     "hooks", "unbounded_connection_retries",
 )
 _MAX_CAPTURE_BYTES = 65_536
+#: Fixed texts the Codex CLI prints when the ChatGPT plan's usage is exhausted: the
+#: CLI's own message prefix and the service's error type. A failed run reports which
+#: one it saw, so a plan limit is not mistaken for a broken deployment.
+USAGE_LIMIT_MARKERS = ("You've hit your usage limit", "usage_limit_reached")
 _MAX_CATALOG_BYTES = 1024 * 1024
 
 
@@ -52,8 +56,16 @@ class CodexSpec:
     qualification_ref: str
     model_catalog: Optional[Path] = None
     model_catalog_sha256: Optional[str] = None
+    #: Fixed texts a deployment's own launcher or sandbox prints on failure. When a
+    #: worker exits non-zero, the first of these (then USAGE_LIMIT_MARKERS) found in
+    #: its output is named in the error. Only the marker is ever reported, never the
+    #: line around it, which can carry content or credentials.
+    diagnostic_markers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if any(not marker.strip() or len(marker) > 80 or not marker.isprintable()
+               for marker in self.diagnostic_markers):
+            raise ValueError("bounded printable diagnostic markers required")
         if (self.model_catalog is None) != (self.model_catalog_sha256 is None):
             raise ValueError("catalog path and SHA256 must be configured together")
         if self.model_catalog is not None:
@@ -192,6 +204,7 @@ class CodexAdapter:
                                        start_new_session=True)
             assert process.stdout is not None and process.stderr is not None
             output = bytearray()
+            diagnostics = bytearray()  # stderr, scanned only for fixed markers on failure
             captured = 0
             try:
                 with selectors.DefaultSelector() as selector:
@@ -211,16 +224,19 @@ class CodexAdapter:
                             captured += len(chunk)
                             if captured > _MAX_CAPTURE_BYTES:
                                 raise ValueError("native output exceeds capture bound")
-                            if key.data is True:
-                                output.extend(chunk)
+                            (output if key.data is True else diagnostics).extend(chunk)
                 try:
                     code = process.wait(timeout=max(0.001, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired as exc:
                     raise TimeoutError("native execution deadline exceeded") from exc
                 if code != 0:
                     # Provider diagnostics can contain content or credentials.
-                    # Caller records this bounded outcome, never raw stderr.
-                    raise RuntimeError("native execution failed: exit " + str(code))
+                    # Caller records this bounded outcome, never raw stderr: at
+                    # most the name of a fixed marker the output contained.
+                    marker = _first_marker(bytes(output) + b"\n" + bytes(diagnostics),
+                                           (*self.spec.diagnostic_markers, *USAGE_LIMIT_MARKERS))
+                    raise RuntimeError("native execution failed: exit " + str(code)
+                                       + (" (" + marker + ")" if marker else ""))
                 return bytes(output)
             finally:
                 # Kill the session even if the leader exited with children holding
@@ -232,6 +248,12 @@ class CodexAdapter:
                 _ = process.wait()
                 process.stdout.close()
                 process.stderr.close()
+
+
+def _first_marker(captured: bytes, markers: tuple[str, ...]) -> Optional[str]:
+    """The first of ``markers`` that occurs in ``captured``, or None."""
+    text = captured.decode("utf-8", "replace")
+    return next((marker for marker in markers if marker in text), None)
 
 
 def _catalog_snapshot(spec: CodexSpec) -> bytes:
