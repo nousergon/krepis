@@ -4,11 +4,11 @@
 bare loopback custodial proxy, its upstream host and the registry's prices).
 This module makes the call there, so no caller re-implements the wire rules:
 
-- **Shaping.** :func:`build_request` emits only the fields the custodial proxy
-  funds, and :func:`funded_turn` cuts a returned assistant turn to the fields a
-  request may repeat. A provider-added response field (such as a null
-  ``citations`` list) never reaches the next request, where the proxy would
-  refuse it before sending anything upstream.
+- **Shaping.** :func:`build_request` names the routed model, passes the caller's
+  turns and tools through as given (a returned assistant turn goes back unchanged)
+  and turns on automatic prompt caching, so each turn of a tool loop reads the
+  conversation so far from the cache. No per-call, per-turn or per-day spend
+  line: the only ceiling is the credit tranche the proxy reserves against.
 - **Refusal at zero.** :func:`send` reads the proxy's health document first and
   sends nothing unless the credit route is ``api``, unexpired and above the
   retained reserve.
@@ -35,18 +35,12 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from email.message import Message
 from http.client import HTTPResponse
-from typing import IO, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
+from typing import IO, Callable, Dict, List, Mapping, Optional, Sequence, Union, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 Json = Dict[str, object]
 
-#: The block fields the custodial proxy funds, per block type; anything else is refused there.
-FUNDED_BLOCK_FIELDS: Mapping[str, Tuple[str, ...]] = {
-    "text": ("type", "text"),
-    "tool_use": ("type", "id", "name", "input"),
-    "tool_result": ("type", "tool_use_id", "content", "is_error"),
-}
 #: Stop reasons that are a complete, billed answer. ``max_tokens`` is a complete answer cut at
 #: the output bound: the caller decides what it means for its task.
 STOP_REASONS = ("end_turn", "tool_use", "max_tokens", "stop_sequence")
@@ -59,7 +53,6 @@ PROXY_REFUSALS = (
     ("LLM egress proxy could not reach upstream", "credit proxy could not reach the provider"),
 )
 RESPONSE_LIMIT = 16 * 1024 * 1024
-REQUEST_LIMIT = 1_000_000
 LONG_CONTEXT_TOKENS = 200_000
 USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 PRICE_FIELDS = {"input_tokens": "cost_per_1m_input", "output_tokens": "cost_per_1m_output",
@@ -102,54 +95,21 @@ def endpoint(route: Mapping[str, object]) -> Dict[str, str]:
             "health_url": root + "/__proxy_health__", "upstream_host": cast(str, host)}
 
 
-def _funded_block(block: object, *, turn: bool) -> Json:
-    item = _object(block)
-    kind = item.get("type")
-    fields = FUNDED_BLOCK_FIELDS.get(kind) if isinstance(kind, str) else None
-    if fields is None or (turn and (kind == "tool_result" or any(f not in item for f in fields))):
-        raise (CreditRefusal("unsupported response block in an assistant turn") if turn
-               else ValueError("only text and client tool blocks are funded"))
-    kept = {f: item[f] for f in fields if f in item}
-    if kind == "tool_result" and not isinstance(kept.get("content"), str):
-        raise ValueError("a tool result is text")
-    return kept
-
-
-def funded_turn(content: object) -> List[Json]:
-    """A returned assistant turn as a later request may repeat it: each block cut to its funded
-    fields. A block type the proxy does not fund is refused here, by name, before any call."""
-    if not isinstance(content, list):
-        raise CreditRefusal("assistant turn is not a list of blocks")
-    return [_funded_block(block, turn=True) for block in cast(List[object], content)]
-
-
-def _funded_message(message: object) -> Json:
-    item = _object(message)
-    role, content = item.get("role"), item.get("content")
-    if role not in ("user", "assistant"):
-        raise ValueError("a message is a user or assistant turn")
-    if isinstance(content, str):
-        return {"role": role, "content": content}
-    if not isinstance(content, list) or not content:
-        raise ValueError("message content is text or a nonempty list of blocks")
-    return {"role": role, "content": [_funded_block(b, turn=False) for b in cast(List[object], content)]}
-
-
 def build_request(route: Mapping[str, object], messages: Sequence[object], *, max_tokens: int,
                   system: Optional[str] = None, tools: Optional[Sequence[object]] = None,
                   tool_choice: Optional[Mapping[str, object]] = None, user_id: Optional[str] = None) -> Json:
-    """The request body, in the proxy's funded vocabulary only."""
+    """The request body: the caller's turns and tools as given, with automatic prompt caching."""
     if type(max_tokens) is not int or max_tokens < 1:
         raise ValueError("max_tokens must be a positive integer")
-    turns = [_funded_message(m) for m in messages]
-    if not turns or turns[-1]["role"] != "user":
-        raise ValueError("a request ends with a user turn")
-    body: Json = {"model": endpoint(route)["model"], "max_tokens": max_tokens, "messages": turns}
+    turns = [dict(_object(m)) for m in messages]
+    if not turns or any(t.get("role") not in ("user", "assistant") for t in turns) or turns[-1]["role"] != "user":
+        raise ValueError("a request is user and assistant turns ending with a user turn")
+    body: Json = {"model": endpoint(route)["model"], "max_tokens": max_tokens, "messages": turns,
+                  "cache_control": {"type": "ephemeral"}}
     if system:
         body["system"] = system
     if tools:
-        body["tools"] = [{k: v for k, v in _object(t).items() if k in ("name", "description", "input_schema")}
-                         for t in tools]
+        body["tools"] = [dict(_object(t)) for t in tools]
     if tool_choice:
         if not tools:
             raise ValueError("tool choice requires declared tools")
@@ -191,20 +151,6 @@ def price(route: Mapping[str, object], usage: Mapping[str, int]) -> Optional[flo
                 return None
             total += Decimal(usage[field]) * Decimal(str(rate)) / Decimal(1_000_000)
     return float(total)
-
-
-def worst_case_usd(route: Mapping[str, object], body: bytes, max_tokens: int) -> Optional[float]:
-    """The most one request can cost, bounded the way the custodial proxy bounds its reservation:
-    input at twice the wire bytes plus 8192 framing tokens at the highest input-class rate, and
-    the whole output ceiling. None when the route carries no input or output price."""
-    rates = _object(route.get("cache_pricing"))
-    inputs = [r for k in ("cost_per_1m_input", "cost_per_1m_cache_read", "cost_per_1m_cache_write")
-              for r in (rates.get(k),) if isinstance(r, (int, float)) and not isinstance(r, bool)]
-    output = rates.get("cost_per_1m_output")
-    if not inputs or not isinstance(output, (int, float)) or isinstance(output, bool):
-        return None
-    tokens = 2 * len(body) + 8192
-    return (tokens * max(inputs) + max_tokens * output) / 1_000_000
 
 
 Opener = Callable[[Union[str, urllib.request.Request], float], HTTPResponse]
@@ -249,32 +195,30 @@ def proxy_refusal(exc: urllib.error.HTTPError) -> CreditRefusal:
     return CreditRefusal(f"HTTP {exc.code}: credit call failed; outcome reconciled by the proxy ledger")
 
 
-def send(route: Mapping[str, object], body: Mapping[str, object], *, reserve_microusd: int,
-         timeout: float = 600, trace_id: Optional[str] = None, max_usd: Optional[float] = None,
-         opener: Opener = _open) -> Json:
-    """One Messages call through the custodial proxy. Returns ``{"id", "model", "content",
-    "stop_reason", "usage", "cost_usd"}``; raises :class:`CreditRefusal` for every certain
-    refusal and for any answer that cannot be used as sent. ``max_usd`` refuses, before anything
-    is sent, a request whose worst case (:func:`worst_case_usd`) exceeds it or cannot be priced."""
-    target = endpoint(route)
-    data = json.dumps(body).encode()
-    if len(data) > REQUEST_LIMIT:
-        raise CreditRefusal("credit request too large")
-    if body.get("model") != target["model"]:
-        raise CreditRefusal("request names a model the route does not serve")
-    if max_usd is not None:
-        ceiling = body.get("max_tokens")
-        worst = worst_case_usd(route, data, ceiling) if type(ceiling) is int else None
-        if worst is None or worst > max_usd:
-            raise CreditRefusal("request worst case exceeds the per-call cap; nothing sent")
+def check(route: Mapping[str, object], *, reserve_microusd: int, timeout: float = 30,
+          opener: Opener = _open) -> None:
+    """Refuse unless the proxy's health says the credit route is open above the reserve. Sends
+    nothing upstream: a caller may ask this before taking work it would spend credit on."""
     try:
-        with opener(target["health_url"], timeout) as response:
+        with opener(endpoint(route)["health_url"], timeout) as response:
             health = _read_json(response)
     except (OSError, CreditRefusal):
         raise CreditRefusal("credit proxy health unreadable; nothing sent") from None
     if health.get("credit_upstream_retry_allowed") is not False or not credit_open(
             health.get("credit_budget"), reserve_microusd=reserve_microusd):
         raise CreditRefusal("credit is closed or at its reserve; nothing sent")
+
+
+def send(route: Mapping[str, object], body: Mapping[str, object], *, reserve_microusd: int,
+         timeout: float = 600, trace_id: Optional[str] = None, opener: Opener = _open) -> Json:
+    """One Messages call through the custodial proxy. Returns ``{"id", "model", "content",
+    "stop_reason", "usage", "cost_usd"}``; raises :class:`CreditRefusal` for every certain
+    refusal and for any answer that cannot be used as sent."""
+    target = endpoint(route)
+    data = json.dumps(body).encode()
+    if body.get("model") != target["model"]:
+        raise CreditRefusal("request names a model the route does not serve")
+    check(route, reserve_microusd=reserve_microusd, timeout=timeout, opener=opener)
     request = urllib.request.Request(target["messages_url"], method="POST", data=data, headers={
         "Content-Type": "application/json", "anthropic-version": "2023-06-01",
         "x-api-key": "custodial-placeholder", "X-Upstream-Host": target["upstream_host"],

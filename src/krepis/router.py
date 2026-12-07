@@ -3273,7 +3273,10 @@ def _resolve_shell_env(argv: list[str]) -> None:
 
 
 def _messages_cli(argv: list[str], stdin: str) -> int:
-    """``messages <plan> [--exec-context C] [--reserve-microusd N] [--timeout S] [--max-usd D]``.
+    """``messages <plan> [--exec-context C] [--reserve-microusd N] [--timeout S] [--check]``.
+
+    ``--check`` sends nothing: it answers ``{"open": true}`` when the credit route is open above
+    the reserve, and refuses (exit 3) otherwise.
 
     Reads ``{"messages", "max_tokens", "system"?, "tools"?, "tool_choice"?, "user_id"?,
     "trace_id"?}`` on stdin and prints :func:`krepis.credit_messages.send`'s answer. A certain
@@ -3283,13 +3286,19 @@ def _messages_cli(argv: list[str], stdin: str) -> int:
 
     if not argv or argv[0].startswith("--"):
         print("Usage: python3 -m krepis.router messages <plan> [--exec-context <ctx>] "
-              "[--reserve-microusd <n>] [--timeout <s>] [--max-usd <d>] < request.json", file=sys.stderr)
+              "[--reserve-microusd <n>] [--timeout <s>] < request.json", file=sys.stderr)
         return 2
-    options = {"--exec-context": None, "--reserve-microusd": "0", "--timeout": "600", "--max-usd": None}
+    options = {"--exec-context": None, "--reserve-microusd": "0", "--timeout": "600"}
     for i, arg in enumerate(argv[1:], start=1):
         if arg in options and i + 1 < len(argv):
             options[arg] = argv[i + 1]
     try:
+        if "--check" in argv:
+            route = resolve_target(argv[0], exec_context=options["--exec-context"], wire="anthropic")
+            cm.check(route, reserve_microusd=int(str(options["--reserve-microusd"])),
+                     timeout=float(str(options["--timeout"])))
+            print(json.dumps({"open": True}))
+            return 0
         parsed: object = json.loads(stdin)
         if not isinstance(parsed, dict):
             raise ValueError("request must be a JSON object")
@@ -3302,13 +3311,16 @@ def _messages_cli(argv: list[str], stdin: str) -> int:
                 or not (tools is None or isinstance(tools, list)) or not (choice is None or isinstance(choice, dict))):
             raise ValueError("malformed messages request")
         route = resolve_target(argv[0], exec_context=options["--exec-context"], wire="anthropic")
-        body = cm.build_request(route, cast("list[object]", messages), max_tokens=max_tokens,
-                                system=cast("str | None", system), tools=cast("list[object] | None", tools),
-                                tool_choice=cast("dict[str, object] | None", choice),
-                                user_id=cast("str | None", user_id))
+        try:
+            body = cm.build_request(route, cast("list[object]", messages), max_tokens=max_tokens,
+                                    system=cast("str | None", system), tools=cast("list[object] | None", tools),
+                                    tool_choice=cast("dict[str, object] | None", choice),
+                                    user_id=cast("str | None", user_id))
+        except ValueError:
+            # Certain and nothing sent: a request that is not a conversation ending in a user turn.
+            raise cm.CreditRefusal("request is not a user-ending conversation; nothing sent") from None
         answer = cm.send(route, body, reserve_microusd=int(str(options["--reserve-microusd"])),
-                         timeout=float(str(options["--timeout"])), trace_id=cast("str | None", trace_id),
-                         max_usd=None if options["--max-usd"] is None else float(str(options["--max-usd"])))
+                         timeout=float(str(options["--timeout"])), trace_id=cast("str | None", trace_id))
     except cm.CreditRefusal as exc:
         print(json.dumps({"refused": exc.reason}))
         return 3
@@ -3352,7 +3364,7 @@ def _cli() -> None:
         print(json.dumps(resolve_target(sys.argv[2], exec_context=target_context, wire=target_wire)))
 
     elif cmd == "messages":
-        sys.exit(_messages_cli(sys.argv[2:], sys.stdin.read()))
+        sys.exit(_messages_cli(sys.argv[2:], "" if "--check" in sys.argv else sys.stdin.read()))
 
     elif cmd == "plans":
         print(json.dumps(list_plans(), indent=2, sort_keys=True))
