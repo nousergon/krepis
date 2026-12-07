@@ -3273,7 +3273,10 @@ def _resolve_shell_env(argv: list[str]) -> None:
 
 
 def _messages_cli(argv: list[str], stdin: str) -> int:
-    """``messages <plan> [--exec-context C] [--reserve-microusd N] [--timeout S] [--max-usd D]``.
+    """``messages <plan> [--exec-context C] [--reserve-microusd N] [--timeout S] [--max-usd D] [--check]``.
+
+    ``--check`` sends nothing: it answers ``{"open": true}`` when the credit route is open above
+    the reserve, and refuses (exit 3) otherwise.
 
     Reads ``{"messages", "max_tokens", "system"?, "tools"?, "tool_choice"?, "user_id"?,
     "trace_id"?}`` on stdin and prints :func:`krepis.credit_messages.send`'s answer. A certain
@@ -3290,6 +3293,12 @@ def _messages_cli(argv: list[str], stdin: str) -> int:
         if arg in options and i + 1 < len(argv):
             options[arg] = argv[i + 1]
     try:
+        if "--check" in argv:
+            route = resolve_target(argv[0], exec_context=options["--exec-context"], wire="anthropic")
+            cm.check(route, reserve_microusd=int(str(options["--reserve-microusd"])),
+                     timeout=float(str(options["--timeout"])))
+            print(json.dumps({"open": True}))
+            return 0
         parsed: object = json.loads(stdin)
         if not isinstance(parsed, dict):
             raise ValueError("request must be a JSON object")
@@ -3352,7 +3361,7 @@ def _cli() -> None:
         print(json.dumps(resolve_target(sys.argv[2], exec_context=target_context, wire=target_wire)))
 
     elif cmd == "messages":
-        sys.exit(_messages_cli(sys.argv[2:], sys.stdin.read()))
+        sys.exit(_messages_cli(sys.argv[2:], "" if "--check" in sys.argv else sys.stdin.read()))
 
     elif cmd == "plans":
         print(json.dumps(list_plans(), indent=2, sort_keys=True))

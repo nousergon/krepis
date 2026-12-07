@@ -249,6 +249,20 @@ def proxy_refusal(exc: urllib.error.HTTPError) -> CreditRefusal:
     return CreditRefusal(f"HTTP {exc.code}: credit call failed; outcome reconciled by the proxy ledger")
 
 
+def check(route: Mapping[str, object], *, reserve_microusd: int, timeout: float = 30,
+          opener: Opener = _open) -> None:
+    """Refuse unless the proxy's health says the credit route is open above the reserve. Sends
+    nothing upstream: a caller may ask this before taking work it would spend credit on."""
+    try:
+        with opener(endpoint(route)["health_url"], timeout) as response:
+            health = _read_json(response)
+    except (OSError, CreditRefusal):
+        raise CreditRefusal("credit proxy health unreadable; nothing sent") from None
+    if health.get("credit_upstream_retry_allowed") is not False or not credit_open(
+            health.get("credit_budget"), reserve_microusd=reserve_microusd):
+        raise CreditRefusal("credit is closed or at its reserve; nothing sent")
+
+
 def send(route: Mapping[str, object], body: Mapping[str, object], *, reserve_microusd: int,
          timeout: float = 600, trace_id: Optional[str] = None, max_usd: Optional[float] = None,
          opener: Opener = _open) -> Json:
@@ -267,14 +281,7 @@ def send(route: Mapping[str, object], body: Mapping[str, object], *, reserve_mic
         worst = worst_case_usd(route, data, ceiling) if type(ceiling) is int else None
         if worst is None or worst > max_usd:
             raise CreditRefusal("request worst case exceeds the per-call cap; nothing sent")
-    try:
-        with opener(target["health_url"], timeout) as response:
-            health = _read_json(response)
-    except (OSError, CreditRefusal):
-        raise CreditRefusal("credit proxy health unreadable; nothing sent") from None
-    if health.get("credit_upstream_retry_allowed") is not False or not credit_open(
-            health.get("credit_budget"), reserve_microusd=reserve_microusd):
-        raise CreditRefusal("credit is closed or at its reserve; nothing sent")
+    check(route, reserve_microusd=reserve_microusd, timeout=timeout, opener=opener)
     request = urllib.request.Request(target["messages_url"], method="POST", data=data, headers={
         "Content-Type": "application/json", "anthropic-version": "2023-06-01",
         "x-api-key": "custodial-placeholder", "X-Upstream-Host": target["upstream_host"],

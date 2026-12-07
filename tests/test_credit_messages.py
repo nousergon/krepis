@@ -365,3 +365,17 @@ def test_a_per_call_cap_refuses_before_sending(registry):
     with pytest.raises(cm.CreditRefusal):
         cm.send(unpriced, cm.build_request(unpriced, [{"role": "user", "content": "a"}], max_tokens=8),
                 reserve_microusd=0, max_usd=1.0, opener=opener_for(HEALTH))
+
+
+def test_check_answers_open_or_refuses_without_sending(registry):
+    with FakeProxy([]).running() as proxy:
+        registry["endpoints"] = {"anthropic": proxy.url}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = router._messages_cli(["claude-api", "--exec-context", "ec2", "--check"], "")
+        assert code == 0 and json.loads(out.getvalue()) == {"open": True}
+        proxy.health["credit_budget"] = open_credit(available_microusd=0)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = router._messages_cli(["claude-api", "--exec-context", "ec2", "--check"], "")
+        assert code == 3 and proxy.seen == []
