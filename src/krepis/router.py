@@ -3272,6 +3272,53 @@ def _resolve_shell_env(argv: list[str]) -> None:
         print(f"{key}={value}")
 
 
+def _messages_cli(argv: list[str], stdin: str) -> int:
+    """``messages <plan> [--exec-context C] [--reserve-microusd N] [--timeout S] [--max-usd D]``.
+
+    Reads ``{"messages", "max_tokens", "system"?, "tools"?, "tool_choice"?, "user_id"?,
+    "trace_id"?}`` on stdin and prints :func:`krepis.credit_messages.send`'s answer. A certain
+    refusal prints ``{"refused": <fixed reason>}`` and exits 3; a malformed request exits 2.
+    """
+    from . import credit_messages as cm
+
+    if not argv or argv[0].startswith("--"):
+        print("Usage: python3 -m krepis.router messages <plan> [--exec-context <ctx>] "
+              "[--reserve-microusd <n>] [--timeout <s>] [--max-usd <d>] < request.json", file=sys.stderr)
+        return 2
+    options = {"--exec-context": None, "--reserve-microusd": "0", "--timeout": "600", "--max-usd": None}
+    for i, arg in enumerate(argv[1:], start=1):
+        if arg in options and i + 1 < len(argv):
+            options[arg] = argv[i + 1]
+    try:
+        parsed: object = json.loads(stdin)
+        if not isinstance(parsed, dict):
+            raise ValueError("request must be a JSON object")
+        request = cast("dict[str, object]", parsed)
+        messages, max_tokens = request["messages"], request["max_tokens"]
+        system, tools, choice = request.get("system"), request.get("tools"), request.get("tool_choice")
+        user_id, trace_id = request.get("user_id"), request.get("trace_id")
+        if (not isinstance(messages, list) or type(max_tokens) is not int
+                or not all(v is None or isinstance(v, str) for v in (system, user_id, trace_id))
+                or not (tools is None or isinstance(tools, list)) or not (choice is None or isinstance(choice, dict))):
+            raise ValueError("malformed messages request")
+        route = resolve_target(argv[0], exec_context=options["--exec-context"], wire="anthropic")
+        body = cm.build_request(route, cast("list[object]", messages), max_tokens=max_tokens,
+                                system=cast("str | None", system), tools=cast("list[object] | None", tools),
+                                tool_choice=cast("dict[str, object] | None", choice),
+                                user_id=cast("str | None", user_id))
+        answer = cm.send(route, body, reserve_microusd=int(str(options["--reserve-microusd"])),
+                         timeout=float(str(options["--timeout"])), trace_id=cast("str | None", trace_id),
+                         max_usd=None if options["--max-usd"] is None else float(str(options["--max-usd"])))
+    except cm.CreditRefusal as exc:
+        print(json.dumps({"refused": exc.reason}))
+        return 3
+    except (KeyError, TypeError, ValueError) as exc:
+        print(f"krepis.router messages: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(answer))
+    return 0
+
+
 def _cli() -> None:
     """Entry point for ``python3 -m krepis.router``."""
     if len(sys.argv) < 2:
@@ -3279,6 +3326,7 @@ def _cli() -> None:
         print("  resolve <group> [--json]  — print first healthy model for group", file=sys.stderr)
         print("  resolve-shell-env <group> — print KEY=value lines for `eval` (shell consumers)", file=sys.stderr)
         print("  resolve-target <name>     — JSON for a plan, API model/group (kind api) or agent CLI (kind agent)", file=sys.stderr)
+        print("  messages <plan>           — one Messages call on a native credit route (request JSON on stdin)", file=sys.stderr)
         print("  plans                     — list paid plans and the registry name serving each", file=sys.stderr)
         print("  groups                    — list all model groups", file=sys.stderr)
         print("  models                    — list all models in the Router", file=sys.stderr)
@@ -3302,6 +3350,9 @@ def _cli() -> None:
             elif arg == "--wire" and i + 1 < len(sys.argv):
                 target_wire = sys.argv[i + 1]
         print(json.dumps(resolve_target(sys.argv[2], exec_context=target_context, wire=target_wire)))
+
+    elif cmd == "messages":
+        sys.exit(_messages_cli(sys.argv[2:], sys.stdin.read()))
 
     elif cmd == "plans":
         print(json.dumps(list_plans(), indent=2, sort_keys=True))
