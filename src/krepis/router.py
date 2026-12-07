@@ -2968,29 +2968,44 @@ def resolve_model_structured(
     )
 
 
-def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[ModelSpec, dict[str, str]]:
-    """Resolve an explicitly opted-in native Messages route through DLP egress.
+#: Registry price fields a native egress answer carries, so a consumer bounds and meters
+#: each call from the registry rather than from a copy of its own.
+_NATIVE_PRICE_KEYS = ("cost_per_1m_input", "cost_per_1m_output",
+                      "cost_per_1m_cache_read", "cost_per_1m_cache_write")
 
-    This is not an edge-failure fallback. Only entries declaring
-    ``native_egress: true`` are addressable, and no alternative route is tried.
+
+def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryMapping, dict[str, object]]:
+    """Return ``(entry, route)`` for an explicitly opted-in native egress entry.
+
+    Only entries declaring ``native_egress: true`` are addressable, and no
+    alternative route is tried. An ``anthropic`` entry answers on the Messages
+    wire; any other provider answers on the OpenAI chat wire (approved by Brian,
+    red line 1, alpha-engine-config-I15209). Either way the endpoint must be a
+    bare loopback custodial proxy that answers its health probe, and a chat-wire
+    entry must name its ``upstream_host``, which the proxy routes on.
     """
     from . import model_registry as mr
-    from .llm_config import ModelSpec
     from urllib.parse import urlsplit
 
     path = _find_registry()
     if not path:
         raise FileNotFoundError("model registry is required")
     registry = mr.load_registry(path)
-    entry = registry.models.get(model_id)
+    entry: RegistryMapping | None = registry.models.get(model_id)
     if not entry or entry.get("native_egress") is not True:
         raise ValueError("registry entry does not authorize native egress")
     mr.require_api_entry(entry)
+    provider = entry.get("provider")
     if (entry.get("status") != "active" or entry.get("route") != "egress_proxy"
-            or entry.get("provider") != "anthropic"
+            or not isinstance(provider, str) or not provider
             or exec_context not in entry.get("reachable_from", [])):
         raise ValueError("native egress route is not admissible here")
-    endpoint = _entry_endpoint(entry, "anthropic")
+    wire = "anthropic" if provider == "anthropic" else WIRE_OPENAI
+    upstream_host = entry.get("upstream_host", "api.anthropic.com" if wire == "anthropic" else None)
+    if (not isinstance(upstream_host, str) or not upstream_host
+            or any(c.isspace() or c in "/:@" for c in upstream_host)):
+        raise ValueError("native egress entry names no upstream host")
+    endpoint = _entry_endpoint(entry, wire)
     address = urlsplit(endpoint)
     if (address.scheme != "http" or address.hostname != "127.0.0.1" or not address.port
             or address.username or address.password or address.query or address.fragment
@@ -2998,14 +3013,32 @@ def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[Mod
         raise ValueError("native egress requires an explicit loopback custodial proxy")
     if not _probe_egress_proxy(endpoint):
         raise RuntimeError("native egress proxy unavailable; no fallback")
-    params = entry.get("params", {})
-    spec = ModelSpec(provider="anthropic", model=entry["model"], base_url=endpoint,
+    return entry, {"registry_id": model_id, "route": "egress_proxy", "provider": provider,
+                   "api_base_url": endpoint, "deployment_id": entry["model"], "wire": wire,
+                   "upstream_host": upstream_host,
+                   "cache_pricing": {k: entry[k] for k in _NATIVE_PRICE_KEYS if k in entry}}
+
+
+def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[ModelSpec, dict[str, object]]:
+    """Resolve an explicitly opted-in native Messages route through DLP egress.
+
+    This is not an edge-failure fallback; see :func:`_native_egress_route`. A
+    chat-wire native entry is refused here: a ``ModelSpec`` cannot carry the
+    ``X-Upstream-Host`` header its proxy routes on, so its only address is
+    :func:`resolve_target`'s route answer, which names the host.
+    """
+    from . import model_registry as mr
+    from .llm_config import ModelSpec
+
+    entry, route = _native_egress_route(model_id, exec_context=exec_context)
+    if route["wire"] != "anthropic":
+        raise ValueError("chat-wire native egress has no ModelSpec; resolve it with resolve_target")
+    params: RegistryMapping = entry.get("params") or {}
+    spec = ModelSpec(provider="anthropic", model=str(entry["model"]), base_url=str(route["api_base_url"]),
                      api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
-                     max_tokens=params.get("max_tokens", 4096),
+                     max_tokens=int(params.get("max_tokens", 4096)),
                      registry_id=model_id, supports_prompt_caching=False)
-    return spec, {"registry_id": model_id, "route": "egress_proxy", "provider": "anthropic",
-                  "api_base_url": endpoint, "deployment_id": entry["model"], "wire": "anthropic",
-                  "upstream_host": entry.get("upstream_host", "api.anthropic.com")}
+    return spec, route
 
 
 def resolve_agent_structured(name: str) -> dict[str, object]:
@@ -3068,8 +3101,8 @@ def resolve_target(
     one hop, and the answer carries ``"plan"``. Then: ``{"kind": "agent",
     ...}`` from :func:`resolve_agent_structured` for an agent id or group;
     otherwise ``{"kind": "api", ...}`` wrapping :func:`resolve_group_structured`
-    (a group), :func:`resolve_native_egress_spec`'s route (an opted-in native
-    egress model, such as a direct credit route), or
+    (a group), :func:`_native_egress_route`'s answer (an opted-in native
+    egress model: a direct credit route, or a chat-wire provider), or
     :func:`resolve_model_structured` (any other model id). Names are disjoint
     (enforced on load), so the order is not a preference.
     """
@@ -3090,7 +3123,7 @@ def resolve_target(
         info = cast("dict[str, object]", resolve_group_structured(name, exec_context=exec_context, wire=wire))
         answer = {"kind": "api", **info}
     elif registry.models.get(name, {}).get("native_egress") is True:
-        _spec, route = resolve_native_egress_spec(name, exec_context=_resolve_exec_context(exec_context))
+        _entry, route = _native_egress_route(name, exec_context=_resolve_exec_context(exec_context))
         answer = {"kind": "api", **route}
     else:
         info = cast("dict[str, object]", resolve_model_structured(name, exec_context=exec_context, wire=wire))
