@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 from krepis import claude_adapter as m
 from krepis.codex_adapter import ServedEvidence
-from krepis.native_runners import RUNNERS, runner
+from krepis.native_runners import RUNNERS, for_response_path, runner
 from krepis.workload_admission import ContentCandidate, ContentRequest
 
 SESSION = "11111111-1111-4111-8111-111111111111"
@@ -154,3 +154,10 @@ def test_runner_table_names_each_family_once():
     assert runner("claude").response_path == "/v1/messages?beta=true"
     with pytest.raises(ValueError, match="codex"):
         runner("cursor")
+
+
+def test_egress_selects_the_decoder_by_its_one_response_path():
+    assert for_response_path("/backend-api/codex/responses").kind == "codex"
+    assert for_response_path("/v1/messages?beta=true").kind == "claude"
+    with pytest.raises(ValueError):
+        for_response_path("/v1/messages")

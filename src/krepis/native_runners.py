@@ -36,6 +36,15 @@ RUNNERS: dict[str, NativeRunner] = {runner.kind: runner for runner in (
 )}
 
 
+def for_response_path(path: str) -> NativeRunner:
+    """The runner whose CLI posts to exactly ``path``: the egress picks its receipt
+    decoder by the one response path its instance serves."""
+    matches = [row for row in RUNNERS.values() if row.response_path == path]
+    if len(matches) != 1:
+        raise ValueError("no native runner posts to this response path")
+    return matches[0]
+
+
 def runner(kind: str) -> NativeRunner:
     """The runner for ``kind``, or ValueError naming the known kinds."""
     try:
