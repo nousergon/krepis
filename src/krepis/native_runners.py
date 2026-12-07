@@ -32,7 +32,7 @@ RUNNERS: dict[str, NativeRunner] = {runner.kind: runner for runner in (
     NativeRunner("codex", CodexSpec, CodexAdapter, CodexReceiptDecoder,
                  "/backend-api/codex/responses", CODEX_USAGE_LIMIT_MARKERS),
     NativeRunner("claude", ClaudeSpec, ClaudeAdapter, AnthropicReceiptDecoder,
-                 "/v1/messages", CLAUDE_USAGE_LIMIT_MARKERS),
+                 "/v1/messages?beta=true", CLAUDE_USAGE_LIMIT_MARKERS),
 )}
 
 
