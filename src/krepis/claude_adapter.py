@@ -81,6 +81,9 @@ class ClaudeAdapter:
             ("thread-id", session)))
         settings = {"env": {
             "ANTHROPIC_BASE_URL": self.spec.egress_url, "ANTHROPIC_CUSTOM_HEADERS": headers,
+            # One physical send per execution: the egress receipt is once-only, and the
+            # CLI otherwise retries a failed request up to ten times.
+            "CLAUDE_CODE_MAX_RETRIES": "0",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
             "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1"}}
         return [str(self.spec.binary), "-p", "--output-format", "stream-json", "--verbose",
@@ -148,10 +151,11 @@ def _parse(output: bytes, limit: int, session: str) -> str:
         if event.get("session_id") != session:
             raise ValueError("native event from another session")
         if kind == "system":
-            if event.get("subtype") == "init":
-                if started:
-                    raise ValueError("repeated native session start")
-                started = True
+            # Only the session start; api_retry or any other notice means the turn
+            # was not one clean send.
+            if event.get("subtype") != "init" or started:
+                raise ValueError("unexpected or repeated native system event")
+            started = True
         elif kind == "assistant":
             message = event.get("message")
             blocks = cast(dict[str, object], message).get("content") if isinstance(message, dict) else None

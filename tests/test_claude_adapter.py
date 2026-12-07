@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 from krepis import claude_adapter as m
 from krepis.codex_adapter import ServedEvidence
-from krepis.native_runners import RUNNERS, runner
+from krepis.native_runners import RUNNERS, for_response_path, runner
 from krepis.workload_admission import ContentCandidate, ContentRequest
 
 SESSION = "11111111-1111-4111-8111-111111111111"
@@ -68,6 +68,7 @@ def test_command_disables_tools_and_routes_through_qualified_egress(tmp_path):
         assert flag in args
     env = json.loads(args[args.index("--settings") + 1])["env"]
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8990"
+    assert env["CLAUDE_CODE_MAX_RETRIES"] == "0"
     assert env["ANTHROPIC_CUSTOM_HEADERS"].splitlines() == [
         "X-Upstream-Host: api.anthropic.com", "X-Router-Execution-ID: " + "e" * 32, "thread-id: " + SESSION]
     assert not any("hello" in a for a in args)
@@ -106,6 +107,9 @@ def test_usage_limit_is_reported_as_its_marker_only(tmp_path):
           {"type": "user", "session_id": SESSION, "message": {"content": []}},
           {"type": "result", "subtype": "success", "is_error": False, "result": "a", "session_id": SESSION}),
     turn(session="22222222-2222-4222-8222-222222222222"),
+    lines({"type": "system", "subtype": "init", "session_id": SESSION},
+          {"type": "system", "subtype": "api_retry", "attempt": 1, "session_id": SESSION},
+          {"type": "result", "subtype": "success", "is_error": False, "result": "a", "session_id": SESSION}),
     turn(answer="x" * 101),
 ])
 def test_malformed_effectful_foreign_or_oversized_output_is_refused(tmp_path, program):
@@ -147,6 +151,13 @@ def test_candidate_must_match_the_qualified_route(tmp_path):
 def test_runner_table_names_each_family_once():
     assert set(RUNNERS) == {"codex", "claude"}
     assert runner("claude").adapter is m.ClaudeAdapter
-    assert runner("claude").response_path == "/v1/messages"
+    assert runner("claude").response_path == "/v1/messages?beta=true"
     with pytest.raises(ValueError, match="codex"):
         runner("cursor")
+
+
+def test_egress_selects_the_decoder_by_its_one_response_path():
+    assert for_response_path("/backend-api/codex/responses").kind == "codex"
+    assert for_response_path("/v1/messages?beta=true").kind == "claude"
+    with pytest.raises(ValueError):
+        for_response_path("/v1/messages")
