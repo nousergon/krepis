@@ -52,7 +52,7 @@ class _S3MarkerClient(Protocol):
 
     def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse: ...
 
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **conditions: str) -> object: ...
 
 DEFAULT_DEDUP_BUCKET: Final[str] = "alpha-engine-research"
 
@@ -209,3 +209,82 @@ def write_marker(
             "dedup: marker write failed (best-effort, swallowed; next call "
             "within window may re-publish): %s", exc,
         )
+
+
+def claim_marker(
+    bucket: str,
+    key: str,
+    *,
+    dedup_window_min: int,
+    dedup_key: str,
+) -> tuple[bool, str]:
+    """Atomically take this marker for the current window. ``(claimed, reason)``.
+
+    ``check_marker`` then ``write_marker`` is check-then-act: N processes that
+    meet the same condition at once all read "no marker" and all send. Measured
+    2026-12-07 ~20:50Z: about 30 identical ``krepis.llm.fallback`` Telegram
+    messages in one burst, past both the 60-minute dedup key and the 24h chat
+    cooldown (alpha-engine-config-I14071).
+
+    This uses S3 conditional writes so exactly one caller wins: ``If-None-Match:
+    *`` creates a missing marker, ``If-Match: <etag>`` replaces an expired one.
+    A 412 means another caller claimed it first, so this one must not send.
+    Any other error fails OPEN (claimed), the same direction as
+    :func:`check_marker`: a duplicate is better than a dropped alert.
+    """
+    try:
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
+    except ImportError as exc:
+        return True, f"boto3 unavailable, not claimed atomically: {exc!r}"
+    client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+    now = datetime.now(timezone.utc)
+    body = json.dumps({
+        "dedup_key": dedup_key,
+        "first_published_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "last_published_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "publish_count": 1,
+        "claimed": True,
+    }).encode("utf-8")
+
+    def _code(exc: Exception) -> str:
+        resp = cast("Mapping[str, Mapping[str, str]]", getattr(exc, "response", {}) or {})
+        return resp.get("Error", {}).get("Code", "")
+
+    conditions: dict[str, str] = {"IfNoneMatch": "*"}
+    try:
+        resp = cast("Mapping[str, object]", client.get_object(Bucket=bucket, Key=key))
+        payload = cast("dict[str, object]", json.loads(cast("_StreamingBody", resp["Body"]).read()))
+        last = payload.get("last_published_at") or payload.get("first_published_at") or ""
+        try:
+            elapsed = now - datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+        except ValueError:
+            elapsed = timedelta(minutes=dedup_window_min)
+        if elapsed < timedelta(minutes=dedup_window_min):
+            return False, (
+                f"within {dedup_window_min}min window "
+                f"(last sent {int(elapsed.total_seconds())}s ago)"
+            )
+        conditions = {"IfMatch": str(resp.get("ETag", ""))}
+    except ClientError as exc:
+        if _code(exc) != "NoSuchKey":
+            logger.warning("dedup: claim read errored (fail open): %s", exc)
+            return True, f"claim read error: {exc!r}"
+    except Exception as exc:  # noqa: BLE001 - corrupt marker: replace it unconditionally
+        logger.warning("dedup: claim read unparseable (fail open): %s", exc)
+        return True, f"claim parse error: {exc!r}"
+
+    try:
+        client.put_object(
+            Bucket=bucket, Key=key, Body=body, ContentType="application/json",
+            **conditions,
+        )
+    except ClientError as exc:
+        if _code(exc) in {"PreconditionFailed", "ConditionalRequestConflict", "412"}:
+            return False, "another sender claimed this condition first"
+        logger.warning("dedup: claim write errored (fail open): %s", exc)
+        return True, f"claim write error: {exc!r}"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("dedup: claim write errored (fail open): %s", exc)
+        return True, f"claim write error: {exc!r}"
+    return True, "claimed"
