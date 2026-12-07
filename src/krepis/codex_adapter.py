@@ -63,8 +63,8 @@ class CodexSpec:
     diagnostic_markers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if any(not isinstance(marker, str) or not marker.strip() or len(marker) > 80
-               or not marker.isprintable() for marker in self.diagnostic_markers):
+        if any(not marker.strip() or len(marker) > 80 or not marker.isprintable()
+               for marker in self.diagnostic_markers):
             raise ValueError("bounded printable diagnostic markers required")
         if (self.model_catalog is None) != (self.model_catalog_sha256 is None):
             raise ValueError("catalog path and SHA256 must be configured together")
