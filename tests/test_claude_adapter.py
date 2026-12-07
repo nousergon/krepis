@@ -68,6 +68,7 @@ def test_command_disables_tools_and_routes_through_qualified_egress(tmp_path):
         assert flag in args
     env = json.loads(args[args.index("--settings") + 1])["env"]
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8990"
+    assert env["CLAUDE_CODE_MAX_RETRIES"] == "0"
     assert env["ANTHROPIC_CUSTOM_HEADERS"].splitlines() == [
         "X-Upstream-Host: api.anthropic.com", "X-Router-Execution-ID: " + "e" * 32, "thread-id: " + SESSION]
     assert not any("hello" in a for a in args)
@@ -106,6 +107,9 @@ def test_usage_limit_is_reported_as_its_marker_only(tmp_path):
           {"type": "user", "session_id": SESSION, "message": {"content": []}},
           {"type": "result", "subtype": "success", "is_error": False, "result": "a", "session_id": SESSION}),
     turn(session="22222222-2222-4222-8222-222222222222"),
+    lines({"type": "system", "subtype": "init", "session_id": SESSION},
+          {"type": "system", "subtype": "api_retry", "attempt": 1, "session_id": SESSION},
+          {"type": "result", "subtype": "success", "is_error": False, "result": "a", "session_id": SESSION}),
     turn(answer="x" * 101),
 ])
 def test_malformed_effectful_foreign_or_oversized_output_is_refused(tmp_path, program):
