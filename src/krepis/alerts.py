@@ -519,6 +519,48 @@ def _chat_cooldown_check(bucket: str, marker: str) -> tuple[bool, str]:
 def _chat_cooldown_write(bucket: str, marker: str, *, cooldown_id: str, preview: str) -> None:
     _dedup.write_marker(bucket, marker, dedup_key=cooldown_id, message_preview=preview)
 
+# ── No operator action → no chat message (Brian, 2026-12-03 and 12-07) ──
+# "why am i still getting all this crap?" — every message he quoted ended
+# "You: nothing." The chat is for what he must do, the order book, pipeline
+# status, market open/close; everything else is the evening sweep's queue,
+# which reads the alert log (alpha-engine-config-I14944). So a warning/error/
+# critical whose sender declared NO operator action is recorded tracked-only:
+# muted SNS topic, alert log, overseer bus, console, sweep — no Telegram.
+#
+# Only QUIETENS, and only on positive evidence: a declared `action=` (or a
+# body "You:" line) that is not "nothing" keeps the chat, as does an explicit
+# `destination`, `silent=False`, a cleared state, and the sources below whose
+# messages ARE his classes (trading, order book, pipeline status, market).
+NO_ACTION_CHAT_EXEMPT_PREFIXES: Final[tuple[str, ...]] = (
+    "crucible", "executor", "trading", "order", "pipeline", "market",
+    "data-collection", "flow-doctor:sf-telegram-notifier",
+)
+_NOTHING_ACTION = re.compile(r"^\W*(?:nothing|none|no action)\b", re.IGNORECASE)
+_BODY_ACTION = re.compile(
+    r"(?im)^[ \t]*(?:<b>|<strong>)?[*_]?you[*_]?[ \t]*:(?:</b>|</strong>)?[*_]?[ \t]*(.*)$"
+)
+
+
+def declares_operator_action(message: str, action: str | None) -> bool:
+    """True when the sender says the operator must do something."""
+    declared = (action or "").strip()
+    if declared:
+        return not _NOTHING_ACTION.match(declared)
+    m = _BODY_ACTION.search(message or "")
+    return bool(m and m.group(1).strip() and not _NOTHING_ACTION.match(m.group(1).strip()))
+
+
+def _no_action_held(
+    source: str | None, severity: str, message: str, action: str | None,
+) -> bool:
+    """Should this emission stay off the chat because nobody has to act?"""
+    if severity.lower() not in {"warning", "warn", "error", "critical"}:
+        return False
+    if (source or "").lower().startswith(NO_ACTION_CHAT_EXEMPT_PREFIXES):
+        return False
+    return not declares_operator_action(message, action)
+
+
 # ── Environment-reachable dry-run + ad-hoc provenance (metron-ops-I340) ────
 # THE DEFECT, twice measured. To prove a detector fires, someone forced its
 # input condition true against the LIVE transport, and the operator was paged
@@ -893,6 +935,8 @@ class PublishResult:
     dedup_skipped: bool = False
     #: True when the 24h chat cooldown demoted this emission to tracked-only.
     chat_cooldown_held: bool = False
+    #: True when no operator action was declared, so it was kept off the chat.
+    no_action_held: bool = False
     #: True when the take-down list (:data:`TAKEDOWN_KEY`) demoted this
     #: emission to tracked-only: an open incident owns its kind.
     taken_down: bool = False
@@ -1852,6 +1896,23 @@ def publish(
                 f"within {CHAT_COOLDOWN_MIN // 60}h ({cooled_reason})"
             )
             cooldown_marker = None
+
+    # ── No operator action → tracked-only (Brian 2026-12-07) ─────────────
+    if (
+        telegram
+        and result.tier != alert_tiers.TIER_TRACKED_ONLY
+        and state != ALERT_STATE_CLEARED
+        and destination is None
+        and silent is not False
+        and _no_action_held(source, severity, message, action)
+    ):
+        result.tier = alert_tiers.TIER_TRACKED_ONLY
+        result.no_action_held = True
+        result.tier_reason += (
+            "; held tracked-only — no operator action declared, so it goes to "
+            "the alert log and the evening sweep, not the chat"
+        )
+        cooldown_marker = None
 
     tier = result.tier
 
