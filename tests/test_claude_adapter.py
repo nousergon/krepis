@@ -151,6 +151,6 @@ def test_candidate_must_match_the_qualified_route(tmp_path):
 def test_runner_table_names_each_family_once():
     assert set(RUNNERS) == {"codex", "claude"}
     assert runner("claude").adapter is m.ClaudeAdapter
-    assert runner("claude").response_path == "/v1/messages"
+    assert runner("claude").response_path == "/v1/messages?beta=true"
     with pytest.raises(ValueError, match="codex"):
         runner("cursor")
