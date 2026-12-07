@@ -165,9 +165,9 @@ def test_plan_to_native_egress_model_uses_the_native_egress_route(tmp_path, monk
 
     def fake(model_id, *, exec_context):
         seen.update(model_id=model_id, exec_context=exec_context)
-        return None, {"registry_id": model_id, "route": "egress_proxy"}
+        return {}, {"registry_id": model_id, "route": "egress_proxy"}
 
-    monkeypatch.setattr(router, "resolve_native_egress_spec", fake)
+    monkeypatch.setattr(router, "_native_egress_route", fake)
     got = router.resolve_target("api-credit", exec_context="ec2")
     assert got == {"kind": "api", "registry_id": "credit-route", "route": "egress_proxy",
                    "plan": "api-credit"}
