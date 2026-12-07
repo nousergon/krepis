@@ -513,7 +513,16 @@ def chat_cooldown_key(source: str | None, message: str) -> str:
 
 
 def _chat_cooldown_check(bucket: str, marker: str) -> tuple[bool, str]:
-    return _dedup.check_marker(bucket, marker, dedup_window_min=CHAT_COOLDOWN_MIN)
+    """``(cooled, reason)``; when not cooled, this caller now HOLDS the marker.
+
+    Atomic claim, not check-then-write: concurrent senders of one condition
+    used to all pass a read and all send (about 30 identical messages on
+    2026-12-07, alpha-engine-config-I14071). Exactly one wins the claim.
+    """
+    claimed, reason = _dedup.claim_marker(
+        bucket, marker, dedup_window_min=CHAT_COOLDOWN_MIN, dedup_key=marker,
+    )
+    return (not claimed), reason
 
 
 def _chat_cooldown_write(bucket: str, marker: str, *, cooldown_id: str, preview: str) -> None:
