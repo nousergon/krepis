@@ -204,3 +204,38 @@ def test_catalog_path_requires_matching_digest_configuration(tmp_path, fields):
     _, adapter, _, _ = setup(tmp_path)
     with pytest.raises(ValueError, match="catalog"):
         replace(adapter.spec, **fields)
+
+
+def test_a_failed_run_names_a_usage_limit_but_never_the_line(tmp_path):
+    """A plan whose usage is exhausted exits non-zero; the error says so, without the text."""
+    program = ("#!/bin/sh\ncat >/dev/null\n"
+               "printf '%s\\n' '{\"type\":\"error\",\"message\":\"You'\"'\"'ve hit your usage limit. "
+               "Try again at 11:51 AM. account=secret-value\"}'\nexit 1\n")
+    _, adapter, request, candidate = setup(tmp_path, program)
+    with pytest.raises(RuntimeError) as caught:
+        adapter(request, candidate, "hello")
+    assert str(caught.value) == "native execution failed: exit 1 (You've hit your usage limit)"
+    assert "secret" not in str(caught.value)
+
+
+def test_a_failed_run_names_the_deployments_own_marker_first(tmp_path):
+    program = "#!/bin/sh\ncat >/dev/null\necho 'launcher_refused path=/private/x' >&2\nexit 1\n"
+    m, adapter, request, candidate = setup(tmp_path, program)
+    adapter.spec = replace(adapter.spec, diagnostic_markers=("launcher_refused",))
+    with pytest.raises(RuntimeError) as caught:
+        adapter(request, candidate, "hello")
+    assert str(caught.value) == "native execution failed: exit 1 (launcher_refused)"
+
+
+def test_a_failed_run_without_a_marker_names_only_its_exit(tmp_path):
+    _, adapter, request, candidate = setup(tmp_path, "#!/bin/sh\ncat >/dev/null\necho 'token=abc' >&2\nexit 2\n")
+    with pytest.raises(RuntimeError) as caught:
+        adapter(request, candidate, "hello")
+    assert str(caught.value) == "native execution failed: exit 2"
+
+
+@pytest.mark.parametrize("markers", [("",), ("x" * 81,), ("line\nbreak",)])
+def test_diagnostic_markers_are_bounded(tmp_path, markers):
+    _, adapter, _, _ = setup(tmp_path)
+    with pytest.raises(ValueError, match="diagnostic markers"):
+        replace(adapter.spec, diagnostic_markers=markers)
