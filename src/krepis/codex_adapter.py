@@ -17,16 +17,13 @@ import json
 import os
 from pathlib import Path
 import re
-import selectors
-import signal
 import stat
-import subprocess
 import tempfile
 import time
 from typing import Callable, Optional, cast
-from urllib.parse import urlsplit
 
 from .content_dispatch import ContentResult
+from .native_cli import run_supervised, validate_worker
 from .workload_admission import ContentCandidate, ContentRequest
 
 _DISABLED_FEATURES = (
@@ -35,7 +32,6 @@ _DISABLED_FEATURES = (
     "workspace_dependencies", "skill_search", "code_mode", "code_mode_only", "code_mode_host", "shell_snapshot",
     "hooks", "unbounded_connection_retries",
 )
-_MAX_CAPTURE_BYTES = 65_536
 #: Fixed texts the Codex CLI prints when the ChatGPT plan's usage is exhausted: the
 #: CLI's own message prefix and the service's error type. A failed run reports which
 #: one it saw, so a plan limit is not mistaken for a broken deployment.
@@ -63,9 +59,6 @@ class CodexSpec:
     diagnostic_markers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if any(not marker.strip() or len(marker) > 80 or not marker.isprintable()
-               for marker in self.diagnostic_markers):
-            raise ValueError("bounded printable diagnostic markers required")
         if (self.model_catalog is None) != (self.model_catalog_sha256 is None):
             raise ValueError("catalog path and SHA256 must be configured together")
         if self.model_catalog is not None:
@@ -73,25 +66,10 @@ class CodexSpec:
                     or not isinstance(self.model_catalog_sha256, str)
                     or not re.fullmatch(r"[0-9a-f]{64}", self.model_catalog_sha256)):
                 raise ValueError("absolute catalog path and SHA256 required")
-        for path in (self.binary, self.home, self.credential_home, self.workdir):
-            if not path.is_absolute() or path.is_symlink():
-                raise ValueError("absolute non-symlink worker paths required")
-        if not self.binary.is_file() or not os.access(self.binary, os.X_OK):
-            raise ValueError("native executable required")
-        for path in (self.home, self.credential_home, self.workdir):
-            if not path.is_dir() or path.stat().st_mode & 0o077:
-                raise ValueError("private worker directories required")
-        if len({p.resolve() for p in (self.home, self.credential_home, self.workdir)}) != 3:
-            raise ValueError("separate worker, credential and work directories required")
-        for value in (self.model, self.adapter_id, self.qualification_ref):
-            if not value.strip() or len(value) > 512:
-                raise ValueError("bounded deployment identity required")
-        url = urlsplit(self.egress_url)
-        if (url.scheme not in {"http", "https"} or not url.hostname
-                or url.username or url.password or url.query or url.fragment):
-            raise ValueError("invalid qualified egress URL")
-        if not re.fullmatch(r"[a-zA-Z0-9.-]+", self.upstream_host):
-            raise ValueError("invalid upstream host")
+        validate_worker(binary=self.binary, home=self.home, credential_home=self.credential_home,
+                        workdir=self.workdir, identities=(self.model, self.adapter_id, self.qualification_ref),
+                        egress_url=self.egress_url, upstream_host=self.upstream_host,
+                        diagnostic_markers=self.diagnostic_markers)
 
 
 @dataclass(frozen=True)
@@ -199,61 +177,9 @@ class CodexAdapter:
         with tempfile.TemporaryFile(dir=directory) as source:
             _ = source.write(content.encode("utf-8"))
             _ = source.seek(0)
-            process = subprocess.Popen(command, cwd=directory, env=environment,
-                                       stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       start_new_session=True)
-            assert process.stdout is not None and process.stderr is not None
-            output = bytearray()
-            diagnostics = bytearray()  # stderr, scanned only for fixed markers on failure
-            captured = 0
-            try:
-                with selectors.DefaultSelector() as selector:
-                    _ = selector.register(process.stdout, selectors.EVENT_READ, True)
-                    _ = selector.register(process.stderr, selectors.EVENT_READ, False)
-                    while selector.get_map() or process.poll() is None:
-                        if self.cancelled():
-                            raise InterruptedError("native execution cancelled")
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError("native execution deadline exceeded")
-                        for key, _mask in selector.select(min(remaining, 0.1)):
-                            chunk = os.read(key.fd, 4096)
-                            if not chunk:
-                                _ = selector.unregister(key.fileobj)
-                                continue
-                            captured += len(chunk)
-                            if captured > _MAX_CAPTURE_BYTES:
-                                raise ValueError("native output exceeds capture bound")
-                            (output if key.data is True else diagnostics).extend(chunk)
-                try:
-                    code = process.wait(timeout=max(0.001, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired as exc:
-                    raise TimeoutError("native execution deadline exceeded") from exc
-                if code != 0:
-                    # Provider diagnostics can contain content or credentials.
-                    # Caller records this bounded outcome, never raw stderr: at
-                    # most the name of a fixed marker the output contained.
-                    marker = _first_marker(bytes(output) + b"\n" + bytes(diagnostics),
-                                           (*self.spec.diagnostic_markers, *USAGE_LIMIT_MARKERS))
-                    raise RuntimeError("native execution failed: exit " + str(code)
-                                       + (" (" + marker + ")" if marker else ""))
-                return bytes(output)
-            finally:
-                # Kill the session even if the leader exited with children holding
-                # inherited pipes. A qualified OS sandbox must prevent detachment.
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass  # No process group remains; wait below verifies leader exit.
-                _ = process.wait()
-                process.stdout.close()
-                process.stderr.close()
-
-
-def _first_marker(captured: bytes, markers: tuple[str, ...]) -> Optional[str]:
-    """The first of ``markers`` that occurs in ``captured``, or None."""
-    text = captured.decode("utf-8", "replace")
-    return next((marker for marker in markers if marker in text), None)
+            return run_supervised(command, cwd=directory, environment=environment, stdin=source.fileno(),
+                                  deadline=deadline, cancelled=self.cancelled,
+                                  markers=(*self.spec.diagnostic_markers, *USAGE_LIMIT_MARKERS))
 
 
 def _catalog_snapshot(spec: CodexSpec) -> bytes:
