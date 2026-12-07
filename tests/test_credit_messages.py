@@ -379,3 +379,16 @@ def test_check_answers_open_or_refuses_without_sending(registry):
         with redirect_stdout(out):
             code = router._messages_cli(["claude-api", "--exec-context", "ec2", "--check"], "")
         assert code == 3 and proxy.seen == []
+
+
+def test_an_unfunded_turn_is_a_named_refusal_at_the_cli(registry):
+    with FakeProxy([]).running() as proxy:
+        registry["endpoints"] = {"anthropic": proxy.url}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = router._messages_cli(["claude-api", "--exec-context", "ec2"], json.dumps({
+                "messages": [{"role": "user", "content": "a"},
+                             {"role": "assistant", "content": [{"type": "server_tool_use", "id": "s"}]},
+                             {"role": "user", "content": "b"}], "max_tokens": 8}))
+        assert code == 3 and proxy.seen == []
+        assert json.loads(out.getvalue()) == {"refused": "request is outside the funded vocabulary; nothing sent"}

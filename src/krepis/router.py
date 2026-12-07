@@ -3311,10 +3311,15 @@ def _messages_cli(argv: list[str], stdin: str) -> int:
                 or not (tools is None or isinstance(tools, list)) or not (choice is None or isinstance(choice, dict))):
             raise ValueError("malformed messages request")
         route = resolve_target(argv[0], exec_context=options["--exec-context"], wire="anthropic")
-        body = cm.build_request(route, cast("list[object]", messages), max_tokens=max_tokens,
-                                system=cast("str | None", system), tools=cast("list[object] | None", tools),
-                                tool_choice=cast("dict[str, object] | None", choice),
-                                user_id=cast("str | None", user_id))
+        try:
+            body = cm.build_request(route, cast("list[object]", messages), max_tokens=max_tokens,
+                                    system=cast("str | None", system), tools=cast("list[object] | None", tools),
+                                    tool_choice=cast("dict[str, object] | None", choice),
+                                    user_id=cast("str | None", user_id))
+        except ValueError:
+            # Certain and nothing sent: a turn the proxy would not fund (an unsupported block type
+            # a model returned, say) is the caller's named refusal, not an uncertain failure.
+            raise cm.CreditRefusal("request is outside the funded vocabulary; nothing sent") from None
         answer = cm.send(route, body, reserve_microusd=int(str(options["--reserve-microusd"])),
                          timeout=float(str(options["--timeout"])), trace_id=cast("str | None", trace_id),
                          max_usd=None if options["--max-usd"] is None else float(str(options["--max-usd"])))
