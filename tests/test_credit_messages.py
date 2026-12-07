@@ -122,16 +122,16 @@ def test_resolve_target_answers_the_custodial_route_with_prices(registry):
     assert cm.endpoint(route)["messages_url"] == proxy.url + "/v1/messages"
 
 
-def test_a_tool_loop_repeats_each_turn_in_the_funded_vocabulary(registry):
-    """Turn 1 carries provider-added fields; turn 2 must repeat it without them (the cassette
-    pins the exact body), so one such field can never fail every later turn at the proxy."""
+def test_a_tool_loop_repeats_each_turn_unchanged_with_caching_on(registry):
+    """Turn 2 repeats turn 1's blocks exactly as returned, provider fields included, and every
+    request turns on automatic prompt caching (the cassette pins the exact bodies)."""
     with FakeProxy(cassette("tool_loop.json")).running() as proxy:
         route = resolve(registry, proxy)
         messages: List[Dict[str, Any]] = [{"role": "user", "content": "Set example.txt to 2, then finish."}]
         first = cm.send(route, cm.build_request(route, messages, max_tokens=1024, tools=TOOLS,
                                                 user_id="replay:run-1:draft"), reserve_microusd=2_000_000)
         assert first["stop_reason"] == "tool_use"
-        messages += [{"role": "assistant", "content": cm.funded_turn(first["content"])},
+        messages += [{"role": "assistant", "content": first["content"]},
                      {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_replay_01",
                                                    "content": "written", "is_error": False}]}]
         second = cm.send(route, cm.build_request(route, messages, max_tokens=1024, tools=TOOLS,
@@ -217,23 +217,16 @@ def test_cost_is_unknown_never_zero_when_a_billed_class_is_unpriced(registry):
     assert result["cost_usd"] is None
 
 
-def test_requests_carry_only_funded_fields(registry):
-    route = {"route": "egress_proxy", "wire": "anthropic", "api_base_url": "http://127.0.0.1:9",
-             "deployment_id": MODEL, "upstream_host": "api.anthropic.com"}
-    body = cm.build_request(route, [
-        {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}}]},
-        {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "n", "input": {}, "caller": {}}]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x", "is_error": False}]}],
-        max_tokens=8, tools=[{"name": "n", "description": "d", "input_schema": {}, "cache_control": {}}])
-    assert body["messages"][0]["content"] == [{"type": "text", "text": "a"}]
-    assert body["messages"][1]["content"] == [{"type": "tool_use", "id": "t", "name": "n", "input": {}}]
-    assert body["tools"] == [{"name": "n", "description": "d", "input_schema": {}}]
+def test_turns_and_tools_pass_through_with_automatic_caching():
+    turns = [{"role": "user", "content": [{"type": "text", "text": "a"}]},
+             {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "n", "input": {}, "caller": {}}]},
+             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]}]
+    tools = [{"name": "n", "description": "d", "input_schema": {}, "strict": True}]
+    body = cm.build_request(ROUTE, turns, max_tokens=8, tools=tools)
+    assert body["messages"] == turns and body["tools"] == tools
+    assert body["cache_control"] == {"type": "ephemeral"}
     with pytest.raises(ValueError):
-        cm.build_request(route, [{"role": "user", "content": [{"type": "image", "source": {}}]}], max_tokens=8)
-    with pytest.raises(ValueError):
-        cm.build_request(route, [{"role": "assistant", "content": "prefill"}], max_tokens=8)
-    with pytest.raises(cm.CreditRefusal):
-        cm.funded_turn([{"type": "server_tool_use", "id": "s", "name": "web_search", "input": {}}])
+        cm.build_request(ROUTE, [{"role": "assistant", "content": "prefill"}], max_tokens=8)
 
 
 def test_the_cli_runs_the_whole_chain_and_names_refusals(registry, monkeypatch):
@@ -273,10 +266,8 @@ def test_malformed_requests_are_refused_before_any_call(kwargs):
         cm.build_request(ROUTE, [{"role": "user", "content": "a"}], **kwargs)
 
 
-@pytest.mark.parametrize("message", [{"role": "system", "content": "a"}, {"role": "user", "content": []},
-                                     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t",
-                                                                   "content": [{"type": "text"}]}]}])
-def test_unfunded_messages_are_refused(message):
+@pytest.mark.parametrize("message", [{"role": "system", "content": "a"}, "not a turn"])
+def test_a_request_that_is_not_a_conversation_is_refused(message):
     with pytest.raises(ValueError):
         cm.build_request(ROUTE, [message], max_tokens=8)
 
@@ -286,13 +277,6 @@ def test_system_and_tool_choice_are_carried():
                             tools=[{"name": "n", "description": "d", "input_schema": {}}],
                             tool_choice={"type": "auto"})
     assert body["system"] == "s" and body["tool_choice"] == {"type": "auto"}
-
-
-def test_an_assistant_turn_that_is_not_blocks_is_refused():
-    with pytest.raises(cm.CreditRefusal):
-        cm.funded_turn("text")
-    with pytest.raises(cm.CreditRefusal):
-        cm.funded_turn([{"type": "tool_use", "id": "t"}])
 
 
 def test_credit_open_needs_a_parseable_expiry():
@@ -338,33 +322,15 @@ def test_unreadable_bodies_are_named_refusals(health, answer_bytes, reason):
     assert caught.value.reason == reason
 
 
-def test_a_request_for_another_model_or_too_large_is_refused():
+def test_a_request_for_another_model_is_refused():
     with pytest.raises(cm.CreditRefusal):
         cm.send(ROUTE, {"model": "other", "messages": []}, reserve_microusd=0, opener=opener_for(HEALTH))
-    with pytest.raises(cm.CreditRefusal):
-        cm.send(ROUTE, {"model": MODEL, "pad": "x" * cm.REQUEST_LIMIT}, reserve_microusd=0,
-                opener=opener_for(HEALTH))
 
 
 def test_the_cli_rejects_a_malformed_request(registry):
     assert router._messages_cli([], "{}") == 2
     assert router._messages_cli(["claude-api"], "[]") == 2
     assert router._messages_cli(["claude-api"], json.dumps({"messages": "x", "max_tokens": 8})) == 2
-
-
-def test_a_per_call_cap_refuses_before_sending(registry):
-    with FakeProxy([{"response": answer()}]).running() as proxy:
-        route = resolve(registry, proxy)
-        body = cm.build_request(route, [{"role": "user", "content": "hi"}], max_tokens=64)
-        with pytest.raises(cm.CreditRefusal) as caught:
-            cm.send(route, body, reserve_microusd=0, max_usd=0.01)
-        assert caught.value.reason == "request worst case exceeds the per-call cap; nothing sent"
-        assert proxy.seen == []
-        assert cm.send(route, body, reserve_microusd=0, max_usd=0.25)["stop_reason"] == "end_turn"
-    unpriced = {**ROUTE, "cache_pricing": {"cost_per_1m_input": 3.0}}
-    with pytest.raises(cm.CreditRefusal):
-        cm.send(unpriced, cm.build_request(unpriced, [{"role": "user", "content": "a"}], max_tokens=8),
-                reserve_microusd=0, max_usd=1.0, opener=opener_for(HEALTH))
 
 
 def test_check_answers_open_or_refuses_without_sending(registry):
@@ -381,14 +347,13 @@ def test_check_answers_open_or_refuses_without_sending(registry):
         assert code == 3 and proxy.seen == []
 
 
-def test_an_unfunded_turn_is_a_named_refusal_at_the_cli(registry):
+def test_a_request_that_is_not_a_conversation_is_a_named_refusal_at_the_cli(registry):
     with FakeProxy([]).running() as proxy:
         registry["endpoints"] = {"anthropic": proxy.url}
         out = io.StringIO()
         with redirect_stdout(out):
             code = router._messages_cli(["claude-api", "--exec-context", "ec2"], json.dumps({
-                "messages": [{"role": "user", "content": "a"},
-                             {"role": "assistant", "content": [{"type": "server_tool_use", "id": "s"}]},
-                             {"role": "user", "content": "b"}], "max_tokens": 8}))
+                "messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}],
+                "max_tokens": 8}))
         assert code == 3 and proxy.seen == []
-        assert json.loads(out.getvalue()) == {"refused": "request is outside the funded vocabulary; nothing sent"}
+        assert json.loads(out.getvalue()) == {"refused": "request is not a user-ending conversation; nothing sent"}

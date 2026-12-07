@@ -3273,7 +3273,7 @@ def _resolve_shell_env(argv: list[str]) -> None:
 
 
 def _messages_cli(argv: list[str], stdin: str) -> int:
-    """``messages <plan> [--exec-context C] [--reserve-microusd N] [--timeout S] [--max-usd D] [--check]``.
+    """``messages <plan> [--exec-context C] [--reserve-microusd N] [--timeout S] [--check]``.
 
     ``--check`` sends nothing: it answers ``{"open": true}`` when the credit route is open above
     the reserve, and refuses (exit 3) otherwise.
@@ -3286,9 +3286,9 @@ def _messages_cli(argv: list[str], stdin: str) -> int:
 
     if not argv or argv[0].startswith("--"):
         print("Usage: python3 -m krepis.router messages <plan> [--exec-context <ctx>] "
-              "[--reserve-microusd <n>] [--timeout <s>] [--max-usd <d>] < request.json", file=sys.stderr)
+              "[--reserve-microusd <n>] [--timeout <s>] < request.json", file=sys.stderr)
         return 2
-    options = {"--exec-context": None, "--reserve-microusd": "0", "--timeout": "600", "--max-usd": None}
+    options = {"--exec-context": None, "--reserve-microusd": "0", "--timeout": "600"}
     for i, arg in enumerate(argv[1:], start=1):
         if arg in options and i + 1 < len(argv):
             options[arg] = argv[i + 1]
@@ -3317,12 +3317,10 @@ def _messages_cli(argv: list[str], stdin: str) -> int:
                                     tool_choice=cast("dict[str, object] | None", choice),
                                     user_id=cast("str | None", user_id))
         except ValueError:
-            # Certain and nothing sent: a turn the proxy would not fund (an unsupported block type
-            # a model returned, say) is the caller's named refusal, not an uncertain failure.
-            raise cm.CreditRefusal("request is outside the funded vocabulary; nothing sent") from None
+            # Certain and nothing sent: a request that is not a conversation ending in a user turn.
+            raise cm.CreditRefusal("request is not a user-ending conversation; nothing sent") from None
         answer = cm.send(route, body, reserve_microusd=int(str(options["--reserve-microusd"])),
-                         timeout=float(str(options["--timeout"])), trace_id=cast("str | None", trace_id),
-                         max_usd=None if options["--max-usd"] is None else float(str(options["--max-usd"])))
+                         timeout=float(str(options["--timeout"])), trace_id=cast("str | None", trace_id))
     except cm.CreditRefusal as exc:
         print(json.dumps({"refused": exc.reason}))
         return 3
