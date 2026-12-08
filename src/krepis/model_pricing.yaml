@@ -156,7 +156,7 @@ cards:
     effective_from: 2026-07-27
     input_per_1m: 2.00
     output_per_1m: 6.00
-    cache_read_per_1m: 0.30      # cheaper than DIRECT xAI (0.50) — see below
+    cache_read_per_1m: 0.30
     cache_create_per_1m: 2.00
 
   # ── DeepSeek direct API (via the egress proxy) ────────────────────────────
@@ -211,21 +211,6 @@ cards:
     output_per_1m: 1.20
     cache_read_per_1m: 0.006
     cache_create_per_1m: 0.30
-  # ── xAI / Grok direct API (via the egress proxy) ─────────────────────────
-  - model_name: grok-4.5
-    effective_from: 2026-07-27
-    input_per_1m: 2.00
-    output_per_1m: 6.00
-    cache_read_per_1m: 0.50
-    cache_create_per_1m: 2.00
-  # grok-4.7: https://docs.grok.com/developers/models/grok-4.7 (2026-12-06):
-  # $2.00 input, $0.50 cached input, $6.00 output per 1M (<=200K context).
-  - model_name: grok-4.7
-    effective_from: 2026-12-06
-    input_per_1m: 2.00
-    output_per_1m: 6.00
-    cache_read_per_1m: 0.50
-    cache_create_per_1m: 2.00
   # ── Moonshot / Kimi K3 direct API (via the egress proxy) ─────────────────
   # Automatic prefix-based prompt caching — 90% cache discount.
   - model_name: kimi-k3
