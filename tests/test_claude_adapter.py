@@ -109,6 +109,30 @@ def test_the_cli_s_informational_events_do_not_refuse_a_clean_turn(tmp_path):
     assert adapter(request, candidate, "hello").text == "answer"
 
 
+def test_a_turn_that_thinks_is_not_refused_for_its_thinking_progress_frames(tmp_path):
+    """A turn whose model thinks writes `system/thinking_tokens` frames before the answer;
+    refusing them failed Gen's first answer that thought (2026-12-08T22:28Z)."""
+    program = lines(
+        {"type": "system", "subtype": "init", "session_id": SESSION},
+        {"type": "system", "subtype": "thinking_tokens", "session_id": SESSION, "tokens": 120},
+        {"type": "system", "subtype": "thinking_tokens", "session_id": SESSION, "tokens": 480},
+        {"type": "assistant", "session_id": SESSION,
+         "message": {"content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "answer"}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "answer", "session_id": SESSION})
+    adapter, request, candidate = setup(tmp_path, program)
+    assert adapter(request, candidate, "hello").text == "answer"
+
+
+def test_a_thinking_progress_frame_from_another_session_is_refused(tmp_path):
+    program = lines(
+        {"type": "system", "subtype": "init", "session_id": SESSION},
+        {"type": "system", "subtype": "thinking_tokens", "session_id": "22222222-2222-4222-8222-222222222222"},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "a", "session_id": SESSION})
+    adapter, request, candidate = setup(tmp_path, program)
+    with pytest.raises(ValueError, match="another session"):
+        adapter(request, candidate, "hello")
+
+
 @pytest.mark.parametrize("program", [
     lines({"type": "rate_limit_event", "session_id": "22222222-2222-4222-8222-222222222222"},
           {"type": "system", "subtype": "init", "session_id": SESSION},
