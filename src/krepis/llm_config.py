@@ -36,7 +36,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Optional
+from typing import Any, Dict, Optional, Union, cast
 
 logger = logging.getLogger(__name__)
 
@@ -289,6 +289,15 @@ class ModelSpec:
     # the wrong way round, by addressing the deployment (config-I6727), which
     # bought an honest `resp.model` at the price of every group fallback.
     group_primary_model: Optional[str] = None
+    # The thinking levels the addressed model declares in the registry — the
+    # registry's `thinking` block as a dict, or "unknown" — and the level
+    # chosen at resolution (aec#15760). ``None``/``None`` for a hand-built or
+    # group spec, on which only the default can be sent. The level is
+    # translated to request-body fields in ONE place,
+    # :func:`krepis.thinking.select`, which :class:`krepis.llm.LLMClient`
+    # calls; nothing here maps a level to a parameter.
+    thinking_levels: Optional[Union[Dict[str, object], str]] = None
+    thinking: Optional[str] = None
 
     def __post_init__(self) -> None:
         # `provider="litellm"` used to select an IN-PROCESS LiteLLM Router,
@@ -444,7 +453,7 @@ def parse_model_spec(value: str, *, source: str = "") -> ModelSpec:
                 f"{text!r}"
             )
         try:
-            return ModelSpec(**raw)
+            return ModelSpec(**cast("Dict[str, Any]", raw))  # pyright: ignore[reportExplicitAny]
         except TypeError as exc:  # wrong value types
             raise LLMConfigError(
                 f"model spec JSON has invalid field value(s){where}: {exc}"

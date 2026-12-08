@@ -87,7 +87,9 @@ def test_resolve_target_returns_agent_or_api(tmp_path, monkeypatch):
                         lambda name, **_: {"group": name, "route": "litellm_proxy"})
     assert router.resolve_target("api-one") == {
         "kind": "api", "registry_id": "api-one", "route": "litellm_proxy"}
-    assert router.resolve_target("low") == {"kind": "api", "group": "low", "route": "litellm_proxy"}
+    # A group answer takes only the default thinking level (krepis.thinking).
+    assert router.resolve_target("low") == {"kind": "api", "group": "low", "route": "litellm_proxy",
+                                            "thinking": {"level": "default", "params": {}}}
 
 
 def test_resolve_target_without_agent_section_is_api_only(tmp_path, monkeypatch):
@@ -170,7 +172,7 @@ def test_plan_to_native_egress_model_uses_the_native_egress_route(tmp_path, monk
     monkeypatch.setattr(router, "_native_egress_route", fake)
     got = router.resolve_target("api-credit", exec_context="ec2")
     assert got == {"kind": "api", "registry_id": "credit-route", "route": "egress_proxy",
-                   "plan": "api-credit"}
+                   "thinking": {"level": "default", "params": {}}, "plan": "api-credit"}
     assert seen == {"model_id": "credit-route", "exec_context": "ec2"}
 
 

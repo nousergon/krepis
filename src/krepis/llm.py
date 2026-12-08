@@ -42,7 +42,7 @@ import time as _time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, List, Optional
+from typing import Any, Callable, Iterator, List, Mapping, Optional, cast
 
 from krepis.anthropic_payload import (
     build_messages_payload,
@@ -1545,6 +1545,11 @@ class LLMResult:
     # so ``model`` alone cannot say which was addressed
     # (alpha-engine-config-I6908). ``None`` for a hand-built spec.
     registry_id: Optional[str] = None
+    # The thinking level this call sent (aec#15760): a level the model
+    # declares, or ``default`` when the model declares none. Recorded on the
+    # llm_trace.v1 row so spend can be grouped by level. Stamped by
+    # :func:`_finalize_result`.
+    thinking_level: Optional[str] = None
     # True when a fallback model in the group's chain served this request
     # (the primary failed and LiteLLM's Router transparently tried the
     # next model).  Always False on non-litellm transports.
@@ -1773,6 +1778,7 @@ def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyrig
         duration_ms = (_time.perf_counter() - t0) * 1000.0
         ended_at = _utcnow()
         result.dropped_params = dropped
+        result.thinking_level = self.thinking_level
         for _field, _value in dlp_facts.items():
             setattr(result, _field, _value)
         _stamp_response_facts(result)
@@ -1910,6 +1916,7 @@ class LLMClient:
         budget_escalation_factor: float = _BUDGET_ESCALATION_FACTOR,
         trace_sink: Optional[Callable[..., None]] = None,
         trace_capture: Optional[str] = None,
+        thinking: Optional[str] = None,
     ) -> None:
         if not isinstance(callsite_id, str) or not callsite_id.strip():
             raise ValueError(
@@ -1919,6 +1926,14 @@ class LLMClient:
             )
         self.spec = spec
         self.callsite_id = callsite_id
+        # The thinking level every call on this client sends: *thinking* when
+        # given, else the level chosen when the spec was resolved. Validated
+        # and translated HERE, at construction and before any spend, by the
+        # one translation (`krepis.thinking.select`); an undeclared level
+        # raises ThinkingLevelError naming its reason.
+        self.thinking_level, self._thinking_params = self._select_thinking(
+            thinking if thinking is not None else spec.thinking
+        )
         self._api_key = api_key
         self._client_factory = client_factory
         self._timeout = timeout
@@ -2294,6 +2309,7 @@ class LLMClient:
                 usage=usage if isinstance(usage, LLMUsage) else LLMUsage(),
                 raw_request=last_request if isinstance(last_request, dict) else {},
                 registry_id=self.spec.registry_id,
+                thinking_level=self.thinking_level,
                 dropped_params=list(dropped),
                 trace_id=context.trace_id,
                 span_id=span_id,
@@ -2798,6 +2814,29 @@ class LLMClient:
             raw, idle_timeout=idle_timeout, total_timeout=total_timeout, spec=self.spec
         )
 
+    def _select_thinking(self, level: Optional[str]) -> "tuple[str, dict[str, object]]":
+        from krepis import thinking as _th
+
+        model = repr(self.spec.registry_id or self.spec.model)
+        if self.spec.group_primary_model is not None and level not in (None, _th.DEFAULT):
+            raise _th.ThinkingLevelError(
+                "thinking_not_per_model",
+                f"{model} addresses a model group; thinking levels are declared per "
+                f"model, so only {_th.DEFAULT!r} may be passed (got {level!r})",
+            )
+        declared = _th.parse(self.spec.thinking_levels, owner=f"spec for {model}")
+        return _th.select(declared, level, wire=self.spec.transport, model=model)
+
+    def _add_anthropic_thinking(self, payload: "dict[str, object]") -> None:
+        """Add the thinking level's Messages fields to a built *payload*.
+
+        Sent through the SDK's ``extra_body`` so a field the installed
+        ``anthropic`` SDK predates (``output_config``) still reaches the wire.
+        """
+        if self._thinking_params:
+            prior = cast("Mapping[str, object]", payload.get("extra_body") or {})
+            payload["extra_body"] = {**prior, **self._thinking_params}
+
     def _reject_reasoning_on_anthropic(self) -> None:
         """``ModelSpec.reasoning`` has no anthropic-transport equivalent.
 
@@ -3011,6 +3050,10 @@ class LLMClient:
             # production prompt: finish_reason="stop", ~15K reasoning
             # chars, ~1 char of actual content. See ModelSpec.reasoning.
             body["reasoning"] = self.spec.reasoning
+        # The chosen thinking level's request-body fields (empty for the
+        # default), already translated by `krepis.thinking.select`.
+        for key, value in self._thinking_params.items():
+            body[key] = value
         edge_metadata = self._edge_metadata()
         if edge_metadata:
             body["metadata"] = edge_metadata
@@ -3127,6 +3170,7 @@ class LLMClient:
                 cache_system=cache_breakpoint,
                 extra=extra,
             )
+            self._add_anthropic_thinking(payload)
             if stream:
                 payload["stream"] = True
             self._dlp_scan_request(payload, context=f"complete anthropic model={self.spec.model}")
@@ -3405,6 +3449,7 @@ class LLMClient:
                 "tool_choice": {"type": "tool", "name": schema_name},
             },
         )
+        self._add_anthropic_thinking(base_payload)
         messages = list(base_payload["messages"])
         usage = LLMUsage()
         last_error: Optional[Exception] = None
@@ -3839,6 +3884,7 @@ class LLMClient:
                 cache_system=self._emit_cache_breakpoints(cache_system),
                 extra=extra,
             )
+            self._add_anthropic_thinking(payload)
             self._dlp_scan_request(payload, context=f"grounded anthropic model={self.spec.model}")
             msg = self._call_transport(self._transport_client().messages.create, **payload)
             return GroundedResult(
