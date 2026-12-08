@@ -64,17 +64,37 @@ def test_completed_request_never_replays(tmp_path):
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt, TimeoutError])
-def test_failure_stays_uncertain_and_reserves_capacity(tmp_path, failure):
+def test_capacity_unavailable_is_not_raised_by_an_uncertain_attempt_which_still_refuses_its_replay(tmp_path, failure):
+    """With max_inflight=1, one failed send used to refuse every later request with
+    CapacityUnavailable forever: an uncertain attempt is never released, and it held the
+    only slot. It now holds no slot, and its own request still can never be replayed."""
     m, _, j, p, r, c = fixture(tmp_path)
     def adapter(*args):
         raise failure("sensitive provider detail")
     with pytest.raises(failure):
         dispatch(m, j, p, r, c, adapter)
     assert j.status("consumer", "request") == "uncertain"
-    with pytest.raises(m.CapacityUnavailable):
-        dispatch(m, j, p, replace(r, request_id="new"), c, adapter)
+    assert j.capacity_available() is True
+    calls = []
+    def served(*args):
+        calls.append(args)
+        return m.ContentResult("ok", "served", "trace")
+    dispatch(m, j, p, replace(r, request_id="new"), c, served)
+    assert len(calls) == 1 and j.status("consumer", "new") == "completed"
     with pytest.raises(m.AlreadyDispatched):
-        dispatch(m, j, p, r, c, adapter)
+        dispatch(m, j, p, r, c, served)
+    assert len(calls) == 1 and j.status("consumer", "request") == "uncertain"
+
+
+def test_capacity_unavailable_still_refuses_while_an_attempt_is_started(tmp_path):
+    """The limit still bounds sends in flight: a started attempt holds its slot."""
+    m, _, j, p, r, c = fixture(tmp_path)
+    def adapter(*args):
+        assert j.capacity_available() is False
+        with pytest.raises(m.CapacityUnavailable):
+            dispatch(m, j, p, replace(r, request_id="second"), c, lambda *a: pytest.fail("executed"))
+        return m.ContentResult("ok", "served", "trace")
+    dispatch(m, j, p, r, c, adapter)
 
 
 @pytest.mark.parametrize("change", ["content", "revision", "candidate"])
