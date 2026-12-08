@@ -11,8 +11,8 @@ def api():
     assert importlib.util.find_spec('krepis.native_receipts') is not None
     return importlib.import_module('krepis.native_receipts')
 
-def connect(path):
-    return sqlite3.connect(str(path), isolation_level=None, timeout=0.1)
+def connect(path, timeout=0.1):
+    return sqlite3.connect(str(path), isolation_level=None, timeout=timeout)
 
 def fixture(tmp_path):
     m = api()
@@ -62,7 +62,11 @@ def test_expired_and_reauthorized_execution_refused(tmp_path):
 def test_concurrent_workers_cannot_send_twice(tmp_path):
     m, path, _, _ = fixture(tmp_path)
     def claim(_):
-        with connect(path) as db:
+        # The loser must wait out the winner's durable commit and then see the row
+        # already claimed. A 0.1 s busy timeout was shorter than one fsync'd commit on
+        # a loaded CI runner, so the loser's BEGIN IMMEDIATE raised "database is
+        # locked" before it ever read the claim (krepis#354 CI, 2026-12-08).
+        with connect(path, timeout=10) as db:
             try:
                 return m.ReceiptStore(db).claim(EXECUTION, 'thread', 'upstream.test')
             except m.ReceiptRefused:
