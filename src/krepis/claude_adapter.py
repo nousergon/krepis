@@ -149,6 +149,15 @@ INFORMATIONAL_EVENTS = frozenset({"active_goal", "autocompact_state", "stream_ev
 INFORMATIONAL_SYSTEM = frozenset({"status", "post_turn_summary"})
 
 
+def _event_name(value: object) -> str:
+    """A CLI event type or subtype for an error message: the name when it is a short
+    lowercase identifier, else "other". The CLI's output is data and may hold content,
+    so nothing else of it is copied into a message."""
+    if isinstance(value, str) and 0 < len(value) <= 40 and all(c.islower() or c == "_" for c in value):
+        return value
+    return "other"
+
+
 def _parse(output: bytes, limit: int, session: str) -> str:
     """The answer of one stream-json print turn that used no tool, or ValueError."""
     started = False
@@ -169,7 +178,9 @@ def _parse(output: bytes, limit: int, session: str) -> str:
             # Only the session start; api_retry or any other notice means the turn
             # was not one clean send.
             if event.get("subtype") != "init" or started:
-                raise ValueError("unexpected or repeated native system event")
+                # Name the subtype so the refusal says which event it was (the router
+                # records this fixed-shape text); api_retry means a second upstream send.
+                raise ValueError(f"unexpected or repeated native system event: {_event_name(event.get('subtype'))}")
             started = True
         elif kind == "assistant":
             message = event.get("message")
@@ -185,7 +196,7 @@ def _parse(output: bytes, limit: int, session: str) -> str:
                 raise ValueError("unsuccessful native result")
             result = answer
         else:
-            raise ValueError("unsupported or failed native event")
+            raise ValueError(f"unsupported or failed native event: {_event_name(kind)}")
     if result is None or not result.strip() or len(result.encode("utf-8")) > limit:
         raise ValueError("incomplete or oversized native result")
     return result

@@ -194,3 +194,25 @@ def test_egress_selects_the_decoder_by_its_one_response_path():
     assert for_response_path("/v1/messages?beta=true").kind == "claude"
     with pytest.raises(ValueError):
         for_response_path("/v1/messages")
+
+
+@pytest.mark.parametrize("events,named", [
+    ([{"type": "system", "subtype": "api_retry", "attempt": 1, "session_id": SESSION}],
+     "unexpected or repeated native system event: api_retry"),
+    ([{"type": "system", "subtype": "init", "session_id": SESSION}],
+     "unexpected or repeated native system event: init"),
+    ([{"type": "system", "subtype": "Secret Text 123", "session_id": SESSION}],
+     "unexpected or repeated native system event: other"),
+    ([{"type": "user", "session_id": SESSION, "message": {"content": []}}],
+     "unsupported or failed native event: user"),
+])
+def test_unexpected_or_repeated_native_system_event_names_its_subtype_and_nothing_else(tmp_path, events, named):
+    """A drill refused "ValueError at claude_adapter.py:_parse:172" and nothing said which
+    event it was. The refusal now names the event's type or subtype, only when it is a
+    short lowercase identifier; any other value is "other", never copied."""
+    program = lines({"type": "system", "subtype": "init", "session_id": SESSION}, *events,
+                    {"type": "result", "subtype": "success", "is_error": False, "result": "a", "session_id": SESSION})
+    adapter, request, candidate = setup(tmp_path, program)
+    with pytest.raises(ValueError) as refused:
+        adapter(request, candidate, "hello")
+    assert str(refused.value) == named
