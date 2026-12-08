@@ -130,7 +130,11 @@ class DispatchJournal:
             raise ValueError("durable synchronous disk-backed journal required")
 
     def capacity_available(self) -> bool:
-        """Point-in-time capacity, never a reservation or provider quota claim."""
+        """Point-in-time capacity, never a reservation or provider quota claim.
+
+        Only attempts still ``started`` hold capacity. An ``uncertain`` attempt is
+        settled for capacity: it blocks replay of its own request forever, but it
+        does not hold a slot, or one failed send would refuse every later request."""
         self.verify_durability()
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -139,7 +143,7 @@ class DispatchJournal:
             self.db.execute("UPDATE content_dispatch_attempts SET status=status WHERE 0")
             count = self.db.execute(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM content_dispatch_attempts "
-                "WHERE status!='completed' LIMIT ?)", (self.max_inflight,)).fetchone()[0]
+                "WHERE status='started' LIMIT ?)", (self.max_inflight,)).fetchone()[0]
             return count < self.max_inflight
         finally:
             self.db.execute("ROLLBACK")
@@ -157,9 +161,11 @@ class DispatchJournal:
                     raise RequestConflict("request identity reused with different inputs")
                 raise AlreadyDispatched("request already has a durable attempt")
             count = self.db.execute(
-                "SELECT COUNT(*) FROM content_dispatch_attempts WHERE status!='completed'").fetchone()[0]
+                "SELECT COUNT(*) FROM content_dispatch_attempts WHERE status='started'").fetchone()[0]
             if count >= self.max_inflight:
-                raise CapacityUnavailable("unresolved attempt capacity exhausted")
+                # Only in-flight (started) attempts count. An uncertain attempt is never
+                # released or retried: the request-identity check above refuses its replay.
+                raise CapacityUnavailable("in-flight attempt capacity exhausted")
             if preflight is not None:
                 # Trusted, bounded, effect-free check under the capacity lock.
                 # Refusal rolls back without claiming an execution or quota slot.

@@ -426,7 +426,9 @@ def test_readiness_rejects_revoked_identity(harness):
     assert not calls
 
 
-def test_readiness_reports_uncertain_capacity_and_never_replays(harness):
+def test_capacity_unavailable_is_not_reported_for_an_uncertain_attempt_that_never_replays(harness):
+    """An uncertain attempt holds no capacity (one failed send no longer refuses every
+    later request), and its own request is still never replayed."""
     service, _, calls, _, journal = harness
     def fail(*args):
         raise RuntimeError('ambiguous')
@@ -434,7 +436,9 @@ def test_readiness_reports_uncertain_capacity_and_never_replays(harness):
     with pytest.raises(RuntimeError):
         service.submit('valid', request_id='r', content='hi')
     proof = service.readiness('valid')
-    assert proof.ready is False and proof.reason == 'capacity_unavailable'
+    assert proof.ready is True and proof.reason == 'locally_admissible'
+    with pytest.raises(AlreadyDispatched):
+        service.submit('valid', request_id='r', content='hi')
     assert journal.status('consumer', 'r') == 'uncertain'
 
 
