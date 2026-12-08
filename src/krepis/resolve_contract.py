@@ -41,7 +41,7 @@ boundary, not an object that happens to serialise to one.
 from __future__ import annotations
 
 import json
-from typing import Dict, List, Literal, Optional, Tuple, get_args
+from typing import Dict, List, Literal, Optional, Tuple, Union, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import JsonSchemaValue
@@ -264,6 +264,24 @@ class ResolveContract(BaseModel):
         description=(
             "Model params from the registry (max_tokens, reasoning, "
             "structured_outputs)."
+        ),
+    )
+    thinking_levels: Optional[Union[Dict[str, object], Literal["unknown"]]] = Field(
+        default=None,
+        description=(
+            "The thinking levels the resolved MODEL declares (krepis.thinking): "
+            "{wire, default, levels, params, source}, where params maps each "
+            "level to the request-body fields it sends; or 'unknown' when the "
+            "mapping is unconfirmed and only 'default' may be passed. Absent on a "
+            "group answer: levels are per model. Additive field."
+        ),
+    )
+    thinking: Optional[Dict[str, object]] = Field(
+        default=None,
+        description=(
+            "The chosen thinking level, {level, params}: merge params into the "
+            "request body. Empty params for the default. Set by resolve_target "
+            "and resolve_model_structured. Additive field."
         ),
     )
     cache_pricing: Optional[ResolveCachePricing] = Field(

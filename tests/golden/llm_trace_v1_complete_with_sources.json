@@ -95,7 +95,8 @@
         "served_provider": null,
         "stream_chunks": 0,
         "streamed": false,
-        "structured_output_rung": null
+        "structured_output_rung": null,
+        "thinking_level": null
       },
       "run_id": "a2e236a07e24",
       "subject": {

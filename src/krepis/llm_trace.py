@@ -722,6 +722,9 @@ def build_trace_record(
         "usage": usage_ext,
         "route": {
             "registry_id": getattr(result, "registry_id", None),
+            # The thinking level the call sent (aec#15760), so spend groups by
+            # level; `default` when the model declares no levels.
+            "thinking_level": getattr(result, "thinking_level", None),
             "served_deployment": getattr(result, "served_deployment", None),
             "served_provider": getattr(result, "served_provider", None),
             "fallback_used": bool(getattr(result, "fallback_used", False)),
