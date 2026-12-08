@@ -90,6 +90,39 @@ def test_usage_limit_is_reported_as_its_marker_only(tmp_path):
     assert str(error.value) == "native execution failed: exit 1 (Claude AI usage limit reached)"
 
 
+def test_the_cli_s_informational_events_do_not_refuse_a_clean_turn(tmp_path):
+    """The event sequence Claude Code 2.1.337 writes for one tool-free print turn
+    (types and order as measured 2026-12-08; payloads trimmed)."""
+    program = lines(
+        {"type": "active_goal", "session_id": SESSION, "value": None},
+        {"type": "autocompact_state", "session_id": SESSION, "value": None},
+        {"type": "system", "subtype": "init", "session_id": SESSION},
+        {"type": "system", "subtype": "status", "session_id": SESSION, "status": "requesting"},
+        {"type": "stream_event", "session_id": SESSION, "event": {"type": "message_start"}},
+        {"type": "assistant", "session_id": SESSION, "message": {"content": [{"type": "text", "text": "answer"}]}},
+        {"type": "stream_event", "session_id": SESSION, "event": {"type": "message_stop"}},
+        {"type": "rate_limit_event", "session_id": SESSION, "rate_limit_info": {"status": "allowed"}},
+        {"type": "system", "subtype": "post_turn_summary", "session_id": SESSION},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "answer", "session_id": SESSION},
+        {"type": "rate_limit_event", "session_id": SESSION, "rate_limit_info": {"status": "allowed"}})
+    adapter, request, candidate = setup(tmp_path, program)
+    assert adapter(request, candidate, "hello").text == "answer"
+
+
+@pytest.mark.parametrize("program", [
+    lines({"type": "rate_limit_event", "session_id": "22222222-2222-4222-8222-222222222222"},
+          {"type": "system", "subtype": "init", "session_id": SESSION},
+          {"type": "result", "subtype": "success", "is_error": False, "result": "a", "session_id": SESSION}),
+    lines({"type": "system", "subtype": "init", "session_id": SESSION},
+          {"type": "brand_new_event", "session_id": SESSION},
+          {"type": "result", "subtype": "success", "is_error": False, "result": "a", "session_id": SESSION}),
+])
+def test_informational_events_are_still_session_bound_and_closed_world(tmp_path, program):
+    adapter, request, candidate = setup(tmp_path, program)
+    with pytest.raises(ValueError):
+        adapter(request, candidate, "hello")
+
+
 @pytest.mark.parametrize("program", [
     "#!/bin/sh\nprintf 'not json\\n'\n",
     lines({"type": "result", "subtype": "success", "is_error": False, "result": "a", "session_id": SESSION}),

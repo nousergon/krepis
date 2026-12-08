@@ -136,6 +136,19 @@ class ClaudeAdapter:
         return ContentResult(text, evidence.served_model, evidence.receipt_id)
 
 
+#: Events the pinned CLI (2.1.337) writes around one print turn that report
+#: state and carry neither an answer nor an effect. Measured 2026-12-08 with
+#: `-p --output-format stream-json --verbose`: `active_goal` and
+#: `autocompact_state` before `system/init`, then `system/status`,
+#: `stream_event` deltas, `rate_limit_event` and `system/post_turn_summary`
+#: around the answer. A strict parser that knew only init/assistant/result
+#: refused every real turn (the Gen qualification drill, 00:48Z, line 173).
+#: Anything else still refuses: a `user` event (a tool result), `system/api_retry`
+#: (a second send), an unknown type from a CLI that was not qualified.
+INFORMATIONAL_EVENTS = frozenset({"active_goal", "autocompact_state", "stream_event", "rate_limit_event"})
+INFORMATIONAL_SYSTEM = frozenset({"status", "post_turn_summary"})
+
+
 def _parse(output: bytes, limit: int, session: str) -> str:
     """The answer of one stream-json print turn that used no tool, or ValueError."""
     started = False
@@ -146,10 +159,12 @@ def _parse(output: bytes, limit: int, session: str) -> str:
             raise ValueError("invalid native event")
         event = cast(dict[str, object], value)
         kind = event.get("type")
-        if result is not None:
-            raise ValueError("event after terminal result")
         if event.get("session_id") != session:
             raise ValueError("native event from another session")
+        if kind in INFORMATIONAL_EVENTS or (kind == "system" and event.get("subtype") in INFORMATIONAL_SYSTEM):
+            continue
+        if result is not None:
+            raise ValueError("event after terminal result")
         if kind == "system":
             # Only the session start; api_retry or any other notice means the turn
             # was not one clean send.
