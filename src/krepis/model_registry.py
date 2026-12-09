@@ -640,7 +640,8 @@ def egress_wire(entry: RegistryEntryArg) -> str:  # pyright: ignore[reportExplic
     """The wire an egress_proxy entry's deployment speaks: ``anthropic`` when its declared
     ``endpoints`` name the Anthropic wire and not the OpenAI one, else ``openai``."""
     endpoints = entry.get("endpoints")
-    declared = set(endpoints) if isinstance(endpoints, dict) else set()
+    declared: set[str] = ({str(k) for k in cast("dict[object, object]", endpoints)}
+                          if isinstance(endpoints, dict) else set())
     return "anthropic" if "anthropic" in declared and "openai" not in declared else "openai"
 
 
