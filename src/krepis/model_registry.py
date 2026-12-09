@@ -636,6 +636,14 @@ def load_agents(registry: Registry) -> AgentRegistry:
 # in the generator, and never carried across to krepis — divergence 2 in this
 # module's header.
 
+def egress_wire(entry: RegistryEntryArg) -> str:  # pyright: ignore[reportExplicitAny]  # see RegistryEntryArg
+    """The wire an egress_proxy entry's deployment speaks: ``anthropic`` when its declared
+    ``endpoints`` name the Anthropic wire and not the OpenAI one, else ``openai``."""
+    endpoints = entry.get("endpoints")
+    declared = set(endpoints) if isinstance(endpoints, dict) else set()
+    return "anthropic" if "anthropic" in declared and "openai" not in declared else "openai"
+
+
 def litellm_model(entry: RegistryEntryArg) -> str:  # pyright: ignore[reportExplicitAny]  # see RegistryEntryArg
     """Build the litellm model string: ``openai/deepseek-v4-flash`` etc."""
     require_api_entry(entry)
@@ -647,7 +655,11 @@ def litellm_model(entry: RegistryEntryArg) -> str:  # pyright: ignore[reportExpl
         # The vendor is already encoded in the slug (anthropic/claude-opus-5).
         return "openrouter/%s" % model
     if route == "egress_proxy":
-        return "openai/%s" % model
+        # The proxy speaks whatever wire the entry declares. An entry whose only declared
+        # endpoint is the Anthropic Messages wire (a metered Messages boundary behind the
+        # egress proxy) is an `anthropic/` deployment, so the router posts /v1/messages to it;
+        # every other egress entry is OpenAI chat (the pre-`endpoints` default).
+        return "%s/%s" % (egress_wire(entry), model)
     # route: direct — the wire format is the provider's own API.
     if provider == "anthropic":
         return "anthropic/%s" % model
