@@ -76,12 +76,55 @@ def test_anthropic_level_sends_adaptive_thinking_and_an_effort():
         "high", {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
 
 
-# ── the default sends nothing ─────────────────────────────────────────────
+# ── no level: the router's default, medium (Brian 2026-12-09) ────────────
 
 
-@pytest.mark.parametrize("level", [None, "default"])
-def test_default_sends_nothing_and_records_the_declared_default(level):
-    assert th.select(th.parse(GEMINI), level, wire="openai") == ("medium", {})
+@pytest.mark.parametrize("block", [GEMINI, EFFORT])
+def test_no_level_sends_medium_on_a_model_that_declares_it(block):
+    level, fields = th.select(th.parse(block), None, wire="openai")
+    assert (level, fields) == ("medium", block["params"]["medium"])
+
+
+def test_no_level_sends_medium_even_where_the_provider_default_is_lower():
+    block = {**GEMINI, "default": "minimal"}
+    assert th.select(th.parse(block), None, wire="openai")[0] == "medium"
+
+
+@pytest.mark.parametrize("block,levels,chosen", [
+    # Nearest on the scale; a tie takes the deeper level.
+    (DEEPSEEK, None, "high"),
+    (ANTHROPIC, None, "high"),
+    (EFFORT, ["low", "high", "xhigh"], "high"),
+    (GEMINI, ["minimal", "low", "high"], "high"),
+    (GEMINI, ["minimal", "low"], "low"),
+    (EFFORT, ["xhigh", "high"], "high"),
+    # Only off-scale thinking levels: the first that is not `off`.
+    (ZHIPU, None, "on"),
+    ({**ZHIPU, "levels": ["on"], "params": {"on": {}}}, None, "on"),
+    # Only `off`: nothing else to choose.
+    ({**ZHIPU, "levels": ["off"], "params": {"off": {}}, "default": "off"}, None, "off"),
+])
+def test_a_model_without_medium_gets_its_nearest_declared_level(block, levels, chosen):
+    if levels is not None:
+        block = {**block, "levels": levels, "default": levels[0],
+                 "params": {lvl: block["params"].get(lvl, {}) for lvl in levels}}
+    declared = th.parse(block)
+    assert declared is not None
+    assert th.router_level(declared) == chosen
+    assert th.select(declared, None, wire=block["wire"]) == (chosen, dict(declared.params[chosen]))
+
+
+@pytest.mark.parametrize("level", ["low", "high", "minimal"])
+def test_a_caller_level_overrides_the_router_default(level):
+    assert th.select(th.parse(GEMINI), level, wire="openai")[0] == level
+
+
+def test_explicit_default_sends_nothing_and_records_the_provider_default():
+    assert th.select(th.parse(EFFORT), "default", wire="openai") == ("high", {})
+
+
+def test_no_level_on_another_wire_sends_nothing_rather_than_refusing():
+    assert th.select(th.parse(ANTHROPIC), None, wire="openai") == ("default", {})
 
 
 @pytest.mark.parametrize("raw", ["unknown", None])
@@ -154,8 +197,15 @@ def test_resolve_target_carries_the_levels_and_the_chosen_fields(chat_entry):
     }
 
 
-def test_resolve_target_without_a_level_sends_nothing(chat_entry):
+def test_resolve_target_without_a_level_sends_medium(chat_entry):
     assert router.resolve_target("chat-fixture", exec_context="ec2")["thinking"] == {
+        "level": "medium",
+        "params": {"extra_body": {"google": {"thinking_config": {"thinking_level": "medium"}}}},
+    }
+
+
+def test_resolve_target_default_sends_nothing(chat_entry):
+    assert router.resolve_target("chat-fixture", exec_context="ec2", thinking="default")["thinking"] == {
         "level": "medium", "params": {}}
 
 
@@ -215,7 +265,16 @@ def test_llm_client_sends_anthropic_fields_through_extra_body():
     assert result.thinking_level == "high"
 
 
-def test_llm_client_default_sends_nothing_and_records_default():
+def test_llm_client_with_no_level_sends_medium():
+    fake = FakeOpenAI([_openai_resp("ok")])
+    result = LLMClient(_spec("openrouter", EFFORT), callsite_id="krepis-test",
+                       client_factory=lambda _s, _k: fake, api_key="k").complete(
+        system="s", user_content="u")
+    assert fake.kwargs[0]["extra_body"]["reasoning_effort"] == "medium"
+    assert result.thinking_level == "medium"
+
+
+def test_llm_client_without_declared_levels_sends_nothing_and_records_default():
     fake = FakeOpenAI([_openai_resp("ok")])
     result = LLMClient(ModelSpec("openrouter", "m", max_tokens=64), callsite_id="krepis-test",
                        client_factory=lambda _s, _k: fake, api_key="k").complete(
@@ -234,3 +293,41 @@ def test_llm_client_refuses_a_level_on_a_group_spec():
     with pytest.raises(th.ThinkingLevelError) as exc:
         LLMClient(spec, callsite_id="krepis-test", thinking="low")
     assert exc.value.reason == "thinking_not_per_model"
+
+
+# ── the live registry: every declared model's no-level choice ────────────
+
+#: The no-level level for each registry model that declares levels but no
+#: `medium` (2026-12-09), so a registry change that moves one fails here.
+NEAREST = {
+    "deepseek-v4-pro": "high",
+    "deepseek-flash": "high",
+    "glm-5.2-direct": "on",
+    "glm-5.3-direct": "on",
+    "glm-5.3-flash-direct": "on",
+}
+
+
+def _declared_live_models() -> list[tuple[str, th.Declared]]:
+    try:
+        path = model_registry.find_registry()
+    except model_registry.RegistryNotFoundError as exc:
+        pytest.skip(f"LLM_MODEL_REGISTRY.yaml not found ({exc}): the private alpha-engine-config "
+                    "checkout is not a sibling here (CI; alpha-engine-config-I11109)")
+    out: list[tuple[str, th.Declared]] = []
+    for model_id, entry in model_registry.load_registry(path).models.items():
+        declared = th.parse(entry.get("thinking"), owner=model_id)
+        if declared is not None:
+            out.append((model_id, declared))
+    return out
+
+
+def test_every_live_thinking_model_defaults_to_medium_or_its_recorded_nearest_level():
+    models = _declared_live_models()
+    assert models, "the registry declares no thinking levels at all"
+    for model_id, declared in models:
+        expected = "medium" if "medium" in declared.levels else NEAREST.get(model_id)
+        assert expected is not None, f"{model_id} has no medium: record its nearest level in NEAREST"
+        assert th.router_level(declared) == expected, model_id
+        assert th.select(declared, None, wire=declared.wire) == (
+            expected, dict(declared.params[expected])), model_id

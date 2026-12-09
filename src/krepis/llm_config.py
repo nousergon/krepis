@@ -292,7 +292,7 @@ class ModelSpec:
     # The thinking levels the addressed model declares in the registry — the
     # registry's `thinking` block as a dict, or "unknown" — and the level
     # chosen at resolution (aec#15760). ``None``/``None`` for a hand-built or
-    # group spec, on which only the default can be sent. The level is
+    # group spec, on which nothing is sent. The level is
     # translated to request-body fields in ONE place,
     # :func:`krepis.thinking.select`, which :class:`krepis.llm.LLMClient`
     # calls; nothing here maps a level to a parameter.
