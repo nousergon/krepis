@@ -76,6 +76,7 @@ def test_chat_wire_route_is_the_openai_loopback_with_host_and_prices(chat_entry)
     assert route == {"registry_id": "native-fixture", "route": "egress_proxy", "provider": "deepseek",
                      "api_base_url": "http://127.0.0.1:8990", "deployment_id": "deepseek-flash",
                      "wire": "openai", "upstream_host": "api.deepseek.com",
+                     "thinking_levels": "unknown",
                      "cache_pricing": {"cost_per_1m_input": 0.3, "cost_per_1m_output": 1.2,
                                        "cost_per_1m_cache_read": 0.006}}
 

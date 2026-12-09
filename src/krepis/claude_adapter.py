@@ -143,10 +143,24 @@ class ClaudeAdapter:
 #: `stream_event` deltas, `rate_limit_event` and `system/post_turn_summary`
 #: around the answer. A strict parser that knew only init/assistant/result
 #: refused every real turn (the Gen qualification drill, 00:48Z, line 173).
+#: A turn in which the model thinks also writes `system/thinking_tokens` progress
+#: frames between `system/init` and the answer: the CLI stamps them on a headless
+#: stream-json turn so a consumer can see thinking progress before any reply frame.
+#: The measured turn above did not think, so the list missed it, and Gen's first
+#: answer that thought was refused at 2026-12-08T22:28Z (aec#14905).
 #: Anything else still refuses: a `user` event (a tool result), `system/api_retry`
 #: (a second send), an unknown type from a CLI that was not qualified.
 INFORMATIONAL_EVENTS = frozenset({"active_goal", "autocompact_state", "stream_event", "rate_limit_event"})
-INFORMATIONAL_SYSTEM = frozenset({"status", "post_turn_summary"})
+INFORMATIONAL_SYSTEM = frozenset({"status", "post_turn_summary", "thinking_tokens"})
+
+
+def _event_name(value: object) -> str:
+    """A CLI event type or subtype for an error message: the name when it is a short
+    lowercase identifier, else "other". The CLI's output is data and may hold content,
+    so nothing else of it is copied into a message."""
+    if isinstance(value, str) and 0 < len(value) <= 40 and all(c.islower() or c == "_" for c in value):
+        return value
+    return "other"
 
 
 def _parse(output: bytes, limit: int, session: str) -> str:
@@ -169,7 +183,9 @@ def _parse(output: bytes, limit: int, session: str) -> str:
             # Only the session start; api_retry or any other notice means the turn
             # was not one clean send.
             if event.get("subtype") != "init" or started:
-                raise ValueError("unexpected or repeated native system event")
+                # Name the subtype so the refusal says which event it was (the router
+                # records this fixed-shape text); api_retry means a second upstream send.
+                raise ValueError(f"unexpected or repeated native system event: {_event_name(event.get('subtype'))}")
             started = True
         elif kind == "assistant":
             message = event.get("message")
@@ -185,7 +201,7 @@ def _parse(output: bytes, limit: int, session: str) -> str:
                 raise ValueError("unsuccessful native result")
             result = answer
         else:
-            raise ValueError("unsupported or failed native event")
+            raise ValueError(f"unsupported or failed native event: {_event_name(kind)}")
     if result is None or not result.strip() or len(result.encode("utf-8")) > limit:
         raise ValueError("incomplete or oversized native result")
     return result

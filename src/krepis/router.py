@@ -60,6 +60,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, cast
 
+from krepis import thinking as _th
+
 if TYPE_CHECKING:
     from krepis.llm_config import ModelSpec
     from krepis.model_registry import RegistryMapping
@@ -2480,6 +2482,9 @@ def _route_to_spec(
         _refuse_unauthenticatable_pair(route.get("api_base_url") or "", api_key_env)
 
     params = route.get("params") or {}
+    _route = cast("dict[str, object]", route)
+    _thinking_levels = cast("dict[str, object] | str | None", _route.get("thinking_levels"))
+    _thinking_level = cast("str | None", cast("dict[str, object]", _route.get("thinking") or {}).get("level"))
     spec = ModelSpec(
         provider=provider,
         model=route["deployment_id"],
@@ -2494,6 +2499,11 @@ def _route_to_spec(
             else params.get("structured_outputs", True)
         ),
         reasoning=params.get("reasoning"),
+        # The model's declared levels and the one chosen at resolution, sent
+        # by LLMClient through `krepis.thinking.select` (aec#15760). A group
+        # route declares none, so only the default can be sent on it.
+        thinking_levels=_thinking_levels,
+        thinking=_thinking_level,
         # An UNDECLARED capability is not a capability: a route whose
         # capability block says nothing about streaming resolves to False and
         # a streamed call against it fails closed, naming the registry entry
@@ -2762,6 +2772,38 @@ def reasoning_params(route: dict) -> dict | None:
 
 
 
+# ── Thinking levels (krepis.thinking) ────────────────────────────────────
+
+
+def _declared_thinking(entry: "RegistryMapping", model_id: str) -> "_th.Declared | None":
+    """Parse *entry*'s ``thinking`` block; ``None`` for ``unknown`` or absent."""
+    return _th.parse(entry.get("thinking"), owner=f"registry entry {model_id!r}")
+
+
+def _choose_thinking(route: "dict[str, object]", level: str | None, *, name: str) -> "dict[str, object]":
+    """Stamp the chosen level and its request-body fields onto *route*.
+
+    The route already says which levels its model declares
+    (``thinking_levels``); this adds ``thinking: {"level", "params"}``, the
+    fields a caller merges into its request body. A group route has no single
+    model to choose a level for, so only ``default`` is accepted there.
+    """
+    declared_raw = route.get("thinking_levels")
+    if declared_raw is None:
+        if level not in (None, _th.DEFAULT):
+            raise _th.ThinkingLevelError(
+                "thinking_not_per_model",
+                f"{name!r} is a model group; thinking levels are declared per model, "
+                f"so only {_th.DEFAULT!r} may be passed (got {level!r}). Resolve a model id instead.",
+            )
+        route["thinking"] = {"level": _th.DEFAULT, "params": {}}
+        return route
+    declared = _th.parse(declared_raw, owner=f"route for {name!r}")
+    chosen, params = _th.select(declared, level, wire=str(route.get("wire") or DEFAULT_WIRE), model=repr(name))
+    route["thinking"] = {"level": chosen, "params": params}
+    return route
+
+
 # ── Single registered model (the pinned-model path) ───────────────────────
 
 
@@ -2901,6 +2943,11 @@ def _resolve_model_json(
         _params["max_tokens"] = 8192
 
     _upstream_model = entry.get("model", model_id)
+    # The levels this model accepts and the fields each sends, or "unknown"
+    # (krepis.thinking). The CHOSEN level, `thinking`, is added by the public
+    # resolvers.
+    _thinking = _declared_thinking(entry, model_id)
+    _thinking_levels = _thinking.as_dict() if _thinking else _th.UNKNOWN
 
     # The wire name is the REGISTRY ID, matching the individual-model
     # deployment the derivation layer emits (`model_name: <mid>`). Unlike the
@@ -2938,6 +2985,7 @@ def _resolve_model_json(
             "streaming": _mr.entry_declares_capability(entry, "streaming"),
         },
         "params": _params,
+        "thinking_levels": _thinking_levels,
         "cache_pricing": _cache_pricing,
         "supports_prompt_caching": _pc,
         "automatic_prefix_caching": _apc,
@@ -2952,6 +3000,7 @@ def resolve_model_structured(
     *,
     exec_context: str | None = None,
     wire: str = DEFAULT_WIRE,
+    thinking: str | None = None,
 ) -> dict:
     """Resolve a single registry model id — the PUBLIC contract.
 
@@ -2960,11 +3009,16 @@ def resolve_model_structured(
     :func:`_resolve_model_json` for why a pinned model is a registry fact
     rather than a routing decision at the call site, and why this path fails
     closed instead of falling through to the provider.
+
+    *thinking* names one of the model's declared levels (``thinking_levels``
+    on the answer); the answer's ``thinking`` carries the chosen level and the
+    request-body fields it sends. ``None`` or ``"default"`` sends nothing. An
+    undeclared level raises :class:`krepis.thinking.ThinkingLevelError`.
     """
-    return _resolve_model_json(
-        model_id,
-        exec_context=exec_context,
-        wire=wire,
+    return _choose_thinking(
+        cast("dict[str, object]", _resolve_model_json(model_id, exec_context=exec_context, wire=wire)),
+        thinking,
+        name=model_id,
     )
 
 
@@ -3013,9 +3067,11 @@ def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryM
         raise ValueError("native egress requires an explicit loopback custodial proxy")
     if not _probe_egress_proxy(endpoint):
         raise RuntimeError("native egress proxy unavailable; no fallback")
+    declared = _declared_thinking(entry, model_id)
     return entry, {"registry_id": model_id, "route": "egress_proxy", "provider": provider,
                    "api_base_url": endpoint, "deployment_id": entry["model"], "wire": wire,
                    "upstream_host": upstream_host,
+                   "thinking_levels": declared.as_dict() if declared else _th.UNKNOWN,
                    "cache_pricing": {k: entry[k] for k in _NATIVE_PRICE_KEYS if k in entry}}
 
 
@@ -3037,7 +3093,8 @@ def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[Mod
     spec = ModelSpec(provider="anthropic", model=str(entry["model"]), base_url=str(route["api_base_url"]),
                      api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
                      max_tokens=int(params.get("max_tokens", 4096)),
-                     registry_id=model_id, supports_prompt_caching=False)
+                     registry_id=model_id, supports_prompt_caching=False,
+                     thinking_levels=cast("dict[str, object] | str", route["thinking_levels"]))
     return spec, route
 
 
@@ -3094,6 +3151,7 @@ def resolve_target(
     *,
     exec_context: str | None = None,
     wire: str = DEFAULT_WIRE,
+    thinking: str | None = None,
 ) -> dict[str, object]:
     """One lookup for any caller: a paid plan, an API model id or group, or an agent CLI.
 
@@ -3105,6 +3163,10 @@ def resolve_target(
     egress model: a direct credit route, or a chat-wire provider), or
     :func:`resolve_model_structured` (any other model id). Names are disjoint
     (enforced on load), so the order is not a preference.
+
+    *thinking* chooses one of a model's declared levels; every ``api`` answer
+    carries ``thinking: {"level", "params"}``, the request-body fields to send
+    (empty for the default). An agent CLI or a group takes only ``default``.
     """
     from . import model_registry as _mr
 
@@ -3118,15 +3180,21 @@ def resolve_target(
         plan, name = name, agents.plans[name]
     answer: dict[str, object]
     if agents is not None and (name in agents.agents or name in agents.groups):
+        if thinking not in (None, _th.DEFAULT):
+            raise _th.ThinkingLevelError(
+                "thinking_not_per_model",
+                f"{name!r} is an agent CLI; thinking levels apply to API models only",
+            )
         answer = resolve_agent_structured(name)
     elif name in registry.groups:
         info = cast("dict[str, object]", resolve_group_structured(name, exec_context=exec_context, wire=wire))
-        answer = {"kind": "api", **info}
+        answer = {"kind": "api", **_choose_thinking(dict(info), thinking, name=name)}
     elif registry.models.get(name, {}).get("native_egress") is True:
         _entry, route = _native_egress_route(name, exec_context=_resolve_exec_context(exec_context))
-        answer = {"kind": "api", **route}
+        answer = {"kind": "api", **_choose_thinking(dict(route), thinking, name=name)}
     else:
-        info = cast("dict[str, object]", resolve_model_structured(name, exec_context=exec_context, wire=wire))
+        info = cast("dict[str, object]", resolve_model_structured(
+            name, exec_context=exec_context, wire=wire, thinking=thinking))
         answer = {"kind": "api", **info}
     if plan is not None:
         answer["plan"] = plan
@@ -3162,6 +3230,7 @@ def resolve_model_spec(
     wire: str = DEFAULT_WIRE,
     max_tokens: int | None = None,
     structured_outputs: bool | None = None,
+    thinking: str | None = None,
 ) -> tuple:
     """Resolve *model_id* and adapt it to a ``(ModelSpec, route)`` pair.
 
@@ -3178,11 +3247,14 @@ def resolve_model_spec(
         ``(ModelSpec, route)`` — the same shape :func:`resolve_group_spec`
         returns, so a caller can hand either to :class:`krepis.llm.LLMClient`
         and read degradation from the route with :func:`route_is_degraded`.
+        The spec carries the model's declared thinking levels and *thinking*,
+        the chosen one; :class:`krepis.llm.LLMClient` sends its fields.
     """
     route = resolve_model_structured(
         model_id,
         exec_context=exec_context,
         wire=wire,
+        thinking=thinking,
     )
     spec = _route_to_spec(
         route,
@@ -3352,16 +3424,20 @@ def _cli() -> None:
     elif cmd == "resolve-target":
         if len(sys.argv) < 3:
             print("Usage: python3 -m krepis.router resolve-target <model-id|group|agent-id|agent-group> "
-                  "[--exec-context <ctx>] [--wire <fmt>]", file=sys.stderr)
+                  "[--exec-context <ctx>] [--wire <fmt>] [--thinking <level>]", file=sys.stderr)
             sys.exit(1)
         target_context: str | None = None
         target_wire = DEFAULT_WIRE
+        target_thinking: str | None = None
         for i, arg in enumerate(sys.argv):
             if arg == "--exec-context" and i + 1 < len(sys.argv):
                 target_context = sys.argv[i + 1]
             elif arg == "--wire" and i + 1 < len(sys.argv):
                 target_wire = sys.argv[i + 1]
-        print(json.dumps(resolve_target(sys.argv[2], exec_context=target_context, wire=target_wire)))
+            elif arg == "--thinking" and i + 1 < len(sys.argv):
+                target_thinking = sys.argv[i + 1]
+        print(json.dumps(resolve_target(sys.argv[2], exec_context=target_context, wire=target_wire,
+                                        thinking=target_thinking)))
 
     elif cmd == "messages":
         sys.exit(_messages_cli(sys.argv[2:], "" if "--check" in sys.argv else sys.stdin.read()))

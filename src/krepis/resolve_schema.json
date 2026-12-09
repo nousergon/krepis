@@ -316,6 +316,38 @@
       "title": "Params",
       "type": "object"
     },
+    "thinking_levels": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "const": "unknown",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The thinking levels the resolved MODEL declares (krepis.thinking): {wire, default, levels, params, source}, where params maps each level to the request-body fields it sends; or 'unknown' when the mapping is unconfirmed and only 'default' may be passed. Absent on a group answer: levels are per model. Additive field.",
+      "title": "Thinking Levels"
+    },
+    "thinking": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The chosen thinking level, {level, params}: merge params into the request body. Empty params for the default. Set by resolve_target and resolve_model_structured. Additive field.",
+      "title": "Thinking"
+    },
     "cache_pricing": {
       "anyOf": [
         {

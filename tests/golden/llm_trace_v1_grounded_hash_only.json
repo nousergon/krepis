@@ -84,7 +84,8 @@
         "served_provider": null,
         "stream_chunks": 0,
         "streamed": false,
-        "structured_output_rung": null
+        "structured_output_rung": null,
+        "thinking_level": null
       },
       "run_id": null,
       "subject": null,
