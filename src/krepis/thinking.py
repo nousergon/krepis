@@ -21,11 +21,18 @@ provider's own documentation. A caller names a level; :func:`select` checks it
 against the declaration and returns the fields to merge into the request body.
 Nothing else in krepis maps a level to a parameter.
 
-``default`` is accepted for every model, declared or not. It sends nothing,
-so the request is exactly what it was before levels existed, and it records
-the declared default level's name (or ``default`` when the model is
-``unknown``). Naming the default level explicitly sends that level's fields,
-which by declaration have the same effect.
+A caller that names no level gets the router's default, :data:`ROUTER_DEFAULT`
+(``medium``, Brian 2026-12-09), on every model that declares levels:
+:func:`router_level` chooses it in this one place, and a model that declares
+no ``medium`` gets its nearest declared level (see :func:`router_level`). A
+model declared ``unknown`` has no mapping to send, so it gets nothing.
+
+The registry's ``default`` field documents what the PROVIDER does when no
+level is sent; the router never chooses it for a caller. A caller asks for
+it by passing :data:`DEFAULT`, which is accepted for every model, declared or
+not: it sends nothing, so the request is exactly what it was before levels
+existed, and it records the declared default level's name (or ``default``
+when the model is ``unknown``).
 """
 
 from __future__ import annotations
@@ -35,17 +42,25 @@ from typing import Dict, List, Mapping, Optional, Tuple, cast
 
 __all__ = [
     "DEFAULT",
+    "ROUTER_DEFAULT",
     "UNKNOWN",
     "WIRES",
     "REASONS",
     "ThinkingLevelError",
     "Declared",
     "parse",
+    "router_level",
     "select",
 ]
 
-#: The level every caller may pass: send nothing, use the model's own default.
+#: The level every caller may pass: send nothing, use the provider's own default.
 DEFAULT = "default"
+#: The level a caller that names none gets, on every model that declares levels.
+ROUTER_DEFAULT = "medium"
+#: Common level names from least to most reasoning, for choosing the declared
+#: level nearest :data:`ROUTER_DEFAULT` on a model that lacks it. ``off`` is
+#: not a depth of thinking, so it is never chosen in its place.
+_SCALE = ("minimal", "low", "medium", "high", "xhigh", "max")
 #: The registry value for a model whose mapping is not confirmed.
 UNKNOWN = "unknown"
 #: Wires a mapping can be written for (``krepis.router.WIRE_FORMATS``).
@@ -144,6 +159,26 @@ def parse(raw: object, *, owner: str = "registry entry") -> Optional[Declared]:
     return Declared(wire=wire, default=default, levels=tuple(levels), params=params, source=source)
 
 
+def router_level(declared: Declared) -> str:
+    """The level a caller that names none gets on *declared*.
+
+    :data:`ROUTER_DEFAULT` when the model declares it. Otherwise the declared
+    level nearest it on the common scale, the deeper one on a tie (DeepSeek's
+    ``[off, low, high, max]`` gets ``high``), so a model never reasons less
+    than asked for by default. A model whose only thinking levels are off the
+    scale (Zhipu's ``[off, on]``) gets its first level other than ``off``.
+    """
+    levels = declared.levels
+    if ROUTER_DEFAULT in levels:
+        return ROUTER_DEFAULT
+    thinking = [name for name in levels if name != "off"] or list(levels)
+    scaled = [name for name in thinking if name in _SCALE]
+    if not scaled:
+        return thinking[0]
+    target = _SCALE.index(ROUTER_DEFAULT)
+    return min(scaled, key=lambda name: (abs(_SCALE.index(name) - target), -_SCALE.index(name)))
+
+
 def select(
     declared: Optional[Declared],
     level: Optional[str],
@@ -153,11 +188,19 @@ def select(
 ) -> Tuple[str, Dict[str, object]]:
     """Return ``(recorded level, request-body fields)`` for *level* on a model.
 
-    *level* ``None`` or :data:`DEFAULT` sends nothing. Any other level must be
-    declared, and the declaration must be written for *wire*: fields written
-    for the OpenAI chat wire mean nothing in an Anthropic Messages body.
+    *level* ``None`` is the router's default, :func:`router_level`, on a
+    declared model, and nothing on an ``unknown`` one; a declaration written
+    for another wire than *wire* also sends nothing for ``None``, because the
+    caller chose no level to refuse. :data:`DEFAULT` sends nothing. Any other
+    level must be declared, and the declaration must be written for *wire*:
+    fields written for the OpenAI chat wire mean nothing in an Anthropic
+    Messages body.
     """
-    if level is None or level == DEFAULT:
+    if level is None:
+        if declared is None or wire != declared.wire:
+            return DEFAULT, {}
+        level = router_level(declared)
+    if level == DEFAULT:
         return (declared.default if declared is not None else DEFAULT), {}
     if declared is None:
         raise ThinkingLevelError(

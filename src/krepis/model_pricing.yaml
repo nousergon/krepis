@@ -251,6 +251,23 @@ cards:
     output_per_1m: 9.00          # thinking tokens bill as output
     cache_read_per_1m: 0.15
     cache_create_per_1m: 1.50    # implicit caching — no write upcharge
+  # Gemini 4 (Gemini API paid-tier Standard, https://aistudio.google.com/docs/pricing,
+  # read 2026-12-09). Implicit caching only, billed at the cache-read rate with no
+  # write upcharge; no separate >200k tier is published for either model.
+  - model_name: gemini-4-neon
+    effective_from: 2026-11-18   # launch (blog.google "Introducing Gemini 4 Neon")
+    input_per_1m: 3.00
+    output_per_1m: 15.00         # thinking tokens bill as output
+    cache_read_per_1m: 0.15
+    cache_create_per_1m: 3.00    # implicit caching — no write upcharge
+  # Carbon's launch price ($2 / $10 to 2026-11-30) is reported only by third
+  # parties, so no card covers that window; this card is the published rate.
+  - model_name: gemini-4-carbon
+    effective_from: 2026-12-01
+    input_per_1m: 4.00
+    output_per_1m: 20.00         # thinking tokens bill as output
+    cache_read_per_1m: 0.20
+    cache_create_per_1m: 4.00    # implicit caching — no write upcharge
   # gemini-2.5-pro prices prompts above 200k tokens at a higher rate (input
   # 2.50, output 15.00, cache read 0.25). A card carries one flat rate, so it
   # holds the <=200k rate the page leads with; a caller sending >200k-token
