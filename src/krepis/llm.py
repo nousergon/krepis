@@ -3050,8 +3050,8 @@ class LLMClient:
             # production prompt: finish_reason="stop", ~15K reasoning
             # chars, ~1 char of actual content. See ModelSpec.reasoning.
             body["reasoning"] = self.spec.reasoning
-        # The chosen thinking level's request-body fields (empty for the
-        # default), already translated by `krepis.thinking.select`.
+        # The chosen thinking level's request-body fields (empty for an
+        # explicit `default`), already translated by `krepis.thinking.select`.
         for key, value in self._thinking_params.items():
             body[key] = value
         edge_metadata = self._edge_metadata()

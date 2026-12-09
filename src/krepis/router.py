@@ -3012,7 +3012,9 @@ def resolve_model_structured(
 
     *thinking* names one of the model's declared levels (``thinking_levels``
     on the answer); the answer's ``thinking`` carries the chosen level and the
-    request-body fields it sends. ``None`` or ``"default"`` sends nothing. An
+    request-body fields it sends. ``None`` is the router's default
+    (:func:`krepis.thinking.router_level`: ``medium``, or the nearest declared
+    level); ``"default"`` sends nothing, leaving the provider's own. An
     undeclared level raises :class:`krepis.thinking.ThinkingLevelError`.
     """
     return _choose_thinking(
@@ -3166,7 +3168,9 @@ def resolve_target(
 
     *thinking* chooses one of a model's declared levels; every ``api`` answer
     carries ``thinking: {"level", "params"}``, the request-body fields to send
-    (empty for the default). An agent CLI or a group takes only ``default``.
+    (empty for ``default``; no level means the router's default,
+    :func:`krepis.thinking.router_level`). An agent CLI or a group takes only
+    ``default``.
     """
     from . import model_registry as _mr
 
