@@ -2501,8 +2501,15 @@ class LLMClient:
                 api_key=api_key,
                 max_retries=self._max_retries,
                 timeout=self._timeout,
+                default_headers=self._upstream_headers(),
             )
         return self._client
+
+    def _upstream_headers(self) -> "Optional[dict[str, str]]":
+        """``X-Upstream-Host`` for a spec that names one, else ``None``."""
+        if self.spec.upstream_host is None:
+            return None
+        return {"X-Upstream-Host": self.spec.upstream_host}
 
     def _call_transport(self, fn: Callable[..., Any], /, **kwargs: Any) -> Any:  # pyright: ignore[reportExplicitAny]
         """Issue one provider call, classifying its failure before anyone retries.

@@ -298,8 +298,23 @@ class ModelSpec:
     # calls; nothing here maps a level to a parameter.
     thinking_levels: Optional[Union[Dict[str, object], str]] = None
     thinking: Optional[str] = None
+    # The upstream host a multi-tenant loopback egress proxy routes this call
+    # to, sent as the ``X-Upstream-Host`` request header. Set only by
+    # :func:`krepis.router.resolve_native_egress_spec` for a chat-wire native
+    # egress entry, from the registry row's ``upstream_host``; ``None`` sends
+    # no header. Without it such an entry had no spec at all, so every caller
+    # built its own HTTP transport to reach it.
+    upstream_host: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if self.upstream_host is not None and (
+            not self.upstream_host
+            or any(c.isspace() or c in "/:@" for c in self.upstream_host)
+        ):
+            raise LLMConfigError(
+                "ModelSpec.upstream_host must be a bare host name, "
+                f"got {self.upstream_host!r}"
+            )
         # `provider="litellm"` used to select an IN-PROCESS LiteLLM Router,
         # built inside the consumer and calling each upstream provider directly
         # from it. That transport is gone (alpha-engine-config-I6665), but the
