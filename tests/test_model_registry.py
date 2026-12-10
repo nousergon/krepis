@@ -189,6 +189,17 @@ def test_route_direct_still_honours_the_provider_wire_format(registry):
     assert mr.api_key_env(entry) == "ANTHROPIC_API_KEY"
 
 
+def test_an_egress_entry_declaring_only_the_messages_wire_is_an_anthropic_deployment():
+    """A metered Messages boundary behind the egress proxy admits only POST /v1/messages, so
+    its deployment must speak the Anthropic wire; OpenAI chat would be refused there."""
+    base = {"route": "egress_proxy", "provider": "anthropic", "model": "messages-model"}
+    assert mr.litellm_model({**base, "endpoints": {"anthropic": "http://127.0.0.1:8990"}}) == "anthropic/messages-model"
+    both = {"anthropic": "http://127.0.0.1:8990", "openai": "http://127.0.0.1:8990"}
+    assert mr.litellm_model({**base, "endpoints": both}) == "openai/messages-model"
+    assert mr.litellm_model(base) == "openai/messages-model"
+    assert mr.api_key_env({**base, "endpoints": {"anthropic": "x"}}) == mr.EGRESS_PLACEHOLDER_ENV
+
+
 def test_egress_route_carries_only_a_placeholder_credential(registry):
     """R25 key isolation: the real key lives in the proxy, never here."""
     entry = registry.models["live-egress"]
