@@ -89,7 +89,16 @@ flow_doctor = ["flow-doctor>=0.16.0"]
 # for OpenAI / OpenRouter / any OpenAI-compatible endpoint. (These were
 # intended to ship in 0.9.0 with krepis.llm; a silently-no-op'd edit
 # dropped them from the merged pyproject — restored in 0.9.1.)
-anthropic = ["anthropic>=0.40"]
+#
+# The `anthropic` extra pins the SDK EXACTLY, not with a floor (Brian's
+# ruling, decision card cmsg_01N3B1WSaV2QaHy37cD37vyxUYHBWs8Rdw43W9xdquTskM;
+# alpha-engine-config-I15858). The dashboard box's shared krepis venv must
+# keep an exact SDK version (its EXACT-PINS rule) without naming the
+# provider distribution itself, so the venv names only `krepis[anthropic]`
+# and this line is the one place the SDK version is declared. 0.112.0 is the
+# version that venv runs today. Raising it is a krepis release, which is the
+# point: the SDK version moves only through this file's review and CI.
+anthropic = ["anthropic==0.112.0"]
 openai = ["openai>=1.40"]
 # krepis.webpush's send_push() transport. Lazy-imported at call time (same
 # shape as anthropic/openai above) - a consumer installs krepis[webpush]
