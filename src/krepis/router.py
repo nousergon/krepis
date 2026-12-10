@@ -3078,25 +3078,34 @@ def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryM
 
 
 def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[ModelSpec, dict[str, object]]:
-    """Resolve an explicitly opted-in native Messages route through DLP egress.
+    """Resolve an explicitly opted-in native route through DLP egress.
 
-    This is not an edge-failure fallback; see :func:`_native_egress_route`. A
-    chat-wire native entry is refused here: a ``ModelSpec`` cannot carry the
-    ``X-Upstream-Host`` header its proxy routes on, so its only address is
-    :func:`resolve_target`'s route answer, which names the host.
+    This is not an edge-failure fallback; see :func:`_native_egress_route`. An
+    ``anthropic`` entry gets a Messages spec. A chat-wire entry gets an OpenAI
+    chat spec whose :attr:`~krepis.llm_config.ModelSpec.upstream_host` makes
+    :class:`krepis.llm.LLMClient` send the ``X-Upstream-Host`` header the
+    multi-tenant proxy routes on, so every native egress model is callable
+    through the one client, never through a caller's own HTTP transport.
     """
     from . import model_registry as mr
     from .llm_config import ModelSpec
 
     entry, route = _native_egress_route(model_id, exec_context=exec_context)
-    if route["wire"] != "anthropic":
-        raise ValueError("chat-wire native egress has no ModelSpec; resolve it with resolve_target")
     params: RegistryMapping = entry.get("params") or {}
-    spec = ModelSpec(provider="anthropic", model=str(entry["model"]), base_url=str(route["api_base_url"]),
-                     api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
-                     max_tokens=int(params.get("max_tokens", 4096)),
-                     registry_id=model_id, supports_prompt_caching=False,
-                     thinking_levels=cast("dict[str, object] | str", route["thinking_levels"]))
+    thinking_levels = cast("dict[str, object] | str", route["thinking_levels"])
+    if route["wire"] == "anthropic":
+        spec = ModelSpec(provider="anthropic", model=str(entry["model"]), base_url=str(route["api_base_url"]),
+                         api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
+                         max_tokens=int(params.get("max_tokens", 4096)),
+                         registry_id=model_id, supports_prompt_caching=False,
+                         thinking_levels=thinking_levels)
+    else:
+        spec = ModelSpec(provider=str(route["provider"]), model=str(entry["model"]),
+                         base_url=str(route["api_base_url"]), api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
+                         max_tokens=int(params.get("max_tokens", 4096)),
+                         structured_outputs=bool(params.get("structured_outputs", False)),
+                         registry_id=model_id, supports_prompt_caching=False,
+                         thinking_levels=thinking_levels, upstream_host=str(route["upstream_host"]))
     return spec, route
 
 

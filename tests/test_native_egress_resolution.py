@@ -89,9 +89,53 @@ def test_resolve_target_answers_the_chat_wire_route(chat_entry, monkeypatch):
     assert (got["kind"], got["wire"], got["upstream_host"]) == ("api", "openai", "api.deepseek.com")
 
 
-def test_chat_wire_entry_has_no_model_spec(chat_entry):
-    with pytest.raises(ValueError, match="no ModelSpec"):
-        router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
+def test_chat_wire_entry_gets_an_openai_spec_that_names_its_upstream(chat_entry):
+    spec, route = router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
+    assert spec.transport == "openai"
+    assert (spec.provider, spec.model, spec.base_url) == ("deepseek", "deepseek-flash", "http://127.0.0.1:8990")
+    assert spec.api_key_env == model_registry.EGRESS_PLACEHOLDER_ENV
+    assert spec.upstream_host == route["upstream_host"] == "api.deepseek.com"
+    assert spec.registry_id == "native-fixture"
+
+
+def test_chat_wire_spec_carries_declared_thinking(chat_entry):
+    chat_entry["thinking"] = {"wire": "openai", "default": "high", "levels": ["off", "high"],
+                              "params": {"off": {"thinking": {"type": "disabled"}},
+                                         "high": {"reasoning_effort": "high"}},
+                              "source": "https://example.invalid/thinking"}
+    spec, _route = router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
+    assert isinstance(spec.thinking_levels, dict) and spec.thinking_levels["levels"] == ["off", "high"]
+
+
+def test_client_sends_the_upstream_host_header_on_the_chat_wire(chat_entry, monkeypatch):
+    import openai
+    from krepis.llm import LLMClient
+
+    seen = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    spec, _route = router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
+    LLMClient(spec, callsite_id="test.native-chat-wire")._transport_client()
+    assert seen["default_headers"] == {"X-Upstream-Host": "api.deepseek.com"}
+    assert seen["base_url"] == "http://127.0.0.1:8990"
+
+
+def test_anthropic_native_spec_names_no_upstream_header(entry):
+    spec, _route = router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
+    assert spec.upstream_host is None
+
+
+@pytest.mark.parametrize("host", ["", "a b", "h/x", "u@h", "h:1"])
+def test_spec_refuses_a_non_bare_upstream_host(host):
+    from krepis.llm_config import LLMConfigError, ModelSpec
+
+    with pytest.raises(LLMConfigError):
+        ModelSpec(provider="deepseek", model="m", base_url="http://127.0.0.1:8990",
+                  api_key_env="X", upstream_host=host)
 
 
 @pytest.mark.parametrize("host", [None, "", "api.deepseek.com/v1", "user@api.deepseek.com", "a b"])

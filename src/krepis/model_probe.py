@@ -1,0 +1,372 @@
+"""One probe per registry model, through the router, with thinking on.
+
+Answers one question per model the registry lists as active: does a call
+addressed to it through :mod:`krepis.router` come back with a correct answer,
+with its declared thinking engaged, without the thinking eating the answer or
+breaking the stream? A route table entry, a capability flag and a one-token
+"servable" probe each say less than that; this sends the call a real consumer
+sends.
+
+What is probed, per kind:
+
+* **API models** (registry ``models``, ``status`` not excluded, reachable from
+  this execution context, not a ``chaos_probe`` row). Resolved with
+  :func:`krepis.router.resolve_model_spec`, or
+  :func:`krepis.router.resolve_native_egress_spec` for a ``native_egress``
+  row, and called through :class:`krepis.llm.LLMClient` at the router's
+  default thinking level (:data:`krepis.thinking.ROUTER_DEFAULT`) on the
+  registry row's own ``max_tokens``. A model that declares thinking levels is
+  called twice, once buffered and once streamed, because thinking frames
+  arrive on a different path in each.
+* **Agent CLIs** (``agent_registry``, active). Resolved with
+  :func:`krepis.router.resolve_agent_structured` and run exactly as the
+  answer says (``argv``, prompt on ``stdin`` or as the last argument) under
+  :func:`krepis.native_cli.run_supervised`'s deadline and capture bound. A
+  CLI's thinking is internal to it, so only the answer is graded.
+
+Grading is fixed logic (:func:`grade_text`), never a model: the prompt has one
+correct answer, and the reply must contain it. Thinking is recorded as
+``observed`` (reasoning tokens reported), ``not_observed`` or ``not_declared``;
+a declared model whose thinking is never observed is reported, not failed,
+because an adaptive model may answer a small arithmetic question without
+reasoning, and a missing count means unknown, never healthy.
+
+Outcomes: ``ok``, ``fail`` (a named reason), ``unavailable`` (the route or CLI
+could not be reached from here: a fact about this host, reported, never
+counted as proof) and ``skipped`` (not probeable from this context). The record
+is the fleet check-record shape (``schema_version``, ``check_id``, ``status``,
+``summary``, ``findings``) plus ``results``; :func:`main` writes it to a file
+the operator's scheduler publishes. Nothing here names a host, bucket or
+account: those are operator configuration.
+
+Real calls are billed. :func:`main` refuses to run without ``--live``.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, cast
+
+if TYPE_CHECKING:
+    from .llm import LLMResult
+    from .llm_config import ModelSpec
+
+__all__ = [
+    "CHECK_ID",
+    "PROMPT_SYSTEM",
+    "PROMPT_USER",
+    "EXPECTED",
+    "REASONS",
+    "ProbeResult",
+    "grade_text",
+    "agent_answer_text",
+    "probe_api_model",
+    "probe_agent",
+    "probe_all",
+    "build_record",
+    "main",
+]
+
+CHECK_ID = "router-model-probe"
+PROMPT_SYSTEM = "You are a calculator. Reply with only the final number."
+PROMPT_USER = "What is 17 multiplied by 23?"
+EXPECTED = "391"
+#: Agent CLI wall-clock bound per probe, seconds.
+AGENT_DEADLINE_S = 300.0
+#: Every fail reason a result can carry.
+REASONS = (
+    "thinking_ate_output",
+    "empty_answer",
+    "wrong_answer",
+    "stream_broken",
+    "call_failed",
+    "resolve_failed",
+    "agent_failed",
+    "agent_output_unreadable",
+)
+
+
+@dataclass
+class ProbeResult:
+    """One model's outcome. ``detail`` is bounded and never carries content."""
+
+    id: str
+    kind: str  # "api" | "agent"
+    billing: str  # "api" | "subscription"
+    status: str  # "ok" | "fail" | "unavailable" | "skipped"
+    reason: Optional[str] = None
+    detail: str = ""
+    thinking: str = "not_declared"  # "observed" | "not_observed" | "not_declared" | "cli_internal"
+    thinking_level: Optional[str] = None
+    calls: List[Dict[str, object]] = field(default_factory=list)
+
+
+def grade_text(text: str, *, finish_reason: Optional[str] = None) -> Tuple[str, Optional[str]]:
+    """``(status, reason)`` for one reply. Pure; the whole grading rule."""
+    body = (text or "").strip()
+    if not body:
+        if finish_reason in ("length", "max_tokens"):
+            return "fail", "thinking_ate_output"
+        return "fail", "empty_answer"
+    if EXPECTED not in body.replace(",", ""):
+        return "fail", "wrong_answer"
+    return "ok", None
+
+
+def agent_answer_text(argv: Sequence[str], stdout: bytes) -> Optional[str]:
+    """The reply text in an agent CLI's stdout, or ``None`` when unreadable.
+
+    A CLI asked for ``--output-format json`` prints one JSON object whose
+    ``result`` is the reply; any other CLI prints the reply as text.
+    """
+    text = stdout.decode("utf-8", "replace")
+    args = list(argv)
+    if "--output-format" in args:
+        index = args.index("--output-format")
+        if index + 1 < len(args) and args[index + 1] == "json":
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                return None
+            if not isinstance(doc, dict):
+                return None
+            result = cast("dict[str, object]", doc).get("result")
+            return result if isinstance(result, str) else None
+    return text
+
+
+class Completer(Protocol):
+    """The one :class:`krepis.llm.LLMClient` method the probe calls."""
+
+    def complete(self, *, system: str, user_content: str, max_tokens: Optional[int] = None,
+                 cache_system: bool = True, stream: bool = False) -> "LLMResult": ...
+
+
+def _error_reason(exc: BaseException) -> Tuple[str, str]:
+    from .llm import BudgetExhaustedError
+
+    if isinstance(exc, BudgetExhaustedError):
+        return "thinking_ate_output", type(exc).__name__
+    return "call_failed", type(exc).__name__
+
+
+def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, object]:
+    """One completion; a dict describing it, with ``status``/``reason``."""
+    started = time.monotonic()
+    try:
+        result = client.complete(
+            system=PROMPT_SYSTEM, user_content=PROMPT_USER, max_tokens=max_tokens,
+            cache_system=False, stream=stream)
+    except Exception as exc:  # noqa: BLE001 - every failure is a graded outcome
+        reason, name = _error_reason(exc)
+        if stream and reason == "call_failed":
+            reason = "stream_broken"
+        return {"stream": stream, "status": "fail", "reason": reason, "error": name,
+                "elapsed_ms": int((time.monotonic() - started) * 1000)}
+    usage = result.usage
+    status, reason = grade_text(result.text)
+    return {"stream": stream, "status": status, "reason": reason,
+            "served_model": result.model, "thinking_level": result.thinking_level,
+            "output_tokens": int(usage.output_tokens or 0),
+            "reasoning_tokens": int(usage.reasoning_tokens or 0),
+            "elapsed_ms": int((time.monotonic() - started) * 1000)}
+
+
+def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context: str,
+                    client_factory: Optional[Callable[["ModelSpec"], Completer]] = None) -> ProbeResult:
+    """Resolve and call one API model at the router's default thinking level."""
+    from . import router
+    from . import thinking as _th
+    from .llm import LLMClient
+
+    out = ProbeResult(id=model_id, kind="api", billing="api", status="ok")
+    spec: "ModelSpec"
+    try:
+        if entry.get("native_egress") is True:
+            spec, _route = router.resolve_native_egress_spec(model_id, exec_context=exec_context)
+        else:
+            resolve = cast("Callable[..., tuple[ModelSpec, object]]", router.resolve_model_spec)
+            spec = resolve(model_id, exec_context=exec_context)[0]
+    except (RuntimeError, FileNotFoundError, ConnectionError) as exc:
+        out.status, out.detail = "unavailable", f"resolve: {type(exc).__name__}"
+        return out
+    except Exception as exc:  # noqa: BLE001 - a refusal to resolve is a finding
+        out.status, out.reason, out.detail = "fail", "resolve_failed", type(exc).__name__
+        return out
+    declared = _th.parse(spec.thinking_levels, owner=model_id) if spec.thinking_levels else None
+
+    def _default_client(s: "ModelSpec") -> Completer:
+        return LLMClient(s, callsite_id="krepis.model_probe")
+
+    client = (client_factory or _default_client)(spec)
+    max_tokens = int(spec.max_tokens)
+    modes = [False, True] if declared is not None and spec.supports_streaming else [False]
+    out.calls = [_one_call(client, stream=mode, max_tokens=max_tokens) for mode in modes]
+    out.thinking_level = next((str(c["thinking_level"]) for c in out.calls if c.get("thinking_level")), None)
+    if declared is not None:
+        observed = any(cast(int, c.get("reasoning_tokens", 0) or 0) > 0 for c in out.calls)
+        out.thinking = "observed" if observed else "not_observed"
+    failed = [c for c in out.calls if c["status"] != "ok"]
+    if failed:
+        out.status = "fail"
+        out.reason = str(failed[0]["reason"])
+        out.detail = ", ".join(f"{'stream' if c['stream'] else 'buffered'}: {c['reason']}" for c in failed)
+    return out
+
+
+def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, float], bytes]] = None,
+                deadline_s: float = AGENT_DEADLINE_S) -> ProbeResult:
+    """Resolve one agent CLI and run it exactly as the router answers."""
+    from . import router
+
+    out = ProbeResult(id=agent_id, kind="agent", billing="subscription", status="ok",
+                      thinking="cli_internal")
+    try:
+        answer = router.resolve_agent_structured(agent_id)
+    except Exception as exc:  # noqa: BLE001
+        out.status, out.reason, out.detail = "fail", "resolve_failed", type(exc).__name__
+        return out
+    argv = [str(a) for a in cast("list[object]", answer["argv"])]
+    prompt = f"{PROMPT_SYSTEM} {PROMPT_USER}".encode()
+    if answer.get("prompt") == "arg":
+        argv, stdin = [*argv, prompt.decode()], b""
+    else:
+        stdin = prompt
+    started = time.monotonic()
+    try:
+        stdout = (run or _run_cli)(argv, stdin, deadline_s)
+    except FileNotFoundError:
+        out.status, out.detail = "unavailable", "cli not installed on this host"
+        return out
+    except Exception as exc:  # noqa: BLE001 - bounded: run_supervised never reports output
+        out.status, out.reason, out.detail = "fail", "agent_failed", str(exc)[:200]
+        return out
+    text = agent_answer_text(argv, stdout)
+    elapsed = int((time.monotonic() - started) * 1000)
+    if text is None:
+        out.status, out.reason = "fail", "agent_output_unreadable"
+    else:
+        out.status, reason = grade_text(text)
+        out.reason = reason
+    out.calls = [{"stream": False, "status": out.status, "reason": out.reason, "elapsed_ms": elapsed}]
+    return out
+
+
+def _run_cli(argv: List[str], stdin: bytes, deadline_s: float) -> bytes:
+    from .native_cli import run_supervised
+
+    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile() as handle:
+        handle.write(stdin)
+        handle.seek(0)
+        return run_supervised(argv, cwd=Path(work), environment=dict(os.environ),
+                              stdin=handle.fileno(), deadline=time.monotonic() + deadline_s,
+                              cancelled=lambda: False, markers=())
+
+
+def probe_all(registry: object, *, exec_context: str,
+              api: Callable[..., ProbeResult] = probe_api_model,
+              agent: Callable[..., ProbeResult] = probe_agent,
+              only: Optional[Sequence[str]] = None) -> List[ProbeResult]:
+    """Probe every active API model and agent CLI in *registry*, in id order."""
+    from . import model_registry as mr
+
+    results: List[ProbeResult] = []
+    models: Mapping[str, Mapping[str, object]] = getattr(registry, "models")
+    for model_id in sorted(models):
+        entry = models[model_id]
+        if only and model_id not in only:
+            continue
+        if entry.get("status") in mr.EXCLUDED_STATUSES or entry.get("chaos_probe"):
+            continue
+        if entry.get("execution_transport", "api") != "api":
+            continue
+        reachable = entry.get("reachable_from")
+        if isinstance(reachable, list) and exec_context not in reachable:
+            results.append(ProbeResult(id=model_id, kind="api", billing="api", status="skipped",
+                                       detail=f"not reachable from {exec_context}"))
+            continue
+        results.append(api(model_id, entry, exec_context=exec_context))
+    doc: Mapping[str, object] = getattr(registry, "doc", {}) or {}
+    if "agent_registry" in doc:
+        agents = mr.load_agents(cast("mr.Registry", registry))
+        for agent_id in sorted(agents.agents):
+            if only and agent_id not in only:
+                continue
+            if agents.agents[agent_id]["status"] in mr.EXCLUDED_STATUSES:
+                continue
+            results.append(agent(agent_id))
+    return results
+
+
+def build_record(results: Sequence[ProbeResult], *, ran_at: Optional[str] = None,
+                 cadence_minutes: int = 1440) -> Dict[str, object]:
+    """The check record for one run."""
+    counts: Dict[str, int] = {}
+    for r in results:
+        counts[r.status] = counts.get(r.status, 0) + 1
+    failed = [r for r in results if r.status == "fail"]
+    unproven = [r for r in results if r.status == "unavailable" or r.thinking == "not_observed"]
+    if not results:
+        status = "error"
+    elif failed:
+        status = "error"
+    elif unproven:
+        status = "attention"
+    else:
+        status = "ok"
+    summary = "; ".join(f"{n} {s}" for s, n in sorted(counts.items())) or "nothing probed"
+    if failed:
+        summary += "; failing: " + ", ".join(f"{r.id} ({r.reason})" for r in failed)
+    findings = [{"key": r.id, "detail": f"{r.status}: {r.reason or r.detail or r.thinking}"}
+                for r in results if r.status != "ok" or r.thinking == "not_observed"]
+    return {
+        "schema_version": 1,
+        "check_id": CHECK_ID,
+        "label": "Router model probe: every model answers, thinking on",
+        "ran_at": ran_at or _dt.datetime.now(_dt.timezone.utc).isoformat(),
+        "status": status,
+        "summary": summary,
+        "cadence_minutes": cadence_minutes,
+        "deep_link": None,
+        "findings": findings,
+        "results": [asdict(r) for r in results],
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    from . import model_registry as mr
+    from . import router
+
+    ap = argparse.ArgumentParser(description="Probe every registry model through the router, thinking on.")
+    ap.add_argument("--live", action="store_true", help="required: the probe makes billed calls")
+    ap.add_argument("--out", required=True, help="path the check record is written to")
+    ap.add_argument("--only", action="append", default=None, help="probe only this id (repeatable)")
+    args = ap.parse_args(argv)
+    if not args.live:
+        print("refusing to make billed calls without --live", file=sys.stderr)
+        return 2
+    path = router._find_registry()  # pyright: ignore[reportPrivateUsage]
+    if not path:
+        print("LLM_MODEL_REGISTRY.yaml not found; set LLM_MODEL_REGISTRY_PATH", file=sys.stderr)
+        return 2
+    exec_context = router._resolve_exec_context(None)  # pyright: ignore[reportPrivateUsage]
+    results = probe_all(mr.load_registry(path), exec_context=exec_context, only=args.only)
+    record = build_record(results)
+    tmp = Path(args.out).with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    tmp.replace(args.out)
+    for r in results:
+        print(f"{r.status:<11} {r.kind:<5} {r.id:<40} thinking={r.thinking:<12} {r.reason or r.detail}")
+    print(record["summary"])
+    return 1 if record["status"] == "error" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

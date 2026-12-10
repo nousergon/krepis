@@ -1,0 +1,189 @@
+"""krepis.model_probe: grading, per-kind probing and the record, all offline."""
+from types import SimpleNamespace
+
+import pytest
+
+from krepis import model_probe as mp
+from krepis import router
+from krepis.llm import BudgetExhaustedError
+from krepis.llm_config import ModelSpec
+
+THINKING = {"wire": "openai", "default": "high", "levels": ["low", "medium", "high"],
+            "params": {"low": {"reasoning_effort": "low"}, "medium": {"reasoning_effort": "medium"},
+                       "high": {"reasoning_effort": "high"}},
+            "source": "https://example.invalid/thinking"}
+
+
+def _result(text, reasoning=0, level="medium"):
+    usage = SimpleNamespace(output_tokens=40, reasoning_tokens=reasoning)
+    return SimpleNamespace(text=text, model="served", usage=usage, thinking_level=level)
+
+
+class FakeClient:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def complete(self, **kwargs):
+        self.calls.append(kwargs)
+        reply = self.replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+
+@pytest.mark.parametrize("text,finish,want", [
+    ("391", None, ("ok", None)),
+    ("The answer is 391.", None, ("ok", None)),
+    ("", "length", ("fail", "thinking_ate_output")),
+    ("  ", "stop", ("fail", "empty_answer")),
+    ("390", None, ("fail", "wrong_answer")),
+])
+def test_grade_text(text, finish, want):
+    assert mp.grade_text(text, finish_reason=finish) == want
+
+
+def test_every_fail_reason_is_declared():
+    assert {"thinking_ate_output", "empty_answer", "wrong_answer", "stream_broken"} <= set(mp.REASONS)
+
+
+def _spec(thinking_levels=None, streaming=True):
+    return ModelSpec(provider="deepseek", model="m", base_url="http://127.0.0.1:8990", api_key_env="X",
+                     max_tokens=8192, thinking_levels=thinking_levels, supports_streaming=streaming,
+                     registry_id="m1")
+
+
+def test_thinking_model_is_called_buffered_and_streamed_on_its_own_budget(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    client = FakeClient([_result("391", reasoning=120), _result("391", reasoning=90)])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert got.status == "ok" and got.thinking == "observed" and got.thinking_level == "medium"
+    assert [c["stream"] for c in client.calls] == [False, True]
+    assert all(c["max_tokens"] == 8192 for c in client.calls)
+
+
+def test_thinking_that_ate_the_answer_fails_with_its_reason(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    client = FakeClient([BudgetExhaustedError("spent on reasoning"), _result("391", reasoning=5)])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.reason) == ("fail", "thinking_ate_output")
+
+
+def test_a_stream_that_raises_is_a_broken_stream(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    client = FakeClient([_result("391", reasoning=5), ValueError("bad frame")])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.reason) == ("fail", "stream_broken")
+
+
+def test_declared_thinking_never_reported_is_not_observed_not_failed(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    client = FakeClient([_result("391"), _result("391")])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.thinking) == ("ok", "not_observed")
+
+
+def test_undeclared_model_is_called_once(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    client = FakeClient([_result("391", level="default")])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert got.status == "ok" and got.thinking == "not_declared" and len(client.calls) == 1
+
+
+def test_native_egress_row_resolves_through_the_native_spec(monkeypatch):
+    seen = []
+    monkeypatch.setattr(router, "resolve_native_egress_spec",
+                        lambda mid, exec_context: seen.append(mid) or (_spec(), {}))
+    client = FakeClient([_result("391")])
+    mp.probe_api_model("n1", {"native_egress": True}, exec_context="ec2", client_factory=lambda s: client)
+    assert seen == ["n1"]
+
+
+def test_unreachable_proxy_is_unavailable_not_proven(monkeypatch):
+    def down(mid, exec_context):
+        raise RuntimeError("native egress proxy unavailable; no fallback")
+    monkeypatch.setattr(router, "resolve_native_egress_spec", down)
+    got = mp.probe_api_model("n1", {"native_egress": True}, exec_context="ec2", client_factory=None)
+    assert got.status == "unavailable"
+
+
+def test_refused_resolution_is_a_failure(monkeypatch):
+    def refuse(mid, exec_context):
+        raise ValueError("not admissible")
+    monkeypatch.setattr(router, "resolve_model_spec", refuse)
+    got = mp.probe_api_model("m1", {}, exec_context="ec2")
+    assert (got.status, got.reason) == ("fail", "resolve_failed")
+
+
+@pytest.mark.parametrize("argv,stdout,want", [
+    (["claude", "-p"], b"391\n", "391\n"),
+    (["cursor-agent", "-p", "--output-format", "json"], b'{"result": "391"}', "391"),
+    (["cursor-agent", "-p", "--output-format", "json"], b"not json", None),
+    (["cursor-agent", "-p", "--output-format", "json"], b'{"type": "error"}', None),
+])
+def test_agent_answer_text(argv, stdout, want):
+    assert mp.agent_answer_text(argv, stdout) == want
+
+
+def test_agent_prompt_travels_on_the_declared_channel(monkeypatch):
+    answers = {"a-stdin": {"argv": ["cli", "-p"], "prompt": "stdin"},
+               "a-arg": {"argv": ["cli", "--output-format", "json"], "prompt": "arg"}}
+    monkeypatch.setattr(router, "resolve_agent_structured", lambda name: answers[name])
+    runs = []
+
+    def run(argv, stdin, deadline):
+        runs.append((argv, stdin))
+        return b'{"result": "391"}' if "json" in argv else b"391"
+
+    assert mp.probe_agent("a-stdin", run=run).status == "ok"
+    assert mp.probe_agent("a-arg", run=run).status == "ok"
+    assert runs[0][0] == ["cli", "-p"] and mp.PROMPT_USER.encode() in runs[0][1]
+    assert runs[1][0][-1].endswith(mp.PROMPT_USER) and runs[1][1] == b""
+
+
+def test_missing_cli_is_unavailable_and_failed_cli_is_a_failure(monkeypatch):
+    monkeypatch.setattr(router, "resolve_agent_structured", lambda name: {"argv": ["cli"], "prompt": "stdin"})
+
+    def missing(argv, stdin, deadline):
+        raise FileNotFoundError("cli")
+
+    def failing(argv, stdin, deadline):
+        raise RuntimeError("native execution failed: exit 1")
+
+    assert mp.probe_agent("a", run=missing).status == "unavailable"
+    got = mp.probe_agent("a", run=failing)
+    assert (got.status, got.reason) == ("fail", "agent_failed")
+
+
+def test_probe_all_selects_active_reachable_rows_and_agents(monkeypatch):
+    models = {
+        "live": {"status": "active", "reachable_from": ["ec2"]},
+        "laptop-only": {"status": "active", "reachable_from": ["laptop"]},
+        "gone": {"status": "deprecated"},
+        "drill": {"status": "active", "chaos_probe": True},
+    }
+    registry = SimpleNamespace(models=models, doc={"agent_registry": {}})
+    agents = SimpleNamespace(agents={"cli-a": {"status": "active"}, "cli-b": {"status": "unavailable"}})
+    monkeypatch.setattr("krepis.model_registry.load_agents", lambda reg: agents)
+    api = lambda mid, entry, exec_context: mp.ProbeResult(id=mid, kind="api", billing="api", status="ok")
+    agent = lambda aid: mp.ProbeResult(id=aid, kind="agent", billing="subscription", status="ok")
+    got = {r.id: r.status for r in mp.probe_all(registry, exec_context="ec2", api=api, agent=agent)}
+    assert got == {"live": "ok", "laptop-only": "skipped", "cli-a": "ok"}
+
+
+def test_record_status_and_findings():
+    ok = mp.ProbeResult(id="a", kind="api", billing="api", status="ok", thinking="observed")
+    quiet = mp.ProbeResult(id="b", kind="api", billing="api", status="ok", thinking="not_observed")
+    bad = mp.ProbeResult(id="c", kind="api", billing="api", status="fail", reason="wrong_answer")
+    assert mp.build_record([ok])["status"] == "ok"
+    assert mp.build_record([ok, quiet])["status"] == "attention"
+    record = mp.build_record([ok, quiet, bad], ran_at="2026-12-10T00:00:00+00:00")
+    assert record["status"] == "error" and record["check_id"] == mp.CHECK_ID
+    assert "c (wrong_answer)" in record["summary"]
+    assert {f["key"] for f in record["findings"]} == {"b", "c"}
+    assert mp.build_record([])["status"] == "error"
+
+
+def test_main_refuses_without_live(tmp_path):
+    assert mp.main(["--out", str(tmp_path / "r.json")]) == 2
+    assert not (tmp_path / "r.json").exists()
