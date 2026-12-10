@@ -273,13 +273,18 @@ def _run_cli(argv: List[str], stdin: bytes, deadline_s: float) -> bytes:
 def probe_all(registry: object, *, exec_context: str,
               api: Callable[..., ProbeResult] = probe_api_model,
               agent: Callable[..., ProbeResult] = probe_agent,
-              only: Optional[Sequence[str]] = None) -> List[ProbeResult]:
-    """Probe every active API model and agent CLI in *registry*, in id order."""
+              only: Optional[Sequence[str]] = None,
+              kinds: Sequence[str] = ("api", "agent")) -> List[ProbeResult]:
+    """Probe every active API model and agent CLI in *registry*, in id order.
+
+    *kinds* limits the run to ``api`` or ``agent``: a host that holds no
+    subscription sign-in for the identity it runs as probes ``api`` only.
+    """
     from . import model_registry as mr
 
     results: List[ProbeResult] = []
     models: Mapping[str, Mapping[str, object]] = getattr(registry, "models")
-    for model_id in sorted(models):
+    for model_id in sorted(models if "api" in kinds else ()):
         entry = models[model_id]
         if only and model_id not in only:
             continue
@@ -294,7 +299,7 @@ def probe_all(registry: object, *, exec_context: str,
             continue
         results.append(api(model_id, entry, exec_context=exec_context))
     doc: Mapping[str, object] = getattr(registry, "doc", {}) or {}
-    if "agent_registry" in doc:
+    if "agent" in kinds and "agent_registry" in doc:
         agents = mr.load_agents(cast("mr.Registry", registry))
         for agent_id in sorted(agents.agents):
             if only and agent_id not in only:
@@ -348,6 +353,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--live", action="store_true", help="required: the probe makes billed calls")
     ap.add_argument("--out", required=True, help="path the check record is written to")
     ap.add_argument("--only", action="append", default=None, help="probe only this id (repeatable)")
+    ap.add_argument("--kind", action="append", choices=("api", "agent"), default=None,
+                    help="probe only this kind (repeatable; default both)")
     args = ap.parse_args(argv)
     if not args.live:
         print("refusing to make billed calls without --live", file=sys.stderr)
@@ -357,7 +364,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("LLM_MODEL_REGISTRY.yaml not found; set LLM_MODEL_REGISTRY_PATH", file=sys.stderr)
         return 2
     exec_context = router._resolve_exec_context(None)  # pyright: ignore[reportPrivateUsage]
-    results = probe_all(mr.load_registry(path), exec_context=exec_context, only=args.only)
+    results = probe_all(mr.load_registry(path), exec_context=exec_context, only=args.only,
+                        kinds=tuple(args.kind or ("api", "agent")))
     record = build_record(results)
     tmp = Path(args.out).with_suffix(".tmp")
     tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")

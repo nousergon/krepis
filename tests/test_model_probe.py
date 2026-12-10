@@ -169,6 +169,10 @@ def test_probe_all_selects_active_reachable_rows_and_agents(monkeypatch):
     agent = lambda aid: mp.ProbeResult(id=aid, kind="agent", billing="subscription", status="ok")
     got = {r.id: r.status for r in mp.probe_all(registry, exec_context="ec2", api=api, agent=agent)}
     assert got == {"live": "ok", "laptop-only": "skipped", "cli-a": "ok"}
+    only_api = mp.probe_all(registry, exec_context="ec2", api=api, agent=agent, kinds=("api",))
+    assert {r.id for r in only_api} == {"live", "laptop-only"}
+    only_agents = mp.probe_all(registry, exec_context="ec2", api=api, agent=agent, kinds=("agent",))
+    assert {r.id for r in only_agents} == {"cli-a"}
 
 
 def test_record_status_and_findings():
