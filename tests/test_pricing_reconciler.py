@@ -1,9 +1,5 @@
 """Tests for krepis.pricing._reconciler — upstream fetchers, normalisers, comparison."""
 
-import json
-import tempfile
-from pathlib import Path
-from unittest import mock
 
 import pytest
 
@@ -14,7 +10,6 @@ from krepis.pricing._reconciler import (
     values_agree,
     upstream_for,
     check_card_against_upstream,
-    ReconcileError,
     UnknownOpenRouterModel,
     LITELLM_PREFIXES,
 )

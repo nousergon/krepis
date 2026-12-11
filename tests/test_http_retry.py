@@ -65,14 +65,16 @@ def test_backoff_jitter_is_bounded():
 
 
 def test_backoff_honors_numeric_retry_after():
-    rng = MagicMock(); rng.uniform.return_value = 0.0
+    rng = MagicMock()
+    rng.uniform.return_value = 0.0
     # Retry-After replaces the exponential term.
     assert backoff_delay(3, base=1.0, cap=100.0, retry_after="12", rng=rng) == 12.0
     assert backoff_delay(3, base=1.0, cap=100.0, retry_after=7.5, rng=rng) == 7.5
 
 
 def test_backoff_non_numeric_retry_after_falls_back():
-    rng = MagicMock(); rng.uniform.return_value = 0.0
+    rng = MagicMock()
+    rng.uniform.return_value = 0.0
     # HTTP-date form → not parseable → exponential term (2**1 = 2).
     assert backoff_delay(1, base=1.0, cap=100.0, retry_after="Wed, 21 Oct 2026 07:28:00 GMT", rng=rng) == 2.0
 

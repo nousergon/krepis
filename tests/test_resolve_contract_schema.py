@@ -27,7 +27,9 @@ from krepis import router as _router
 
 # The live-shaped registry fixture lives with the router tests; re-exported
 # rather than duplicated, so a registry-shape change lands in one place.
-from tests.test_router import registry_file  # noqa: F401
+from tests import test_router
+
+registry_file = test_router.registry_file
 
 SCHEMA_PATH = Path(_router.__file__).parent / "resolve_schema.json"
 
