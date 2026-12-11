@@ -165,11 +165,26 @@ def _run_record_block(tmp_path, rendered: str, *, aws_fails: bool = False):
     (parsed record or None, stderr)."""
     import json
     import os
+    import sys
 
     shims = tmp_path / "bin"
     shims.mkdir()
     (shims / "curl").write_text(
         '#!/bin/sh\ncase "$*" in *api/token*) echo tok;; *instance-id*) echo i-0abc123;; esac\n'
+    )
+    # The rendered script runs on Linux. Model GNU date at this subprocess
+    # boundary so the arithmetic is deterministic on macOS as well.
+    (shims / "date").write_text(
+        f"#!{sys.executable}\n"
+        "import datetime, sys\n"
+        "if sys.argv[1:] == ['-u', '+%s']:\n"
+        "    print(1800000000)\n"
+        "else:\n"
+        "    assert sys.argv[1:3] == ['-u', '-d']\n"
+        "    assert sys.argv[4] == '+%Y-%m-%dT%H:%M:%SZ'\n"
+        "    epoch = int(sys.argv[3].removeprefix('@'))\n"
+        "    print(datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)"
+        ".strftime('%Y-%m-%dT%H:%M:%SZ'))\n"
     )
     out = tmp_path / "record.json"
     (shims / "aws").write_text(

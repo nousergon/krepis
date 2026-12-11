@@ -31,6 +31,7 @@ guessing (``feedback_no_silent_fails``).
 from __future__ import annotations
 
 import functools
+from copy import copy
 import json
 import logging
 import os
@@ -1723,6 +1724,15 @@ def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyrig
 
     @functools.wraps(method)
     def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportExplicitAny]
+        # A call's choice belongs to its payload and trace, never to the next
+        # call on this client. Keep transport creation lazy and shared with the
+        # root client, including when its very first call names an override.
+        requested_thinking = kwargs.get("thinking")
+        if requested_thinking is not None:
+            owner = self._transport_owner or self
+            self = copy(self)
+            self._transport_owner = owner
+            self.thinking_level = requested_thinking
         self.dropped_params = []
         self._dlp_facts = {}
         # Trace context first: the router-edge request carries its ids, so
@@ -1741,6 +1751,8 @@ def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyrig
         t0 = _time.perf_counter()
         error: Optional[BaseException] = None
         try:
+            if requested_thinking is not None:
+                self.thinking_level, self._thinking_params = self._select_thinking(requested_thinking)
             result = method(self, *args, **kwargs)
         except Exception as exc:
             error = exc
@@ -2009,6 +2021,8 @@ class LLMClient:
         # cleared by ``_finalize_result``.
         self._trace_ctx: Any = None
         self._client: Any = None
+        # Per-call thinking views share this client's lazily created transport.
+        self._transport_owner: Optional[LLMClient] = None
         if spec.supports_automatic_prefix_caching:
             logger.info(
                 "LLMClient(%s/%s): automatic prefix caching is active for this model "
@@ -2477,6 +2491,8 @@ class LLMClient:
         return key
 
     def _transport_client(self) -> Any:
+        if self._transport_owner is not None:
+            return self._transport_owner._transport_client()
         if self._client is not None:
             return self._client
         api_key = self._resolve_api_key()
@@ -3040,8 +3056,8 @@ class LLMClient:
             )
         return max_tokens
 
-    def _openai_extra_body(self) -> Optional[dict]:
-        body: dict = {}
+    def _openai_extra_body(self) -> Optional[dict[str, object]]:
+        body: dict[str, object] = {}
         if self._is_openrouter():
             # OpenRouter reports the actually-billed USD cost in usage when
             # the request opts in — the canonical cost source for :floor
@@ -3103,8 +3119,16 @@ class LLMClient:
         subject: Optional[dict] = None,
         prompt_id: Optional[str] = None,
         prompt_version: Optional[str] = None,
+        thinking: Optional[str] = None,
     ) -> LLMResult:
         """One plain text generation. Returns normalized :class:`LLMResult`.
+
+        ``thinking`` overrides the client/spec level for this call only, including
+        streaming and its trace. Omitted or ``None`` keeps the client selection
+        (medium or its nearest declared level by default); ``"default"`` sends
+        no thinking fields. An undeclared level raises ``ThinkingLevelError``
+        before transport. The same argument is supported by ``structured`` and
+        ``complete_grounded``.
 
         ``cache_system`` attaches Anthropic ephemeral ``cache_control`` to
         the system block. It is a cost-optimization *hint*, not a semantic
@@ -3155,7 +3179,7 @@ class LLMClient:
         None of them changes anything unless a trace sink is configured,
         except ``sources``, which (as a sequence) changes the prompt.
         """
-        del sources, subject, prompt_id, prompt_version  # bound in _finalize_result
+        del sources, subject, prompt_id, prompt_version, thinking  # bound in _finalize_result
         self._reject_reasoning_on_anthropic()
         limit = self._effective_max_tokens(max_tokens)
         if stream:
@@ -3268,6 +3292,7 @@ class LLMClient:
         subject: Optional[dict] = None,
         prompt_id: Optional[str] = None,
         prompt_version: Optional[str] = None,
+        thinking: Optional[str] = None,
     ) -> StructuredResult:
         """One schema-constrained call. Validates or raises :exc:`LLMError`.
 
@@ -3331,7 +3356,7 @@ class LLMClient:
         the trace inputs documented on :meth:`complete`. A structured answer
         cites a source by carrying ``[c1]`` in any string field.
         """
-        del sources, subject, prompt_id, prompt_version  # bound in _finalize_result
+        del sources, subject, prompt_id, prompt_version, thinking  # bound in _finalize_result
         if attempts < 1:
             raise ValueError("attempts must be >= 1")
         self._reject_reasoning_on_anthropic()
@@ -3813,6 +3838,7 @@ class LLMClient:
         subject: Optional[dict] = None,
         prompt_id: Optional[str] = None,
         prompt_version: Optional[str] = None,
+        thinking: Optional[str] = None,
     ) -> GroundedResult:
         """One web-search-grounded generation.
 
@@ -3872,7 +3898,7 @@ class LLMClient:
         the trace inputs documented on :meth:`complete`. The web citations
         the search RETURNS are traced too, as ``kind: "web"`` entries.
         """
-        del sources, subject, prompt_id, prompt_version  # bound in _finalize_result
+        del sources, subject, prompt_id, prompt_version, thinking  # bound in _finalize_result
         if attempts < 1:
             raise ValueError("attempts must be >= 1")
         self._reject_reasoning_on_anthropic()
@@ -3932,9 +3958,7 @@ class LLMClient:
         if tool_params:
             web_tool["parameters"] = tool_params
 
-        extra_body: dict = {"usage": {"include": True}, "tools": [web_tool]}
-        if self.spec.reasoning is not None:
-            extra_body["reasoning"] = self.spec.reasoning
+        extra_body: dict = {**(self._openai_extra_body() or {}), "tools": [web_tool]}
         kwargs: dict = {
             "model": self.spec.model,
             "max_tokens": limit,

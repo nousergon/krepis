@@ -62,10 +62,10 @@ import requests
 
 from krepis import fleet_events
 from krepis.logging import redact_secrets
+from krepis.secrets import get_secret
 
 #: Markers :func:`redact_secrets` writes (`<REDACTED>`, `<AWS_ACCESS_KEY_REDACTED>`...).
 _REDACTION_MARKER_RE = re.compile(r"<([A-Z_]*REDACTED)>")
-from krepis.secrets import get_secret
 
 logger = logging.getLogger(__name__)
 

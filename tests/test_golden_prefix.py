@@ -25,8 +25,6 @@ Hazards covered (per policy §3.3):
 
 from __future__ import annotations
 
-import hashlib
-import json
 import subprocess
 import sys
 import textwrap
