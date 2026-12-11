@@ -60,6 +60,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, cast
 
+if TYPE_CHECKING:
+    from .cursor_runner import AgentResult
+
 from krepis import thinking as _th
 
 if TYPE_CHECKING:
@@ -3155,6 +3158,18 @@ def resolve_agent_structured(name: str) -> dict[str, object]:
     answer.update({field: row["runs_via"][field] for field in ("argv", "prompt")})
     answer["argv"] = list(cast("list[str]", answer["argv"]))
     return answer
+
+
+def run_agent(name: str, prompt: str, *, cwd: Path | None = None,
+              deadline_s: float = 300.0) -> "AgentResult":
+    """Run a resolved subscription target as the calling lane user.
+
+    Cursor is the supported execution family. Other agent kinds refuse rather
+    than falling back to another provider or crossing a credential boundary.
+    """
+    from .cursor_runner import run_resolved
+
+    return run_resolved(resolve_target(name), prompt, cwd=cwd, deadline_s=deadline_s)
 
 
 def resolve_target(

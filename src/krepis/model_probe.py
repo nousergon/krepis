@@ -90,6 +90,8 @@ REASONS = (
     "resolve_failed",
     "agent_failed",
     "agent_output_unreadable",
+    "authentication_required",
+    "rate_limited",
 )
 
 
@@ -246,6 +248,18 @@ def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, floa
         answer = router.resolve_agent_structured(agent_id)
     except Exception as exc:  # noqa: BLE001
         out.status, out.reason, out.detail = "fail", "resolve_failed", type(exc).__name__
+        return out
+    if answer.get("provider") == "cursor":
+        from .cursor_runner import run_resolved
+
+        result = run_resolved(answer, f"{PROMPT_SYSTEM} {PROMPT_USER}".strip(),
+                              deadline_s=deadline_s, run=run)
+        out.status, out.reason = result.status, result.reason
+        if result.status == "ok":
+            out.status, out.reason = grade_text(result.text)
+        out.calls = [{"stream": False, "status": out.status, "reason": out.reason,
+                      "elapsed_ms": result.elapsed_ms, "usage_unknown": result.usage_unknown,
+                      **result.usage}]
         return out
     argv = [str(a) for a in cast("list[object]", answer["argv"])]
     prompt = f"{PROMPT_SYSTEM} {PROMPT_USER}".encode()
