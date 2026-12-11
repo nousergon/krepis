@@ -446,6 +446,7 @@ class TestFindRegistry:
 
     def test_returns_none_when_no_registry_found(self, monkeypatch, tmp_path):
         """No env var, no private-docs/ walk match → None."""
+        monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
         monkeypatch.chdir(tmp_path)
         found = _router._find_registry()
         assert found is None
@@ -476,6 +477,7 @@ class TestGetRouter:
 
     def test_router_raises_when_no_registry_found(self, monkeypatch, tmp_path):
         """Without LLM_MODEL_REGISTRY_PATH or a walk match, get_router raises."""
+        monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
         monkeypatch.chdir(tmp_path)
         _router._router = None
         try:
