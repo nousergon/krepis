@@ -76,6 +76,22 @@ def test_a_stream_that_raises_is_a_broken_stream(monkeypatch):
     assert (got.status, got.reason) == ("fail", "stream_broken")
 
 
+def test_a_call_that_raises_names_its_exception_class_not_its_message(monkeypatch):
+    # The first box run read "call_failed" on all 22 models: the box venv held
+    # no `openai` SDK, so every OpenAI-wire call raised ModuleNotFoundError and
+    # the record could not tell that from 22 provider outages.
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    client = FakeClient([ModuleNotFoundError("No module named 'openai'"),
+                         ModuleNotFoundError("No module named 'openai'")])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.reason) == ("fail", "call_failed")
+    assert got.detail == ("buffered: call_failed (ModuleNotFoundError), "
+                          "stream: stream_broken (ModuleNotFoundError)")
+    assert "openai" not in got.detail
+    finding = mp.build_record([got])["findings"][0]["detail"]
+    assert finding == f"fail: call_failed [{got.detail}]"
+
+
 def test_declared_thinking_never_reported_is_not_observed_not_failed(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
     client = FakeClient([_result("391"), _result("391")])

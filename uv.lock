@@ -1458,7 +1458,7 @@ wheels = [
 
 [[package]]
 name = "krepis"
-version = "0.59.148"
+version = "0.59.150"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
@@ -1500,7 +1500,7 @@ requires-dist = [
     { name = "litellm", marker = "python_full_version >= '3.11' and extra == 'dev'", specifier = ">=1.0,<1.109" },
     { name = "litellm", marker = "python_full_version < '3.11' and extra == 'dev'", specifier = ">=1.0,<1.97" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
-    { name = "openai", marker = "extra == 'openai'", specifier = ">=1.40" },
+    { name = "openai", marker = "extra == 'openai'", specifier = "==3.51.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0" },

@@ -98,8 +98,16 @@ flow_doctor = ["flow-doctor>=0.16.0"]
 # and this line is the one place the SDK version is declared. 0.112.0 is the
 # version that venv runs today. Raising it is a krepis release, which is the
 # point: the SDK version moves only through this file's review and CI.
+#
+# The `openai` extra is pinned exactly for the same reason
+# (alpha-engine-config-I14953). The router edge and every OpenAI-compatible
+# native egress row are called on the openai transport, so a venv that can
+# only name `krepis[...]` needs this extra to carry the SDK, and the EXACT-PINS
+# rule refuses a floor. Without it that venv held no `openai` at all and
+# every such call raised ModuleNotFoundError at call time. 3.51.0 is the
+# version uv.lock already resolves, so krepis's own CI has run on it.
 anthropic = ["anthropic==0.112.0"]
-openai = ["openai>=1.40"]
+openai = ["openai==3.51.0"]
 # krepis.webpush's send_push() transport. Lazy-imported at call time (same
 # shape as anthropic/openai above) - a consumer installs krepis[webpush]
 # only if it actually sends Web Push notifications.
