@@ -3101,7 +3101,7 @@ def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[Mod
                          api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
                          max_tokens=int(params.get("max_tokens", 4096)),
                          registry_id=model_id, supports_prompt_caching=False,
-                         thinking_levels=thinking_levels)
+                         thinking_levels=thinking_levels, upstream_host=str(route["upstream_host"]))
     else:
         spec = ModelSpec(provider=str(route["provider"]), model=str(entry["model"]),
                          base_url=str(route["api_base_url"]), api_key_env=mr.EGRESS_PLACEHOLDER_ENV,

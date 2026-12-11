@@ -181,8 +181,10 @@ def test_probe_all_selects_active_reachable_rows_and_agents(monkeypatch):
     registry = SimpleNamespace(models=models, doc={"agent_registry": {}})
     agents = SimpleNamespace(agents={"cli-a": {"status": "active"}, "cli-b": {"status": "unavailable"}})
     monkeypatch.setattr("krepis.model_registry.load_agents", lambda reg: agents)
-    api = lambda mid, entry, exec_context: mp.ProbeResult(id=mid, kind="api", billing="api", status="ok")
-    agent = lambda aid: mp.ProbeResult(id=aid, kind="agent", billing="subscription", status="ok")
+    def api(mid, entry, exec_context):
+        return mp.ProbeResult(id=mid, kind="api", billing="api", status="ok")
+    def agent(aid):
+        return mp.ProbeResult(id=aid, kind="agent", billing="subscription", status="ok")
     got = {r.id: r.status for r in mp.probe_all(registry, exec_context="ec2", api=api, agent=agent)}
     assert got == {"live": "ok", "laptop-only": "skipped", "cli-a": "ok"}
     only_api = mp.probe_all(registry, exec_context="ec2", api=api, agent=agent, kinds=("api",))
@@ -207,3 +209,19 @@ def test_record_status_and_findings():
 def test_main_refuses_without_live(tmp_path):
     assert mp.main(["--out", str(tmp_path / "r.json")]) == 2
     assert not (tmp_path / "r.json").exists()
+
+
+def test_local_egress_400_message_is_redacted_and_bounded(monkeypatch):
+    from krepis.llm_errors import PermanentContractError
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    secret = "sk-" + "a" * 40
+    exc = PermanentContractError("missing upstream header api_key=" + secret + " " + "x" * 250,
+                                 status_code=400)
+    got = mp.probe_api_model("m1", {}, exec_context="ec2",
+                             client_factory=lambda s: FakeClient([exc]))
+    call = got.calls[0]
+    assert call["http_status"] == 400
+    assert len(call["error_message"]) <= 200
+    assert secret not in str(mp.build_record([got]))
+    assert "missing" in got.detail and "header" in got.detail
+    assert "HTTP 400" in got.detail

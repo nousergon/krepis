@@ -2491,6 +2491,7 @@ class LLMClient:
                 max_retries=self._max_retries,
                 timeout=self._timeout,
                 base_url=self.spec.base_url or None,
+                default_headers=self._upstream_headers(),
             )
         else:
             # Lazy import — openai is an optional extra (krepis[openai]).

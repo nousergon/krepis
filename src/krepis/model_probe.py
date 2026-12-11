@@ -47,6 +47,7 @@ import argparse
 import datetime as _dt
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -97,7 +98,7 @@ REASONS = (
 
 @dataclass
 class ProbeResult:
-    """One model's outcome. ``detail`` is bounded and never carries content."""
+    """One model's outcome. HTTP error details are masked and bounded."""
 
     id: str
     kind: str  # "api" | "agent"
@@ -159,6 +160,15 @@ def _error_reason(exc: BaseException) -> Tuple[str, str]:
     return "call_failed", type(exc).__name__
 
 
+def mask_secrets(text: str) -> str:
+    """Mask credential-length tokens before bounding diagnostic messages.
+
+    Matches the egress proxy's conservative forensic format; arbitrary provider
+    bodies may contain credentials that a known-secret pattern would miss.
+    """
+    return re.sub(r"\S{8,}", lambda m: f"{m[0][:4]}…{m[0][-2:]}[len={len(m[0])}]", text)
+
+
 def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, object]:
     """One completion; a dict describing it, with ``status``/``reason``."""
     started = time.monotonic()
@@ -170,7 +180,13 @@ def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, 
         reason, name = _error_reason(exc)
         if stream and reason == "call_failed":
             reason = "stream_broken"
-        return {"stream": stream, "status": "fail", "reason": reason, "error": name,
+        status = getattr(exc, "status_code", None)
+        diagnostic: Dict[str, object] = {}
+        if isinstance(status, int):
+            message = str(getattr(exc, "cause_message", str(exc)))
+            diagnostic = {"http_status": status,
+                          "error_message": mask_secrets(message).replace("\n", " ")[:200]}
+        return {**diagnostic, "stream": stream, "status": "fail", "reason": reason, "error": name,
                 "elapsed_ms": int((time.monotonic() - started) * 1000)}
     usage = result.usage
     status, reason = grade_text(result.text)
@@ -225,16 +241,20 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
 
 def _call_detail(call: Mapping[str, object]) -> str:
     """``buffered: call_failed (ModuleNotFoundError)``: the mode, the reason
-    and, for a raised call, the exception's class name.
+    and, for a raised call, the exception's class name and masked HTTP cause.
 
     The class name is what tells one shared cause from many: a run where every
     model fails ``call_failed`` reads the same whether a provider is down or
     the client could not import its transport SDK, and only the class says
-    which. It is a type name, never message text, so it carries no content.
+    which. HTTP failures also carry their status and masked, bounded cause;
+    masking happens before truncation so a clipped credential cannot escape.
     """
     mode = "stream" if call["stream"] else "buffered"
     error = call.get("error")
-    return f"{mode}: {call['reason']}" + (f" ({error})" if error else "")
+    detail = f"{mode}: {call['reason']}" + (f" ({error})" if error else "")
+    if call.get("http_status") is not None:
+        detail += f" HTTP {call['http_status']}: {call['error_message']}"
+    return detail
 
 
 def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, float], bytes]] = None,
