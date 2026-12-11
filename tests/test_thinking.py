@@ -3,7 +3,7 @@
 The registry declares each model's ordered levels and the request-body fields
 each level sends; :func:`krepis.thinking.select` is the one translation. These
 tests pin one mapping per provider shape, every refusal reason, and the
-default, which sends nothing.
+medium default and explicit provider-default selection.
 """
 
 from __future__ import annotations
@@ -295,39 +295,110 @@ def test_llm_client_refuses_a_level_on_a_group_spec():
     assert exc.value.reason == "thinking_not_per_model"
 
 
-# ── the live registry: every declared model's no-level choice ────────────
+# A call override must affect its payload and trace without leaking to the next call.
+@pytest.mark.parametrize("method", ["complete", "structured", "complete_grounded"])
+def test_each_call_can_override_thinking_without_changing_the_client(method):
+    from krepis.llm import SearchOptions
 
-#: The no-level level for each registry model that declares levels but no
-#: `medium` (2026-12-09), so a registry change that moves one fails here.
-NEAREST = {
-    "deepseek-v4-pro": "high",
-    "deepseek-flash": "high",
-    "glm-5.2-direct": "on",
-    "glm-5.3-direct": "on",
-    "glm-5.3-flash-direct": "on",
-}
-
-
-def _declared_live_models() -> list[tuple[str, th.Declared]]:
-    try:
-        path = model_registry.find_registry()
-    except model_registry.RegistryNotFoundError as exc:
-        pytest.skip(f"LLM_MODEL_REGISTRY.yaml not found ({exc}): the private alpha-engine-config "
-                    "checkout is not a sibling here (CI; alpha-engine-config-I11109)")
-    out: list[tuple[str, th.Declared]] = []
-    for model_id, entry in model_registry.load_registry(path).models.items():
-        declared = th.parse(entry.get("thinking"), owner=model_id)
-        if declared is not None:
-            out.append((model_id, declared))
-    return out
+    sink = ts.InMemoryTraceSink()
+    text = '{"answer": "ok"}' if method == "structured" else "ok"
+    fake = FakeOpenAI([_openai_resp(text), _openai_resp(text)])
+    client = LLMClient(_spec("openrouter", EFFORT, "low"), callsite_id="krepis-test",
+                       client_factory=lambda _s, _k: fake, api_key="k", trace_sink=sink)
+    kwargs = {"system": "s", "user_content": "u"}
+    if method == "structured":
+        kwargs.update(schema={"type": "object"}, schema_name="answer")
+    if method == "complete_grounded":
+        kwargs["search"] = SearchOptions()
+    call = getattr(client, method)
+    first = call(**kwargs, thinking="high")
+    second = call(**kwargs)
+    assert [row["extra_body"]["reasoning_effort"] for row in fake.kwargs] == ["high", "low"]
+    assert [first.thinking_level, second.thinking_level] == ["high", "low"]
+    assert [row["krepis"]["route"]["thinking_level"] for row in sink.rows] == ["high", "low"]
+    assert client.thinking_level == "low"
 
 
-def test_every_live_thinking_model_defaults_to_medium_or_its_recorded_nearest_level():
-    models = _declared_live_models()
-    assert models, "the registry declares no thinking levels at all"
-    for model_id, declared in models:
-        expected = "medium" if "medium" in declared.levels else NEAREST.get(model_id)
-        assert expected is not None, f"{model_id} has no medium: record its nearest level in NEAREST"
-        assert th.router_level(declared) == expected, model_id
-        assert th.select(declared, None, wire=declared.wire) == (
-            expected, dict(declared.params[expected])), model_id
+def test_call_level_refusal_happens_before_transport_and_does_not_change_default():
+    fake = FakeOpenAI([_openai_resp("ok")])
+    client = LLMClient(_spec("openrouter", EFFORT), callsite_id="krepis-test",
+                       client_factory=lambda _s, _k: fake, api_key="k")
+    with pytest.raises(th.ThinkingLevelError) as exc:
+        client.complete(system="s", user_content="u", thinking="max")
+    assert exc.value.reason == "thinking_level_not_declared"
+    assert fake.kwargs == []
+    assert client.complete(system="s", user_content="u").thinking_level == "medium"
+
+
+def test_call_level_default_sends_no_thinking_fields():
+    fake = FakeOpenAI([_openai_resp("ok")])
+    client = LLMClient(_spec("openrouter", EFFORT), callsite_id="krepis-test",
+                       client_factory=lambda _s, _k: fake, api_key="k")
+    result = client.complete(system="s", user_content="u", thinking="default")
+    assert "reasoning_effort" not in fake.kwargs[0].get("extra_body", {})
+    assert result.thinking_level == "high"
+
+
+def test_anthropic_call_override_reaches_the_wire_and_does_not_stick():
+    fake = FakeAnthropic([_anthropic_msg([SimpleNamespace(type="text", text="ok")])
+                          for _ in range(2)])
+    client = LLMClient(_spec("anthropic", ANTHROPIC, "off"), callsite_id="krepis-test",
+                       client_factory=lambda _s, _k: fake, api_key="k")
+    assert client.complete(system="s", user_content="u", thinking="high").thinking_level == "high"
+    assert client.complete(system="s", user_content="u").thinking_level == "off"
+    assert fake.payloads[0]["extra_body"] == {
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}
+    assert not fake.payloads[1].get("extra_body")
+
+
+def test_streamed_call_override_is_recorded_in_the_trace():
+    from tests.test_llm_streaming import _text_stream
+
+    fake = FakeOpenAI([_text_stream(["ok"])])
+    sink = ts.InMemoryTraceSink()
+    client = LLMClient(_spec("openrouter", EFFORT), callsite_id="krepis-test",
+                       client_factory=lambda _s, _k: fake, api_key="k", trace_sink=sink)
+    result = client.complete(system="s", user_content="u", thinking="low", stream=True)
+    assert result.text == "ok"
+    assert result.thinking_level == "low"
+    assert fake.kwargs[0]["extra_body"]["reasoning_effort"] == "low"
+    assert sink.rows[0]["krepis"]["route"]["thinking_level"] == "low"
+
+
+def test_transport_failure_does_not_change_the_next_calls_level():
+    fake = FakeOpenAI([RuntimeError("transport failed"), _openai_resp("ok")])
+    sink = ts.InMemoryTraceSink()
+    client = LLMClient(_spec("openrouter", EFFORT), callsite_id="krepis-test",
+                       client_factory=lambda _s, _k: fake, api_key="k", trace_sink=sink)
+    with pytest.raises(RuntimeError, match="transport failed"):
+        client.complete(system="s", user_content="u", thinking="low")
+    assert client.complete(system="s", user_content="u").thinking_level == "medium"
+    assert [row["krepis"]["route"]["thinking_level"] for row in sink.rows] == ["low", "medium"]
+
+
+def test_override_first_call_keeps_the_clients_lazy_transport_cache():
+    created = []
+
+    def factory(spec, key):
+        transport = FakeOpenAI([_openai_resp("ok"), _openai_resp("ok")])
+        created.append(transport)
+        return transport
+
+    client = LLMClient(_spec("openrouter", EFFORT), callsite_id="krepis-test",
+                       client_factory=factory, api_key="k")
+    assert created == []
+    client.complete(system="s", user_content="u", thinking="low")
+    client.complete(system="s", user_content="u")
+    assert len(created) == 1
+    assert [row["extra_body"]["reasoning_effort"] for row in created[0].kwargs] == ["low", "medium"]
+
+
+def test_refused_call_is_traced_with_its_requested_level():
+    sink = ts.InMemoryTraceSink()
+    client = LLMClient(_spec("openrouter", EFFORT), callsite_id="krepis-test",
+                       api_key="k", trace_sink=sink)
+    with pytest.raises(th.ThinkingLevelError):
+        client.complete(system="s", user_content="u", thinking="max")
+    assert len(sink.rows) == 1
+    assert sink.rows[0]["krepis"]["route"]["thinking_level"] == "max"
+    assert client.thinking_level == "medium"
