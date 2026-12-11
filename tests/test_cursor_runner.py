@@ -83,7 +83,8 @@ def test_cursor_missing_usage_is_unknown(lane: Lane) -> None:
     assert router.run_agent("cursor", "prompt", cwd=cwd).usage_unknown is True
 
 
-@pytest.mark.parametrize("key", ["CURSOR_API_KEY", "GROK_BUILD_API_KEY", "CURSOR_AUTH_TOKEN"])
+@pytest.mark.parametrize("key", ["CURSOR_API_KEY", "GROK_BUILD_API_KEY", "CURSOR_AUTH_TOKEN",
+                                  "CURSOR_TOKEN_COMMAND", "CURSOR_API_ENDPOINT", "CURSOR_WEBSITE_URL"])
 def test_cursor_subscription_excludes_inherited_credential_override(
     lane: Lane, monkeypatch: pytest.MonkeyPatch, key: str,
 ) -> None:

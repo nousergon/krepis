@@ -18,7 +18,11 @@ from typing import Callable, cast
 from .native_cli import run_supervised
 
 _AUTH = ("Please sign in", "Not authenticated", "Authentication required", "not logged in")
-_CREDENTIAL_OVERRIDES = frozenset(("CURSOR_API_KEY", "GROK_BUILD_API_KEY", "CURSOR_AUTH_TOKEN"))
+# Subscription calls use the CLI default service and the lane user's saved login.
+_CREDENTIAL_OVERRIDES = frozenset((
+    "CURSOR_API_KEY", "GROK_BUILD_API_KEY", "CURSOR_AUTH_TOKEN",
+    "CURSOR_TOKEN_COMMAND", "CURSOR_API_ENDPOINT", "CURSOR_WEBSITE_URL",
+))
 _RATE = ("Rate limit", "rate limit", "usage limit", "quota exceeded")
 
 
