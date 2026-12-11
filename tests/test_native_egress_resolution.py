@@ -161,15 +161,20 @@ def test_chat_wire_endpoint_must_be_a_bare_loopback(chat_entry, url):
         router._native_egress_route("native-fixture", exec_context="ec2")
 
 
-def test_anthropic_client_egress_400_from_missing_upstream_header(entry):
-    import anthropic
+def test_anthropic_client_egress_400_from_missing_upstream_header(entry, monkeypatch):
+    import sys
     from krepis.llm import LLMClient
 
+    seen = {}
+
+    class FakeAnthropic:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    # The SDK is an optional extra, absent from the dev-only CI installation.
+    # Exercise our transport construction at its SDK boundary without a call.
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=FakeAnthropic))
     spec, _route = router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
-    # Exercise the real SDK request preparation without a network call.
-    sdk = LLMClient(spec, callsite_id="test.native-messages")._transport_client()
-    try:
-        assert isinstance(sdk, anthropic.Anthropic)
-        assert sdk.default_headers["X-Upstream-Host"] == "api.anthropic.com"
-    finally:
-        sdk.close()
+    LLMClient(spec, callsite_id="test.native-messages")._transport_client()
+    assert seen["default_headers"] == {"X-Upstream-Host": "api.anthropic.com"}
+    assert seen["base_url"] == "http://127.0.0.1:8991"
