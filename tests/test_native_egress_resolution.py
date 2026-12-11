@@ -124,9 +124,9 @@ def test_client_sends_the_upstream_host_header_on_the_chat_wire(chat_entry, monk
     assert seen["base_url"] == "http://127.0.0.1:8990"
 
 
-def test_anthropic_native_spec_names_no_upstream_header(entry):
+def test_anthropic_native_egress_400_from_missing_upstream_header(entry):
     spec, _route = router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
-    assert spec.upstream_host is None
+    assert spec.upstream_host == "api.anthropic.com"
 
 
 @pytest.mark.parametrize("host", ["", "a b", "h/x", "u@h", "h:1"])
@@ -159,3 +159,17 @@ def test_chat_wire_endpoint_must_be_a_bare_loopback(chat_entry, url):
     chat_entry["endpoints"]["openai"] = url
     with pytest.raises(ValueError):
         router._native_egress_route("native-fixture", exec_context="ec2")
+
+
+def test_anthropic_client_egress_400_from_missing_upstream_header(entry):
+    import anthropic
+    from krepis.llm import LLMClient
+
+    spec, _route = router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
+    # Exercise the real SDK request preparation without a network call.
+    sdk = LLMClient(spec, callsite_id="test.native-messages")._transport_client()
+    try:
+        assert isinstance(sdk, anthropic.Anthropic)
+        assert sdk.default_headers["X-Upstream-Host"] == "api.anthropic.com"
+    finally:
+        sdk.close()
