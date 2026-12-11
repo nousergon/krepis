@@ -6,26 +6,28 @@ capture bounds are shared with the other subscription CLIs.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
 import os
-from pathlib import Path
 import tempfile
 import time
-from typing import Callable, Dict, List, Mapping, Optional, cast
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, cast
 
 from .native_cli import run_supervised
 
 _AUTH = ("Please sign in", "Not authenticated", "Authentication required", "not logged in")
+_CREDENTIAL_OVERRIDES = frozenset(("CURSOR_API_KEY", "GROK_BUILD_API_KEY", "CURSOR_AUTH_TOKEN"))
 _RATE = ("Rate limit", "rate limit", "usage limit", "quota exceeded")
 
 
 @dataclass(frozen=True)
 class AgentResult:
     status: str
-    reason: Optional[str] = None
+    reason: str | None = None
     text: str = ""
-    usage: Dict[str, int] = field(default_factory=dict)
+    usage: dict[str, int] = field(default_factory=dict)
     usage_unknown: bool = True
     elapsed_ms: int = 0
 
@@ -43,19 +45,19 @@ def parse_result(stdout: bytes) -> AgentResult:
     try:
         raw: object = json.loads(stdout)
         if not isinstance(raw, dict):
-            raise ValueError("not an object")
-        doc = cast("Dict[str, object]", raw)
+            raise TypeError("not an object")
+        doc = cast("dict[str, object]", raw)
         if doc.get("is_error") or doc.get("type") == "error" or doc.get("subtype") in ("error", "error_during_execution"):
             return AgentResult("fail", _failure(str(doc.get("result", doc.get("error", "")))))
         text = doc.get("result")
         if not isinstance(text, str):
-            raise ValueError("no result text")
+            raise TypeError("no result text")
         usage_raw = doc.get("usage")
-        usage: Dict[str, int] = {}
+        usage: dict[str, int] = {}
         if usage_raw is not None:
             if not isinstance(usage_raw, dict):
                 raise ValueError("invalid usage")
-            fields = cast("Dict[str, object]", usage_raw)
+            fields = cast("dict[str, object]", usage_raw)
             for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
                 if key in fields:
                     value = fields[key]
@@ -63,27 +65,28 @@ def parse_result(stdout: bytes) -> AgentResult:
                         raise ValueError("invalid token count")
                     usage[key] = value
         return AgentResult("ok", text=text, usage=usage, usage_unknown=not bool(usage))
-    except (ValueError, UnicodeDecodeError):
+    except (TypeError, ValueError, UnicodeDecodeError):
         return AgentResult("fail", "agent_output_unreadable")
 
 
-def run_resolved(answer: Mapping[str, object], prompt: str, *, cwd: Optional[Path] = None,
+def run_resolved(answer: Mapping[str, object], prompt: str, *, cwd: Path | None = None,
                  deadline_s: float = 300.0,
-                 run: Optional[Callable[[List[str], bytes, float], bytes]] = None) -> AgentResult:
+                 run: Callable[[list[str], bytes, float], bytes] | None = None) -> AgentResult:
     """Execute the registry argv, preserving its model and prompt channel."""
     if answer.get("kind") != "agent" or answer.get("provider") != "cursor" or answer.get("prompt") != "arg":
         raise ValueError("Cursor runner requires a resolved Cursor agent with an argument prompt")
     raw_argv = answer.get("argv")
-    if not isinstance(raw_argv, list) or not raw_argv or not all(isinstance(a, str) for a in cast("List[object]", raw_argv)):
+    if not isinstance(raw_argv, list) or not raw_argv or not all(isinstance(a, str) for a in cast("list[object]", raw_argv)):
         raise ValueError("resolved argv required")
-    argv = [*cast("List[str]", raw_argv), prompt]
+    argv = [*cast("list[str]", raw_argv), prompt]
     started = time.monotonic()
     try:
         if run is not None:
             stdout = run(argv, b"", deadline_s)
         else:
             with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile() as stdin:
-                stdout = run_supervised(argv, cwd=cwd or Path(work), environment=dict(os.environ),
+                stdout = run_supervised(argv, cwd=cwd or Path(work), environment={k: v for k, v in os.environ.items()
+                                                     if k not in _CREDENTIAL_OVERRIDES},
                                         stdin=stdin.fileno(), deadline=started + deadline_s,
                                         cancelled=lambda: False, markers=(*_AUTH, *_RATE))
         result = parse_result(stdout)
@@ -92,5 +95,7 @@ def run_resolved(answer: Mapping[str, object], prompt: str, *, cwd: Optional[Pat
     except (RuntimeError, TimeoutError, ValueError, InterruptedError) as exc:
         # run_supervised includes only fixed markers, never raw stderr.
         result = AgentResult("fail", _failure(str(exc)))
+    except OSError:
+        result = AgentResult("fail", "cli_launch_failed")
     from dataclasses import replace
     return replace(result, elapsed_ms=int((time.monotonic() - started) * 1000))

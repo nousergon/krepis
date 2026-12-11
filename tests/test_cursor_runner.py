@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Protocol, Tuple
 import sys
+from pathlib import Path
+from typing import Protocol
 
 import pytest
 
@@ -15,7 +15,7 @@ class Install(Protocol):
     def __call__(self, output: str, code: int = 0) -> None: ...
 
 
-Lane = Tuple[Install, Path]
+Lane = tuple[Install, Path]
 
 
 @pytest.fixture
@@ -81,3 +81,25 @@ def test_cursor_missing_usage_is_unknown(lane: Lane) -> None:
     install, cwd = lane
     install('{"type":"result","result":"391"}')
     assert router.run_agent("cursor", "prompt", cwd=cwd).usage_unknown is True
+
+
+@pytest.mark.parametrize("key", ["CURSOR_API_KEY", "GROK_BUILD_API_KEY", "CURSOR_AUTH_TOKEN"])
+def test_cursor_subscription_excludes_inherited_credential_override(
+    lane: Lane, monkeypatch: pytest.MonkeyPatch, key: str,
+) -> None:
+    install, cwd = lane
+    install('{"type":"result","result":"391"}')
+    binary = cwd / "cursor-agent"
+    binary.write_text(binary.read_text().replace("import json,sys", "import json,sys,os\nassert " + repr(key) + " not in os.environ"))
+    monkeypatch.setenv(key, "fixture-override")
+    got = router.run_agent("cursor", "prompt", cwd=cwd)
+    assert (got.status, got.reason, got.text) == ("ok", None, "391")
+    assert "fixture-override" not in str(got)
+
+
+def test_cursor_nonexecutable_cli_is_a_probe_failure(lane: Lane) -> None:
+    install, cwd = lane
+    install('{"type":"result","result":"391"}')
+    (cwd / "cursor-agent").chmod(0o600)
+    got = model_probe.probe_agent("cursor-subscription")
+    assert got.status == "fail"
