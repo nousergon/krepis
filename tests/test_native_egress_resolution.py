@@ -198,3 +198,30 @@ def test_native_egress_call_to_its_own_upstream_is_not_a_fallback(chat_entry, mo
                            client_factory=lambda _s, _k: fake).complete(system="s", user_content="u")
     assert result.fallback_used is False
     assert published == []
+
+
+@pytest.mark.parametrize("wire", ["anthropic", "openai"])
+@pytest.mark.parametrize("streaming,modes", [(False, [False]), (None, [False]), (True, [False, True])])
+def test_native_egress_probe_respects_non_streaming_route(entry, wire, streaming, modes):
+    from krepis import model_probe
+
+    if wire == "openai":
+        entry.update(provider="fixture-provider", upstream_host="provider.example",
+                     endpoints={"openai": "http://127.0.0.1:8991"})
+    if streaming is not None:
+        entry["capabilities"] = {"streaming": streaming}
+    entry["thinking"] = {"wire": wire, "default": "medium", "levels": ["medium"],
+                         "params": {"medium": {"thinking": {"type": "adaptive"}} if wire == "anthropic"
+                                    else {"reasoning_effort": "medium"}},
+                         "source": "https://example.invalid/thinking"}
+
+    class Client:
+        def complete(self, **kwargs):
+            # Stand in only for the billed transport. Resolution and grading are real.
+            return SimpleNamespace(text="391", model="fixture", thinking_level="medium",
+                                   usage=SimpleNamespace(output_tokens=3, reasoning_tokens=1))
+
+    result = model_probe.probe_api_model("native-fixture", entry, exec_context="ec2",
+                                         client_factory=lambda spec: Client())
+    assert [call["stream"] for call in result.calls] == modes
+    assert (result.status, result.thinking) == ("ok", "observed")
