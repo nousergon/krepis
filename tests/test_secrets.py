@@ -18,7 +18,6 @@ from moto import mock_aws
 from krepis import secrets as secrets_mod
 from krepis.secrets import (
     SOURCE_TOGGLE_ENV,
-    SSM_PREFIX,
     SecretNotFoundError,
     clear_cache,
     get_secret,

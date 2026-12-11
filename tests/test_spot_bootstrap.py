@@ -834,7 +834,7 @@ def test_cli_pin_sha_reaches_the_primary_and_an_extra_clone(capsys):
     ])
     out = capsys.readouterr().out
     assert rc == 0
-    assert f"git -C /a" in out and f"checkout -q --detach {_SHA_A}" in out
+    assert "git -C /a" in out and f"checkout -q --detach {_SHA_A}" in out
     assert f"checkout -q --detach {_SHA_B}" in out
 
 

@@ -247,7 +247,7 @@ class TestChokepointIntegration:
         fake, events_client, _ = fake_events_boto3
         with patch.dict("sys.modules", {"boto3": fake}), patch(
             "krepis.telegram.send_message", return_value=True
-        ) as tg:
+        ):
             result = alerts.publish(
                 "disk full", severity="critical", source="probe", dedup_key="dk"
             )
@@ -331,7 +331,6 @@ class TestChokepointIntegration:
         """PutEvents AND S3 down: publish still delivers and returns normally."""
         broken = MagicMock()
         broken.client.side_effect = RuntimeError("aws is down")
-        sns_ok = MagicMock()
         with patch.dict("sys.modules", {"boto3": broken}), patch.object(
             alerts, "_publish_sns", return_value=alerts.ChannelResult(ok=True)
         ), patch("krepis.telegram.send_message", return_value=True):

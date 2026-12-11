@@ -1,13 +1,13 @@
 """Tests for krepis.router — registry parsing, model resolution, CLI."""
 
 import io
+import json as _json
 import logging
 import os
 import sys
 import tempfile
 from unittest import mock
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
@@ -1509,7 +1509,6 @@ class TestCLIResolveShellEnv:
 # api_base_url rename that broke all four consumers) and I4454 (groom_driver
 # importing resolve_group_structured, which had never existed).
 
-import json as _json
 
 
 def _load_resolve_schema() -> dict:

@@ -19,7 +19,7 @@ were not in the hand-built table until this script pointed at them.
 """
 from __future__ import annotations
 
-from datetime import date, time, timedelta
+from datetime import time, timedelta
 
 import pytest
 

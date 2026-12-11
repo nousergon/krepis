@@ -82,12 +82,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 
 from .trading_calendar import (
-    assert_within_session,
+    assert_within_session as assert_within_session,
+    session_date as session_date,
     count_trading_days,
     is_trading_day,
     last_closed_trading_day,
     previous_trading_day,
-    session_date,
 )
 
 logger = logging.getLogger(__name__)

@@ -100,7 +100,8 @@ def test_capacity_unavailable_still_refuses_while_an_attempt_is_started(tmp_path
 @pytest.mark.parametrize("change", ["content", "revision", "candidate"])
 def test_request_identity_cannot_be_reused_for_changed_execution(tmp_path, change):
     m, _, j, p, r, c = fixture(tmp_path)
-    adapter = lambda *args: m.ContentResult("ok", "served", "trace")
+    def adapter(*args):
+        return m.ContentResult("ok", "served", "trace")
     dispatch(m, j, p, r, c, adapter)
     content = "hello"
     if change == "content":
