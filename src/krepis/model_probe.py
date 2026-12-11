@@ -217,8 +217,22 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
     if failed:
         out.status = "fail"
         out.reason = str(failed[0]["reason"])
-        out.detail = ", ".join(f"{'stream' if c['stream'] else 'buffered'}: {c['reason']}" for c in failed)
+        out.detail = ", ".join(_call_detail(c) for c in failed)
     return out
+
+
+def _call_detail(call: Mapping[str, object]) -> str:
+    """``buffered: call_failed (ModuleNotFoundError)``: the mode, the reason
+    and, for a raised call, the exception's class name.
+
+    The class name is what tells one shared cause from many: a run where every
+    model fails ``call_failed`` reads the same whether a provider is down or
+    the client could not import its transport SDK, and only the class says
+    which. It is a type name, never message text, so it carries no content.
+    """
+    mode = "stream" if call["stream"] else "buffered"
+    error = call.get("error")
+    return f"{mode}: {call['reason']}" + (f" ({error})" if error else "")
 
 
 def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, float], bytes]] = None,
@@ -310,6 +324,12 @@ def probe_all(registry: object, *, exec_context: str,
     return results
 
 
+def _finding_detail(r: ProbeResult) -> str:
+    """One finding line: the reason, with the per-call detail when it says more."""
+    head = f"{r.status}: {r.reason or r.detail or r.thinking}"
+    return f"{head} [{r.detail}]" if r.reason and r.detail else head
+
+
 def build_record(results: Sequence[ProbeResult], *, ran_at: Optional[str] = None,
                  cadence_minutes: int = 1440) -> Dict[str, object]:
     """The check record for one run."""
@@ -329,7 +349,7 @@ def build_record(results: Sequence[ProbeResult], *, ran_at: Optional[str] = None
     summary = "; ".join(f"{n} {s}" for s, n in sorted(counts.items())) or "nothing probed"
     if failed:
         summary += "; failing: " + ", ".join(f"{r.id} ({r.reason})" for r in failed)
-    findings = [{"key": r.id, "detail": f"{r.status}: {r.reason or r.detail or r.thinking}"}
+    findings = [{"key": r.id, "detail": _finding_detail(r)}
                 for r in results if r.status != "ok" or r.thinking == "not_observed"]
     return {
         "schema_version": 1,
