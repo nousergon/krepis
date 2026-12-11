@@ -1349,8 +1349,9 @@ def get_group_primary(group: str) -> Optional[str]:
     behind the router EDGE has no Router object, addresses the qualified
     deployment name ``{group}-{mid}`` on the wire, and gets that same name
     echoed back as ``resp.model`` on every non-fallback response.  Its
-    comparison is therefore deployment-name against ``ModelSpec.model``, and
-    it lives in :meth:`krepis.llm.LLMClient._stamp_fallback_facts`.  This
+    comparison accepts ``ModelSpec.model`` or its resolved
+    ``primary_upstream_model`` and lives in
+    :meth:`krepis.llm.LLMClient._stamp_fallback_facts`. This
     docstring used to claim ``LLMClient`` compared against this function; it
     never called it at all, which is how the fallback signal went missing on
     every krepis surface (alpha-engine-config-I9995).
@@ -2491,6 +2492,7 @@ def _route_to_spec(
     spec = ModelSpec(
         provider=provider,
         model=route["deployment_id"],
+        primary_upstream_model=cast("str | None", _route.get("primary_model")),
         base_url=route["api_base_url"] or None,
         api_key_env=api_key_env,
         max_tokens=(

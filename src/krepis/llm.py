@@ -2147,25 +2147,16 @@ class LLMClient:
         resolve-time predicate — structurally cannot answer it. The only
         signal a proxy-routed consumer gets is the response's own ``model``
         field: LiteLLM stamps the CLIENT-REQUESTED deployment back onto every
-        non-fallback response, so ``resp.model == spec.model`` on a healthy
-        call and names the deployment that actually served on a fallback.
+        non-fallback response. A fallback response names the deployment or
+        upstream model that actually served.
 
-        Three mechanisms for this existed and all three were dead
-        (alpha-engine-config-I9995): ``route_is_degraded`` short-circuits to
-        ``False`` on ``litellm_proxy``; its docstring named
-        ``get_group_primary`` as the compensating control, which had ZERO call
-        sites; ``_check_fallback_transition`` had zero call sites; and
-        ``LLMResult.fallback_used`` was never assigned. A phase-5 arm served by
-        a fallback therefore recorded a manifest saying the primary served.
-
-        The comparison is made at the DEPLOYMENT layer, deliberately, and
-        reads no registry. ``result.model`` has already been resolved to the
-        billable upstream id, and two deployments in one group can share an
-        upstream model string, so comparing upstream ids would under-report.
-        Resolving the primary's upstream id here would also mean a second
-        registry read on a path that has already returned its answer to the
-        caller — turning an unreadable registry into a failure of a call that
-        succeeded.
+        Native egress may instead report that deployment's upstream model ID.
+        Resolution retains it as ``spec.primary_upstream_model``: either exact
+        name identifies the primary. A different deployment name or upstream
+        ID still marks a fallback and drives the existing transition alert.
+        Compare the raw response name, not the normalized billable model, so
+        another deployment sharing an upstream ID remains distinguishable.
+        No registry read is needed after the call succeeds.
         """
         if self.spec.provider != ROUTER_EDGE_PROVIDER:
             # Non-edge transports address one deployment directly; there is no
@@ -2182,7 +2173,10 @@ class LLMClient:
             # fallback on every call.
             return
         result.served_deployment = served_deployment
-        fallback_used = served_deployment != self.spec.model
+        fallback_used = (
+            served_deployment != self.spec.model
+            and served_deployment != self.spec.primary_upstream_model
+        )
         result.fallback_used = fallback_used
         result.fallback_alert_error = _check_fallback_transition(
             self.spec.model.split("-", 1)[0],

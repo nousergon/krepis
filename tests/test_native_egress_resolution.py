@@ -178,3 +178,23 @@ def test_anthropic_client_egress_400_from_missing_upstream_header(entry, monkeyp
     LLMClient(spec, callsite_id="test.native-messages")._transport_client()
     assert seen["default_headers"] == {"X-Upstream-Host": "api.anthropic.com"}
     assert seen["base_url"] == "http://127.0.0.1:8991"
+
+
+def test_native_egress_call_to_its_own_upstream_is_not_a_fallback(chat_entry, monkeypatch):
+    from krepis import llm
+    from tests.test_llm import FakeOpenAI, _openai_resp
+
+    monkeypatch.setenv("KREPIS_DLP_DISABLED", "1")
+    published = []
+
+    def publish(message, **kwargs):
+        published.append(message)
+        return SimpleNamespace(any_ok=True)
+
+    monkeypatch.setattr("krepis.alerts.publish", publish)
+    spec, _route = router.resolve_native_egress_spec("native-fixture", exec_context="ec2")
+    fake = FakeOpenAI([_openai_resp("ok", model=chat_entry["model"])])
+    result = llm.LLMClient(spec, callsite_id="test.native-primary", api_key="fixture",
+                           client_factory=lambda _s, _k: fake).complete(system="s", user_content="u")
+    assert result.fallback_used is False
+    assert published == []
