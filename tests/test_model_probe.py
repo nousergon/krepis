@@ -84,12 +84,12 @@ def test_a_call_that_raises_names_its_exception_class_not_its_message(monkeypatc
     client = FakeClient([ModuleNotFoundError("No module named 'openai'"),
                          ModuleNotFoundError("No module named 'openai'")])
     got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
-    assert (got.status, got.reason) == ("fail", "call_failed")
-    assert got.detail == ("buffered: call_failed (ModuleNotFoundError), "
-                          "stream: stream_broken (ModuleNotFoundError)")
+    assert (got.status, got.reason) == ("fail", "dependency_unavailable")
+    assert got.detail == ("buffered: dependency_unavailable (ModuleNotFoundError), "
+                          "stream: dependency_unavailable (ModuleNotFoundError)")
     assert "openai" not in got.detail
     finding = mp.build_record([got])["findings"][0]["detail"]
-    assert finding == f"fail: call_failed [{got.detail}]"
+    assert finding == f"fail: dependency_unavailable [{got.detail}]"
 
 
 def test_declared_thinking_never_reported_is_not_observed_not_failed(monkeypatch):
@@ -186,16 +186,16 @@ def test_probe_all_selects_active_reachable_rows_and_agents(monkeypatch):
     def agent(aid):
         return mp.ProbeResult(id=aid, kind="agent", billing="subscription", status="ok")
     got = {r.id: r.status for r in mp.probe_all(registry, exec_context="ec2", api=api, agent=agent)}
-    assert got == {"live": "ok", "laptop-only": "skipped", "cli-a": "ok"}
+    assert got == {"live": "ok", "laptop-only": "skipped", "cli-a": "ok", "drill": "skipped"}
     only_api = mp.probe_all(registry, exec_context="ec2", api=api, agent=agent, kinds=("api",))
-    assert {r.id for r in only_api} == {"live", "laptop-only"}
+    assert {r.id for r in only_api} == {"live", "laptop-only", "drill"}
     only_agents = mp.probe_all(registry, exec_context="ec2", api=api, agent=agent, kinds=("agent",))
     assert {r.id for r in only_agents} == {"cli-a"}
 
 
 def test_record_status_and_findings():
-    ok = mp.ProbeResult(id="a", kind="api", billing="api", status="ok", thinking="observed")
-    quiet = mp.ProbeResult(id="b", kind="api", billing="api", status="ok", thinking="not_observed")
+    ok = mp.ProbeResult(id="a", kind="api", billing="api", status="ok", thinking="observed", calls=[{"status": "ok"}])
+    quiet = mp.ProbeResult(id="b", kind="api", billing="api", status="ok", thinking="not_observed", calls=[{"status": "ok"}])
     bad = mp.ProbeResult(id="c", kind="api", billing="api", status="fail", reason="wrong_answer")
     assert mp.build_record([ok])["status"] == "ok"
     assert mp.build_record([ok, quiet])["status"] == "attention"
@@ -225,3 +225,73 @@ def test_local_egress_400_message_is_redacted_and_bounded(monkeypatch):
     assert secret not in str(mp.build_record([got]))
     assert "missing" in got.detail and "header" in got.detail
     assert "HTTP 400" in got.detail
+
+
+@pytest.mark.parametrize("status,reason", [
+    (400, "invalid_request"), (401, "authentication_required"),
+    (402, "payment_required"), (403, "permission_denied"),
+    (404, "model_not_found"), (408, "call_timeout"),
+    (429, "rate_limited"), (500, "upstream_server_error"),
+    (502, "upstream_server_error"),
+])
+def test_http_failure_has_a_fixed_reason_in_both_modes(monkeypatch, status, reason):
+    class Failure(Exception):
+        status_code = status
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    got = mp.probe_api_model("m1", {}, exec_context="ec2",
+                            client_factory=lambda s: FakeClient([Failure("private upstream text")] * 2))
+    assert got.reason == reason
+    assert all(c["reason"] == reason and c["http_status"] == status for c in got.calls)
+    assert reason in mp.REASONS
+
+
+def test_client_initialization_failure_does_not_escape_the_model_probe(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    def missing(spec):
+        raise ModuleNotFoundError("private local path")
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=missing)
+    assert (got.status, got.reason) == ("unavailable", "dependency_unavailable")
+    assert "private local path" not in got.detail
+
+
+def test_all_non_success_rows_have_fixed_reasons(monkeypatch):
+    def down(mid, exec_context):
+        raise ConnectionError("private endpoint")
+    monkeypatch.setattr(router, "resolve_model_spec", down)
+    got = mp.probe_api_model("m1", {}, exec_context="ec2")
+    assert got.reason == "route_unavailable"
+    registry = SimpleNamespace(models={
+        "remote": {"status": "active", "reachable_from": ["laptop"]},
+        "synthetic": {"status": "active", "chaos_probe": True},
+    }, doc={})
+    results = mp.probe_all(registry, exec_context="ec2")
+    assert {r.id: r.reason for r in results} == {
+        "remote": "context_unreachable", "synthetic": "synthetic_target"}
+
+
+def test_one_broken_probe_does_not_erase_the_other_targets():
+    registry = SimpleNamespace(models={"bad": {}, "good": {}}, doc={})
+    def api(mid, entry, exec_context):
+        if mid == "bad":
+            raise ValueError("private bad configuration")
+        return mp.ProbeResult(id=mid, kind="api", billing="api", status="ok",
+                              calls=[{"status": "ok"}])
+    results = mp.probe_all(registry, exec_context="ec2", api=api)
+    assert {r.id: r.reason for r in results} == {"bad": "probe_error", "good": None}
+
+
+def test_record_needs_call_evidence_and_emits_an_outcome_for_every_row():
+    results = [
+        mp.ProbeResult("good", "api", "api", "ok", calls=[{"status": "ok"}]),
+        mp.ProbeResult("missing", "api", "api", "ok"),
+        mp.ProbeResult("down", "api", "api", "unavailable"),
+        mp.ProbeResult("skipped", "agent", "subscription", "skipped"),
+    ]
+    record = mp.build_record(results)
+    rows = {r["id"]: r for r in record["results"]}
+    assert rows["good"]["call_ok"] is True and rows["good"]["outcome"] == "call_ok"
+    assert rows["missing"]["status"] == "unavailable"
+    assert rows["missing"]["reason"] == "probe_not_run"
+    for key in ("missing", "down", "skipped"):
+        assert rows[key]["call_ok"] is False and rows[key]["outcome"] in mp.REASONS
+    assert record["status"] == "attention"

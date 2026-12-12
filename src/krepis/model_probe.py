@@ -51,7 +51,7 @@ import re
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, cast
 
@@ -93,6 +93,17 @@ REASONS = (
     "agent_output_unreadable",
     "authentication_required",
     "rate_limited",
+    "invalid_request", "payment_required", "permission_denied", "model_not_found",
+    "call_timeout", "upstream_server_error", "http_error", "dependency_unavailable",
+    "route_unavailable", "context_unreachable", "synthetic_target", "native_transport_required",
+    "probe_configuration_invalid", "probe_error", "probe_not_run", "probe_not_configured",
+    "cli_not_installed", "cli_launch_failed",
+    "no_qualified_route", "capacity_unavailable", "native_socket_unavailable",
+    "native_response_unavailable", "readiness_invalid", "readiness_stale",
+    "readiness_observation_failed", "readiness_reason_unavailable",
+    "cycle_missing", "lane_result_missing", "lane_result_invalid", "lane_not_run_this_cycle",
+    "unsupported_probe_transport", "agent_lane_unavailable", "native_lane_unavailable",
+    "duplicate_probe_result",
 )
 
 
@@ -101,7 +112,7 @@ class ProbeResult:
     """One model's outcome. HTTP error details are masked and bounded."""
 
     id: str
-    kind: str  # "api" | "agent"
+    kind: str  # "api" | "agent" | "native"
     billing: str  # "api" | "subscription"
     status: str  # "ok" | "fail" | "unavailable" | "skipped"
     reason: Optional[str] = None
@@ -157,6 +168,18 @@ def _error_reason(exc: BaseException) -> Tuple[str, str]:
 
     if isinstance(exc, BudgetExhaustedError):
         return "thinking_ate_output", type(exc).__name__
+    if isinstance(exc, ImportError):
+        return "dependency_unavailable", type(exc).__name__
+    if isinstance(exc, TimeoutError):
+        return "call_timeout", type(exc).__name__
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        reasons = {400: "invalid_request", 401: "authentication_required",
+                   402: "payment_required", 403: "permission_denied", 404: "model_not_found",
+                   408: "call_timeout", 422: "invalid_request", 429: "rate_limited"}
+        return reasons.get(status, "upstream_server_error" if 500 <= status < 600 else "http_error"), type(exc).__name__
+    if isinstance(exc, ConnectionError):
+        return "route_unavailable", type(exc).__name__
     return "call_failed", type(exc).__name__
 
 
@@ -213,18 +236,25 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
             resolve = cast("Callable[..., tuple[ModelSpec, object]]", router.resolve_model_spec)
             spec = resolve(model_id, exec_context=exec_context)[0]
     except (RuntimeError, FileNotFoundError, ConnectionError) as exc:
-        out.status, out.detail = "unavailable", f"resolve: {type(exc).__name__}"
+        out.status, out.reason, out.detail = "unavailable", "route_unavailable", f"resolve: {type(exc).__name__}"
         return out
     except Exception as exc:  # noqa: BLE001 - a refusal to resolve is a finding
         out.status, out.reason, out.detail = "fail", "resolve_failed", type(exc).__name__
         return out
-    declared = _th.parse(spec.thinking_levels, owner=model_id) if spec.thinking_levels else None
 
     def _default_client(s: "ModelSpec") -> Completer:
         return LLMClient(s, callsite_id="krepis.model_probe")
 
-    client = (client_factory or _default_client)(spec)
-    max_tokens = int(spec.max_tokens)
+    try:
+        declared = _th.parse(spec.thinking_levels, owner=model_id) if spec.thinking_levels else None
+        max_tokens = int(spec.max_tokens)
+        client = (client_factory or _default_client)(spec)
+    except ImportError as exc:
+        out.status, out.reason, out.detail = "unavailable", "dependency_unavailable", type(exc).__name__
+        return out
+    except Exception as exc:  # noqa: BLE001 - configuration failure belongs to this target
+        out.status, out.reason, out.detail = "fail", "probe_configuration_invalid", type(exc).__name__
+        return out
     modes = [False, True] if declared is not None and spec.supports_streaming else [False]
     out.calls = [_one_call(client, stream=mode, max_tokens=max_tokens) for mode in modes]
     out.thinking_level = next((str(c["thinking_level"]) for c in out.calls if c.get("thinking_level")), None)
@@ -291,7 +321,7 @@ def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, floa
     try:
         stdout = (run or _run_cli)(argv, stdin, deadline_s)
     except FileNotFoundError:
-        out.status, out.detail = "unavailable", "cli not installed on this host"
+        out.status, out.reason, out.detail = "unavailable", "cli_not_installed", "cli not installed on this host"
         return out
     except Exception as exc:  # noqa: BLE001 - bounded: run_supervised never reports output
         out.status, out.reason, out.detail = "fail", "agent_failed", str(exc)[:200]
@@ -336,16 +366,26 @@ def probe_all(registry: object, *, exec_context: str,
         entry = models[model_id]
         if only and model_id not in only:
             continue
-        if entry.get("status") in mr.EXCLUDED_STATUSES or entry.get("chaos_probe"):
+        if entry.get("status") in mr.EXCLUDED_STATUSES:
+            continue
+        if entry.get("chaos_probe"):
+            results.append(ProbeResult(id=model_id, kind="api", billing="api", status="skipped",
+                                       reason="synthetic_target"))
             continue
         if entry.get("execution_transport", "api") != "api":
+            results.append(ProbeResult(id=model_id, kind="native", billing="subscription",
+                                       status="unavailable", reason="native_transport_required"))
             continue
         reachable = entry.get("reachable_from")
         if isinstance(reachable, list) and exec_context not in reachable:
-            results.append(ProbeResult(id=model_id, kind="api", billing="api", status="skipped",
+            results.append(ProbeResult(id=model_id, kind="api", billing="api", status="skipped", reason="context_unreachable",
                                        detail=f"not reachable from {exec_context}"))
             continue
-        results.append(api(model_id, entry, exec_context=exec_context))
+        try:
+            results.append(api(model_id, entry, exec_context=exec_context))
+        except Exception as exc:  # noqa: BLE001 - never lose later targets to one broken probe
+            results.append(ProbeResult(model_id, "api", "api", "fail",
+                                       reason="probe_error", detail=type(exc).__name__))
     doc: Mapping[str, object] = getattr(registry, "doc", {}) or {}
     if "agent" in kinds and "agent_registry" in doc:
         agents = mr.load_agents(cast("mr.Registry", registry))
@@ -354,7 +394,11 @@ def probe_all(registry: object, *, exec_context: str,
                 continue
             if agents.agents[agent_id]["status"] in mr.EXCLUDED_STATUSES:
                 continue
-            results.append(agent(agent_id))
+            try:
+                results.append(agent(agent_id))
+            except Exception as exc:  # noqa: BLE001 - same per-target boundary as API probes
+                results.append(ProbeResult(agent_id, "agent", "subscription", "fail",
+                                           reason="probe_error", detail=type(exc).__name__))
     return results
 
 
@@ -364,14 +408,31 @@ def _finding_detail(r: ProbeResult) -> str:
     return f"{head} [{r.detail}]" if r.reason and r.detail else head
 
 
+def _normalized(result: ProbeResult) -> ProbeResult:
+    """No positive observation without a successful call; every other row has a code."""
+    if result.status == "ok":
+        if not result.calls:
+            return replace(result, status="unavailable", reason="probe_not_run")
+        if any(call.get("status") != "ok" for call in result.calls):
+            reason = next((str(c.get("reason")) for c in result.calls if c.get("status") != "ok"), "")
+            return replace(result, status="fail", reason=reason if reason in REASONS else "call_failed")
+        return replace(result, reason=None)
+    reason = result.reason
+    if reason is None:
+        reason = {"fail": "call_failed", "unavailable": "route_unavailable",
+                  "skipped": "probe_not_configured"}.get(result.status, "probe_error")
+    return replace(result, reason=reason if reason in REASONS else "probe_error")
+
+
 def build_record(results: Sequence[ProbeResult], *, ran_at: Optional[str] = None,
                  cadence_minutes: int = 1440) -> Dict[str, object]:
-    """The check record for one run."""
+    """The check record for one run, with evidence-backed call_ok and fixed outcomes."""
+    results = [_normalized(r) for r in results]
     counts: Dict[str, int] = {}
     for r in results:
         counts[r.status] = counts.get(r.status, 0) + 1
     failed = [r for r in results if r.status == "fail"]
-    unproven = [r for r in results if r.status == "unavailable" or r.thinking == "not_observed"]
+    unproven = [r for r in results if r.status in ("unavailable", "skipped") or r.thinking == "not_observed"]
     if not results:
         status = "error"
     elif failed:
@@ -395,7 +456,8 @@ def build_record(results: Sequence[ProbeResult], *, ran_at: Optional[str] = None
         "cadence_minutes": cadence_minutes,
         "deep_link": None,
         "findings": findings,
-        "results": [asdict(r) for r in results],
+        "results": [{**asdict(r), "call_ok": r.status == "ok",
+                     "outcome": "call_ok" if r.status == "ok" else r.reason} for r in results],
     }
 
 
