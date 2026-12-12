@@ -27,11 +27,32 @@ name: Consumer suite
 permissions:
   contents: read
 
+# Once per change, on the pull request that merges. There is no merge queue,
+# so the final pull_request push is that change: concurrency below cancels
+# every older push on the same PR and leaves the newest run.
+#
+# No push trigger. auto-version-bump, auto-tag, and publish start themselves
+# on a push to the default branch and do not wait on this workflow. The
+# required consumer-suite checks already ran on the PR head that lands.
+# The nightly schedule is the remaining default-branch run.
+#
+# Documentation-only pull requests still build the matrix, so each
+# consumer-suite (<name>) check reports, and skip the install and the
+# consumer's tests (scripts/ci_suite_should_run.sh). A workflow-level paths
+# filter would leave those required checks pending and block merge.
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
+  schedule:
+    # 03:30 UTC, with Tests. schedule fires only on the default branch.
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+# Cancel a superseded pull-request run only. schedule and workflow_dispatch
+# are not pull_request events, so a nightly or manual run is not cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plan:
@@ -39,11 +60,35 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       consumers: ${{ steps.plan.outputs.consumers }}
+      run_suite: ${{ steps.suite.outputs.run_suite }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
-          sparse-checkout: .github/consumers.yaml
+          sparse-checkout: |
+            .github/consumers.yaml
+            scripts/ci_suite_should_run.sh
           sparse-checkout-cone-mode: false
+
+      # Defaults to running the suite. A docs-only classification is the only
+      # path that sets run_suite=false, and this step exits 0 either way so a
+      # failure to classify cannot skip the required consumer-suite checks.
+      - name: Decide whether the full suite runs
+        id: suite
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set +e
+          decision="$(bash scripts/ci_suite_should_run.sh)"
+          rc=$?
+          set -euo pipefail
+          if [ "$rc" -ne 0 ] || [ "$decision" != "false" ]; then
+            run_suite=true
+          else
+            run_suite=false
+          fi
+          echo "run_suite=${run_suite}" >> "$GITHUB_OUTPUT"
+          echo "suite decision: run_suite=${run_suite} (script rc=${rc})"
 
       - id: plan
         run: |
@@ -83,12 +128,25 @@ jobs:
       matrix:
         consumer: ${{ fromJSON(needs.plan.outputs.consumers) }}
     steps:
+      # Always runs so the required check reports on a docs-only pull request.
+      - name: Required check
+        env:
+          RUN_SUITE: ${{ needs.plan.outputs.run_suite }}
+        run: |
+          if [ "$RUN_SUITE" = "false" ]; then
+            echo "docs-only pull request: consumer suite skipped; this check reports so merge is not blocked"
+          else
+            echo "running the consumer suite"
+          fi
+
       - name: Check out the krepis candidate
+        if: ${{ needs.plan.outputs.run_suite != 'false' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           path: krepis
 
       - name: Check out ${{ matrix.consumer.repo }} (main)
+        if: ${{ needs.plan.outputs.run_suite != 'false' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           repository: ${{ matrix.consumer.repo }}
@@ -100,7 +158,7 @@ jobs:
       # env names its own CI uses. Plain HTTPS clones of public repositories:
       # no token is used.
       - name: Check out declared sibling repositories
-        if: ${{ matrix.consumer.siblings != '[]' }}
+        if: ${{ needs.plan.outputs.run_suite != 'false' && matrix.consumer.siblings != '[]' }}
         env:
           SIBLINGS: ${{ matrix.consumer.siblings }}
         run: |
@@ -122,11 +180,14 @@ jobs:
             echo "${var}=${dest}" >> "${GITHUB_ENV}"
           done < siblings.tsv
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+      - name: Set up Python ${{ matrix.consumer.python }}
+        if: ${{ needs.plan.outputs.run_suite != 'false' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: ${{ matrix.consumer.python }}
 
       - name: Install the consumer, then the krepis candidate over its pin
+        if: ${{ needs.plan.outputs.run_suite != 'false' }}
         env:
           REQUIREMENTS: ${{ matrix.consumer.requirements }}
           TEST_DEPS: ${{ matrix.consumer.test_deps }}
@@ -156,7 +217,7 @@ jobs:
       # binary krepis's own test.yml installs (lockstep asserted by
       # tests/test_consumer_suite_manifest.py).
       - name: Install gitleaks (declared provided by this consumer)
-        if: ${{ matrix.consumer.gitleaks }}
+        if: ${{ needs.plan.outputs.run_suite != 'false' && matrix.consumer.gitleaks }}
         env:
           GITLEAKS_VERSION: ${{ matrix.consumer.gitleaks_version }}
           GITLEAKS_SHA256: ${{ matrix.consumer.gitleaks_sha256 }}
@@ -170,6 +231,7 @@ jobs:
           gitleaks version
 
       - name: Run ${{ matrix.consumer.repo }}'s suite against the candidate
+        if: ${{ needs.plan.outputs.run_suite != 'false' }}
         working-directory: consumer
         env:
           PYTHONPATH: .

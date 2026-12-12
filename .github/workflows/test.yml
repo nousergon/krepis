@@ -7,11 +7,38 @@ name: Tests
 permissions:
   contents: read
 
+# Once per change, on the pull request that merges. There is no merge queue,
+# so the final pull_request push is that change: concurrency below cancels
+# every older push on the same PR and leaves the newest run.
+#
+# No push trigger. auto-version-bump, auto-tag, and publish start themselves
+# on a push to the default branch and do not wait on this workflow. Strict
+# required checks already validated the PR head that lands, so a second full
+# run of the same tree on that push does not gate anything. The nightly
+# schedule is the remaining default-branch run; notify-main-failure still
+# pages when that run (or a manual dispatch on the default branch) fails.
+#
+# Documentation-only pull requests skip the suite inside the job
+# (scripts/ci_suite_should_run.sh: **/*.md, docs/**, and the other
+# documentation paths listed there). The job still runs and reports under
+# the same name. A workflow-level paths filter would skip the run entirely
+# and leave the required checks pending, which blocks merge.
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
+  schedule:
+    # 03:30 UTC, clear of the Monday 06:00 gitleaks scan, the Monday 08:00
+    # CodeQL scan, and the daily 14:00 pip-audit. schedule fires only on
+    # the default branch.
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+# Cancel a superseded pull-request run only. schedule, workflow_dispatch,
+# and any default-branch run are not pull_request events, so they are not
+# cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -27,6 +54,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
+      # Always runs, including on a documentation-only pull request, so this
+      # required check reports. The suite steps below are the expensive part.
+      - name: Decide whether the full suite runs
+        id: suite
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set +e
+          decision="$(bash scripts/ci_suite_should_run.sh)"
+          rc=$?
+          set -euo pipefail
+          if [ "$rc" -ne 0 ] || [ "$decision" != "false" ]; then
+            run_suite=true
+          else
+            run_suite=false
+          fi
+          echo "run_suite=${run_suite}" >> "$GITHUB_OUTPUT"
+          echo "suite decision: run_suite=${run_suite} (script rc=${rc})"
+
       # Shrink-only guard against hard-coded account / bucket literals (plan
       # S-04, alpha-engine-config-I12492; clause ENV-NO-LITERALS). The shared
       # check lives in nousergon-lib and is fetched unpinned, as
@@ -36,7 +83,7 @@ jobs:
       # (alpha-engine-config-I12504) makes it enforcing. Stdlib only, ~1-2 s.
       # Removed a literal? Lower the ceiling: python3 hardcoded_env_refs.py --update
       - name: Hard-coded environment references (observe, S-04)
-        if: matrix.python-version == '3.12'  # one leg reports; the scan does not depend on the interpreter
+        if: ${{ steps.suite.outputs.run_suite != 'false' && matrix.python-version == '3.12' }}  # one leg reports; the scan does not depend on the interpreter
         continue-on-error: true
         run: |
           curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/hardcoded_env_refs.py" \
@@ -50,6 +97,7 @@ jobs:
       # forever (alpha-engine-config-I7619 — a bare `pytest.skip` on an
       # absent sibling was a silent green on every CI run).
       - name: Checkout sibling repos for spot_bootstrap parity (I7619)
+        if: ${{ steps.suite.outputs.run_suite != 'false' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           repository: nousergon/nousergon-data
@@ -59,6 +107,7 @@ jobs:
           path: .fleet/nousergon-data
 
       - name: Checkout sibling repos for spot_bootstrap parity (I7619, predictor)
+        if: ${{ steps.suite.outputs.run_suite != 'false' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           repository: nousergon/alpha-engine-predictor
@@ -81,7 +130,7 @@ jobs:
       # action-pin-guard.yml documents: the consumer pins the skeleton, not the
       # script, so a fix to the checker does not wait on a pin bump here.
       - name: Checkout the test-shape guard (nousergon-lib, I10005)
-        if: matrix.python-version == '3.9'
+        if: ${{ steps.suite.outputs.run_suite != 'false' && matrix.python-version == '3.9' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           repository: nousergon/nousergon-lib
@@ -91,10 +140,11 @@ jobs:
           path: .fleet/nousergon-lib
 
       - name: Every test_*/Test* is collectible by pytest (I10005)
-        if: matrix.python-version == '3.9'
+        if: ${{ steps.suite.outputs.run_suite != 'false' && matrix.python-version == '3.9' }}
         run: python3 .fleet/nousergon-lib/scripts/lint_test_shape.py .
 
       - name: Set up Python ${{ matrix.python-version }}
+        if: ${{ steps.suite.outputs.run_suite != 'false' }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: ${{ matrix.python-version }}
@@ -102,11 +152,13 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install package + dev deps
+        if: ${{ steps.suite.outputs.run_suite != 'false' }}
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
       - name: Install gitleaks (for session_dlp tests)
+        if: ${{ steps.suite.outputs.run_suite != 'false' }}
         run: |
           set -euo pipefail
           GITLEAKS_VERSION="8.30.1"
@@ -133,7 +185,7 @@ jobs:
       # Missing RETURN annotations are not a pyright rule, so ruff's ANN rules run
       # over every source file the PR adds or changes: touch a file, annotate it.
       - name: Type check (basedpyright strict, baseline may only shrink)
-        if: matrix.python-version == '3.12'
+        if: ${{ steps.suite.outputs.run_suite != 'false' && matrix.python-version == '3.12' }}
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
@@ -148,6 +200,7 @@ jobs:
             fetched=0
             for attempt in 1 2 3; do
               if git fetch --quiet --depth=1 origin "${BASE_REF}"; then fetched=1; break; fi
+              echo "git fetch of ${BASE_REF} failed (attempt ${attempt}); retrying" >&2
               sleep 5
             done
             if [ "${fetched}" -ne 1 ]; then
@@ -177,6 +230,7 @@ jobs:
           fi
 
       - name: Run pytest
+        if: ${{ steps.suite.outputs.run_suite != 'false' }}
         env:
           FLEET_DIR: ${{ github.workspace }}/.fleet
         run: python -m pytest -q --cov=krepis --cov-report=term-missing --cov-fail-under=90
