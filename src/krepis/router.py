@@ -3126,7 +3126,7 @@ def resolve_agent_structured(name: str) -> dict[str, object]:
     to invoke the CLI and which kind of credential it signs in with; it never
     carries a credential value or a path to one. ``prompt`` names the channel
     (``model_registry.AGENT_PROMPT_CHANNELS``): ``stdin``, or ``arg`` for a
-    prompt the caller appends as the final argv item.
+    prompt passed as one argv item in the CLI's expected position.
     """
     from . import model_registry as _mr
 

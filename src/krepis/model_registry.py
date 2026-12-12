@@ -524,9 +524,8 @@ AGENT_ANSWER_FIELDS = ("name", "family", "provider", "billing", "credential_type
 #: Fields of an agent row's ``runs_via`` mapping (how to run the CLI).
 AGENT_RUNS_VIA_FIELDS = frozenset({"argv", "prompt"})
 #: How an agent CLI receives its prompt: ``stdin`` writes it to the CLI's
-#: standard input; ``arg`` appends it as the final argv item, after every
-#: ``runs_via.argv`` entry, for a CLI whose headless mode takes the prompt
-#: only as an argument. An ``arg`` prompt is visible in the host's process
+#: standard input; ``arg`` passes it as one argv item in the CLI's expected
+#: position. An ``arg`` prompt is visible in the host's process
 #: list and bounded by the OS argument-length limit, so prefer ``stdin``
 #: wherever the CLI supports it.
 AGENT_PROMPT_CHANNELS = frozenset({"stdin", "arg"})
