@@ -241,8 +241,24 @@ def test_http_failure_has_a_fixed_reason_in_both_modes(monkeypatch, status, reas
     got = mp.probe_api_model("m1", {}, exec_context="ec2",
                             client_factory=lambda s: FakeClient([Failure("private upstream text")] * 2))
     assert got.reason == reason
+    assert got.status == ("unavailable" if reason == "payment_required" else "fail")
     assert all(c["reason"] == reason and c["http_status"] == status for c in got.calls)
     assert reason in mp.REASONS
+
+
+def test_payment_required_is_a_known_state_not_a_failure(monkeypatch):
+    class OutOfCredit(Exception):
+        status_code = 402
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    got = mp.probe_api_model("m1", {}, exec_context="ec2",
+                             client_factory=lambda s: FakeClient([OutOfCredit("credits depleted")] * 2))
+    record = mp.build_record([got])
+    assert (got.status, got.reason) == ("unavailable", "payment_required")
+    assert record["status"] == "attention" and record["results"][0]["call_ok"] is False
+    assert record["results"][0]["outcome"] == "payment_required"
+    mixed = mp.probe_api_model("m2", {}, exec_context="ec2",
+                               client_factory=lambda s: FakeClient([OutOfCredit("x"), _result("390")]))
+    assert mixed.status == "fail"
 
 
 def test_client_initialization_failure_does_not_escape_the_model_probe(monkeypatch):

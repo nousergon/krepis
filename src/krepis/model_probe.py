@@ -32,8 +32,8 @@ because an adaptive model may answer a small arithmetic question without
 reasoning, and a missing count means unknown, never healthy.
 
 Outcomes: ``ok``, ``fail`` (a named reason), ``unavailable`` (the route or CLI
-could not be reached from here: a fact about this host, reported, never
-counted as proof) and ``skipped`` (not probeable from this context). The record
+could not be reached from here, or the provider refused every call for want of
+credit: a known external state, reported, never counted as proof) and ``skipped`` (not probeable from this context). The record
 is the fleet check-record shape (``schema_version``, ``check_id``, ``status``,
 ``summary``, ``findings``) plus ``results``; :func:`main` writes it to a file
 the operator's scheduler publishes. Nothing here names a host, bucket or
@@ -263,7 +263,8 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
         out.thinking = "observed" if observed else "not_observed"
     failed = [c for c in out.calls if c["status"] != "ok"]
     if failed:
-        out.status = "fail"
+        # An account out of credit is a known external state, not a defect of the route.
+        out.status = "unavailable" if all(c["reason"] == "payment_required" for c in failed) else "fail"
         out.reason = str(failed[0]["reason"])
         out.detail = ", ".join(_call_detail(c) for c in failed)
     return out
