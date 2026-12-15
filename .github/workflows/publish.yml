@@ -178,6 +178,6 @@ jobs:
   notify-main-failure:
     needs: [build, publish]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@311783931d432a9f1f42393f3d62623851b30507
     secrets: inherit
 
