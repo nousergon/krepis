@@ -114,9 +114,27 @@
   },
   "runtime": {
    "type": "object",
-   "description": "Best-effort runtime attribution.",
+   "description": "Best-effort runtime attribution: the runtime resource (Lambda function, systemd service unit, launchd job label, GitHub Actions workflow ref) that emitted the event, each null when not that scheduler.",
    "properties": {
     "lambda_function_name": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "systemd_unit": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "launchd_label": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "github_workflow_ref": {
      "type": [
       "string",
       "null"

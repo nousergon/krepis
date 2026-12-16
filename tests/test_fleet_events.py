@@ -336,3 +336,33 @@ class TestChokepointIntegration:
         ), patch("krepis.telegram.send_message", return_value=True):
             result = alerts.publish("boom", severity="error")
         assert result.any_ok
+
+
+class TestRuntimeResource:
+    """The runtime resource a consumer resolves to the emitting component, from scheduler state only."""
+
+    def test_systemd_unit_is_the_last_service_in_the_cgroup(self, tmp_path):
+        cgroup = tmp_path / "cgroup"
+        cgroup.write_text("0::/system.slice/box-health.service\n")
+        assert fleet_events._systemd_unit(str(cgroup)) == "box-health.service"
+        cgroup.write_text("0::/user.slice/user-1000.slice/user@1000.service/app.slice/praxis-run.service\n")
+        assert fleet_events._systemd_unit(str(cgroup)) == "praxis-run.service"
+        cgroup.write_text("0::/user.slice/user-1000.slice/session-3.scope\n")
+        assert fleet_events._systemd_unit(str(cgroup)) is None
+        assert fleet_events._systemd_unit(str(tmp_path / "absent")) is None
+
+    def test_scheduler_fields_ride_every_event(self, fake_events_boto3, monkeypatch):
+        fake, events_client, _ = fake_events_boto3
+        monkeypatch.setenv("XPC_SERVICE_NAME", "ai.nousergon.router-canary")
+        monkeypatch.setenv("GITHUB_WORKFLOW_REF", "o/r/.github/workflows/x.yml@refs/heads/main")
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        runtime = _emitted_detail(events_client)["runtime"]
+        assert runtime["launchd_label"] == "ai.nousergon.router-canary"
+        assert runtime["github_workflow_ref"] == "o/r/.github/workflows/x.yml@refs/heads/main"
+        assert set(runtime) == {"lambda_function_name", "systemd_unit", "launchd_label",
+                                "github_workflow_ref", "hostname"}
+        monkeypatch.setenv("XPC_SERVICE_NAME", "0")
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        assert _emitted_detail(events_client)["runtime"]["launchd_label"] is None
