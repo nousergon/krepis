@@ -24,7 +24,10 @@ visible in-channel but no phone-buzz notification. Use this to send a single
 channel both loud (critical alerts: daemon-down, position drawdown) and
 silent (surveillance digests: untouched buy-candidates). Critical alerts:
 ``send_message(text)`` (defaults to push). Informational digests:
-``send_rollup(findings)`` (defaults to silent).
+``send_rollup(findings)`` (defaults to silent). The alert-event severity is
+declared explicitly with ``send_message(..., severity=..., source=...)``;
+omitting it keeps the one-release fallback derived from
+``disable_notification`` and logs a deprecation line.
 
 **Secret resolution.** Both ``TELEGRAM_BOT_TOKEN`` and ``TELEGRAM_CHAT_ID``
 are loaded via :func:`krepis.secrets.get_secret` with
@@ -52,11 +55,12 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import inspect
 import json
 import logging
 import re
 from collections.abc import Generator
-from typing import Final
+from typing import Final, Literal
 
 import requests
 
@@ -704,10 +708,60 @@ def _escape_markdown(text: str) -> str:
     )
 
 
+Severity = Literal["info", "warning", "error", "critical"]
+
+#: Callers already warned about omitting severity (one deprecation line each).
+_SEVERITY_DEPRECATION_LOGGED: set[str] = set()
+
+
+def _validate_severity(severity: str | None) -> None:
+    """Fail loud on a severity outside the event contract."""
+    if severity is not None and severity not in fleet_events.SEVERITIES:
+        raise ValueError(
+            "severity must be one of "
+            f"{tuple(sorted(fleet_events.SEVERITIES))!r} or None, got {severity!r}"
+        )
+
+
+def _caller_name() -> str:
+    """The first frame outside this transport module, as ``module.function``."""
+    frame = inspect.currentframe()
+    try:
+        frame = frame.f_back if frame is not None else None
+        while frame is not None and frame.f_globals.get("__name__") == __name__:
+            frame = frame.f_back
+        if frame is None:
+            return "<unknown>"
+        module = frame.f_globals.get("__name__", "<unknown>")
+        return f"{module}.{frame.f_code.co_name}"
+    finally:
+        del frame
+
+
+def _emit_severity(severity: str | None, disable_notification: bool) -> str:
+    """Resolve severity for the intake event, keeping the one-release fallback."""
+    if severity is not None:
+        return severity
+    derived = "info" if disable_notification else "warning"
+    caller = _caller_name()
+    if caller not in _SEVERITY_DEPRECATION_LOGGED:
+        _SEVERITY_DEPRECATION_LOGGED.add(caller)
+        logger.warning(
+            "krepis.telegram send_message severity is deprecated when omitted "
+            "(caller=%s); derived %r from disable_notification. Pass severity= "
+            "explicitly; this fallback is removed after one release.",
+            caller,
+            derived,
+        )
+    return derived
+
+
 def send_message(
     text: str,
     *,
     disable_notification: bool = False,
+    severity: Severity | None = None,
+    source: str | None = None,
     bot_token: str | None = None,
     chat_id: str | int | None = None,
     message_thread_id: int | None = None,
@@ -753,6 +807,11 @@ def send_message(
     :param disable_notification: If ``True``, the message is delivered into
         the chat silently (no phone push). Use for informational/digest
         traffic that should be visible but not buzz.
+    :param severity: The alert-event severity: ``"info"``, ``"warning"``,
+        ``"error"`` or ``"critical"``. Omitting it keeps the old derived value
+        for one release and logs a deprecation line naming the caller.
+    :param source: Stable identifier for the sending component, carried on the
+        alert event.
     :param bot_token: Optional explicit bot token (skips secret lookup).
     :param chat_id: Optional explicit chat id (skips secret lookup).
     :param message_thread_id: Optional forum-topic id for supergroup routing.
@@ -784,6 +843,7 @@ def send_message(
     carries no footer at all (Brian, 2026-11-04).
     """
     _validate_parse_mode(parse_mode)
+    _validate_severity(severity)
     token = bot_token or get_secret("TELEGRAM_BOT_TOKEN", required=False)
     resolved_chat = chat_id if chat_id is not None else get_secret("TELEGRAM_CHAT_ID", required=False)
     if not token or resolved_chat in (None, ""):
@@ -963,15 +1023,15 @@ def send_message(
 
     # ── Overseer intake event (side-channel; best-effort, never raises) ──
     # Direct sends (Lambdas, flow-doctor notifiers) get structured intake
-    # coverage here with zero caller changes; alerts.publish suppresses
-    # this hook and emits its own richer event. The not-configured early
-    # return above deliberately does NOT emit — no Telegram config means a
-    # non-production context. Severity is proxied from the silent flag.
+    # coverage here; alerts.publish suppresses this hook and emits its own
+    # richer event. The not-configured early return above deliberately does
+    # NOT emit — no Telegram config means a non-production context.
     if not fleet_events.emission_suppressed():
         fleet_events.emit_alert_event(
             origin="telegram.send_message",
             body=full_text,
-            severity_raw=None,
+            severity_raw=_emit_severity(severity, disable_notification),
+            source=source,
             dedup_key=None,
             channels={"sns": None, "telegram": ok},
             disable_notification=disable_notification,
@@ -985,6 +1045,8 @@ def send_rollup(
     *,
     header: str | None = None,
     disable_notification: bool = True,
+    severity: Severity | None = None,
+    source: str | None = None,
     auto_fix: str | None = None,
     resolution: str | None = None,
     impact: str | None = None,
@@ -1005,6 +1067,9 @@ def send_rollup(
     :param header: Optional bold header rendered above the bullets.
     :param disable_notification: Default ``True`` (silent). Pass ``False`` to
         push.
+    :param severity: The alert-event severity; see :func:`send_message`.
+    :param source: Stable identifier for the sending component; see
+        :func:`send_message`.
     :param auto_fix: What is being fixed automatically; see
         :func:`send_message`. ``None`` lets the transport append its default.
     :param resolution: The tracked item that resolves the findings; see
@@ -1012,6 +1077,7 @@ def send_rollup(
     :returns: ``True`` if no findings (no-op) or Telegram returned 200,
         ``False`` on send failure.
     """
+    _validate_severity(severity)
     if not findings:
         return True
 
@@ -1024,6 +1090,8 @@ def send_rollup(
     return send_message(
         text,
         disable_notification=disable_notification,
+        severity=severity,
+        source=source,
         auto_fix=auto_fix,
         resolution=resolution,
         impact=impact,
