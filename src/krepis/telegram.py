@@ -60,7 +60,7 @@ import json
 import logging
 import re
 from collections.abc import Generator
-from typing import Final, Literal
+from typing import Final
 
 import requests
 
@@ -708,8 +708,6 @@ def _escape_markdown(text: str) -> str:
     )
 
 
-Severity = Literal["info", "warning", "error", "critical"]
-
 #: Callers already warned about omitting severity (one deprecation line each).
 _SEVERITY_DEPRECATION_LOGGED: set[str] = set()
 
@@ -760,7 +758,7 @@ def send_message(
     text: str,
     *,
     disable_notification: bool = False,
-    severity: Severity | None = None,
+    severity: str | None = None,
     source: str | None = None,
     bot_token: str | None = None,
     chat_id: str | int | None = None,
@@ -1045,7 +1043,7 @@ def send_rollup(
     *,
     header: str | None = None,
     disable_notification: bool = True,
-    severity: Severity | None = None,
+    severity: str | None = None,
     source: str | None = None,
     auto_fix: str | None = None,
     resolution: str | None = None,
