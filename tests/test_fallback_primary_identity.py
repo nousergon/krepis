@@ -1,6 +1,7 @@
 """Proxy evidence identifies the primary independently of response names."""
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -92,9 +93,11 @@ def test_transport_without_headers_reports_unknown_and_leaves_episode_alone(reso
     client = LLMClient(spec, callsite_id="test.primary-identity", api_key="fixture",
                        client_factory=lambda _s, _k: fake)
     assert client.complete(system="s", user_content="u").fallback_used is True
-    del fake.chat.completions.with_raw_response
+    raw_completions = fake.chat.completions
+    fake.chat.completions = MagicMock()
+    fake.chat.completions.create = fake._create
     assert client.complete(system="s", user_content="u").fallback_used is None
-    fake.chat.completions.with_raw_response = SimpleNamespace(create=fake._create_raw)
+    fake.chat.completions = raw_completions
     assert client.complete(system="s", user_content="u").fallback_used is True
     assert len(published) == 1
 

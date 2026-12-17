@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import functools
 from copy import copy
+from inspect import getattr_static
 import json
 import logging
 import os
@@ -2739,13 +2740,14 @@ class LLMClient:
         total_timeout: Optional[float] = None,
     ) -> tuple[Any, Mapping[str, str]]:  # pyright: ignore[reportExplicitAny]  # SDK or injected response
         """Return the parsed completion and its transport headers."""
-        raw_api = (
-            getattr(completions, "with_raw_response", None)
-            if self.spec.provider == ROUTER_EDGE_PROVIDER else None
-        )
         headers: Mapping[str, str] = {}
-        if raw_api is not None:
-            response = self._call_transport(raw_api.create, **kwargs)
+        # SDK resources declare a cached property. Transports that synthesize
+        # arbitrary attributes (including mocks) have no raw API unless declared.
+        if (
+            self.spec.provider == ROUTER_EDGE_PROVIDER
+            and getattr_static(completions, "with_raw_response", None) is not None
+        ):
+            response = self._call_transport(completions.with_raw_response.create, **kwargs)
             headers = getattr(response, "headers", None) or {}
             raw = response.parse()
         else:
