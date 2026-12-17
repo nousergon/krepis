@@ -196,13 +196,15 @@ def _build_detail(
 CGROUP_PATH: Final[str] = "/proc/self/cgroup"
 
 
-def _systemd_unit(path: str = CGROUP_PATH) -> Optional[str]:
+def _systemd_unit(path: Optional[str] = None) -> Optional[str]:
     """The systemd service unit running this process, or ``None`` outside systemd."""
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path or CGROUP_PATH, encoding="utf-8") as handle:
             text = handle.read()
-    except OSError:
-        return None  # not Linux, or no procfs: no unit to attribute, recorded as null
+    except (OSError, UnicodeDecodeError):
+        # Not Linux, no procfs, or a cgroup path that is not UTF-8: no unit to attribute,
+        # recorded as null. Emitting the event never fails on runtime identity.
+        return None
     for line in text.splitlines():
         for part in reversed(line.rpartition(":")[2].split("/")):
             if part.endswith(".service") and not part.startswith("user@"):

@@ -402,6 +402,29 @@ class TestRuntimeResource:
         cgroup.write_text("0::/user.slice/user-1000.slice/session-3.scope\n")
         assert fleet_events._systemd_unit(str(cgroup)) is None
         assert fleet_events._systemd_unit(str(tmp_path / "absent")) is None
+        cgroup.write_bytes(b"0::/system.slice/caf\xe9.service\n")
+        assert fleet_events._systemd_unit(str(cgroup)) is None
+
+    def test_systemd_unit_rides_the_emitted_event(self, fake_events_boto3, monkeypatch, tmp_path):
+        fake, events_client, _ = fake_events_boto3
+        cgroup = tmp_path / "cgroup"
+        cgroup.write_text("0::/system.slice/box-health.service\n")
+        monkeypatch.setattr(fleet_events, "CGROUP_PATH", str(cgroup))
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        assert _emitted_detail(events_client)["runtime"]["systemd_unit"] == "box-health.service"
+
+    def test_outside_every_scheduler_each_field_is_null(self, fake_events_boto3, monkeypatch, tmp_path):
+        fake, events_client, _ = fake_events_boto3
+        for name in ("AWS_LAMBDA_FUNCTION_NAME", "XPC_SERVICE_NAME", "GITHUB_WORKFLOW_REF"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setattr(fleet_events, "CGROUP_PATH", str(tmp_path / "absent"))
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        runtime = _emitted_detail(events_client)["runtime"]
+        assert {key: runtime[key] for key in ("lambda_function_name", "systemd_unit", "launchd_label",
+                                               "github_workflow_ref")} == dict.fromkeys(
+            ("lambda_function_name", "systemd_unit", "launchd_label", "github_workflow_ref"))
 
     def test_scheduler_fields_ride_every_event(self, fake_events_boto3, monkeypatch):
         fake, events_client, _ = fake_events_boto3
