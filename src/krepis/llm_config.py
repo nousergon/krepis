@@ -305,11 +305,11 @@ class ModelSpec:
     # no header. Without it such an entry had no spec at all, so every caller
     # built its own HTTP transport to reach it.
     upstream_host: Optional[str] = None
-    # The addressed route's primary upstream ID, retained at resolve time.
-    # An edge may echo either the deployment name or this upstream ID when
-    # the primary serves. Distinct from group_primary_model, which also
-    # resolves a bare group echo into a billable upstream model.
+    # Retained for callers that constructed specs before fallback used router headers.
     primary_upstream_model: Optional[str] = None
+    # LiteLLM's opaque model_info.id, if supplied by the resolved route.
+    primary_deployment_id: Optional[str] = None
+    router_group: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.upstream_host is not None and (

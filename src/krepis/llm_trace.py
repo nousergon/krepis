@@ -727,7 +727,7 @@ def build_trace_record(
             "thinking_level": getattr(result, "thinking_level", None),
             "served_deployment": getattr(result, "served_deployment", None),
             "served_provider": getattr(result, "served_provider", None),
-            "fallback_used": bool(getattr(result, "fallback_used", False)),
+            "fallback_used": getattr(result, "fallback_used", False),
             # LiteLLM's spend log keys its row on the response id, so on the
             # router edge this IS the join to the edge's spend export.
             "edge_request_id": (

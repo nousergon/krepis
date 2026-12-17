@@ -1345,16 +1345,7 @@ def get_group_primary(group: str) -> Optional[str]:
     DEPLOYMENT, read out of a live :func:`get_router` object — so it is
     answerable only where an in-process litellm Router exists.
 
-    **Not the fallback detector for a proxy-routed consumer.**  A consumer
-    behind the router EDGE has no Router object, addresses the qualified
-    deployment name ``{group}-{mid}`` on the wire, and gets that same name
-    echoed back as ``resp.model`` on every non-fallback response.  Its
-    comparison accepts ``ModelSpec.model`` or its resolved
-    ``primary_upstream_model`` and lives in
-    :meth:`krepis.llm.LLMClient._stamp_fallback_facts`. This
-    docstring used to claim ``LLMClient`` compared against this function; it
-    never called it at all, which is how the fallback signal went missing on
-    every krepis surface (alpha-engine-config-I9995).
+    Proxy fallback detection uses LiteLLM response headers in the LLM client.
     """
     router = get_router()
     # The primary deployment is named "{group}-{mid}", never the bare group
@@ -2358,7 +2349,7 @@ def route_is_degraded(route: dict) -> bool:
     **This answers a resolve-time question only, and on the ``litellm_proxy``
     route the honest answer is "not here".**  The chain is walked by the proxy,
     server-side, so which entry serves is not knowable at resolve time; it
-    arrives at CALL time as ``resp.model``, and
+    arrives at call time in LiteLLM response headers, and
     :meth:`krepis.llm.LLMClient._stamp_fallback_facts` is the detector that
     reads it, assigning :attr:`krepis.llm.LLMResult.fallback_used` and
     :attr:`~krepis.llm.LLMResult.served_deployment`.  Returning "degraded" for
@@ -2492,7 +2483,8 @@ def _route_to_spec(
     spec = ModelSpec(
         provider=provider,
         model=route["deployment_id"],
-        primary_upstream_model=cast("str | None", _route.get("primary_model")),
+        primary_deployment_id=cast("str | None", _route.get("primary_deployment_id")),
+        router_group=cast("str | None", _route.get("group")),
         base_url=route["api_base_url"] or None,
         api_key_env=api_key_env,
         max_tokens=(
