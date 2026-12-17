@@ -187,10 +187,48 @@ def _build_detail(
         # no row for this source"; both set registry_drift and both page.
         "registry_unreadable": registry_unreadable,
         "disable_notification": disable_notification,
-        "runtime": {
-            "lambda_function_name": os.environ.get("AWS_LAMBDA_FUNCTION_NAME"),
-            "hostname": hostname,
-        },
+        "runtime": _runtime(hostname),
+    }
+
+
+#: Where Linux names the control group of this process. Under systemd its last ``*.service``
+#: path component is the unit that runs it (``0::/system.slice/box-health.service``).
+CGROUP_PATH: Final[str] = "/proc/self/cgroup"
+
+
+def _systemd_unit(path: Optional[str] = None) -> Optional[str]:
+    """The systemd service unit running this process, or ``None`` outside systemd."""
+    try:
+        with open(path or CGROUP_PATH, encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError):
+        # Not Linux, no procfs, or a cgroup path that is not UTF-8: no unit to attribute,
+        # recorded as null. Emitting the event never fails on runtime identity.
+        return None
+    for line in text.splitlines():
+        for part in reversed(line.rpartition(":")[2].split("/")):
+            if part.endswith(".service") and not part.startswith("user@"):
+                return part
+    return None
+
+
+def _runtime(hostname: Optional[str]) -> Dict[str, Optional[str]]:
+    """The runtime resource that emitted the event, in the fields its scheduler sets.
+
+    Consumers resolve these to the emitting component through their own service catalog
+    (the OpenTelemetry resource model: the producer states what it runs as; it never names
+    an owner). One field per scheduler, each null when that scheduler is not the one:
+    a Lambda function, a systemd service unit, a launchd job label, a GitHub Actions
+    workflow ref. No sender passes any of them, so every sender carries them unedited.
+    """
+    label = os.environ.get("XPC_SERVICE_NAME")
+    return {
+        "lambda_function_name": os.environ.get("AWS_LAMBDA_FUNCTION_NAME"),
+        "systemd_unit": _systemd_unit(),
+        # launchd sets XPC_SERVICE_NAME to the job label; "0" outside a launchd job.
+        "launchd_label": label if label and label != "0" else None,
+        "github_workflow_ref": os.environ.get("GITHUB_WORKFLOW_REF"),
+        "hostname": hostname,
     }
 
 
