@@ -81,6 +81,11 @@ PROMPT_USER = "What is 17 multiplied by 23?"
 EXPECTED = "391"
 #: Agent CLI wall-clock bound per probe, seconds.
 AGENT_DEADLINE_S = 300.0
+# LiteLLM can surface upstream balance refusals as HTTP 429.
+_PROVIDER_BALANCE_PHRASES = (
+    "prepayment credits are depleted",
+    "insufficient balance or no resource package",
+)
 #: Every fail reason a result can carry.
 REASONS = (
     "thinking_ate_output",
@@ -165,6 +170,7 @@ class Completer(Protocol):
 
 def _error_reason(exc: BaseException) -> Tuple[str, str]:
     from .llm import BudgetExhaustedError
+    from .llm_errors import split_fallback_noise
 
     if isinstance(exc, BudgetExhaustedError):
         return "thinking_ate_output", type(exc).__name__
@@ -174,9 +180,17 @@ def _error_reason(exc: BaseException) -> Tuple[str, str]:
         return "call_timeout", type(exc).__name__
     status = getattr(exc, "status_code", None)
     if isinstance(status, int) and not isinstance(status, bool):
+        if status == 429:
+            message, _ = split_fallback_noise(str(exc))
+            cause = message.casefold()
+            reason = (
+                "payment_required" if any(phrase in cause for phrase in _PROVIDER_BALANCE_PHRASES)
+                else "rate_limited"
+            )
+            return reason, type(exc).__name__
         reasons = {400: "invalid_request", 401: "authentication_required",
                    402: "payment_required", 403: "permission_denied", 404: "model_not_found",
-                   408: "call_timeout", 422: "invalid_request", 429: "rate_limited"}
+                   408: "call_timeout", 422: "invalid_request"}
         return reasons.get(status, "upstream_server_error" if 500 <= status < 600 else "http_error"), type(exc).__name__
     if isinstance(exc, ConnectionError):
         return "route_unavailable", type(exc).__name__
@@ -243,7 +257,7 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
         return out
 
     def _default_client(s: "ModelSpec") -> Completer:
-        return LLMClient(s, callsite_id="krepis.model_probe")
+        return LLMClient(s, callsite_id="krepis.model_probe", max_retries=0)
 
     try:
         declared = _th.parse(spec.thinking_levels, owner=model_id) if spec.thinking_levels else None
