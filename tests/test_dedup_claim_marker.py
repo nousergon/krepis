@@ -77,3 +77,56 @@ def test_unreadable_marker_fails_open() -> None:
     fake = _FakeS3()
     fake.get_object = MagicMock(side_effect=ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"))  # type: ignore[method-assign]
     assert _claim(fake)[0] is True
+
+
+def _observe_episode(s3, deliveries, ready, in_fallback):
+    from types import SimpleNamespace
+    from krepis.llm import _check_fallback_transition
+
+    def publish(*args, **kwargs):
+        deliveries.put(in_fallback)
+        return SimpleNamespace(any_ok=True)
+
+    with patch("boto3.client", return_value=s3), patch(
+        "krepis.alerts.publish", side_effect=publish,
+    ), patch("krepis.alerts.publish_clear", side_effect=publish):
+        ready.wait()
+        for i in range(10):
+            assert _check_fallback_transition("med", in_fallback, f"served-{i}", "primary", "") is None
+
+
+def test_fifty_calls_across_five_processes_claim_each_transition_once():
+    import multiprocessing
+    from multiprocessing.managers import SyncManager
+    from queue import Empty
+
+    ctx = multiprocessing.get_context("spawn")
+    manager = SyncManager(ctx=ctx)
+    manager.register("S3", _FakeS3)
+    with manager:
+        s3 = manager.S3()
+        deliveries = manager.Queue()
+        for in_fallback in (True, False, True):
+            ready = manager.Barrier(5)
+            workers = [
+                ctx.Process(target=_observe_episode, args=(s3, deliveries, ready, in_fallback))
+                for _ in range(5)
+            ]
+            for worker in workers:
+                worker.start()
+            try:
+                for worker in workers:
+                    worker.join(timeout=15)
+                    assert worker.exitcode == 0
+                assert deliveries.get_nowait() is in_fallback
+                try:
+                    extra = deliveries.get_nowait()
+                except Empty:
+                    pass
+                else:
+                    raise AssertionError(f"duplicate episode delivery: {extra}")
+            finally:
+                for worker in workers:
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join()

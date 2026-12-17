@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import functools
 from copy import copy
+from inspect import getattr_static
 import json
 import logging
 import os
@@ -93,12 +94,6 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-# Per-group fallback-state tracker so callers can detect sign-on / sign-off
-# transitions.  Keyed by group name ("low", "med", "high", "ultra"); True
-# means the last call for that group was served by a fallback model.
-_fallback_state: dict[str, bool] = {}
-
-
 # One WARNING per process when DLP is administratively disabled, not one per
 # call: the condition is process-scoped (a single env var read by
 # `session_dlp.dlp_enabled`), so a per-call line would be pure volume and the
@@ -132,59 +127,25 @@ def _warn_dlp_disabled_once() -> None:
 #: tracked-only class — serving from a fallback is degraded, not down).
 FALLBACK_ALERT_SOURCE = "krepis.llm.fallback"
 
-#: Cross-process dedup window for the engaged alert. The in-process
-#: ``_fallback_state`` already makes one alert per episode per process; this
-#: bounds a fleet of short-lived processes (each starts with empty state)
-#: that all meet the same outage.
-FALLBACK_ALERT_DEDUP_WINDOW_MIN = 60
-
-#: Unavailable failure cause, stated explicitly rather than left blank.
-FALLBACK_CAUSE_UNKNOWN = "unknown"
-
-
-def _fallback_cause(resp: object) -> str:
-    """The failure cause the response exposes, else :data:`FALLBACK_CAUSE_UNKNOWN`.
-
-    The proxy walks the chain server-side and the completion response carries
-    only the serving deployment, so the cause is usually not available here.
-    A response object that does carry one (``fallback_cause``) is honoured.
-    """
-    cause = getattr(resp, "fallback_cause", None)
-    if isinstance(cause, str) and cause.strip():
-        return cause.strip()
-    return FALLBACK_CAUSE_UNKNOWN
-
-
-def _publish_fallback_alert(group: str, primary: str, served_model: str, cause: str) -> str | None:
-    """Publish the engaged alert through the alert-tier registry. Never raises.
-
-    Returns ``None`` on delivery, else a short description of the failure. The
-    completed LLM call must still return, so every error is contained and made
-    observable through an ERROR log and the return value.
-    """
+def _fallback_cause(headers: Mapping[str, str], response_id: str) -> str:
+    """Use the first failure's type and code from LiteLLM's error history."""
     try:
-        from krepis import alerts
-
-        outcome = alerts.publish(
-            f"LLM group {group!r} is serving from a fallback: configured primary "
-            f"{primary}, serving substitute {served_model}, failure cause {cause}.",
-            severity="warning",
-            source=FALLBACK_ALERT_SOURCE,
-            dedup_key=f"llm-fallback:{group}:{primary}:{served_model}",
-            dedup_window_min=FALLBACK_ALERT_DEDUP_WINDOW_MIN,
-            raise_on_total_failure=False,
-        )
-        if not outcome.any_ok:
-            raise RuntimeError("no delivery surface accepted the alert")
-        return None
-    except Exception as exc:  # noqa: BLE001 - the LLM call has already succeeded
-        detail = f"{type(exc).__name__}: {exc}"
-        logger.error(
-            "fallback alert for group %r (primary %s, served by %s) was NOT "
-            "delivered: %s",
-            group, primary, served_model, detail,
-        )
-        return detail
+        errors = cast(object, json.loads(headers.get("x-litellm-fallback-errors", "[]")))
+    except ValueError:
+        errors = []
+    if isinstance(errors, list) and errors and isinstance(first := cast(object, errors[0]), dict):
+        # Use structured fields only. Provider error messages can contain request data.
+        error = cast("dict[str, object]", first)
+        error_type = error.get("type")
+        code = error.get("code")
+        if isinstance(error_type, str) and re.fullmatch(r"[\w.-]{1,100}", error_type):
+            if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,40}", code):
+                return f"{error_type} ({code})"
+            return error_type
+    return (
+        "primary failed; cause not reported by the router. "
+        f"Check the LiteLLM proxy error log for call {response_id or '(ID unavailable)'}"
+    )
 
 
 def _check_fallback_transition(
@@ -192,44 +153,48 @@ def _check_fallback_transition(
     fallback_used: bool,
     served_model: str,
     primary: str,
-    cause: str = FALLBACK_CAUSE_UNKNOWN,
+    cause: str,
 ) -> str | None:
-    """Log and alert when a group enters or exits fallback.
+    """Claim each group transition once across processes before announcing it."""
+    try:
+        from krepis import _dedup, alerts
 
-    Called by :meth:`LLMClient._stamp_fallback_facts` on every completed
-    router-edge call, so the operator sees exactly when a backup model signs
-    on and when the primary recovers.  ``model-router-policy`` R12 makes
-    serving from a fallback an ALERT: the entry transition publishes one alert
-    (:func:`_publish_fallback_alert`) and logs the WARNING an alert rule can
-    key on. Calls within the same episode alert nothing; recovery clears the
-    episode, so a later fallback alerts again.
-
-    It had ZERO call sites until alpha-engine-config-I9995 — the only writer
-    of ``_fallback_state`` was never reached, so the transition it exists to
-    announce was never announced.
-
-    *primary* is the DEPLOYMENT this process addressed (``{group}-{mid}``),
-    not an upstream model id, because that is the name the comparison was made
-    against and an operator reading the line needs the two to be comparable.
-
-    Returns the alert delivery failure description, or ``None`` (no alert
-    attempted, or delivered).
-    """
-    was_in_fallback = _fallback_state.get(group, False)
-    alert_error: str | None = None
-    if fallback_used and not was_in_fallback:
-        logger.warning(
-            "🔄 group %r FALLBACK ENGAGED — primary %s failed, now served by %s (cause: %s)",
-            group, primary, served_model, cause,
+        identity = f"llm-fallback:{group}"
+        claimed, _ = _dedup.claim_marker(
+            alerts.DEFAULT_DEDUP_BUCKET,
+            _dedup.marker_key(identity, marker_prefix=alerts.DEDUP_MARKER_PREFIX),
+            dedup_key=identity,
+            state=fallback_used,
         )
-        alert_error = _publish_fallback_alert(group, primary, served_model, cause)
-    elif not fallback_used and was_in_fallback:
-        logger.info(
-            "✅ group %r PRIMARY RESTORED — %s is healthy again",
-            group, primary,
-        )
-    _fallback_state[group] = fallback_used
-    return alert_error
+        if not claimed:
+            return None
+        if fallback_used:
+            message = (
+                f"LLM group {group!r} FALLBACK ENGAGED: configured primary {primary}, "
+                f"serving substitute {served_model}, failure cause: {cause}."
+            )
+            logger.warning("%s", message)
+            outcome = alerts.publish(
+                message,
+                severity="warning",
+                source=FALLBACK_ALERT_SOURCE,
+                identity_key=identity,
+                action="nothing",
+                raise_on_total_failure=False,
+            )
+        else:
+            message = f"LLM group {group!r} PRIMARY RESTORED: {primary} is serving again."
+            logger.info("%s", message)
+            outcome = alerts.publish_clear(
+                message, source=FALLBACK_ALERT_SOURCE, identity_key=identity,
+            )
+        if not outcome.any_ok:
+            raise RuntimeError("no delivery surface accepted the alert")
+        return None
+    except Exception as exc:  # noqa: BLE001 - the LLM call has already succeeded
+        detail = f"{type(exc).__name__}: {exc}"
+        logger.error("fallback transition for group %r was NOT delivered: %s", group, detail)
+        return detail
 
 
 def _resolve_group_served_model(resp: Any, *, spec: Any) -> str:
@@ -1551,28 +1516,13 @@ class LLMResult:
     # llm_trace.v1 row so spend can be grouped by level. Stamped by
     # :func:`_finalize_result`.
     thinking_level: Optional[str] = None
-    # True when a fallback model in the group's chain served this request
-    # (the primary failed and LiteLLM's Router transparently tried the
-    # next model).  Always False on non-litellm transports.
-    #
-    # Assigned in :meth:`LLMClient._stamp_fallback_facts`, from the ONE public
-    # method boundary (:func:`_finalize_result`). It was declared here and
-    # assigned NOWHERE until alpha-engine-config-I9995 — the `dropped_params`
-    # failure mode (I7232) a second time: every consumer reading it, including
-    # crucible's run manifest, concluded the primary had served.
-    fallback_used: bool = False
-    # Set when this call ENTERED a fallback episode and the alert for it could
-    # not be delivered: a description of the failure. ``None`` otherwise. The
-    # call itself is unaffected; this and an ERROR log make the loss observable.
+    # True when LiteLLM reports a fallback, False for known primary service
+    # or a direct transport, and None when the router evidence is unavailable.
+    fallback_used: Optional[bool] = False
+    # A marker or delivery failure for a known transition. The call still returns.
     fallback_alert_error: Optional[str] = None
-    # The deployment name the router actually reported for this call —
-    # `{group}-{mid}` on the router edge, the upstream model id elsewhere,
-    # ``None`` when the route reported none. Distinct from ``model``, which is
-    # the RESOLVED upstream id that price cards key on: the comparison that
-    # decides ``fallback_used`` happens at the deployment layer (LiteLLM's
-    # proxy echoes the client-requested deployment on every non-fallback
-    # response), and an artifact reader cannot reconstruct it from ``model``
-    # alone because two deployments can share one upstream model.
+    # Model name reported by the router for display. Billing uses the resolved
+    # model field and fallback status uses the proxy headers.
     served_deployment: Optional[str] = None
     # The DLP verdict for this call's outbound body: ``"ok"``, ``"dlp_block"``,
     # ``"scan_error"``, ``"dlp_disabled"`` (KREPIS_DLP_DISABLED is set), or
@@ -1794,7 +1744,6 @@ def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyrig
         for _field, _value in dlp_facts.items():
             setattr(result, _field, _value)
         _stamp_response_facts(result)
-        self._stamp_fallback_facts(result)
         context, span_id = trace_ctx
         result.trace_id = context.trace_id
         result.span_id = span_id
@@ -2139,51 +2088,34 @@ class LLMClient:
             verdict.cache_ratio,
         )
 
-    def _stamp_fallback_facts(self, result: Any) -> None:
-        """Record whether a NON-PRIMARY deployment served this call.
-
-        On the router edge the fallback chain is walked by the proxy,
-        server-side, so :func:`krepis.router.route_is_degraded` — a
-        resolve-time predicate — structurally cannot answer it. The only
-        signal a proxy-routed consumer gets is the response's own ``model``
-        field: LiteLLM stamps the CLIENT-REQUESTED deployment back onto every
-        non-fallback response. A fallback response names the deployment or
-        upstream model that actually served.
-
-        Native egress may instead report that deployment's upstream model ID.
-        Resolution retains it as ``spec.primary_upstream_model``: either exact
-        name identifies the primary. A different deployment name or upstream
-        ID still marks a fallback and drives the existing transition alert.
-        Compare the raw response name, not the normalized billable model, so
-        another deployment sharing an upstream ID remains distinguishable.
-        No registry read is needed after the call succeeds.
-        """
+    def _stamp_fallback_facts(self, result: LLMResult, headers: Mapping[str, str]) -> None:
+        """Record the proxy's fallback fact and announce a known transition."""
         if self.spec.provider != ROUTER_EDGE_PROVIDER:
-            # Non-edge transports address one deployment directly; there is no
-            # chain behind them and `fallback_used` stays False, as documented.
             return
-        resp = getattr(result, "raw_response", None)
-        served_deployment = (getattr(resp, "model", "") or "") if resp is not None else ""
-        if not served_deployment:
-            # Unreachable on the edge path in practice — a group-addressed call
-            # with no reported model already raised in
-            # `_resolve_group_served_model` before a result existed. Guarded
-            # anyway so a hand-built result cannot be stamped with a
-            # comparison against an empty string, which would read as a
-            # fallback on every call.
+        result.served_deployment = getattr(result.raw_response, "model", None)
+        try:
+            attempts = int(headers.get("x-litellm-attempted-fallbacks", "-1"))
+        except ValueError:
+            attempts = -1
+        serving_id = headers.get("x-litellm-model-id")
+        primary_id = self.spec.primary_deployment_id
+        if attempts > 0 or (serving_id and primary_id and serving_id != primary_id):
+            result.fallback_used = True
+        elif attempts == 0 or (serving_id and primary_id and serving_id == primary_id):
+            result.fallback_used = False
+        else:
+            result.fallback_used = None
             return
-        result.served_deployment = served_deployment
-        fallback_used = (
-            served_deployment != self.spec.model
-            and served_deployment != self.spec.primary_upstream_model
-        )
-        result.fallback_used = fallback_used
+
         result.fallback_alert_error = _check_fallback_transition(
-            self.spec.model.split("-", 1)[0],
-            fallback_used,
-            served_deployment,
-            self.spec.model,
-            _fallback_cause(resp),
+            self.spec.router_group or self.spec.model.split("-", 1)[0],
+            result.fallback_used,
+            headers.get("x-litellm-model-group") or result.served_deployment
+            or serving_id or "(unknown deployment)",
+            self.spec.registry_id or self.spec.model,
+            _fallback_cause(
+                headers, headers.get("x-litellm-call-id") or getattr(result.raw_response, "id", "")
+            ) if result.fallback_used else "",
         )
 
     def _emit_cost_record(self, result: Any) -> None:
@@ -2207,7 +2139,7 @@ class LLMClient:
                 result,
                 extra_fields={
                     "callsite_id": self.callsite_id,
-                    "fallback_used": bool(getattr(result, "fallback_used", False)),
+                    "fallback_used": getattr(result, "fallback_used", False),
                     "dlp_verdict": getattr(result, "dlp_verdict", None),
                     # The join from a cost row to its llm_trace.v1 row.
                     "trace_id": getattr(result, "trace_id", None),
@@ -2778,7 +2710,7 @@ class LLMClient:
         return value
 
     @staticmethod
-    def _openai_stream_kwargs(kwargs: dict) -> dict:
+    def _openai_stream_kwargs(kwargs: dict[str, object]) -> dict[str, object]:
         """Add ``stream`` plus the usage opt-in the OpenAI wire requires.
 
         ``stream_options.include_usage`` is not optional for us: without it a
@@ -2789,7 +2721,7 @@ class LLMClient:
         """
         kw = dict(kwargs)
         kw["stream"] = True
-        options = dict(kw.get("stream_options") or {})
+        options = dict(cast("Mapping[str, object]", kw.get("stream_options") or {}))
         options.setdefault("include_usage", True)
         kw["stream_options"] = options
         return kw
@@ -2800,20 +2732,31 @@ class LLMClient:
     # method exists for.
     def _openai_completion(
         self,
-        create: Any,
-        kwargs: dict,
+        completions: Any,  # pyright: ignore[reportExplicitAny]  # SDK or injected transport
+        kwargs: dict[str, object],
         *,
         stream: bool,
         idle_timeout: float,
         total_timeout: Optional[float] = None,
-    ) -> Any:
-        """One OpenAI-wire completion, streamed or not, same return shape."""
-        raw = self._call_transport(create, **kwargs)
-        if not stream:
-            return raw
-        return _accumulate_openai_stream(
-            raw, idle_timeout=idle_timeout, total_timeout=total_timeout, spec=self.spec
-        )
+    ) -> tuple[Any, Mapping[str, str]]:  # pyright: ignore[reportExplicitAny]  # SDK or injected response
+        """Return the parsed completion and its transport headers."""
+        headers: Mapping[str, str] = {}
+        # SDK resources declare a cached property. Transports that synthesize
+        # arbitrary attributes (including mocks) have no raw API unless declared.
+        if (
+            self.spec.provider == ROUTER_EDGE_PROVIDER
+            and getattr_static(completions, "with_raw_response", None) is not None
+        ):
+            response = self._call_transport(completions.with_raw_response.create, **kwargs)
+            headers = getattr(response, "headers", None) or {}
+            raw = response.parse()
+        else:
+            raw = self._call_transport(completions.create, **kwargs)
+        if stream:
+            raw = _accumulate_openai_stream(
+                raw, idle_timeout=idle_timeout, total_timeout=total_timeout, spec=self.spec
+            )
+        return raw, headers
 
     def _anthropic_message(
         self,
@@ -3104,7 +3047,7 @@ class LLMClient:
         user_content: str,
         max_tokens: Optional[int] = None,
         cache_system: bool = True,
-        extra: Optional[dict] = None,
+        extra: Optional[dict[str, object]] = None,
         on_unsupported: str = "raise",
         stream: bool = False,
         idle_timeout: Optional[float] = None,
@@ -3222,7 +3165,7 @@ class LLMClient:
                 raw_response=msg,
             )
 
-        kwargs: dict = {
+        kwargs: dict[str, object] = {
             "model": self.spec.model,
             "max_tokens": limit,
             "messages": [
@@ -3242,8 +3185,8 @@ class LLMClient:
         # Scanned AFTER the streaming flags are applied so the DLP chokepoint
         # sees the exact payload that goes on the wire, not a near-copy.
         self._dlp_scan_request(kwargs, context=f"complete openai model={self.spec.model}")
-        resp = self._openai_completion(
-            self._transport_client().chat.completions.create,
+        resp, headers = self._openai_completion(
+            self._transport_client().chat.completions,
             kwargs,
             stream=stream,
             idle_timeout=idle,
@@ -3255,7 +3198,7 @@ class LLMClient:
             if self.spec.provider == ROUTER_EDGE_PROVIDER
             else getattr(resp, "model", self.spec.model)
         )
-        return LLMResult(
+        result = LLMResult(
             text=text,
             model=served_model,
             provider=self.spec.provider,
@@ -3265,6 +3208,8 @@ class LLMClient:
             raw_request=kwargs,
             raw_response=resp,
         )
+        self._stamp_fallback_facts(result, headers)
+        return result
 
     # ── structured completion ─────────────────────────────────────────
 
@@ -3592,7 +3537,7 @@ class LLMClient:
         # `_build` would also re-record the strip on every descent.
         cache_breakpoint = self._emit_cache_breakpoints(True, record=False)
 
-        def _build(rung: str) -> tuple[List[dict], dict]:
+        def _build(rung: str) -> tuple[List[dict], dict[str, object]]:
             """Request for one rung of the §7 ladder. The openai transport has
             two reachable rungs (``tool_emulation`` is the anthropic idiom), and
             building both here — rather than at one branch on entry — is what
@@ -3602,7 +3547,7 @@ class LLMClient:
                     system, cache_breakpoint=cache_breakpoint
                 )
             ]
-            kw: dict = {"model": self.spec.model, "max_tokens": max_tokens}
+            kw: dict[str, object] = {"model": self.spec.model, "max_tokens": max_tokens}
             if rung == _STRUCTURED_RUNG_NATIVE:
                 msgs.append({"role": "user", "content": user_content})
                 kw["response_format"] = {
@@ -3653,8 +3598,8 @@ class LLMClient:
                 if attempt == 0:
                     scan_payload: dict = {"messages": messages, **kwargs}
                     self._dlp_scan_request(scan_payload, context=f"structured openai model={self.spec.model}")
-                resp = self._openai_completion(
-                    client.chat.completions.create,
+                resp, headers = self._openai_completion(
+                    client.chat.completions,
                     {"messages": messages, **kwargs},
                     stream=stream,
                     idle_timeout=idle_timeout,
@@ -3764,7 +3709,7 @@ class LLMClient:
                 continue
             try:
                 parsed = parse_and_validate(_extract_json(raw_text))
-                return StructuredResult(
+                result = StructuredResult(
                     text=raw_text,
                     model=served_model,
                     provider=self.spec.provider,
@@ -3776,6 +3721,8 @@ class LLMClient:
                     data=parsed.model_dump() if is_pydantic else parsed,
                     parsed=parsed if is_pydantic else None,
                 )
+                self._stamp_fallback_facts(result, headers)
+                return result
             except Exception as exc:  # noqa: BLE001 — re-raised loud on exhaustion
                 last_error = exc
                 logger.warning(

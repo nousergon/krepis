@@ -12,6 +12,7 @@ routes through ``telegram.send_message`` internally.
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,6 +25,7 @@ def _allow_test_events(monkeypatch):
     """This suite exercises emission against mocked transports."""
     monkeypatch.setenv("NOUSERGON_ALLOW_TEST_EVENTS", "1")
     monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
+    monkeypatch.setattr(telegram, "_SEVERITY_DEPRECATION_LOGGED", set())
 
 
 @pytest.fixture
@@ -187,18 +189,6 @@ class TestEmitAlertEvent:
         assert detail["source"] == "freshness-monitor"
         assert detail["runtime"]["lambda_function_name"] == "freshness-monitor"
 
-    def test_silent_flag_proxies_severity_for_direct_sends(self, fake_events_boto3):
-        fake, events_client, _ = fake_events_boto3
-        with patch.dict("sys.modules", {"boto3": fake}):
-            fleet_events.emit_alert_event(
-                origin="telegram.send_message", body="x", disable_notification=True
-            )
-            assert _emitted_detail(events_client)["severity"] == "info"
-            fleet_events.emit_alert_event(
-                origin="telegram.send_message", body="x", disable_notification=False
-            )
-            assert _emitted_detail(events_client)["severity"] == "warning"
-
     def test_put_events_failure_falls_back_to_s3(self, fake_events_boto3):
         fake, events_client, s3_client = fake_events_boto3
         events_client.put_events.side_effect = RuntimeError("AccessDenied")
@@ -302,6 +292,68 @@ class TestChokepointIntegration:
         assert detail["origin"] == "telegram.send_message"
         assert detail["severity"] == "info"
         assert detail["channels"] == {"sns": None, "telegram": True}
+
+    def test_an_info_send_records_severity_and_its_source(
+        self, fake_events_boto3, monkeypatch, caplog
+    ):
+        fake, events_client, _ = fake_events_boto3
+        monkeypatch.setenv("ALPHA_ENGINE_SECRETS_SOURCE", "env")
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "c")
+        resp = MagicMock(status_code=200)
+        with patch.dict("sys.modules", {"boto3": fake}), patch(
+            "krepis.telegram.requests.post", return_value=resp
+        ), caplog.at_level(logging.WARNING, logger="krepis.telegram"):
+            assert telegram.send_message(
+                "fill", severity="info", source="crucible-executor/trade-fill"
+            )
+        detail = _emitted_detail(events_client)
+        assert detail["severity"] == "info"
+        assert detail["severity_raw"] == "info"
+        assert detail["source"] == "crucible-executor/trade-fill"
+        assert "deprecated" not in caplog.text
+
+    def test_a_non_silent_send_without_severity_records_warning_and_logs_deprecation(
+        self, fake_events_boto3, monkeypatch, caplog
+    ):
+        fake, events_client, _ = fake_events_boto3
+        monkeypatch.setenv("ALPHA_ENGINE_SECRETS_SOURCE", "env")
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "c")
+        monkeypatch.delenv("KREPIS_EVENT_SOURCE", raising=False)
+        monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+        resp = MagicMock(status_code=200)
+        with patch.dict("sys.modules", {"boto3": fake}), patch(
+            "krepis.telegram.requests.post", return_value=resp
+        ), caplog.at_level(logging.WARNING, logger="krepis.telegram"):
+            assert telegram.send_message("legacy loud send", disable_notification=False)
+        detail = _emitted_detail(events_client)
+        assert detail["severity"] == "warning"
+        assert detail["severity_raw"] == "warning"
+        deprecations = [r for r in caplog.records if "deprecated" in r.getMessage()]
+        assert len(deprecations) == 1
+        assert "test_a_non_silent_send_without_severity_records_warning_and_logs_deprecation" in (
+            deprecations[0].getMessage()
+        )
+
+    def test_send_rollup_forwards_severity_and_source(
+        self, fake_events_boto3, monkeypatch
+    ):
+        fake, events_client, _ = fake_events_boto3
+        monkeypatch.setenv("ALPHA_ENGINE_SECRETS_SOURCE", "env")
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "c")
+        resp = MagicMock(status_code=200)
+        with patch.dict("sys.modules", {"boto3": fake}), patch(
+            "krepis.telegram.requests.post", return_value=resp
+        ):
+            assert telegram.send_rollup(
+                ["one finding"], severity="warning", source="unit-test/rollup"
+            )
+        detail = _emitted_detail(events_client)
+        assert detail["severity"] == "warning"
+        assert detail["severity_raw"] == "warning"
+        assert detail["source"] == "unit-test/rollup"
 
     def test_unconfigured_send_message_does_not_emit(self, fake_events_boto3, monkeypatch):
         fake, events_client, _ = fake_events_boto3

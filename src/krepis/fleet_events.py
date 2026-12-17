@@ -80,7 +80,7 @@ S3_SURFACE = (s3_surface.literal("overseer", s3_surface.MODE_READWRITE),)
 DEFAULT_REGION: Final[str] = "us-east-1"
 MAX_BODY_CHARS: Final[int] = 4000
 
-_VALID_SEVERITIES: Final[frozenset[str]] = frozenset({"info", "warning", "error", "critical"})
+SEVERITIES: Final[frozenset[str]] = frozenset({"info", "warning", "error", "critical"})
 
 # Set by alerts.publish around its Telegram fan-out so send_message's
 # auto-emit hook stays quiet — publish emits one rich event itself.
@@ -114,7 +114,7 @@ def normalize_severity(raw: Optional[str]) -> str:
     lowered = raw.strip().lower()
     if lowered == "warn":
         return "warning"
-    if lowered in _VALID_SEVERITIES:
+    if lowered in SEVERITIES:
         return lowered
     return "warning"
 
@@ -157,12 +157,7 @@ def _build_detail(
         hostname = socket.gethostname()
     except Exception:  # pragma: no cover - hostname resolution is best-effort
         hostname = None
-    if severity_raw is None and disable_notification is not None:
-        # Direct Telegram sends have no severity concept — proxy from the
-        # silent flag: silent digests are info-tier, loud pushes warning-tier.
-        severity = "info" if disable_notification else "warning"
-    else:
-        severity = normalize_severity(severity_raw)
+    severity = normalize_severity(severity_raw)
     return {
         "schema_version": SCHEMA_VERSION,
         "occurred_at": datetime.now(timezone.utc).isoformat(),
@@ -403,6 +398,7 @@ __all__ = [
     "DEFAULT_BUS_NAME",
     "EVENT_SOURCE",
     "SCHEMA_VERSION",
+    "SEVERITIES",
     "emission_suppressed",
     "emit_alert_event",
     "normalize_severity",

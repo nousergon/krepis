@@ -246,6 +246,54 @@ def test_http_failure_has_a_fixed_reason_in_both_modes(monkeypatch, status, reas
     assert reason in mp.REASONS
 
 
+@pytest.mark.parametrize("message,status,reason", [
+    pytest.param(
+        "litellm.RateLimitError: OpenAIException - Error code: 402. "
+        "Your prepayment credits are depleted.",
+        "unavailable", "payment_required", id="wrapped-prepayment",
+    ),
+    pytest.param(
+        "Insufficient balance or no resource package. Please recharge.",
+        "unavailable", "payment_required", id="insufficient-balance",
+    ),
+    pytest.param(
+        "The service may be temporarily overloaded, please try again later.",
+        "fail", "rate_limited", id="overload",
+    ),
+    pytest.param(
+        "Too many requests for model-402. Error doing the fallback: "
+        "Your prepayment credits are depleted.",
+        "fail", "rate_limited", id="overload-with-unfunded-fallback",
+    ),
+])
+def test_probe_grades_429_from_the_primary_provider_once(monkeypatch, message, status, reason):
+    import httpx
+    import openai
+
+    openai_client = openai.OpenAI
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(
+            429, headers={"retry-after-ms": "1"},
+            json={"error": {"message": message, "type": "throttling_error", "code": "429"}},
+        )
+
+    def make_client(**kwargs):
+        return openai_client(http_client=httpx.Client(transport=httpx.MockTransport(respond)), **kwargs)
+
+    monkeypatch.setattr(openai, "OpenAI", make_client)
+    monkeypatch.setenv("X", "test-key")
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    got = mp.probe_api_model("m1", {}, exec_context="ec2")
+
+    assert (got.status, got.reason) == (status, reason)
+    assert got.calls[0]["http_status"] == 429
+    assert mp.build_record([got])["status"] == ("attention" if status == "unavailable" else "error")
+    assert len(requests) == 1
+
+
 def test_payment_required_is_a_known_state_not_a_failure(monkeypatch):
     class OutOfCredit(Exception):
         status_code = 402

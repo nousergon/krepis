@@ -34,6 +34,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from collections.abc import Mapping
 from typing import Final, Protocol, TypedDict, cast
+from uuid import uuid4
 from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
@@ -215,76 +216,82 @@ def claim_marker(
     bucket: str,
     key: str,
     *,
-    dedup_window_min: int,
     dedup_key: str,
+    dedup_window_min: int = 0,
+    state: bool | None = None,
 ) -> tuple[bool, str]:
-    """Atomically take this marker for the current window. ``(claimed, reason)``.
+    """Atomically claim a new window or a change in boolean episode state.
 
-    ``check_marker`` then ``write_marker`` is check-then-act: N processes that
-    meet the same condition at once all read "no marker" and all send. Measured
-    2026-12-07 ~20:50Z: about 30 identical ``krepis.llm.fallback`` Telegram
-    messages in one burst, past both the 60-minute dedup key and the 24h chat
-    cooldown (alpha-engine-config-I14071).
-
-    This uses S3 conditional writes so exactly one caller wins: ``If-None-Match:
-    *`` creates a missing marker, ``If-Match: <etag>`` replaces an expired one.
-    A 412 means another caller claimed it first, so this one must not send.
-    Any other error fails OPEN (claimed), the same direction as
-    :func:`check_marker`: a duplicate is better than a dropped alert.
+    With state, a missing marker means False and the marker has no expiry.
+    Storage errors propagate in state mode so callers cannot announce a
+    transition they did not claim. Window-mode callers retain fail-open behavior.
     """
     try:
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
         from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
     except ImportError as exc:
+        if state is not None:
+            raise
         return True, f"boto3 unavailable, not claimed atomically: {exc!r}"
+
     client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
     now = datetime.now(timezone.utc)
-    body = json.dumps({
+    timestamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    body: dict[str, object] = {
         "dedup_key": dedup_key,
-        "first_published_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "last_published_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "first_published_at": timestamp,
+        "last_published_at": timestamp,
         "publish_count": 1,
         "claimed": True,
-    }).encode("utf-8")
+    }
+    if state is not None:
+        # Give every state change its own ETag, including open/close/reopen
+        # in the same second. A stale writer cannot match a later generation.
+        body.update(state=state, generation=uuid4().hex)
 
-    def _code(exc: Exception) -> str:
-        resp = cast("Mapping[str, Mapping[str, str]]", getattr(exc, "response", {}) or {})
+    def error_code(exc: ClientError) -> str:
+        resp = cast("Mapping[str, Mapping[str, str]]", exc.response)
         return resp.get("Error", {}).get("Code", "")
 
     conditions: dict[str, str] = {"IfNoneMatch": "*"}
     try:
-        resp = cast("Mapping[str, object]", client.get_object(Bucket=bucket, Key=key))
-        payload = cast("dict[str, object]", json.loads(cast("_StreamingBody", resp["Body"]).read()))
-        last = payload.get("last_published_at") or payload.get("first_published_at") or ""
         try:
-            elapsed = now - datetime.fromisoformat(str(last).replace("Z", "+00:00"))
-        except ValueError:
-            elapsed = timedelta(minutes=dedup_window_min)
-        if elapsed < timedelta(minutes=dedup_window_min):
-            return False, (
-                f"within {dedup_window_min}min window "
-                f"(last sent {int(elapsed.total_seconds())}s ago)"
-            )
-        conditions = {"IfMatch": str(resp.get("ETag", ""))}
-    except ClientError as exc:
-        if _code(exc) != "NoSuchKey":
-            logger.warning("dedup: claim read errored (fail open): %s", exc)
-            return True, f"claim read error: {exc!r}"
-    except Exception as exc:  # noqa: BLE001 - corrupt marker: replace it unconditionally
-        logger.warning("dedup: claim read unparseable (fail open): %s", exc)
-        return True, f"claim parse error: {exc!r}"
+            resp = cast("Mapping[str, object]", client.get_object(Bucket=bucket, Key=key))
+        except ClientError as exc:
+            if error_code(exc) != "NoSuchKey":
+                raise
+            if state is False:
+                return False, "no open episode"
+        else:
+            payload = cast("dict[str, object]", json.loads(cast("_StreamingBody", resp["Body"]).read()))
+            if state is not None:
+                if payload.get("state") is state:
+                    return False, "episode state unchanged"
+            else:
+                last = payload.get("last_published_at") or payload.get("first_published_at") or ""
+                try:
+                    elapsed = now - datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+                except ValueError:
+                    elapsed = timedelta(minutes=dedup_window_min)
+                if elapsed < timedelta(minutes=dedup_window_min):
+                    return False, (
+                        f"within {dedup_window_min}min window "
+                        f"(last sent {int(elapsed.total_seconds())}s ago)"
+                    )
+            conditions = {"IfMatch": str(resp["ETag"])}
 
-    try:
-        client.put_object(
-            Bucket=bucket, Key=key, Body=body, ContentType="application/json",
-            **conditions,
-        )
-    except ClientError as exc:
-        if _code(exc) in {"PreconditionFailed", "ConditionalRequestConflict", "412"}:
-            return False, "another sender claimed this condition first"
-        logger.warning("dedup: claim write errored (fail open): %s", exc)
-        return True, f"claim write error: {exc!r}"
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("dedup: claim write errored (fail open): %s", exc)
-        return True, f"claim write error: {exc!r}"
+        try:
+            client.put_object(
+                Bucket=bucket, Key=key, Body=json.dumps(body).encode("utf-8"),
+                ContentType="application/json", **conditions,
+            )
+        except ClientError as exc:
+            if error_code(exc) in {"PreconditionFailed", "ConditionalRequestConflict", "412"}:
+                return False, "another sender claimed this condition first"
+            raise
+    except Exception as exc:  # noqa: BLE001 - only window-mode claims fail open
+        if state is not None:
+            raise
+        logger.warning("dedup: claim errored (fail open): %s", exc)
+        return True, f"claim error: {exc!r}"
     return True, "claimed"

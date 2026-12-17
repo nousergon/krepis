@@ -135,7 +135,7 @@ def _openai_usage(
 
 def _openai_resp(
     content, usage=None, model="moonshotai/kimi-k2.6", annotations=None,
-    finish_reason=None, tool_calls=None, served_provider=None,
+    finish_reason=None, tool_calls=None, served_provider=None, headers=None,
 ):
     message = SimpleNamespace(content=content)
     if annotations is not None:
@@ -149,6 +149,7 @@ def _openai_resp(
         choices=[choice],
         usage=usage or _openai_usage(),
         model=model,
+        test_headers=headers or {},
     )
     if served_provider is not None:
         # Mirrors OpenRouter's non-standard top-level `provider` field
@@ -163,7 +164,10 @@ class FakeOpenAI:
         self._responses = list(responses)
         self.kwargs = []
         self.chat = SimpleNamespace(
-            completions=SimpleNamespace(create=self._create)
+            completions=SimpleNamespace(
+                create=self._create,
+                with_raw_response=SimpleNamespace(create=self._create_raw),
+            )
         )
 
     def _create(self, **kwargs):
@@ -176,6 +180,25 @@ class FakeOpenAI:
         if isinstance(nxt, BaseException):
             raise nxt
         return nxt
+
+    def _create_raw(self, **kwargs):
+        response = self._create(**kwargs)
+        return SimpleNamespace(headers=response.test_headers, parse=lambda: response)
+
+
+@pytest.fixture
+def fallback_marker(monkeypatch):
+    from tests.test_dedup_claim_marker import _FakeS3
+
+    marker = _FakeS3()
+    monkeypatch.setattr("boto3.client", lambda name: marker)
+    monkeypatch.setattr("krepis.alerts.publish", lambda *args, **kwargs: SimpleNamespace(any_ok=True))
+    monkeypatch.setattr("krepis.alerts.publish_clear", lambda *args, **kwargs: SimpleNamespace(any_ok=True))
+    return marker
+
+
+_PRIMARY_HEADERS = {"x-litellm-attempted-fallbacks": "0"}
+_FALLBACK_HEADERS = {"x-litellm-attempted-fallbacks": "1"}
 
 
 def _client(spec, fake):
@@ -2316,9 +2339,7 @@ models:
         reg.write_text(self._REGISTRY)
         monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(reg))
 
-    @pytest.fixture(autouse=True)
-    def _clean_fallback_state(self, monkeypatch):
-        monkeypatch.setattr(_llm, "_fallback_state", {}, raising=True)
+    pytestmark = pytest.mark.usefixtures("fallback_marker")
 
     def _client(self, fake, spec=None, sink=None):
         return LLMClient(
@@ -2330,13 +2351,13 @@ models:
         )
 
     def test_group_echo_is_billed_to_the_declared_primary(self):
-        fake = FakeOpenAI([_openai_resp("hello", model="ultra")])
+        fake = FakeOpenAI([_openai_resp("hello", model="ultra", headers=_PRIMARY_HEADERS)])
         result = self._client(fake).complete(system="s", user_content="u")
         assert result.model == "glm-5.2"
         assert result.fallback_used is False
 
     def test_a_fallback_response_is_used_verbatim(self):
-        fake = FakeOpenAI([_openai_resp("hello", model="deepseek/deepseek-v4-pro")])
+        fake = FakeOpenAI([_openai_resp("hello", model="deepseek/deepseek-v4-pro", headers=_FALLBACK_HEADERS)])
         result = self._client(fake).complete(system="s", user_content="u")
         assert result.model == "deepseek/deepseek-v4-pro"
         assert result.fallback_used is True
@@ -2353,31 +2374,13 @@ models:
         `group_primary_model` — a hand-built spec, or a krepis older than the
         resolver that produced the route."""
         spec = replace(self.SPEC, group_primary_model=None)
-        fake = FakeOpenAI([_openai_resp("hello", model="ultra")])
+        fake = FakeOpenAI([_openai_resp("hello", model="ultra", headers=_PRIMARY_HEADERS)])
         with pytest.raises(LLMConfigError, match="group_primary_model"):
             self._client(fake, spec=spec).complete(system="s", user_content="u")
 
 
 class TestServerSideFallbackIsVisibleAndPriceable:
-    """A server-side fallback must be VISIBLE and its call must still be
-    priced (alpha-engine-config-I9995).
-
-    LiteLLM's proxy stamps the client-requested deployment back onto every
-    NON-fallback response, so ``resp.model == spec.model`` on a healthy call
-    and names the deployment that actually served on a fallback. That
-    difference is the only fallback signal a proxy-routed consumer gets, and
-    krepis discarded it twice: ``_resolve_group_served_model`` gated
-    resolution on ``served_model.startswith(f"{spec.model}-")``, a predicate
-    that became unsatisfiable when I6543 made ``spec.model`` the qualified
-    ``{group}-{mid}``; and all three fallback-reporting mechanisms
-    (``route_is_degraded`` on the proxy route, ``_check_fallback_transition``,
-    ``LLMResult.fallback_used``) were dead.
-
-    Measured on v0.59.46: ``med-qwen3-max`` came back as the served model,
-    carried no price card, ``recompute_cost`` raised, and
-    ``_emit_cost_record`` swallowed it — so the call's cost row did not exist
-    at all, precisely when a primary provider was failing.
-    """
+    """A proxy fallback must be observable and its usage must still be priced."""
 
     _REGISTRY = """
 model_groups:
@@ -2414,12 +2417,7 @@ models:
         reg.write_text(self._REGISTRY)
         monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(reg))
 
-    @pytest.fixture(autouse=True)
-    def _clean_fallback_state(self, monkeypatch):
-        """`_fallback_state` is module-global and keyed by group, so a
-        transition recorded by one test would decide whether the next one
-        sees a transition at all."""
-        monkeypatch.setattr(_llm, "_fallback_state", {}, raising=True)
+    pytestmark = pytest.mark.usefixtures("fallback_marker")
 
     def _client(self, fake, sink=None):
         return LLMClient(
@@ -2436,13 +2434,13 @@ models:
         """The exact pair from the issue's measurement: addressed
         `med-deepseek-v4-flash-max`, served `med-qwen3-max`, and the registry
         resolves it perfectly — the function simply never asked."""
-        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max")])
+        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS)])
         result = self._client(fake).complete(system="s", user_content="u")
         assert result.model == "qwen/qwen3-max"
 
     def test_fallback_deployment_resolves_on_the_structured_path_too(self):
         fake = FakeOpenAI([
-            _openai_resp('{"anything": 1}', model="med-qwen3-max")
+            _openai_resp('{"anything": 1}', model="med-qwen3-max", headers=_FALLBACK_HEADERS)
         ])
         result = self._client(fake).structured(
             system="s", user_content="u",
@@ -2455,10 +2453,11 @@ models:
         right: a served model that is not a `{group}-` deployment name is a
         real upstream model the router reported directly."""
         fake = FakeOpenAI([
-            _openai_resp("hello", model="deepseek/deepseek-v4-flash")
+            _openai_resp("hello", model="deepseek/deepseek-v4-flash", headers=_PRIMARY_HEADERS)
         ])
         result = self._client(fake).complete(system="s", user_content="u")
         assert result.model == "deepseek/deepseek-v4-flash"
+        assert result.fallback_used is False
 
     def test_unresolvable_group_prefixed_fallback_raises(self):
         """Registry drift is loud. A `{group}-`-shaped name the local
@@ -2472,7 +2471,7 @@ models:
 
     def test_fallback_call_produces_a_priced_cost_row(self):
         records = []
-        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max")])
+        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS)])
         result = self._client(fake, sink=records.append).complete(
             system="s", user_content="u"
         )
@@ -2489,7 +2488,7 @@ models:
     def test_healthy_call_cost_row_is_not_marked_as_fallback(self):
         records = []
         fake = FakeOpenAI([
-            _openai_resp("hello", model="med-deepseek-v4-flash-max")
+            _openai_resp("hello", model="med-deepseek-v4-flash-max", headers=_PRIMARY_HEADERS)
         ])
         self._client(fake, sink=records.append).complete(
             system="s", user_content="u"
@@ -2500,14 +2499,14 @@ models:
     # ── deliverable 2: the result says a fallback served ─────────────────
 
     def test_fallback_used_is_true_when_a_non_primary_deployment_served(self):
-        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max")])
+        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS)])
         result = self._client(fake).complete(system="s", user_content="u")
         assert result.fallback_used is True
         assert result.served_deployment == "med-qwen3-max"
 
     def test_fallback_used_is_false_on_a_healthy_call(self):
         fake = FakeOpenAI([
-            _openai_resp("hello", model="med-deepseek-v4-flash-max")
+            _openai_resp("hello", model="med-deepseek-v4-flash-max", headers=_PRIMARY_HEADERS)
         ])
         result = self._client(fake).complete(system="s", user_content="u")
         assert result.fallback_used is False
@@ -2517,8 +2516,8 @@ models:
         """The `dropped_params` failure mode: a flag set on one call that
         attaches itself to every later result from the same client."""
         fake = FakeOpenAI([
-            _openai_resp("hello", model="med-qwen3-max"),
-            _openai_resp("hello", model="med-deepseek-v4-flash-max"),
+            _openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS),
+            _openai_resp("hello", model="med-deepseek-v4-flash-max", headers=_PRIMARY_HEADERS),
         ])
         client = self._client(fake)
         first = client.complete(system="s", user_content="u")
@@ -2537,7 +2536,7 @@ models:
     # ── deliverable 2: the transition is announced ───────────────────────
 
     def test_fallback_engagement_warns(self, caplog):
-        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max")])
+        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS)])
         with caplog.at_level(logging.WARNING, logger="krepis.llm"):
             self._client(fake).complete(system="s", user_content="u")
         assert any(
@@ -2548,8 +2547,8 @@ models:
 
     def test_primary_recovery_is_announced(self, caplog):
         fake = FakeOpenAI([
-            _openai_resp("hello", model="med-qwen3-max"),
-            _openai_resp("hello", model="med-deepseek-v4-flash-max"),
+            _openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS),
+            _openai_resp("hello", model="med-deepseek-v4-flash-max", headers=_PRIMARY_HEADERS),
         ])
         client = self._client(fake)
         client.complete(system="s", user_content="u")
@@ -2563,8 +2562,8 @@ models:
         """`_check_fallback_transition` is a TRANSITION detector; a group
         stuck on its fallback must not page once per call."""
         fake = FakeOpenAI([
-            _openai_resp("hello", model="med-qwen3-max"),
-            _openai_resp("hello", model="med-qwen3-max"),
+            _openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS),
+            _openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS),
         ])
         client = self._client(fake)
         with caplog.at_level(logging.WARNING, logger="krepis.llm"):
@@ -2574,7 +2573,6 @@ models:
             r for r in caplog.records if "FALLBACK ENGAGED" in r.getMessage()
         ]
         assert len(engaged) == 1, "one transition, two calls"
-        assert _llm._fallback_state["med"] is True
 
 
 class TestFallbackEntryAlert:
@@ -2583,18 +2581,23 @@ class TestFallbackEntryAlert:
     SPEC = TestServerSideFallbackIsVisibleAndPriceable.SPEC
 
     @pytest.fixture(autouse=True)
-    def _setup(self, tmp_path, monkeypatch):
+    def _setup(self, tmp_path, monkeypatch, fallback_marker):
         reg = tmp_path / "LLM_MODEL_REGISTRY.yaml"
         reg.write_text(TestServerSideFallbackIsVisibleAndPriceable._REGISTRY)
         monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(reg))
-        monkeypatch.setattr(_llm, "_fallback_state", {}, raising=True)
         self.calls = []
+        self.clears = []
 
         def fake_publish(message, **kwargs):
             self.calls.append((message, kwargs))
             return SimpleNamespace(any_ok=True)
 
+        def fake_clear(message, **kwargs):
+            self.clears.append((message, kwargs))
+            return SimpleNamespace(any_ok=True)
+
         monkeypatch.setattr("krepis.alerts.publish", fake_publish)
+        monkeypatch.setattr("krepis.alerts.publish_clear", fake_clear)
 
     def _client(self, fake):
         return LLMClient(
@@ -2605,37 +2608,46 @@ class TestFallbackEntryAlert:
         )
 
     def test_entry_alerts_with_group_primary_substitute_and_unknown_cause(self):
-        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max")])
+        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS)])
         result = self._client(fake).complete(system="s", user_content="u")
         assert len(self.calls) == 1
         message, kwargs = self.calls[0]
         assert "'med'" in message
         assert "med-deepseek-v4-flash-max" in message and "med-qwen3-max" in message
-        assert "failure cause unknown" in message
+        assert "primary failed; cause not reported by the router" in message
+        assert "LiteLLM proxy error log" in message
         assert kwargs["source"] == _llm.FALLBACK_ALERT_SOURCE
-        assert kwargs["dedup_key"]
+        assert kwargs["identity_key"] == "llm-fallback:med"
         assert result.fallback_alert_error is None
 
     def test_available_cause_is_named(self):
-        resp = _openai_resp("hello", model="med-qwen3-max")
-        resp.fallback_cause = "rate_limited"
+        resp = _openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS)
+        resp.test_headers = {
+            **_FALLBACK_HEADERS,
+            "x-litellm-fallback-errors": '[{"type":"RateLimitError","code":"429"},'
+            '{"type":"Timeout","code":"504"}]',
+        }
         self._client(FakeOpenAI([resp])).complete(system="s", user_content="u")
-        assert "failure cause rate_limited" in self.calls[0][0]
+        assert "failure cause: RateLimitError (429)" in self.calls[0][0]
+        assert "Timeout" not in self.calls[0][0]
 
     def test_repeat_calls_do_not_re_alert_and_recovery_rearms(self):
         fake = FakeOpenAI([
-            _openai_resp("a", model="med-qwen3-max"),
-            _openai_resp("b", model="med-qwen3-max"),
-            _openai_resp("c", model="med-deepseek-v4-flash-max"),
-            _openai_resp("d", model="med-qwen3-max"),
+            _openai_resp("a", model="med-qwen3-max", headers=_FALLBACK_HEADERS),
+            _openai_resp("b", model="med-qwen3-max", headers=_FALLBACK_HEADERS),
+            _openai_resp("c", model="med-deepseek-v4-flash-max", headers=_PRIMARY_HEADERS),
+            _openai_resp("d", model="med-qwen3-max", headers=_FALLBACK_HEADERS),
         ])
         client = self._client(fake)
         for _ in range(4):
             client.complete(system="s", user_content="u")
         assert len(self.calls) == 2, "episode 1 once, recovery, episode 2 once"
+        assert len(self.clears) == 1
+        assert "PRIMARY RESTORED" in self.clears[0][0]
+        assert self.clears[0][1]["identity_key"] == self.calls[0][1]["identity_key"]
 
     def test_healthy_call_publishes_nothing(self):
-        fake = FakeOpenAI([_openai_resp("a", model="med-deepseek-v4-flash-max")])
+        fake = FakeOpenAI([_openai_resp("a", model="med-deepseek-v4-flash-max", headers=_PRIMARY_HEADERS)])
         self._client(fake).complete(system="s", user_content="u")
         assert self.calls == []
 
@@ -2646,7 +2658,7 @@ class TestFallbackEntryAlert:
             raise RuntimeError("transport down")
 
         monkeypatch.setattr("krepis.alerts.publish", boom)
-        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max")])
+        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS)])
         with caplog.at_level(logging.ERROR, logger="krepis.llm"):
             result = self._client(fake).complete(system="s", user_content="u")
         assert result.text == "hello"
@@ -2658,7 +2670,7 @@ class TestFallbackEntryAlert:
         monkeypatch.setattr(
             "krepis.alerts.publish", lambda m, **k: SimpleNamespace(any_ok=False)
         )
-        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max")])
+        fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS)])
         result = self._client(fake).complete(system="s", user_content="u")
         assert result.text == "hello"
         assert result.fallback_alert_error

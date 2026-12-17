@@ -49,7 +49,7 @@
     "string",
     "null"
    ],
-   "description": "The caller's free-form severity string before normalization; null when the origin has no severity concept (direct Telegram sends)."
+   "description": "The caller's free-form severity string before normalization; null when the origin supplies no severity (for example webpush.send_push)."
   },
   "body": {
    "type": "string",
