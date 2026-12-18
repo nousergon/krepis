@@ -6,7 +6,6 @@ registering the provider. The proxy's deployment config owns the socket path.
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 import json
 import math
 import os
@@ -76,9 +75,9 @@ async def _exchange(path: str, payload: bytes) -> dict:
         await writer.drain()
         return await read_frame(reader)
     finally:
-        writer.close()
-        with suppress(OSError):
-            await writer.wait_closed()
+        # On timeout the worker may not be reading. Closing gracefully would
+        # wait for its buffer to drain after the request budget has expired.
+        writer.transport.abort()
 
 
 class SubscriptionProvider(CustomLLM):

@@ -151,8 +151,11 @@ class SubscriptionWorker:
                     "receipt_id": receipt.receipt_id if receipt else None,
                     "elapsed_ms": int((time.monotonic() - start) * 1000),
                 }))
-                with suppress(OSError):
-                    await writer.wait_closed()
+                try:
+                    budget = min(1, remaining(request.deadline_ns)) if request else 1
+                    await asyncio.wait_for(writer.wait_closed(), timeout=budget)
+                except (OSError, TimeoutError, asyncio.TimeoutError):
+                    writer.transport.abort()
 
     async def _run(self, request: SubscriptionRequest, reader: asyncio.StreamReader) -> SubscriptionResult:
         budget = remaining(request.deadline_ns)
