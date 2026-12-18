@@ -20,8 +20,6 @@ from .subscription_wire import BUSY, VERSION, SubscriptionRequest, frame, read_f
 from .workload_admission import ContentRequest, admit_content
 
 _LOG = logging.getLogger(__name__)
-_WINDOW_MARKERS = frozenset({"Claude AI usage limit reached", "usage_limit_reached",
-                             "You've hit your usage limit"})
 
 
 class SubscriptionUnavailable(ValueError):
@@ -85,7 +83,7 @@ def dispatch(request: SubscriptionRequest, deployment: SubscriptionDeployment, *
         result = adapter(replace(content_request, timeout_seconds=timeout), candidate, request.text)
     except NativeExecutionError as error:
         # A generic 429 or a marker embedded in generated output is ambiguous.
-        if error.diagnostic_markers.intersection(runner.usage_limit_markers).intersection(_WINDOW_MARKERS):
+        if error.diagnostic_markers.intersection(runner.window_markers):
             raise SubscriptionWindowExhausted from None
         raise
     if observed is None or result.trace_id != observed.receipt_id or result.served_model != observed.served_model:

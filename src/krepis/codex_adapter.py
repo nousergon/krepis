@@ -35,7 +35,9 @@ _DISABLED_FEATURES = (
 #: Fixed texts the Codex CLI prints when the ChatGPT plan's usage is exhausted: the
 #: CLI's own message prefix and the service's error type. A failed run reports which
 #: one it saw, so a plan limit is not mistaken for a broken deployment.
-USAGE_LIMIT_MARKERS = ("You've hit your usage limit", "usage_limit_reached")
+#: Both name the plan's usage window explicitly.
+WINDOW_MARKERS = ("You've hit your usage limit", "usage_limit_reached")
+USAGE_LIMIT_MARKERS = WINDOW_MARKERS
 _MAX_CATALOG_BYTES = 1024 * 1024
 
 

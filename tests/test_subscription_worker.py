@@ -67,3 +67,13 @@ def test_dispatch_withholds_cli_text_until_allowed_receipt_and_fences_replay(tmp
         attempt("b" * 32, "other")
     result = attempt("c" * 32, "observed")
     assert (result.served_model, result.text) == ("observed", "answer")
+
+
+def test_window_markers_are_each_runners_own_subset_of_its_usage_markers():
+    """The worker names a seat-window refusal only from the adapter's own markers, so editing an
+    adapter's marker cannot turn that refusal into outcome_unknown."""
+    from krepis.native_runners import RUNNERS
+
+    for runner in RUNNERS.values():
+        assert runner.window_markers and set(runner.window_markers) <= set(runner.usage_limit_markers), runner.kind
+    assert "rate_limit_error" not in RUNNERS["claude"].window_markers  # a generic 429 is not a window
