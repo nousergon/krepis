@@ -88,6 +88,21 @@ def _route(registry: Registry, group: str, mid: str, revision: str) -> NativeRou
     ), _text(entry.get("model")), _text(native["deployment_ref"]), frozenset(served_members))
 
 
+def resolve_subscription_route(source: Registry, group: str, route_id: str) -> NativeRoute:
+    """Resolve a router-qualified native subscription within a trusted binding."""
+    raw: object = source.doc.get("native_registry")
+    if not isinstance(raw, dict):
+        raise ServiceRefused("native content registry unavailable")
+    section = cast(dict[str, object], raw)
+    if type(section.get("schema_version")) is not int or section["schema_version"] != 1:
+        raise ServiceRefused("unsupported native content registry")
+    registry = Registry(source.path, section)
+    if (route_id not in registry.live_group_ids(group, transport="native")
+            or registry.models[route_id].get("router_qualified") is not True):
+        raise ServiceRefused("subscription route unavailable")
+    return _route(registry, group, route_id, registry.snapshot_revision())
+
+
 @dataclass(frozen=True)
 class ContentReadiness:
     """Authenticated local admission snapshot; not a reservation or quota probe."""
