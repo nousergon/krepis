@@ -358,18 +358,11 @@ DEFAULT_DEDUP_BUCKET: Final[str] = _dedup.DEFAULT_DEDUP_BUCKET
 DEDUP_MARKER_PREFIX: Final[str] = "_alerts/_dedup"
 DEFAULT_DEDUP_WINDOW_MIN: Final[int] = 60
 
-# ── Chat cooldown: one chat message per condition per 24 hours ───────────
-# Brian, 2026-11-30: "we should cut all alerts to max 1 every 24 hours and
-# all alerts and errors that need fixes should be routed to the evening
-# sweep". The caller's own dedup_key cannot carry that rule: box-health keys
-# a failing timer per RUN, so a 10-minute timer that keeps failing paged
-# every 10 minutes under a fresh key each time. This cooldown is keyed on
-# what the reader SEES instead: the source plus the message with every digit
-# run folded to `#`, so run timestamps, counts and ids cannot make one
-# standing condition look like a new one. A repeat inside the window is
-# demoted to tracked-only: no Telegram, muted SNS topic, still on the bus and
-# so still on /page/incidents for the nightly sweep. Fails OPEN: an
-# unreadable marker sends, because a lost page is worse than a repeat.
+# ── Chat cooldown: one chat message per key per 24 hours ─────────────
+# A keyed publish uses its dedup receipt to track the last confirmed chat
+# send. Unkeyed publishes keep their atomic cooldown on the visible condition:
+# source and message with digits folded, so timestamps do not create new keys.
+# A cooled emission still reaches the muted SNS topic and the incident bus.
 CHAT_COOLDOWN_MIN: Final[int] = 1440
 CHAT_COOLDOWN_PREFIX: Final[str] = "_alerts/_chat_cooldown"
 _DIGITS = re.compile(r"\d+")
@@ -1431,6 +1424,7 @@ def _write_dedup_marker(
     *,
     dedup_key: str,
     formatted_message: str,
+    chat_sent: bool = False,
 ) -> None:
     """Persist (or refresh) the dedup marker after a successful publish.
 
@@ -1438,7 +1432,7 @@ def _write_dedup_marker(
     """
     _dedup.write_marker(
         bucket, marker_key,
-        dedup_key=dedup_key, message_preview=formatted_message,
+        dedup_key=dedup_key, message_preview=formatted_message, chat_sent=chat_sent,
     )
 
 
@@ -1482,7 +1476,8 @@ def publish(
     ``dedup_window_min`` minutes (default ``60``; ``None`` = forever),
     the publish is suppressed and :attr:`PublishResult.dedup_skipped`
     is True. After a successful fresh publish, the marker is written
-    (or refreshed) with an incremented ``publish_count``. Use cases:
+    (or refreshed) with an incremented ``publish_count``. Chat cooldown
+    reads the last confirmed chat send from this same receipt. Use cases:
 
     - **One email per cost anomaly** even when ``evaluate.py`` runs
       multiple times for the same date — pass a deterministic
@@ -1887,25 +1882,6 @@ def publish(
                 f"is open (kind {down.get('kind_key')})"
             )
 
-    # ── Chat cooldown (24h per visible condition) ────────────────────────
-    # After the tier gate, so it only ever QUIETENS: a page or notify-silent
-    # emission whose condition already reached the chat inside the window is
-    # recorded tracked-only instead. Before the caller's dedup check, which
-    # still suppresses outright exactly as it did.
-    cooldown_marker: str | None = None
-    if telegram and result.tier != alert_tiers.TIER_TRACKED_ONLY:
-        cooldown_id = chat_cooldown_key(source, message)
-        cooldown_marker = _dedup.marker_key(cooldown_id, marker_prefix=CHAT_COOLDOWN_PREFIX)
-        cooled, cooled_reason = _chat_cooldown_check(bucket, cooldown_marker)
-        if cooled:
-            result.tier = alert_tiers.TIER_TRACKED_ONLY
-            result.chat_cooldown_held = True
-            result.tier_reason += (
-                f"; held tracked-only — the same condition reached the chat "
-                f"within {CHAT_COOLDOWN_MIN // 60}h ({cooled_reason})"
-            )
-            cooldown_marker = None
-
     # ── No operator action → tracked-only (Brian 2026-12-07) ─────────────
     if (
         telegram
@@ -1921,9 +1897,6 @@ def publish(
             "; held tracked-only — no operator action declared, so it goes to "
             "the alert log and the evening sweep, not the chat"
         )
-        cooldown_marker = None
-
-    tier = result.tier
 
     # ── Dedup check (pre-publish) ────────────────────────────────────────
     marker_key: str | None = None
@@ -1942,6 +1915,30 @@ def publish(
                 dedup_key, reason,
             )
             return result
+
+    # A keyed publish reads the same receipt for both windows. The cooldown
+    # checks actual chat delivery, so a prior SNS-only record never holds it.
+    cooldown_marker: str | None = None
+    cooldown_id: str | None = None
+    if telegram and result.tier != alert_tiers.TIER_TRACKED_ONLY:
+        if marker_key:
+            cooled, reason = _dedup.check_marker(
+                bucket, marker_key, dedup_window_min=CHAT_COOLDOWN_MIN, chat_only=True,
+            )
+        else:
+            cooldown_id = chat_cooldown_key(source, message)
+            cooldown_marker = _dedup.marker_key(cooldown_id, marker_prefix=CHAT_COOLDOWN_PREFIX)
+            cooled, reason = _chat_cooldown_check(bucket, cooldown_marker)
+        if cooled:
+            result.tier = alert_tiers.TIER_TRACKED_ONLY
+            result.chat_cooldown_held = True
+            result.tier_reason += (
+                f"; held tracked-only — the same key reached the chat "
+                f"within {CHAT_COOLDOWN_MIN // 60}h ({reason})"
+            )
+            cooldown_marker = None
+
+    tier = result.tier
 
     # ── Publish ──────────────────────────────────────────────────────────
     if sns:
@@ -1969,10 +1966,10 @@ def publish(
         # already wrote the durable record to the muted topic and the §7.3 bus
         # event fires below, so the finding is readable on the console and
         # actionable by the drain — it simply does not interrupt anyone.
-        # `ok=True` because the finding WAS delivered to its declared surface:
-        # a Bash caller's `|| echo 'alert failed'` must not fire here.
+        # Intentional tracked-only routing counts as reaching its declared
+        # surface. A cooldown hold records that the chat send was suppressed.
         result.telegram = ChannelResult(
-            ok=True,
+            ok=not result.chat_cooldown_held,
             detail=(
                 f"not sent (tier={alert_tiers.TIER_TRACKED_ONLY}); recorded on "
                 f"the muted SNS topic and the overseer bus — "
@@ -2054,22 +2051,17 @@ def publish(
                     ),
                 )
 
-    # The cooldown starts only when a chat message actually went out.
-    if (
-        cooldown_marker
-        and result.telegram.ok
-        and result.telegram_destination != DESTINATION_CONSOLE_ONLY
-    ):
-        _chat_cooldown_write(
-            bucket, cooldown_marker,
-            cooldown_id=chat_cooldown_key(source, message), preview=formatted,
-        )
+    chat_sent = result.telegram.ok and result.telegram_destination in {
+        DESTINATION_OPERATOR_CHAT, DESTINATION_LOG_CHAT,
+    }
+    if cooldown_marker and cooldown_id and chat_sent:
+        _chat_cooldown_write(bucket, cooldown_marker, cooldown_id=cooldown_id, preview=formatted)
 
-    # ── Dedup marker write (post-publish, only if any channel succeeded) ─
-    if marker_key and (result.sns.ok or result.telegram.ok):
+    # A cooled send remains a tracked record, without refreshing the receipt.
+    if marker_key and dedup_key and not result.chat_cooldown_held and (result.sns.ok or result.telegram.ok):
         _write_dedup_marker(
             bucket, marker_key,
-            dedup_key=dedup_key, formatted_message=formatted,
+            dedup_key=dedup_key, formatted_message=formatted, chat_sent=chat_sent,
         )
 
     # ── Overseer intake event (side-channel; best-effort, never raises) ──

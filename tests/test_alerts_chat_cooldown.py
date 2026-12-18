@@ -66,6 +66,7 @@ def test_a_repeat_inside_24h_is_recorded_not_sent(run):
     assert len(sends) == 1
     assert not first.chat_cooldown_held
     assert second.chat_cooldown_held
+    assert not second.telegram.ok
     assert second.tier == "tracked-only"
     assert second.event_emitted is True  # still on the bus, so on /page/incidents
     assert list(store.values()) == [1]

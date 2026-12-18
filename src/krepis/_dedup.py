@@ -85,6 +85,7 @@ def check_marker(
     key: str,
     *,
     dedup_window_min: int | None,
+    chat_only: bool = False,
 ) -> tuple[bool, str]:
     """Check whether a recent effect for this marker key is still in window.
 
@@ -98,16 +99,17 @@ def check_marker(
     because the marker bucket was unreachable.
 
     ``dedup_window_min=None`` means "forever" — any existing marker
-    suppresses subsequent effects indefinitely.
+    suppresses subsequent effects indefinitely. With `chat_only`, only a
+    confirmed chat send counts, including when the window is indefinite.
     """
     try:
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
         from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
     except ImportError as exc:
         return False, f"boto3 unavailable: {exc!r}"
-    client = boto3.client("s3")
     try:
-        resp = cast("_S3MarkerClient", client).get_object(Bucket=bucket, Key=key)
+        client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        resp = client.get_object(Bucket=bucket, Key=key)
         payload = json.loads(resp["Body"].read())
     except ClientError as exc:
         # botocore leaves ClientError.response unannotated; it is the parsed
@@ -125,10 +127,15 @@ def check_marker(
         )
         return False, f"marker parse error: {exc!r}"
 
+    if chat_only:
+        last_at_str = payload.get("last_chat_at")
+        if not last_at_str:
+            return False, "marker has no confirmed chat send"
+    else:
+        last_at_str = payload.get("last_published_at") or payload.get("first_published_at")
     if dedup_window_min is None:
         return True, "marker exists; dedup_window_min=None (forever)"
 
-    last_at_str = payload.get("last_published_at") or payload.get("first_published_at")
     if not last_at_str:
         return False, "marker missing timestamp"
     try:
@@ -155,6 +162,7 @@ def write_marker(
     *,
     dedup_key: str,
     message_preview: str,
+    chat_sent: bool = False,
 ) -> None:
     """Persist (or refresh) the dedup marker after a successful effect.
 
@@ -175,11 +183,13 @@ def write_marker(
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     first_published_at = now_iso
     publish_count = 1
+    last_chat_at = None
     try:
         resp = cast("_S3MarkerClient", client).get_object(Bucket=bucket, Key=key)
         prior = json.loads(resp["Body"].read())
         first_published_at = prior.get("first_published_at", now_iso)
         publish_count = int(prior.get("publish_count", 0)) + 1
+        last_chat_at = prior.get("last_chat_at")
     except ClientError as exc:
         # botocore leaves ClientError.response unannotated; it is the parsed
         # error body, whose "Error" member maps string keys to strings.
@@ -198,6 +208,8 @@ def write_marker(
         "publish_count": publish_count,
         "message_preview": message_preview[:200],
     }
+    if chat_sent or last_chat_at:
+        payload["last_chat_at"] = now_iso if chat_sent else last_chat_at
     try:
         cast("_S3MarkerClient", client).put_object(
             Bucket=bucket,

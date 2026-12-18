@@ -14,6 +14,7 @@ rely on stable contract semantics across lib versions.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -379,11 +380,16 @@ def fake_boto3_with_s3():
             )
         body = MagicMock()
         body.read.return_value = store[Key]
-        return {"Body": body}
+        return {"Body": body, "ETag": str(hash(store[Key]))}
 
-    def _put_object(*, Bucket, Key, Body, ContentType=None):
+    def _put_object(*, Bucket, Key, Body, ContentType=None, IfNoneMatch=None, IfMatch=None):
+        present = Key in store
+        if (IfNoneMatch == "*" and present) or (
+            IfMatch is not None and (not present or IfMatch != str(hash(store[Key])))
+        ):
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         store[Key] = Body if isinstance(Body, bytes) else Body.encode()
-        return {"ETag": '"deadbeef"'}
+        return {"ETag": str(hash(store[Key]))}
 
     s3_client.get_object.side_effect = _get_object
     s3_client.put_object.side_effect = _put_object
@@ -648,6 +654,57 @@ class TestPublishWithDedup:
         assert "within 60min window" in result.dedup_reason
         assert result.any_ok is True  # treats suppressed as success
         sns.publish.assert_not_called()
+
+    @pytest.mark.chat_cooldown
+    def test_dated_keys_page_on_consecutive_days(self, fake_boto3_with_s3, monkeypatch):
+        fake, _sts, sns, _s3, store = fake_boto3_with_s3
+
+        class Clock(datetime):
+            now_at = datetime(2026, 12, 21, 14, 31, tzinfo=timezone.utc)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.now_at.astimezone(tz)
+
+        monkeypatch.setattr(alerts._dedup, "datetime", Clock)
+        page_topic = "arn:aws:sns:us-east-1:000000000000:page"
+        monkeypatch.setattr(alerts, "_muted_topic_arn", lambda _: page_topic + "-muted")
+        monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+        with (
+            patch.dict("sys.modules", {"boto3": fake}),
+            patch.object(alerts, "_publish_telegram", return_value=alerts.ChannelResult(ok=True)) as chat,
+        ):
+            for day, minute in ((21, 31), (22, 30)):
+                Clock.now_at = datetime(2026, 12, day, 14, minute, tzinfo=timezone.utc)
+                result = alerts.publish(
+                    f"Gateway unavailable on {Clock.now_at.date()}",
+                    severity="critical",
+                    source="test-gateway",
+                    sns_topic_arn=page_topic,
+                    dedup_key=f"gateway-unavailable-{Clock.now_at.date()}",
+                )
+                assert result.tier == "page"
+                assert result.telegram.ok
+                assert not result.chat_cooldown_held
+
+            Clock.now_at = Clock.now_at.replace(hour=16)
+            repeat = alerts.publish(
+                "Gateway unavailable on 2026-12-22",
+                severity="critical",
+                source="test-gateway",
+                sns_topic_arn=page_topic,
+                dedup_key="gateway-unavailable-2026-12-22",
+            )
+        assert chat.call_count == 2
+        assert [call.kwargs["TopicArn"] for call in sns.publish.call_args_list] == [
+            page_topic, page_topic, page_topic + "-muted",
+        ]
+        assert repeat.chat_cooldown_held
+        assert not repeat.telegram.ok
+        assert set(store) == {
+            alerts._dedup_marker_key(f"gateway-unavailable-2026-12-{day}")
+            for day in (21, 22)
+        }
 
     def test_expired_window_allows_fresh_publish(self, fake_boto3_with_s3):
         """A marker older than the window should allow a fresh publish.
