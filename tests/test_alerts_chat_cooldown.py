@@ -41,11 +41,17 @@ def run(monkeypatch):
     monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
     monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **kw: True)
     store: dict[str, int] = {}
-    monkeypatch.setattr(alerts, "_chat_cooldown_check", lambda b, m: (m in store, "marker"))
-    monkeypatch.setattr(
-        alerts, "_chat_cooldown_write",
-        lambda b, m, **k: store.__setitem__(m, store.get(m, 0) + 1),
-    )
+    def claim(bucket, marker, **kwargs):
+        if marker in store:
+            return False, "marker", None
+
+        def settle(sent):
+            if sent:
+                store[marker] = store.get(marker, 0) + 1
+
+        return True, "claimed", settle
+
+    monkeypatch.setattr(alerts._dedup, "claim_chat_marker", claim)
     sends: list[str] = []
 
     def _send(text, disable_notification=False, bot_token=None, chat_id=None, message_thread_id=None):
@@ -74,7 +80,9 @@ def test_a_repeat_inside_24h_is_recorded_not_sent(run):
 
 def test_an_unreadable_marker_sends(run, monkeypatch):
     publish, sends, _store = run
-    monkeypatch.setattr(alerts, "_chat_cooldown_check", lambda b, m: (False, "marker check error"))
+    monkeypatch.setattr(
+        alerts._dedup, "claim_chat_marker", lambda *a, **kw: (True, "marker check error", None),
+    )
     publish(_BOX.format(t="1"))
     publish(_BOX.format(t="2"))
     assert len(sends) == 2

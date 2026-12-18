@@ -224,7 +224,7 @@ import socket
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Final, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 from krepis import _dedup, alert_tiers, fleet_events, s3_surface
 from krepis.logging import redact_secrets
@@ -359,9 +359,8 @@ DEDUP_MARKER_PREFIX: Final[str] = "_alerts/_dedup"
 DEFAULT_DEDUP_WINDOW_MIN: Final[int] = 60
 
 # ── Chat cooldown: one chat message per key per 24 hours ─────────────
-# A keyed publish uses its dedup receipt to track the last confirmed chat
-# send. Unkeyed publishes keep their atomic cooldown on the visible condition:
-# source and message with digits folded, so timestamps do not create new keys.
+# By default the cooldown follows the visible condition: source and message
+# with digits folded, so timestamps and per-run keys do not create new pages.
 # A cooled emission still reaches the muted SNS topic and the incident bus.
 CHAT_COOLDOWN_MIN: Final[int] = 1440
 CHAT_COOLDOWN_PREFIX: Final[str] = "_alerts/_chat_cooldown"
@@ -504,22 +503,6 @@ def chat_cooldown_key(source: str | None, message: str) -> str:
     folded = _SPACE.sub(" ", _DIGITS.sub("#", message)).strip().lower()
     return f"chat24h:{source or ''}:{folded[:2000]}"
 
-
-def _chat_cooldown_check(bucket: str, marker: str) -> tuple[bool, str]:
-    """``(cooled, reason)``; when not cooled, this caller now HOLDS the marker.
-
-    Atomic claim, not check-then-write: concurrent senders of one condition
-    used to all pass a read and all send (about 30 identical messages on
-    2026-12-07, alpha-engine-config-I14071). Exactly one wins the claim.
-    """
-    claimed, reason = _dedup.claim_marker(
-        bucket, marker, dedup_window_min=CHAT_COOLDOWN_MIN, dedup_key=marker,
-    )
-    return (not claimed), reason
-
-
-def _chat_cooldown_write(bucket: str, marker: str, *, cooldown_id: str, preview: str) -> None:
-    _dedup.write_marker(bucket, marker, dedup_key=cooldown_id, message_preview=preview)
 
 # ── No operator action → no chat message (Brian, 2026-12-03 and 12-07) ──
 # "why am i still getting all this crap?" — every message he quoted ended
@@ -922,6 +905,11 @@ class PublishResult:
     neither channel is attempted; :attr:`any_ok` still reports True
     (the alert is logically in the operator's hands by virtue of the
     earlier successful publish).
+
+    A chat cooldown hold sets :attr:`chat_cooldown_held` and reports
+    ``telegram.ok=False``. Successful delivery to the muted SNS topic
+    keeps :attr:`any_ok` true. With Telegram alone, :attr:`any_ok` is false
+    and the publish CLI exits 1, even if the intake event was recorded.
     """
 
     sns: ChannelResult = field(default_factory=lambda: ChannelResult(ok=False, detail="not attempted"))
@@ -1424,7 +1412,6 @@ def _write_dedup_marker(
     *,
     dedup_key: str,
     formatted_message: str,
-    chat_sent: bool = False,
 ) -> None:
     """Persist (or refresh) the dedup marker after a successful publish.
 
@@ -1432,7 +1419,7 @@ def _write_dedup_marker(
     """
     _dedup.write_marker(
         bucket, marker_key,
-        dedup_key=dedup_key, message_preview=formatted_message, chat_sent=chat_sent,
+        dedup_key=dedup_key, message_preview=formatted_message,
     )
 
 
@@ -1446,6 +1433,7 @@ def publish(
     sns_topic_arn: str | None = None,
     dedup_key: str | None = None,
     dedup_window_min: int | None = DEFAULT_DEDUP_WINDOW_MIN,
+    chat_cooldown: Literal["message", "key"] = "message",
     dedup_bucket: str | None = None,
     dry_run: bool = False,
     state: str = ALERT_STATE_OPENED,
@@ -1470,14 +1458,12 @@ def publish(
     tests, or for callers that have a narrower target).
 
     **Dedup** (v0.24.0). When ``dedup_key`` is provided, the call
-    checks an S3 marker at
-    ``s3://{dedup_bucket}/_alerts/_dedup/{sha1(dedup_key)[:16]}.json``.
+    checks an S3 marker under ``_alerts/_dedup/`` named for the hashed key.
     If the marker exists and the last publish for that key is within
     ``dedup_window_min`` minutes (default ``60``; ``None`` = forever),
     the publish is suppressed and :attr:`PublishResult.dedup_skipped`
     is True. After a successful fresh publish, the marker is written
-    (or refreshed) with an incremented ``publish_count``. Chat cooldown
-    reads the last confirmed chat send from this same receipt. Use cases:
+    (or refreshed) with an incremented ``publish_count``. Use cases:
 
     - **One email per cost anomaly** even when ``evaluate.py`` runs
       multiple times for the same date — pass a deterministic
@@ -1529,6 +1515,13 @@ def publish(
         publish is allowed for the same ``dedup_key``. Default
         ``60``. Pass ``None`` for "forever" (publish once per
         ``dedup_key`` for the lifetime of the marker bucket).
+    :param chat_cooldown: Identity for the 24-hour chat cooldown. The
+        default, ``"message"``, folds digits and whitespace in the message
+        and includes the source. Use ``"key"`` with a stable ``dedup_key``,
+        such as a dated condition that should page again on the next date.
+        Operator chat and log chat have separate cooldown receipts. In key
+        mode the publish dedup window is also scoped to the chat destination,
+        and a failed chat send leaves the publish eligible to retry.
     :param dedup_bucket: S3 bucket holding the markers. Defaults to
         ``alpha-engine-research`` (the shared corpus bucket).
     :param dry_run: Also turned on, for every ``publish`` in the process,
@@ -1640,6 +1633,10 @@ def publish(
         raise ValueError(
             f"alerts.publish: unknown state {state!r}; expected one of {ALERT_STATES}"
         )
+    if chat_cooldown not in ("message", "key"):
+        raise ValueError("alerts.publish: chat_cooldown must be 'message' or 'key'")
+    if chat_cooldown == "key" and not dedup_key:
+        raise ValueError("alerts.publish: chat_cooldown='key' requires a dedup_key")
     # An emission that carries a dedup_key already has a stable condition
     # identity; reuse it so pre-existing publishers pair for free. The reverse
     # is NEVER done — identity_key is not fed back into the dedup check, or a
@@ -1898,10 +1895,53 @@ def publish(
             "the alert log and the evening sweep, not the chat"
         )
 
+    tier = result.tier
+    resolved = None
+    destination_reason = ""
+    log_chat_id, log_thread_id = (None, None)
+    settle_chat: Callable[[bool], None] | None = None
+    if telegram and tier != alert_tiers.TIER_TRACKED_ONLY:
+        # ── Destination resolution (alpha-engine-config-I7857) ───────────
+        # Runs here rather than at the top of `publish` so the dry-run
+        # short-circuit and the test-env guard keep their promise of
+        # constructing no client and reading no secret. Every path out of
+        # `resolve_destination` names a destination that DELIVERS: the
+        # unconfigured case is the operator chat plus a WARNING, never a
+        # drop.
+        if destination != DESTINATION_OPERATOR_CHAT:
+            # Skip the secret read entirely when the caller (or the severity,
+            # checked below) can only mean the operator chat — an incident
+            # must not wait on a secrets round-trip for a destination it was
+            # never going to use.
+            if (
+                destination is not None
+                or tier != alert_tiers.TIER_PAGE
+                or severity.lower() not in SEVERITY_PHONE_PUSH
+            ):
+                log_chat_id, log_thread_id = _resolve_log_chat()
+        # A notify-silent emission prefers the LOG chat when one is
+        # configured: delivered and readable, out of the incident channel.
+        # `resolve_destination`'s own fallback still applies — an unconfigured
+        # log chat delivers to the operator chat rather than dropping the
+        # finding (alpha-engine-config-I7857).
+        effective_destination = destination
+        if effective_destination is None and tier == alert_tiers.TIER_NOTIFY_SILENT:
+            effective_destination = DESTINATION_LOG_CHAT
+        resolved, destination_reason = resolve_destination(
+            severity,
+            destination=effective_destination,
+            console_artifact=console_artifact,
+            log_chat_id=log_chat_id,
+        )
+
     # ── Dedup check (pre-publish) ────────────────────────────────────────
-    marker_key: str | None = None
-    if dedup_key:
-        marker_key = _dedup_marker_key(dedup_key)
+    keyed_marker = _dedup_marker_key(dedup_key) if dedup_key else None
+    marker_key = keyed_marker
+    if keyed_marker and chat_cooldown == "key" and resolved == DESTINATION_LOG_CHAT:
+        # A recent log notice has its own publish receipt as well as its own
+        # cooldown. The publish window must also leave an operator page free.
+        marker_key = f"{keyed_marker.removesuffix('.json')}.log_notice.json"
+    if marker_key:
         within_window, reason = _check_dedup_marker(
             bucket, marker_key, dedup_window_min=dedup_window_min,
         )
@@ -1916,29 +1956,26 @@ def publish(
             )
             return result
 
-    # A keyed publish reads the same receipt for both windows. The cooldown
-    # checks actual chat delivery, so a prior SNS-only record never holds it.
-    cooldown_marker: str | None = None
-    cooldown_id: str | None = None
-    if telegram and result.tier != alert_tiers.TIER_TRACKED_ONLY:
-        if marker_key:
-            cooled, reason = _dedup.check_marker(
-                bucket, marker_key, dedup_window_min=CHAT_COOLDOWN_MIN, chat_only=True,
-            )
+    if resolved in (DESTINATION_OPERATOR_CHAT, DESTINATION_LOG_CHAT):
+        if chat_cooldown == "key" and keyed_marker and dedup_key:
+            # Keep keyed chat receipts under the existing dedup grant.
+            cooldown_id = dedup_key
+            cooldown_marker = f"{keyed_marker.removesuffix('.json')}.{resolved}.json"
         else:
             cooldown_id = chat_cooldown_key(source, message)
-            cooldown_marker = _dedup.marker_key(cooldown_id, marker_prefix=CHAT_COOLDOWN_PREFIX)
-            cooled, reason = _chat_cooldown_check(bucket, cooldown_marker)
-        if cooled:
-            result.tier = alert_tiers.TIER_TRACKED_ONLY
-            result.chat_cooldown_held = True
-            result.tier_reason += (
-                f"; held tracked-only — the same key reached the chat "
-                f"within {CHAT_COOLDOWN_MIN // 60}h ({reason})"
+            cooldown_marker = _dedup.marker_key(
+                cooldown_id, marker_prefix=CHAT_COOLDOWN_PREFIX,
             )
-            cooldown_marker = None
-
-    tier = result.tier
+            if resolved == DESTINATION_LOG_CHAT:
+                cooldown_marker = f"{cooldown_marker.removesuffix('.json')}.{resolved}.json"
+        claimed, reason, settle_chat = _dedup.claim_chat_marker(
+            bucket, cooldown_marker, dedup_key=cooldown_id,
+            dedup_window_min=CHAT_COOLDOWN_MIN,
+        )
+        if not claimed:
+            tier = result.tier = alert_tiers.TIER_TRACKED_ONLY
+            result.chat_cooldown_held = True
+            result.tier_reason += f"; held tracked-only — chat cooldown ({reason})"
 
     # ── Publish ──────────────────────────────────────────────────────────
     if sns:
@@ -1976,42 +2013,9 @@ def publish(
                 f"{result.tier_reason}"
             ),
         )
-    elif telegram:
-        # ── Destination resolution (alpha-engine-config-I7857) ───────────
-        # Runs here rather than at the top of `publish` so the dry-run
-        # short-circuit and the test-env guard keep their promise of
-        # constructing no client and reading no secret. Every path out of
-        # `resolve_destination` names a destination that DELIVERS: the
-        # unconfigured case is the operator chat plus a WARNING, never a
-        # drop.
-        log_chat_id, log_thread_id = (None, None)
-        if destination != DESTINATION_OPERATOR_CHAT:
-            # Skip the secret read entirely when the caller (or the severity,
-            # checked below) can only mean the operator chat — an incident
-            # must not wait on a secrets round-trip for a destination it was
-            # never going to use.
-            if (
-                destination is not None
-                or tier != alert_tiers.TIER_PAGE
-                or severity.lower() not in SEVERITY_PHONE_PUSH
-            ):
-                log_chat_id, log_thread_id = _resolve_log_chat()
-        # A notify-silent emission prefers the LOG chat when one is
-        # configured: delivered and readable, out of the incident channel.
-        # `resolve_destination`'s own fallback still applies — an unconfigured
-        # log chat delivers to the operator chat rather than dropping the
-        # finding (alpha-engine-config-I7857).
-        effective_destination = destination
-        if effective_destination is None and tier == alert_tiers.TIER_NOTIFY_SILENT:
-            effective_destination = DESTINATION_LOG_CHAT
-        resolved, reason = resolve_destination(
-            severity,
-            destination=effective_destination,
-            console_artifact=console_artifact,
-            log_chat_id=log_chat_id,
-        )
+    elif resolved is not None:
         result.telegram_destination = resolved
-        result.destination_reason = reason
+        result.destination_reason = destination_reason
 
         if resolved == DESTINATION_CONSOLE_ONLY:
             # Delivered, not dropped: the caller named the durable surface it
@@ -2030,38 +2034,47 @@ def publish(
             # Suppress send_message's auto-emit hook — this publish call emits
             # one rich event itself below; without the guard every publish
             # would land twice on the Overseer intake bus.
-            with fleet_events.suppress_emission():
-                result.telegram = _publish_telegram(
-                    telegram_text,
-                    severity=severity,
-                    # The tier decides the buzz. `silent=False` is still an
-                    # explicit caller demand for a push and is honoured
-                    # (alpha-engine-config-I9916); `None` at a non-page tier
-                    # now means silent rather than severity-derived.
-                    silent=(
-                        silent if silent is not None
-                        else (tier != alert_tiers.TIER_PAGE or None)
-                    ),
-                    parse_mode=parse_mode,
-                    informational=informational,
-                    destination=resolved,
-                    chat_id=log_chat_id if resolved == DESTINATION_LOG_CHAT else None,
-                    message_thread_id=(
-                        log_thread_id if resolved == DESTINATION_LOG_CHAT else None
-                    ),
-                )
-
-    chat_sent = result.telegram.ok and result.telegram_destination in {
-        DESTINATION_OPERATOR_CHAT, DESTINATION_LOG_CHAT,
-    }
-    if cooldown_marker and cooldown_id and chat_sent:
-        _chat_cooldown_write(bucket, cooldown_marker, cooldown_id=cooldown_id, preview=formatted)
+            try:
+                with fleet_events.suppress_emission():
+                    result.telegram = _publish_telegram(
+                        telegram_text,
+                        severity=severity,
+                        # The tier decides the buzz. `silent=False` is still an
+                        # explicit caller demand for a push and is honoured
+                        # (alpha-engine-config-I9916); `None` at a non-page tier
+                        # now means silent rather than severity-derived.
+                        silent=(
+                            silent if silent is not None
+                            else (tier != alert_tiers.TIER_PAGE or None)
+                        ),
+                        parse_mode=parse_mode,
+                        informational=informational,
+                        destination=resolved,
+                        chat_id=log_chat_id if resolved == DESTINATION_LOG_CHAT else None,
+                        message_thread_id=(
+                            log_thread_id if resolved == DESTINATION_LOG_CHAT else None
+                        ),
+                    )
+            finally:
+                if settle_chat is not None:
+                    settle_chat(result.telegram.ok)
 
     # A cooled send remains a tracked record, without refreshing the receipt.
-    if marker_key and dedup_key and not result.chat_cooldown_held and (result.sns.ok or result.telegram.ok):
+    # When the caller opted into keyed chat, let a failed send retry even if
+    # SNS succeeded. A publish receipt would otherwise block the next claim.
+    keyed_chat_failed = (
+        chat_cooldown == "key"
+        and resolved in (DESTINATION_OPERATOR_CHAT, DESTINATION_LOG_CHAT)
+        and not result.telegram.ok
+    )
+    if (
+        marker_key and dedup_key
+        and not (result.chat_cooldown_held or keyed_chat_failed)
+        and (result.sns.ok or result.telegram.ok)
+    ):
         _write_dedup_marker(
             bucket, marker_key,
-            dedup_key=dedup_key, formatted_message=formatted, chat_sent=chat_sent,
+            dedup_key=dedup_key, formatted_message=formatted,
         )
 
     # ── Overseer intake event (side-channel; best-effort, never raises) ──
@@ -2353,6 +2366,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     pub.add_argument(
+        "--chat-cooldown",
+        choices=("message", "key"),
+        default="message",
+        help="24-hour chat cooldown identity. Key mode requires --dedup-key.",
+    )
+    pub.add_argument(
         "--dedup-window-min",
         type=int,
         default=DEFAULT_DEDUP_WINDOW_MIN,
@@ -2515,6 +2534,7 @@ def main(argv: list[str] | None = None) -> int:
             telegram=not args.no_telegram,
             sns_topic_arn=args.sns_topic_arn,
             dedup_key=args.dedup_key,
+            chat_cooldown=args.chat_cooldown,
             dedup_window_min=window_min,
             dedup_bucket=args.dedup_bucket,
             dry_run=args.dry_run,

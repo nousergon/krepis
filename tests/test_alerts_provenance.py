@@ -386,7 +386,7 @@ class TestProvenanceIsOutsideDedupIdentity:
         fake, _sts, sns = fake_boto3
         seen = {}
 
-        def _capture(bucket, marker_key, *, dedup_key, formatted_message, chat_sent):
+        def _capture(bucket, marker_key, *, dedup_key, formatted_message):
             seen[dedup_key] = (marker_key, formatted_message)
 
         monkeypatch.setattr(alerts, "_write_dedup_marker", _capture)

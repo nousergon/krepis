@@ -36,8 +36,9 @@ class _FakeS3:
             if "IfMatch" in cond and (cur is None or cur[1] != cond["IfMatch"]):
                 raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
             self.n += 1
-            self.objs[Key] = (Body, f'"e{self.n}"')
-        return {}
+            etag = f'"e{self.n}"'
+            self.objs[Key] = (Body, etag)
+        return {"ETag": etag}
 
 
 def _claim(fake: _FakeS3) -> tuple[bool, str]:
@@ -130,3 +131,86 @@ def test_fifty_calls_across_five_processes_claim_each_transition_once():
                     if worker.is_alive():
                         worker.terminate()
                         worker.join()
+
+
+class _RacingChatS3(_FakeS3):
+    """Return the same receipt snapshot to all workers before any can put."""
+
+    def __init__(self, worker_count: int) -> None:
+        super().__init__()
+        self.worker_count = worker_count
+        self.race = threading.Barrier(worker_count, timeout=15)
+        self.armed = False
+
+    def arm(self) -> None:
+        self.armed = True
+
+    def get_object(self, *, Bucket: str, Key: str) -> dict:
+        with self.lock:
+            race = self.armed and Key.endswith(".operator_chat.json") and self.worker_count > 0
+            if race:
+                self.worker_count -= 1
+        try:
+            return super().get_object(Bucket=Bucket, Key=Key)
+        finally:
+            if race:
+                self.race.wait()
+
+
+def _publish_keyed_page(s3, sends, *, send_ok=True):
+    from krepis import alerts
+
+    def send(*args, **kwargs):
+        sends.put(send_ok)
+        return alerts.ChannelResult(ok=send_ok)
+
+    with (
+        patch("boto3.client", return_value=s3),
+        patch.object(alerts, "takedown_for", return_value=None),
+        patch.object(alerts, "_publish_telegram", side_effect=send),
+        patch.object(alerts, "_resolve_sns_topic_arn", return_value="page-topic"),
+        patch.object(alerts, "_publish_sns", return_value=alerts.ChannelResult(ok=True)),
+        patch.object(alerts.fleet_events, "emit_alert_event", return_value=True),
+    ):
+        return alerts.publish(
+            "Gateway unavailable",
+            severity="critical",
+            dedup_key="gateway-unavailable-today",
+            chat_cooldown="key",
+            action="Check the gateway",
+        )
+
+
+def test_concurrent_keyed_senders_send_exactly_one_page_after_failed_send() -> None:
+    import multiprocessing
+    from multiprocessing.managers import SyncManager
+    from queue import Empty
+
+    import pytest
+
+    worker_count = 5
+    ctx = multiprocessing.get_context("spawn")
+    manager = SyncManager(ctx=ctx)
+    manager.register("S3", _RacingChatS3)
+    with manager:
+        s3 = manager.S3(worker_count)
+        sends = manager.Queue()
+        failed = _publish_keyed_page(s3, sends, send_ok=False)
+        assert failed.sns.ok and not failed.telegram.ok
+        assert sends.get_nowait() is False
+        s3.arm()
+        workers = [ctx.Process(target=_publish_keyed_page, args=(s3, sends)) for _ in range(worker_count)]
+        for worker in workers:
+            worker.start()
+        try:
+            for worker in workers:
+                worker.join(timeout=20)
+                assert worker.exitcode == 0
+            assert sends.get_nowait() is True
+            with pytest.raises(Empty):
+                sends.get_nowait()
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join()
