@@ -14,8 +14,10 @@ from typing import Generic, Optional, Protocol, TypeVar, Union
 
 from .anthropic_receipts import AnthropicReceiptDecoder
 from .claude_adapter import USAGE_LIMIT_MARKERS as CLAUDE_USAGE_LIMIT_MARKERS
+from .claude_adapter import WINDOW_MARKERS as CLAUDE_WINDOW_MARKERS
 from .claude_adapter import ClaudeAdapter, ClaudeSpec
 from .codex_adapter import USAGE_LIMIT_MARKERS as CODEX_USAGE_LIMIT_MARKERS
+from .codex_adapter import WINDOW_MARKERS as CODEX_WINDOW_MARKERS
 from .codex_adapter import CodexAdapter, CodexSpec, ServedEvidence
 from .codex_receipts import CodexReceiptDecoder
 from .content_dispatch import ContentResult
@@ -46,6 +48,8 @@ class NativeRunner(Generic[_Spec]):
     decoder: type[SseReceiptDecoder]
     response_path: str
     usage_limit_markers: tuple[str, ...]
+    #: The subset of usage_limit_markers that names the seat's usage window; the adapter owns it.
+    window_markers: tuple[str, ...]
 
     def build(self, spec: NativeSpec, *,
               served_evidence: Callable[[str, str, float], Optional[ServedEvidence]],
@@ -60,9 +64,9 @@ AnyRunner = Union[NativeRunner[CodexSpec], NativeRunner[ClaudeSpec]]
 
 RUNNERS: dict[str, AnyRunner] = {runner.kind: runner for runner in (
     NativeRunner(kind="codex", spec=CodexSpec, adapter=CodexAdapter, decoder=CodexReceiptDecoder,
-                 response_path="/backend-api/codex/responses", usage_limit_markers=CODEX_USAGE_LIMIT_MARKERS),
+                 response_path="/backend-api/codex/responses", usage_limit_markers=CODEX_USAGE_LIMIT_MARKERS, window_markers=CODEX_WINDOW_MARKERS),
     NativeRunner(kind="claude", spec=ClaudeSpec, adapter=ClaudeAdapter, decoder=AnthropicReceiptDecoder,
-                 response_path="/v1/messages?beta=true", usage_limit_markers=CLAUDE_USAGE_LIMIT_MARKERS),
+                 response_path="/v1/messages?beta=true", usage_limit_markers=CLAUDE_USAGE_LIMIT_MARKERS, window_markers=CLAUDE_WINDOW_MARKERS),
 )}
 
 

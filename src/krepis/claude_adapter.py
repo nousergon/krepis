@@ -34,7 +34,10 @@ from .native_cli import run_supervised, validate_worker
 from .workload_admission import ContentCandidate, ContentRequest
 
 #: Fixed texts the Claude CLI prints when the subscription's usage is exhausted.
-USAGE_LIMIT_MARKERS = ("Claude AI usage limit reached", "You've hit your limit", "rate_limit_error")
+#: The subset that names the subscription's usage WINDOW explicitly (a seat limit that resets),
+#: as opposed to a generic rate limit.
+WINDOW_MARKERS = ("Claude AI usage limit reached",)
+USAGE_LIMIT_MARKERS = (*WINDOW_MARKERS, "You've hit your limit", "rate_limit_error")
 
 
 @dataclass(frozen=True)
