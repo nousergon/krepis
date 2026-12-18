@@ -6,9 +6,16 @@ import io
 import json
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError
+from packaging.requirements import Requirement
+
+try:
+    import tomllib
+except ImportError:  # Python 3.9 and 3.10 use pytest's tomli dependency.
+    import tomli as tomllib
 
 from krepis import _dedup
 
@@ -214,3 +221,12 @@ def test_concurrent_keyed_senders_send_exactly_one_page_after_failed_send() -> N
                 if worker.is_alive():
                     worker.terminate()
                     worker.join()
+
+
+def test_boto3_dependency_excludes_versions_without_put_object_if_match() -> None:
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    with pyproject.open("rb") as stream:
+        dependencies = tomllib.load(stream)["project"]["dependencies"]
+    boto3 = next(req for req in map(Requirement, dependencies) if req.name == "boto3")
+    assert "1.35.69" not in boto3.specifier
+    assert "1.35.70" in boto3.specifier

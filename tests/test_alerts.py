@@ -14,7 +14,7 @@ rely on stable contract semantics across lib versions.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -705,6 +705,76 @@ class TestPublishWithDedup:
         assert not repeat.telegram.ok
         assert repeat.any_ok
         assert sum(key.endswith(".operator_chat.json") for key in store) == 2
+
+    @pytest.mark.chat_cooldown
+    def test_keyed_telegram_outage_does_not_page_sns_on_every_retry(
+        self, fake_boto3_with_s3, monkeypatch,
+    ) -> None:
+        fake, _sts, sns, _s3, _store = fake_boto3_with_s3
+        page_topic = "test-page"
+        monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: page_topic)
+        monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+        failed = alerts.ChannelResult(ok=False, detail="Telegram unavailable")
+        sent = alerts.ChannelResult(ok=True, detail="sent")
+        with (
+            patch.dict("sys.modules", {"boto3": fake}),
+            patch.object(alerts, "_publish_telegram", side_effect=[failed] * 4 + [sent]) as chat,
+        ):
+            results = [
+                alerts.publish(
+                    "Service unavailable",
+                    severity="critical",
+                    dedup_key="service-unavailable-2026-12-21",
+                    chat_cooldown="key",
+                    action="Check the service",
+                )
+                for _ in range(6)
+            ]
+        assert [call.kwargs["TopicArn"] for call in sns.publish.call_args_list] == [page_topic]
+        assert chat.call_count == 5
+        assert [result.telegram.ok for result in results[:5]] == [False] * 4 + [True]
+        assert all(result.sns.ok for result in results[:5])
+        assert results[-1].dedup_skipped
+
+    @pytest.mark.chat_cooldown
+    def test_held_emission_refreshes_dedup_to_avoid_repeated_muted_records(
+        self, fake_boto3_with_s3, monkeypatch,
+    ) -> None:
+        fake, _sts, sns, _s3, _store = fake_boto3_with_s3
+        start = datetime(2026, 12, 21, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            now_at = start
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.now_at.astimezone(tz)
+
+        monkeypatch.setattr(alerts._dedup, "datetime", Clock)
+        monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: "test-page")
+        monkeypatch.setattr(alerts, "_muted_topic_arn", lambda _: "test-muted")
+        with (
+            patch.dict("sys.modules", {"boto3": fake}),
+            patch.object(alerts.fleet_events, "emit_alert_event", return_value=True) as event,
+            patch.object(alerts, "_publish_telegram", return_value=alerts.ChannelResult(ok=True)),
+        ):
+            results = []
+            for minute in range(0, 121, 20):
+                Clock.now_at = start + timedelta(minutes=minute)
+                results.append(alerts.publish(
+                    "Service unavailable",
+                    severity="critical",
+                    dedup_key="service-unavailable",
+                    action="Check the service",
+                ))
+        assert [result.dedup_skipped for result in results] == [
+            False, True, True, False, True, True, False,
+        ]
+        assert [result.chat_cooldown_held for result in results[3:]] == [True, False, False, True]
+        assert [call.kwargs["TopicArn"] for call in sns.publish.call_args_list] == [
+            "test-page", "test-muted", "test-muted",
+        ]
+        assert event.call_count == 3
 
     @pytest.mark.chat_cooldown
     def test_per_run_keys_still_obey_folded_message_cooldown(

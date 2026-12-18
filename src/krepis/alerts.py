@@ -1521,7 +1521,8 @@ def publish(
         such as a dated condition that should page again on the next date.
         Operator chat and log chat have separate cooldown receipts. In key
         mode the publish dedup window is also scoped to the chat destination,
-        and a failed chat send leaves the publish eligible to retry.
+        and a failed chat send can retry independently of an SNS delivery
+        already recorded for that topic within the publish window.
     :param dedup_bucket: S3 bucket holding the markers. Defaults to
         ``alpha-engine-research`` (the shared corpus bucket).
     :param dry_run: Also turned on, for every ``publish`` in the process,
@@ -1956,7 +1957,8 @@ def publish(
             )
             return result
 
-    if resolved in (DESTINATION_OPERATOR_CHAT, DESTINATION_LOG_CHAT):
+    sends_to_chat = resolved in (DESTINATION_OPERATOR_CHAT, DESTINATION_LOG_CHAT)
+    if sends_to_chat:
         if chat_cooldown == "key" and keyed_marker and dedup_key:
             # Keep keyed chat receipts under the existing dedup grant.
             cooldown_id = dedup_key
@@ -1977,6 +1979,10 @@ def publish(
             result.chat_cooldown_held = True
             result.tier_reason += f"; held tracked-only — chat cooldown ({reason})"
 
+    # A held send follows the normal tracked-only publish path, including
+    # refreshing the publish receipt if SNS records it.
+    retryable_chat = chat_cooldown == "key" and sends_to_chat and not result.chat_cooldown_held
+
     # ── Publish ──────────────────────────────────────────────────────────
     if sns:
         arn = _resolve_sns_topic_arn(sns_topic_arn)
@@ -1992,11 +1998,29 @@ def publish(
         if arn is None:
             result.sns = ChannelResult(ok=False, detail="topic ARN resolution failed")
         else:
-            # SNS subject — concise header, falls back to severity tag.
-            subject = f"Alpha Engine alert [{severity.upper()}]"
-            if source:
-                subject += f" — {source}"
-            result.sns = _publish_sns(arn, formatted, subject=subject)
+            sns_marker = None
+            sns_already_delivered = False
+            if retryable_chat and keyed_marker:
+                # Scope the receipt to the actual topic so a muted delivery
+                # cannot suppress a later page. Write it before trying chat.
+                sns_marker = _dedup.marker_key(
+                    arn, marker_prefix=f"{keyed_marker.removesuffix('.json')}.sns",
+                )
+                sns_already_delivered, _ = _check_dedup_marker(
+                    bucket, sns_marker, dedup_window_min=dedup_window_min,
+                )
+            if sns_already_delivered:
+                result.sns = ChannelResult(ok=True, detail="already delivered within dedup window")
+            else:
+                subject = f"Alpha Engine alert [{severity.upper()}]"
+                if source:
+                    subject += f" — {source}"
+                result.sns = _publish_sns(arn, formatted, subject=subject)
+                if result.sns.ok and sns_marker and dedup_key:
+                    _write_dedup_marker(
+                        bucket, sns_marker,
+                        dedup_key=dedup_key, formatted_message=formatted,
+                    )
 
     if telegram and tier == alert_tiers.TIER_TRACKED_ONLY:
         # TRACKED-ONLY: zero notification, full recording. The SNS leg above
@@ -2059,17 +2083,10 @@ def publish(
                 if settle_chat is not None:
                     settle_chat(result.telegram.ok)
 
-    # A cooled send remains a tracked record, without refreshing the receipt.
-    # When the caller opted into keyed chat, let a failed send retry even if
-    # SNS succeeded. A publish receipt would otherwise block the next claim.
-    keyed_chat_failed = (
-        chat_cooldown == "key"
-        and resolved in (DESTINATION_OPERATOR_CHAT, DESTINATION_LOG_CHAT)
-        and not result.telegram.ok
-    )
+    # Leave the combined receipt open for a failed keyed chat send.
+    keyed_chat_failed = retryable_chat and not result.telegram.ok
     if (
-        marker_key and dedup_key
-        and not (result.chat_cooldown_held or keyed_chat_failed)
+        marker_key and dedup_key and not keyed_chat_failed
         and (result.sns.ok or result.telegram.ok)
     ):
         _write_dedup_marker(
