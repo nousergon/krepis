@@ -47,6 +47,7 @@ def test_litellm_custom_provider_keeps_verified_model_and_typed_refusal(monkeypa
             # The proxy's handler uses .code for the HTTP status and
             # serializes to_dict() as the OpenAI envelope's error object.
             assert int(quota.value.code) == 429
+            assert quota.value.headers == {}
             assert quota.value.to_dict()["code"] == "subscription_window_exhausted"
             assert len(calls) == 2
         finally:

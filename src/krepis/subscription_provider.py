@@ -38,10 +38,17 @@ def _window_error(model: str) -> RateLimitError:
     class WindowError(ProxyException, RateLimitError):
         def __init__(self) -> None:
             code = "subscription_window_exhausted"
+            # ProxyException.__init__ is not called: in later releases its
+            # super() call reaches RateLimitError without the provider
+            # arguments. So every field the proxy's exception handler reads is
+            # assigned here and never read back from the base, because which
+            # of them RateLimitError sets varies across the supported LiteLLM
+            # range (1.83 sets no headers; later releases set None).
             _rate_limit_init(self, message=code, llm_provider=_PROVIDER, model=model)
             self.openai_code = code
-            self.code = str(self.status_code)
-            self.headers = self.headers or {}
+            self.code = "429"
+            self.param = None
+            self.headers = {}
             self.provider_specific_fields = None
 
         def to_dict(self) -> dict[str, object]:

@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 from krepis import claude_adapter as m
 from krepis.codex_adapter import ServedEvidence
-from krepis.native_runners import RUNNERS, for_response_path, runner
+from krepis.native_runners import RUNNERS, for_response_path, for_spec, runner
 from krepis.workload_admission import ContentCandidate, ContentRequest
 
 SESSION = "11111111-1111-4111-8111-111111111111"
@@ -205,9 +205,16 @@ def test_candidate_must_match_the_qualified_route(tmp_path):
         adapter(request, replace(candidate, billing="api"), "hello")
 
 
-def test_runner_table_names_each_family_once():
+def test_runner_table_names_each_family_once(tmp_path):
     assert set(RUNNERS) == {"codex", "claude"}
     assert runner("claude").adapter is m.ClaudeAdapter
+    spec = setup(tmp_path)[0].spec
+    assert for_spec(spec) is runner("claude")
+    assert isinstance(for_spec(spec).build(spec, served_evidence=lambda *_: None, cancelled=lambda: False),
+                      m.ClaudeAdapter)
+    # A row never constructs another family's adapter from a mismatched spec.
+    with pytest.raises(ValueError, match="codex"):
+        runner("codex").build(spec, served_evidence=lambda *_: None, cancelled=lambda: False)
     assert runner("claude").response_path == "/v1/messages?beta=true"
     with pytest.raises(ValueError, match="codex"):
         runner("cursor")

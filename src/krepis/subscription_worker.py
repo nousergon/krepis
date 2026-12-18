@@ -11,12 +11,11 @@ import threading
 import time
 from typing import Optional
 
-from .claude_adapter import ClaudeAdapter, ClaudeSpec
-from .codex_adapter import CodexAdapter, CodexSpec, ServedEvidence
+from .codex_adapter import ServedEvidence
 from .content_service import NativeRoute, WorkloadBinding
 from .native_cli import NativeExecutionError
 from .native_receipts import ReceiptStore, TransportReceipt
-from .native_runners import RUNNERS
+from .native_runners import NativeSpec, for_spec
 from .subscription_wire import BUSY, VERSION, SubscriptionRequest, frame, read_frame, remaining
 from .workload_admission import ContentRequest, admit_content
 
@@ -36,7 +35,7 @@ class SubscriptionWindowExhausted(RuntimeError):
 @dataclass(frozen=True)
 class SubscriptionDeployment:
     route: NativeRoute
-    spec: ClaudeSpec | CodexSpec
+    spec: NativeSpec
     binding: WorkloadBinding
 
 
@@ -72,9 +71,9 @@ def dispatch(request: SubscriptionRequest, deployment: SubscriptionDeployment, *
         return ServedEvidence(observed.execution_id, observed.thread_id, observed.adapter_id,
                               observed.qualification_ref, observed.served_model, observed.receipt_id)
 
-    runner = next(item for item in RUNNERS.values() if type(spec) is item.spec)
-    adapter = (CodexAdapter(spec, served_evidence=evidence, cancelled=cancelled) if isinstance(spec, CodexSpec)
-               else ClaudeAdapter(spec, served_evidence=evidence, cancelled=cancelled))
+    # One registered row supplies both the adapter and its window markers.
+    runner = for_spec(spec)
+    adapter = runner.build(spec, served_evidence=evidence, cancelled=cancelled)
     writer.authorize(request.execution_id, spec.adapter_id, spec.qualification_ref, spec.upstream_host,
                      expires_at=time.time() + deadline - time.monotonic())
     # The existing adapters start their own relative clock. Recompute after the
