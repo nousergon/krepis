@@ -11,7 +11,7 @@ import os
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, cast
 
@@ -82,7 +82,15 @@ def run_resolved(answer: Mapping[str, object], prompt: str, *, cwd: Path | None 
     raw_argv = answer.get("argv")
     if not isinstance(raw_argv, list) or not raw_argv or not all(isinstance(a, str) for a in cast("list[object]", raw_argv)):
         raise ValueError("resolved argv required")
-    argv = [*cast("list[str]", raw_argv), prompt]
+    argv = list(cast("list[str]", raw_argv))
+    if prompt.startswith("-"):
+        # Keep option-like prompts positional.
+        argv.extend(("--", prompt))
+    else:
+        # Cursor's headless form puts its prompt immediately after --print.
+        prompt_index = next((i + 1 for i, arg in enumerate(argv[1:], start=1)
+                             if arg in ("-p", "--print")), len(argv))
+        argv.insert(prompt_index, prompt)
     started = time.monotonic()
     try:
         if run is not None:
@@ -96,10 +104,11 @@ def run_resolved(answer: Mapping[str, object], prompt: str, *, cwd: Path | None 
         result = parse_result(stdout)
     except FileNotFoundError:
         result = AgentResult("unavailable", "cli_not_installed")
-    except (RuntimeError, TimeoutError, ValueError, InterruptedError) as exc:
+    except TimeoutError:
+        result = AgentResult("fail", "call_timeout")
+    except (RuntimeError, ValueError, InterruptedError) as exc:
         # run_supervised includes only fixed markers, never raw stderr.
         result = AgentResult("fail", _failure(str(exc)))
     except OSError:
         result = AgentResult("fail", "cli_launch_failed")
-    from dataclasses import replace
     return replace(result, elapsed_ms=int((time.monotonic() - started) * 1000))

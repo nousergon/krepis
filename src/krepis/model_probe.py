@@ -19,8 +19,8 @@ What is probed, per kind:
   called twice, once buffered and once streamed, because thinking frames
   arrive on a different path in each.
 * **Agent CLIs** (``agent_registry``, active). Resolved with
-  :func:`krepis.router.resolve_agent_structured` and run exactly as the
-  answer says (``argv``, prompt on ``stdin`` or as the last argument) under
+  :func:`krepis.router.resolve_agent_structured` and run using the
+  declared ``argv`` and prompt channel under
   :func:`krepis.native_cli.run_supervised`'s deadline and capture bound. A
   CLI's thinking is internal to it, so only the answer is graded.
 
