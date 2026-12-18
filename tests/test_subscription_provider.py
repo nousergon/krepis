@@ -8,6 +8,7 @@ import threading
 import pytest
 
 from krepis.subscription_wire import MAX_FRAME_BYTES, frame
+from krepis.workload_admission import AdmissionRefused
 from krepis.subscription_worker import SubscriptionResult, SubscriptionWindowExhausted, SubscriptionWorker
 
 
@@ -22,6 +23,10 @@ def test_litellm_custom_provider_keeps_verified_model_and_typed_refusal(monkeypa
         calls.append(request)
         if len(calls) == 2:
             raise SubscriptionWindowExhausted
+        if len(calls) == 3:
+            raise AdmissionRefused("request exceeds profile bounds")
+        if len(calls) == 4:
+            raise RuntimeError("CLI died after launch")
         return SubscriptionResult("receipt", "observed-model", "answer")
 
     async def exercise(path):
@@ -49,7 +54,15 @@ def test_litellm_custom_provider_keeps_verified_model_and_typed_refusal(monkeypa
             assert int(quota.value.code) == 429
             assert quota.value.headers == {}
             assert quota.value.to_dict()["code"] == "subscription_window_exhausted"
-            assert len(calls) == 2
+            # A definite refusal before any CLI ran and an uncertain execution
+            # must stay distinct on the wire.
+            with pytest.raises(litellm.BadRequestError) as refused:
+                await litellm.acompletion(**call)
+            assert refused.value.code == "subscription_refused"
+            with pytest.raises(litellm.ServiceUnavailableError) as unknown:
+                await litellm.acompletion(**call)
+            assert unknown.value.code == "subscription_outcome_unknown"
+            assert len(calls) == 4
         finally:
             server.close()
             await server.wait_closed()

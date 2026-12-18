@@ -18,7 +18,7 @@ from litellm import ModelResponse
 from litellm.exceptions import BadRequestError, RateLimitError, ServiceUnavailableError
 from litellm.llms.custom_llm import CustomLLM
 
-from .subscription_wire import BUSY, MAX_FRAME_BYTES, VERSION, SubscriptionRequest, frame, read_frame, remaining
+from .subscription_wire import BUSY, MAX_FRAME_BYTES, REFUSED, VERSION, SubscriptionRequest, frame, read_frame, remaining
 
 _PROVIDER = "krepis_subscription"
 
@@ -62,7 +62,9 @@ def _window_error(model: str) -> RateLimitError:
 def _fail(code: str, model: str) -> NoReturn:
     if code == "subscription_window_exhausted":
         raise _window_error(model) from None
-    error_class = BadRequestError if code == "subscription_unsupported_request" else ServiceUnavailableError
+    # A definite refusal of this request (nothing ran) is a client error, not an outage.
+    error_class = (BadRequestError if code in ("subscription_unsupported_request", REFUSED)
+                   else ServiceUnavailableError)
     # Fixed error messages carry no CLI output.
     error = error_class(message=code, llm_provider=_PROVIDER, model=model)
     error.code = code
@@ -157,7 +159,7 @@ class SubscriptionProvider(CustomLLM):
             _fail("subscription_outcome_unknown", model)
         error = reply.get("error")
         if error in ("subscription_window_exhausted", "subscription_unavailable",
-                     "subscription_outcome_unknown"):
+                     REFUSED, "subscription_outcome_unknown"):
             _fail(str(error), model)
         receipt_id, served_model, text = reply.get("receipt_id"), reply.get("served_model"), reply.get("text")
         if (set(reply) != {"version", "execution_id", "receipt_id", "served_model", "text"}
