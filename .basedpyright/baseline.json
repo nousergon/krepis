@@ -1892,6 +1892,22 @@
             {
                 "code": "reportMissingTypeStubs",
                 "range": {
+                    "startColumn": 5,
+                    "endColumn": 24,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingTypeStubs",
+                "range": {
+                    "startColumn": 11,
+                    "endColumn": 16,
+                    "lineCount": 1
+                }
+            },
+            {
+                "code": "reportMissingTypeStubs",
+                "range": {
                     "startColumn": 11,
                     "endColumn": 16,
                     "lineCount": 1
@@ -1909,7 +1925,7 @@
                 "code": "reportUnknownMemberType",
                 "range": {
                     "startColumn": 10,
-                    "endColumn": 22,
+                    "endColumn": 35,
                     "lineCount": 1
                 }
             },
@@ -2154,14 +2170,6 @@
                 }
             },
             {
-                "code": "reportMissingTypeStubs",
-                "range": {
-                    "startColumn": 9,
-                    "endColumn": 28,
-                    "lineCount": 1
-                }
-            },
-            {
                 "code": "reportUnknownVariableType",
                 "range": {
                     "startColumn": 4,
@@ -2173,7 +2181,7 @@
                 "code": "reportUnknownMemberType",
                 "range": {
                     "startColumn": 10,
-                    "endColumn": 22,
+                    "endColumn": 35,
                     "lineCount": 1
                 }
             },
@@ -2298,14 +2306,6 @@
                 }
             },
             {
-                "code": "reportMissingTypeStubs",
-                "range": {
-                    "startColumn": 9,
-                    "endColumn": 28,
-                    "lineCount": 1
-                }
-            },
-            {
                 "code": "reportUnknownVariableType",
                 "range": {
                     "startColumn": 4,
@@ -2317,7 +2317,7 @@
                 "code": "reportUnknownMemberType",
                 "range": {
                     "startColumn": 10,
-                    "endColumn": 22,
+                    "endColumn": 35,
                     "lineCount": 1
                 }
             },
