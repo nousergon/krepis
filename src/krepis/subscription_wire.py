@@ -5,12 +5,17 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import cast
 
 VERSION = 1
 MAX_FRAME_BYTES = 512 * 1024
 _ROUTE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _EXECUTION = re.compile(r"[0-9a-f]{32}")
+# A busy worker's refusal, sent before it accepts any request. It carries no
+# execution id because nothing was admitted, so nothing can have been sent.
+BUSY: Mapping[str, object] = {"version": VERSION, "error": "subscription_unavailable"}
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -22,19 +27,22 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def frame(value: dict) -> bytes:
+def frame(value: Mapping[str, object]) -> bytes:
     data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
     if len(data) > MAX_FRAME_BYTES:
         raise ValueError("subscription frame exceeds bound")
     return data
 
 
-async def read_frame(reader: asyncio.StreamReader) -> dict:
+async def read_frame(reader: asyncio.StreamReader) -> dict[str, object]:
     data = await reader.readline()
     if not data.endswith(b"\n") or len(data) > MAX_FRAME_BYTES:
         raise ValueError("incomplete or oversized subscription frame")
-    value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
-    if not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != VERSION:
+    decoded: object = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+    # object_pairs_hook builds every JSON object, so its keys are str.
+    value = cast("dict[str, object]", decoded) if isinstance(decoded, dict) else {}
+    version = value.get("version")
+    if type(version) is not int or version != VERSION:
         raise ValueError("unsupported subscription frame version")
     return value
 
@@ -56,7 +64,7 @@ class SubscriptionRequest:
     text: str
 
     @classmethod
-    def parse(cls, value: dict) -> SubscriptionRequest:
+    def parse(cls, value: Mapping[str, object]) -> SubscriptionRequest:
         if set(value) != {"version", "route_id", "execution_id", "deadline_ns", "text"}:
             raise ValueError("invalid subscription request fields")
         route_id, execution_id, deadline_ns, text = (

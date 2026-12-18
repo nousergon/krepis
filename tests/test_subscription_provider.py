@@ -87,3 +87,32 @@ def test_peer_disconnect_cancels_worker_before_releasing_slot():
         assert not worker.busy
 
     asyncio.run(exercise())
+
+
+def test_busy_worker_refusal_maps_to_unavailable_not_outcome_unknown():
+    # A busy worker admits nothing, so the caller may fall back safely. Closing
+    # without a reply read as subscription_outcome_unknown, which forbids it.
+    litellm = pytest.importorskip("litellm")
+    from krepis.subscription_provider import SubscriptionProvider
+
+    def execute(request, cancelled):
+        raise AssertionError("a busy worker must not execute")
+
+    async def exercise(path):
+        worker = SubscriptionWorker(execute, authorize_peer=lambda peer: None)
+        worker.busy = True
+        server = await asyncio.start_unix_server(worker.handle, path=path, limit=MAX_FRAME_BYTES)
+        try:
+            with pytest.raises(litellm.ServiceUnavailableError) as refused:
+                await SubscriptionProvider(path).acompletion(
+                    model="krepis_subscription/fixture", messages=[{"role": "user", "content": "hello"}],
+                    api_base=None, custom_prompt_dict={}, model_response=None, print_verbose=print,
+                    encoding=None, api_key=None, logging_obj=None, optional_params={}, timeout=10)
+            assert refused.value.code == "subscription_unavailable"
+            assert worker.busy
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        asyncio.run(exercise(f"{directory}/test.sock"))
