@@ -32,7 +32,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final, Protocol, TypedDict, cast
 from uuid import uuid4
 from krepis import s3_surface
@@ -48,12 +48,16 @@ class _GetObjectResponse(TypedDict):
     Body: _StreamingBody
 
 
+class _PutObjectResponse(TypedDict, total=False):
+    ETag: str
+
+
 class _S3MarkerClient(Protocol):
     """The boto3 S3 client methods this module calls (boto3 ships no stubs)."""
 
     def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse: ...
 
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **conditions: str) -> object: ...
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **conditions: str) -> _PutObjectResponse: ...
 
 DEFAULT_DEDUP_BUCKET: Final[str] = "alpha-engine-research"
 
@@ -105,9 +109,9 @@ def check_marker(
         from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
     except ImportError as exc:
         return False, f"boto3 unavailable: {exc!r}"
-    client = boto3.client("s3")
     try:
-        resp = cast("_S3MarkerClient", client).get_object(Bucket=bucket, Key=key)
+        client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        resp = client.get_object(Bucket=bucket, Key=key)
         payload = json.loads(resp["Body"].read())
     except ClientError as exc:
         # botocore leaves ClientError.response unannotated; it is the parsed
@@ -125,10 +129,10 @@ def check_marker(
         )
         return False, f"marker parse error: {exc!r}"
 
+    last_at_str = payload.get("last_published_at") or payload.get("first_published_at")
     if dedup_window_min is None:
         return True, "marker exists; dedup_window_min=None (forever)"
 
-    last_at_str = payload.get("last_published_at") or payload.get("first_published_at")
     if not last_at_str:
         return False, "marker missing timestamp"
     try:
@@ -226,15 +230,44 @@ def claim_marker(
     Storage errors propagate in state mode so callers cannot announce a
     transition they did not claim. Window-mode callers retain fail-open behavior.
     """
+    claimed, reason, _ = _claim_marker(
+        bucket, key, dedup_key=dedup_key, dedup_window_min=dedup_window_min, state=state,
+    )
+    return claimed, reason
+
+
+def claim_chat_marker(
+    bucket: str, key: str, *, dedup_key: str, dedup_window_min: int,
+) -> tuple[bool, str, Callable[[bool], None] | None]:
+    """Claim a chat receipt before sending and settle it with the send outcome.
+
+    A confirmed send starts the cooldown. A failed send releases the claim
+    with a conditional overwrite. The lease also expires if its owner
+    crashes or cannot settle the receipt.
+    """
+    return _claim_marker(
+        bucket, key, dedup_key=dedup_key, dedup_window_min=dedup_window_min,
+        lease_seconds=300,
+    )
+
+
+def _claim_marker(
+    bucket: str,
+    key: str,
+    *,
+    dedup_key: str,
+    dedup_window_min: int,
+    state: bool | None = None,
+    lease_seconds: int | None = None,
+) -> tuple[bool, str, Callable[[bool], None] | None]:
     try:
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
         from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
     except ImportError as exc:
         if state is not None:
             raise
-        return True, f"boto3 unavailable, not claimed atomically: {exc!r}"
+        return True, f"boto3 unavailable, not claimed atomically: {exc!r}", None
 
-    client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
     now = datetime.now(timezone.utc)
     timestamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     body: dict[str, object] = {
@@ -248,6 +281,12 @@ def claim_marker(
         # Give every state change its own ETag, including open/close/reopen
         # in the same second. A stale writer cannot match a later generation.
         body.update(state=state, generation=uuid4().hex)
+    if lease_seconds is not None:
+        body = {
+            "dedup_key": dedup_key,
+            "generation": uuid4().hex,
+            "lease_until": (now + timedelta(seconds=lease_seconds)).isoformat(),
+        }
 
     def error_code(exc: ClientError) -> str:
         resp = cast("Mapping[str, Mapping[str, str]]", exc.response)
@@ -255,18 +294,22 @@ def claim_marker(
 
     conditions: dict[str, str] = {"IfNoneMatch": "*"}
     try:
+        client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
         try:
             resp = cast("Mapping[str, object]", client.get_object(Bucket=bucket, Key=key))
         except ClientError as exc:
             if error_code(exc) != "NoSuchKey":
                 raise
             if state is False:
-                return False, "no open episode"
+                return False, "no open episode", None
         else:
             payload = cast("dict[str, object]", json.loads(cast("_StreamingBody", resp["Body"]).read()))
             if state is not None:
                 if payload.get("state") is state:
-                    return False, "episode state unchanged"
+                    return False, "episode state unchanged", None
+            elif lease_seconds is not None and payload.get("lease_until"):
+                if now < datetime.fromisoformat(str(payload["lease_until"])):
+                    return False, "another sender holds the chat claim", None
             else:
                 last = payload.get("last_published_at") or payload.get("first_published_at") or ""
                 try:
@@ -277,21 +320,39 @@ def claim_marker(
                     return False, (
                         f"within {dedup_window_min}min window "
                         f"(last sent {int(elapsed.total_seconds())}s ago)"
-                    )
+                    ), None
             conditions = {"IfMatch": str(resp["ETag"])}
 
         try:
-            client.put_object(
+            receipt = client.put_object(
                 Bucket=bucket, Key=key, Body=json.dumps(body).encode("utf-8"),
                 ContentType="application/json", **conditions,
             )
         except ClientError as exc:
             if error_code(exc) in {"PreconditionFailed", "ConditionalRequestConflict", "412"}:
-                return False, "another sender claimed this condition first"
+                return False, "another sender claimed this condition first", None
             raise
     except Exception as exc:  # noqa: BLE001 - only window-mode claims fail open
         if state is not None:
             raise
         logger.warning("dedup: claim errored (fail open): %s", exc)
-        return True, f"claim error: {exc!r}"
-    return True, "claimed"
+        return True, f"claim error: {exc!r}", None
+    etag = receipt.get("ETag")
+    if lease_seconds is None or etag is None:
+        return True, "claimed", None
+
+    def settle(sent: bool) -> None:
+        # If the lease expired and another sender took over, only that sender
+        # can complete its own claim. A failure needs no DeleteObject access.
+        settled = {"dedup_key": dedup_key, "generation": body["generation"]}
+        if sent:
+            settled["last_published_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            client.put_object(
+                Bucket=bucket, Key=key, Body=json.dumps(settled).encode("utf-8"),
+                ContentType="application/json", IfMatch=etag,
+            )
+        except Exception as exc:  # noqa: BLE001 - an unsettled claim expires
+            logger.warning("dedup: could not settle chat claim: %s", exc)
+
+    return True, "claimed", settle

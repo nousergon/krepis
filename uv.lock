@@ -1492,7 +1492,7 @@ webpush = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", marker = "extra == 'anthropic'", specifier = "==0.112.0" },
-    { name = "boto3", specifier = ">=1.34" },
+    { name = "boto3", specifier = ">=1.35.70" },
     { name = "eval-type-backport", marker = "python_full_version < '3.10'", specifier = ">=0.2.0" },
     { name = "exchange-calendars", marker = "python_full_version >= '3.10' and extra == 'dev'", specifier = ">=4.0" },
     { name = "flow-doctor", marker = "extra == 'flow-doctor'", specifier = ">=0.16.0" },

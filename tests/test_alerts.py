@@ -14,6 +14,7 @@ rely on stable contract semantics across lib versions.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -379,11 +380,16 @@ def fake_boto3_with_s3():
             )
         body = MagicMock()
         body.read.return_value = store[Key]
-        return {"Body": body}
+        return {"Body": body, "ETag": str(hash(store[Key]))}
 
-    def _put_object(*, Bucket, Key, Body, ContentType=None):
+    def _put_object(*, Bucket, Key, Body, ContentType=None, IfNoneMatch=None, IfMatch=None):
+        present = Key in store
+        if (IfNoneMatch == "*" and present) or (
+            IfMatch is not None and (not present or IfMatch != str(hash(store[Key])))
+        ):
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         store[Key] = Body if isinstance(Body, bytes) else Body.encode()
-        return {"ETag": '"deadbeef"'}
+        return {"ETag": str(hash(store[Key]))}
 
     s3_client.get_object.side_effect = _get_object
     s3_client.put_object.side_effect = _put_object
@@ -648,6 +654,197 @@ class TestPublishWithDedup:
         assert "within 60min window" in result.dedup_reason
         assert result.any_ok is True  # treats suppressed as success
         sns.publish.assert_not_called()
+
+    @pytest.mark.chat_cooldown
+    def test_dated_keys_page_on_consecutive_days(self, fake_boto3_with_s3, monkeypatch):
+        fake, _sts, sns, _s3, store = fake_boto3_with_s3
+
+        class Clock(datetime):
+            now_at = datetime(2026, 12, 21, 14, 31, tzinfo=timezone.utc)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.now_at.astimezone(tz)
+
+        monkeypatch.setattr(alerts._dedup, "datetime", Clock)
+        page_topic = "arn:aws:sns:us-east-1:000000000000:page"
+        monkeypatch.setattr(alerts, "_muted_topic_arn", lambda _: page_topic + "-muted")
+        monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+        with (
+            patch.dict("sys.modules", {"boto3": fake}),
+            patch.object(alerts, "_publish_telegram", return_value=alerts.ChannelResult(ok=True)) as chat,
+        ):
+            for day, minute in ((21, 31), (22, 30)):
+                Clock.now_at = datetime(2026, 12, day, 14, minute, tzinfo=timezone.utc)
+                result = alerts.publish(
+                    f"Gateway unavailable on {Clock.now_at.date()}",
+                    severity="critical",
+                    source="test-gateway",
+                    sns_topic_arn=page_topic,
+                    dedup_key=f"gateway-unavailable-{Clock.now_at.date()}",
+                    chat_cooldown="key",
+                )
+                assert result.tier == "page"
+                assert result.telegram.ok
+                assert not result.chat_cooldown_held
+
+            Clock.now_at = Clock.now_at.replace(hour=16)
+            repeat = alerts.publish(
+                "Gateway unavailable on 2026-12-22",
+                severity="critical",
+                source="test-gateway",
+                sns_topic_arn=page_topic,
+                dedup_key="gateway-unavailable-2026-12-22",
+                chat_cooldown="key",
+            )
+        assert chat.call_count == 2
+        assert [call.kwargs["TopicArn"] for call in sns.publish.call_args_list] == [
+            page_topic, page_topic, page_topic + "-muted",
+        ]
+        assert repeat.chat_cooldown_held
+        assert not repeat.telegram.ok
+        assert repeat.any_ok
+        assert sum(key.endswith(".operator_chat.json") for key in store) == 2
+
+    @pytest.mark.chat_cooldown
+    def test_keyed_telegram_outage_does_not_page_sns_on_every_retry(
+        self, fake_boto3_with_s3, monkeypatch,
+    ) -> None:
+        fake, _sts, sns, _s3, _store = fake_boto3_with_s3
+        page_topic = "test-page"
+        muted_topic = "test-muted"
+        monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: page_topic)
+        monkeypatch.setattr(alerts, "_muted_topic_arn", lambda _: muted_topic)
+        monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+        failed = alerts.ChannelResult(ok=False, detail="Telegram unavailable")
+        sent = alerts.ChannelResult(ok=True, detail="sent")
+
+        def publish() -> alerts.PublishResult:
+            return alerts.publish(
+                "Service unavailable",
+                severity="critical",
+                dedup_key="service-unavailable-2026-12-21",
+                chat_cooldown="key",
+                action="Check the service",
+            )
+
+        with (
+            patch.dict("sys.modules", {"boto3": fake}),
+            patch.object(alerts, "_publish_telegram") as chat,
+        ):
+            def send_chat(_message, **_options) -> alerts.ChannelResult:
+                if chat.call_count == 1:
+                    assert publish().chat_cooldown_held
+                return sent if chat.call_count == 5 else failed
+
+            chat.side_effect = send_chat
+            results = [publish() for _ in range(6)]
+        assert [call.kwargs["TopicArn"] for call in sns.publish.call_args_list] == [
+            page_topic, muted_topic,
+        ]
+        assert chat.call_count == 5
+        assert [result.telegram.ok for result in results[:5]] == [False] * 4 + [True]
+        assert all(result.sns.ok for result in results[:5])
+        assert results[-1].dedup_skipped
+
+    @pytest.mark.chat_cooldown
+    def test_held_emission_refreshes_dedup_to_avoid_repeated_muted_records(
+        self, fake_boto3_with_s3, monkeypatch,
+    ) -> None:
+        fake, _sts, sns, _s3, _store = fake_boto3_with_s3
+        start = datetime(2026, 12, 21, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            now_at = start
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.now_at.astimezone(tz)
+
+        monkeypatch.setattr(alerts._dedup, "datetime", Clock)
+        monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: "test-page")
+        monkeypatch.setattr(alerts, "_muted_topic_arn", lambda _: "test-muted")
+        with (
+            patch.dict("sys.modules", {"boto3": fake}),
+            patch.object(alerts.fleet_events, "emit_alert_event", return_value=True) as event,
+            patch.object(alerts, "_publish_telegram", return_value=alerts.ChannelResult(ok=True)),
+        ):
+            results = []
+            for minute in range(0, 121, 20):
+                Clock.now_at = start + timedelta(minutes=minute)
+                results.append(alerts.publish(
+                    "Service unavailable",
+                    severity="critical",
+                    dedup_key="service-unavailable",
+                    action="Check the service",
+                ))
+        assert [result.dedup_skipped for result in results] == [
+            False, True, True, False, True, True, False,
+        ]
+        assert [result.chat_cooldown_held for result in results[3:]] == [True, False, False, True]
+        assert [call.kwargs["TopicArn"] for call in sns.publish.call_args_list] == [
+            "test-page", "test-muted", "test-muted",
+        ]
+        assert event.call_count == 3
+
+    @pytest.mark.chat_cooldown
+    def test_per_run_keys_still_obey_folded_message_cooldown(
+        self, fake_boto3_with_s3, monkeypatch,
+    ) -> None:
+        fake, _sts, _sns, _s3, _store = fake_boto3_with_s3
+        monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+        with (
+            patch.dict("sys.modules", {"boto3": fake}),
+            patch.object(alerts, "_publish_telegram", return_value=alerts.ChannelResult(ok=True)) as chat,
+        ):
+            results = [
+                alerts.publish(
+                    f"Job {job} is stuck",
+                    severity="critical",
+                    sns=False,
+                    dedup_key=f"stuck-job-{job}",
+                    action="Restart the job",
+                )
+                for job in range(3)
+            ]
+        assert chat.call_count == 1
+        assert [result.chat_cooldown_held for result in results] == [False, True, True]
+        assert [result.any_ok for result in results] == [True, False, False]
+
+    @pytest.mark.chat_cooldown
+    def test_log_chat_notice_does_not_hold_operator_page(
+        self, fake_boto3_with_s3, monkeypatch,
+    ) -> None:
+        fake, _sts, _sns, _s3, _store = fake_boto3_with_s3
+        monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: ("test-chat", None))
+        monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+        with (
+            patch.dict("sys.modules", {"boto3": fake}),
+            patch.object(alerts, "_publish_telegram", return_value=alerts.ChannelResult(ok=True)) as chat,
+        ):
+            def publish(severity, destination, **options):
+                return alerts.publish(
+                    "Gateway unavailable",
+                    severity=severity,
+                    destination=destination,
+                    sns=False,
+                    dedup_key="gateway-unavailable",
+                    chat_cooldown="key",
+                    action="Check the gateway",
+                    **options,
+                )
+
+            notice = publish("warning", alerts.DESTINATION_LOG_CHAT)
+            page = publish("critical", alerts.DESTINATION_OPERATOR_CHAT)
+            log_repeat = publish("warning", alerts.DESTINATION_LOG_CHAT, dedup_window_min=0)
+            page_repeat = publish("critical", alerts.DESTINATION_OPERATOR_CHAT, dedup_window_min=0)
+        assert [call.kwargs["destination"] for call in chat.call_args_list] == [
+            alerts.DESTINATION_LOG_CHAT, alerts.DESTINATION_OPERATOR_CHAT,
+        ]
+        assert notice.telegram.ok
+        assert page.telegram.ok and page.tier == "page"
+        assert log_repeat.chat_cooldown_held
+        assert page_repeat.chat_cooldown_held
 
     def test_expired_window_allows_fresh_publish(self, fake_boto3_with_s3):
         """A marker older than the window should allow a fresh publish.

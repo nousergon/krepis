@@ -50,14 +50,13 @@ def _chat_cooldown_off_unless_asked(request, monkeypatch):
 
     The cooldown reads and writes an S3 marker on each chat-bound publish, and
     most alert tests run against a fake boto3 that refuses S3 on purpose. Tests
-    of the cooldown itself carry ``@pytest.mark.chat_cooldown`` and patch the
-    two helpers with their own in-memory store.
+    of the cooldown itself carry ``@pytest.mark.chat_cooldown`` and provide
+    their own in-memory storage.
     """
     if request.node.get_closest_marker("chat_cooldown"):
         yield
         return
-    monkeypatch.setattr("krepis.alerts._chat_cooldown_check", lambda *a, **k: (False, "stubbed"))
-    monkeypatch.setattr("krepis.alerts._chat_cooldown_write", lambda *a, **k: None)
+    monkeypatch.setattr("krepis._dedup.claim_chat_marker", lambda *a, **k: (True, "stubbed", None))
     yield
 
 

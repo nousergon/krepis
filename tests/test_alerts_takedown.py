@@ -97,8 +97,6 @@ def run(monkeypatch: pytest.MonkeyPatch) -> Run:
     fake.client.side_effect = lambda service, **kw: {"sns": sns_client, "sts": sts_client}[service]
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
-    monkeypatch.setattr(alerts, "_chat_cooldown_check", lambda b, m: (False, "fresh"))
-    monkeypatch.setattr(alerts, "_chat_cooldown_write", lambda *a, **k: None)
     events: list[dict[str, object]] = []
     monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **kw: events.append(kw) or True)
     sends: list[str] = []
