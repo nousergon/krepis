@@ -712,25 +712,36 @@ class TestPublishWithDedup:
     ) -> None:
         fake, _sts, sns, _s3, _store = fake_boto3_with_s3
         page_topic = "test-page"
+        muted_topic = "test-muted"
         monkeypatch.setattr(alerts, "_resolve_sns_topic_arn", lambda _: page_topic)
+        monkeypatch.setattr(alerts, "_muted_topic_arn", lambda _: muted_topic)
         monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
         failed = alerts.ChannelResult(ok=False, detail="Telegram unavailable")
         sent = alerts.ChannelResult(ok=True, detail="sent")
+
+        def publish() -> alerts.PublishResult:
+            return alerts.publish(
+                "Service unavailable",
+                severity="critical",
+                dedup_key="service-unavailable-2026-12-21",
+                chat_cooldown="key",
+                action="Check the service",
+            )
+
         with (
             patch.dict("sys.modules", {"boto3": fake}),
-            patch.object(alerts, "_publish_telegram", side_effect=[failed] * 4 + [sent]) as chat,
+            patch.object(alerts, "_publish_telegram") as chat,
         ):
-            results = [
-                alerts.publish(
-                    "Service unavailable",
-                    severity="critical",
-                    dedup_key="service-unavailable-2026-12-21",
-                    chat_cooldown="key",
-                    action="Check the service",
-                )
-                for _ in range(6)
-            ]
-        assert [call.kwargs["TopicArn"] for call in sns.publish.call_args_list] == [page_topic]
+            def send_chat(_message, **_options) -> alerts.ChannelResult:
+                if chat.call_count == 1:
+                    assert publish().chat_cooldown_held
+                return sent if chat.call_count == 5 else failed
+
+            chat.side_effect = send_chat
+            results = [publish() for _ in range(6)]
+        assert [call.kwargs["TopicArn"] for call in sns.publish.call_args_list] == [
+            page_topic, muted_topic,
+        ]
         assert chat.call_count == 5
         assert [result.telegram.ok for result in results[:5]] == [False] * 4 + [True]
         assert all(result.sns.ok for result in results[:5])

@@ -1958,6 +1958,8 @@ def publish(
             return result
 
     sends_to_chat = resolved in (DESTINATION_OPERATOR_CHAT, DESTINATION_LOG_CHAT)
+    keyed_chat = chat_cooldown == "key" and sends_to_chat
+    awaiting_chat_delivery = False
     if sends_to_chat:
         if chat_cooldown == "key" and keyed_marker and dedup_key:
             # Keep keyed chat receipts under the existing dedup grant.
@@ -1978,10 +1980,15 @@ def publish(
             tier = result.tier = alert_tiers.TIER_TRACKED_ONLY
             result.chat_cooldown_held = True
             result.tier_reason += f"; held tracked-only — chat cooldown ({reason})"
+            if keyed_chat:
+                # A lease can hold this send while the other sender is still
+                # trying Telegram. Only a confirmed cooldown can close retries.
+                delivered, _ = _check_dedup_marker(
+                    bucket, cooldown_marker, dedup_window_min=CHAT_COOLDOWN_MIN,
+                )
+                awaiting_chat_delivery = not delivered
 
-    # A held send follows the normal tracked-only publish path, including
-    # refreshing the publish receipt if SNS records it.
-    retryable_chat = chat_cooldown == "key" and sends_to_chat and not result.chat_cooldown_held
+    retryable_chat = keyed_chat and not result.chat_cooldown_held
 
     # ── Publish ──────────────────────────────────────────────────────────
     if sns:
@@ -2083,10 +2090,10 @@ def publish(
                 if settle_chat is not None:
                     settle_chat(result.telegram.ok)
 
-    # Leave the combined receipt open for a failed keyed chat send.
-    keyed_chat_failed = retryable_chat and not result.telegram.ok
+    # Leave the combined receipt open while keyed chat still needs delivery.
+    chat_retry_pending = awaiting_chat_delivery or (retryable_chat and not result.telegram.ok)
     if (
-        marker_key and dedup_key and not keyed_chat_failed
+        marker_key and dedup_key and not chat_retry_pending
         and (result.sns.ok or result.telegram.ok)
     ):
         _write_dedup_marker(
