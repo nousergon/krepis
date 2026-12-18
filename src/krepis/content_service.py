@@ -19,6 +19,7 @@ from typing import Callable, Optional, cast
 
 from .content_dispatch import ContentResult, DispatchJournal
 from .model_registry import Registry
+from .subscription_wire import valid_route_id
 from .workload_admission import (
     AdmissionRefused, ContentCandidate, ContentProfile, ContentRequest, admit_content,
 )
@@ -86,6 +87,22 @@ def _route(registry: Registry, group: str, mid: str, revision: str) -> NativeRou
         _text(native["execution_class"]), _text(native["billing"]),
         _text(native["qualification_ref"]), registry_id=mid, registry_revision=revision,
     ), _text(entry.get("model")), _text(native["deployment_ref"]), frozenset(served_members))
+
+
+def resolve_subscription_route(source: Registry, group: str, route_id: str) -> NativeRoute:
+    """Resolve a router-qualified native subscription within a trusted binding."""
+    raw: object = source.doc.get("native_registry")
+    if not isinstance(raw, dict):
+        raise ServiceRefused("native content registry unavailable")
+    section = cast(dict[str, object], raw)
+    if type(section.get("schema_version")) is not int or section["schema_version"] != 1:
+        raise ServiceRefused("unsupported native content registry")
+    registry = Registry(source.path, section)
+    if (not valid_route_id(route_id)
+            or route_id not in registry.live_group_ids(group, transport="native")
+            or registry.models[route_id].get("router_qualified") is not True):
+        raise ServiceRefused("subscription route unavailable")
+    return _route(registry, group, route_id, registry.snapshot_revision())
 
 
 @dataclass(frozen=True)
