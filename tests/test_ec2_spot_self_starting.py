@@ -140,6 +140,30 @@ def _launch(key: str = "req-1", **kw) -> SelfStartingLaunch:
     )
 
 
+class TestExplicitSession:
+    def test_launch_uses_the_callers_session_not_the_default_session(self):
+        """A caller holding another identity's credentials passes them as a
+        session. boto3's default session caches the first credentials it
+        resolved, so a launch built on it ran as the process's own identity
+        even after the caller had put the launcher's credentials in the
+        environment, and RunInstances was refused iam:PassRole."""
+        fake = _FakeEc2()
+        fake.refuse = {("spot", t, s) for t in _TYPES for s in _SUBNETS}
+        session = MagicMock()
+        session.client.return_value = fake
+        default = MagicMock()
+        with patch.dict("sys.modules", {"boto3": default}):
+            result = _launch(session=session)
+        assert (result.market, result.replayed) == ("on-demand", False)
+        assert fake.run_calls, "RunInstances went through the session's client"
+        assert all(
+            c.args == ("ec2",) and c.kwargs == {"region_name": "us-east-1"}
+            for c in session.client.call_args_list
+        )
+        default.client.assert_not_called()
+        default.Session.assert_not_called()
+
+
 class TestClientToken:
     def test_deterministic_and_within_ec2_limit(self):
         a = client_token("req-1", spot=True, instance_type="c5.large", subnet_id="s")
