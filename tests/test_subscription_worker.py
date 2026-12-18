@@ -1,7 +1,6 @@
 """A subscription response must come from the independently completed receipt."""
 from contextlib import closing
 import json
-from pathlib import Path
 import sqlite3
 import time
 
@@ -18,7 +17,11 @@ from krepis.workload_admission import ContentCandidate, ContentProfile
 def test_dispatch_withholds_cli_text_until_allowed_receipt_and_fences_replay(tmp_path, monkeypatch):
     for name in ("home", "login", "work"):
         (tmp_path / name).mkdir(mode=0o700)
-    spec = CodexSpec(Path("/bin/sh"), tmp_path / "home", tmp_path / "login", tmp_path / "work",
+    # A regular file: /bin/sh is a symlink on Ubuntu runners, which the spec refuses.
+    binary = tmp_path / "codex"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o700)
+    spec = CodexSpec(binary, tmp_path / "home", tmp_path / "login", tmp_path / "work",
                      "qualified", "http://127.0.0.1", "fixture", "cli", "evidence")
     candidate = ContentCandidate("cli", frozenset({"fixture"}), "chat", "content", "subscription",
                                  "evidence", registry_id="route", registry_revision="a" * 64)

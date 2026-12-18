@@ -10,14 +10,26 @@ import json
 import math
 import os
 import time
-from typing import NoReturn, Optional
+from collections.abc import Callable
+from typing import NoReturn, Optional, Protocol, cast
 from uuid import uuid4
 
-from litellm import BadRequestError, CustomLLM, ModelResponse, RateLimitError, ServiceUnavailableError
+from litellm import ModelResponse
+from litellm.exceptions import BadRequestError, RateLimitError, ServiceUnavailableError
+from litellm.llms.custom_llm import CustomLLM
 
-from .subscription_wire import MAX_FRAME_BYTES, VERSION, SubscriptionRequest, frame, read_frame, remaining
+from .subscription_wire import BUSY, MAX_FRAME_BYTES, VERSION, SubscriptionRequest, frame, read_frame, remaining
 
 _PROVIDER = "krepis_subscription"
+
+
+class _RateLimitInit(Protocol):
+    def __call__(self, error: RateLimitError, *, message: str, llm_provider: str, model: str) -> None: ...
+
+
+# LiteLLM leaves these three constructor parameters unannotated. This declares
+# the keyword contract the window error relies on, in one place.
+_rate_limit_init = cast(_RateLimitInit, getattr(RateLimitError, "__init__"))
 
 
 def _window_error(model: str) -> RateLimitError:
@@ -26,16 +38,23 @@ def _window_error(model: str) -> RateLimitError:
     class WindowError(ProxyException, RateLimitError):
         def __init__(self) -> None:
             code = "subscription_window_exhausted"
-            RateLimitError.__init__(self, message=code, llm_provider=_PROVIDER, model=model)
+            # ProxyException.__init__ is not called: in later releases its
+            # super() call reaches RateLimitError without the provider
+            # arguments. So every field the proxy's exception handler reads is
+            # assigned here and never read back from the base, because which
+            # of them RateLimitError sets varies across the supported LiteLLM
+            # range (1.83 sets no headers; later releases set None).
+            _rate_limit_init(self, message=code, llm_provider=_PROVIDER, model=model)
             self.openai_code = code
-            self.code = str(self.status_code)
-            self.headers = self.headers or {}
+            self.code = "429"
+            self.param = None
+            self.headers = {}
             self.provider_specific_fields = None
 
-        def to_dict(self) -> dict:
+        def to_dict(self) -> dict[str, object]:
             # The proxy uses .code for HTTP status. Its response hook keeps the
             # OpenAI error code independent, even on versions that conflate them.
-            return {**super().to_dict(), "code": self.openai_code}
+            return {"message": self.message, "type": self.type, "param": self.param, "code": self.openai_code}
 
     return WindowError()
 
@@ -50,14 +69,17 @@ def _fail(code: str, model: str) -> NoReturn:
     raise error from None
 
 
-def _prompt(messages: list, params: dict, model: str) -> str:
-    supported_defaults = {"tools": [], "stream": False, "n": 1}
+def _prompt(messages: object, params: dict[str, object], model: str) -> str:
+    supported_defaults: dict[str, object] = {"tools": [], "stream": False, "n": 1}
     if (not isinstance(messages, list) or not messages
             or any(key not in supported_defaults or value != supported_defaults[key]
                    for key, value in params.items() if value is not None)):
         _fail("subscription_unsupported_request", model)
-    for message in messages:
-        if (not isinstance(message, dict) or set(message) != {"role", "content"}
+    for item in cast("list[object]", messages):
+        if not isinstance(item, dict):
+            _fail("subscription_unsupported_request", model)
+        message = cast("dict[object, object]", item)
+        if (set(message) != {"role", "content"}
                 or message["role"] not in ("system", "developer", "user", "assistant")
                 or not isinstance(message["content"], str)):
             _fail("subscription_unsupported_request", model)
@@ -68,7 +90,7 @@ def _prompt(messages: list, params: dict, model: str) -> str:
             + json.dumps(messages, ensure_ascii=False, separators=(",", ":")))
 
 
-async def _exchange(path: str, payload: bytes) -> dict:
+async def _exchange(path: str, payload: bytes) -> dict[str, object]:
     reader, writer = await asyncio.open_unix_connection(path, limit=MAX_FRAME_BYTES)
     try:
         writer.write(payload)
@@ -85,11 +107,30 @@ class SubscriptionProvider(CustomLLM):
         super().__init__()
         self.socket_path = socket_path
 
+    # LiteLLM passes every argument by keyword. The parameters this provider
+    # does not use are named only to keep the override compatible with CustomLLM.
     async def acompletion(
-        self, *, model: str, messages: list, optional_params: dict, timeout=None, **kwargs
+        self,
+        model: str,
+        messages: list[object],
+        api_base: object,
+        custom_prompt_dict: object,
+        model_response: object,
+        print_verbose: Callable[..., object],
+        encoding: object,
+        api_key: object,
+        logging_obj: object,
+        optional_params: dict[str, object],
+        acompletion: object = None,
+        litellm_params: object = None,
+        logger_fn: object = None,
+        headers: object = None,
+        timeout: object = None,
+        client: object = None,
     ) -> ModelResponse:
         # An unset or nonfinite timeout does not authorize an unbounded call.
-        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout) or timeout <= 0):
             _fail("subscription_unsupported_request", model)
         deadline = time.monotonic_ns() + int(timeout * 1e9)
         route_id = model.removeprefix(_PROVIDER + "/")
@@ -109,29 +150,70 @@ class SubscriptionProvider(CustomLLM):
         except (OSError, ValueError, TimeoutError, asyncio.TimeoutError):
             # A partial send has uncertain outcome. Never retry the socket.
             _fail("subscription_outcome_unknown", model)
+        if reply == BUSY:
+            # Sent only before the worker admits a request, so nothing was sent upstream.
+            _fail("subscription_unavailable", model)
         if reply.get("execution_id") != execution_id:
             _fail("subscription_outcome_unknown", model)
-        if reply.get("error") in ("subscription_window_exhausted", "subscription_unavailable",
-                                  "subscription_outcome_unknown"):
-            _fail(reply["error"], model)
+        error = reply.get("error")
+        if error in ("subscription_window_exhausted", "subscription_unavailable",
+                     "subscription_outcome_unknown"):
+            _fail(str(error), model)
+        receipt_id, served_model, text = reply.get("receipt_id"), reply.get("served_model"), reply.get("text")
         if (set(reply) != {"version", "execution_id", "receipt_id", "served_model", "text"}
-                or not all(isinstance(reply[field], str) and reply[field].strip()
-                           for field in ("receipt_id", "served_model", "text"))):
+                or not isinstance(receipt_id, str) or not receipt_id.strip()
+                or not isinstance(served_model, str) or not served_model.strip()
+                or not isinstance(text, str) or not text.strip()):
             _fail("subscription_outcome_unknown", model)
-        response = ModelResponse(
-            model=reply["served_model"],
+        return ModelResponse(
+            model=served_model,
             choices=[{"index": 0, "finish_reason": "stop",
-                      "message": {"role": "assistant", "content": reply["text"]}}],
+                      "message": {"role": "assistant", "content": text}}],
+            hidden_params={"subscription_receipt_id": receipt_id},
         )
-        response._hidden_params["subscription_receipt_id"] = reply["receipt_id"]
-        return response
 
-    def streaming(self, *, model: str, **kwargs):
+    def streaming(
+        self,
+        model: str,
+        messages: list[object],
+        api_base: object,
+        custom_prompt_dict: object,
+        model_response: object,
+        print_verbose: Callable[..., object],
+        encoding: object,
+        api_key: object,
+        logging_obj: object,
+        optional_params: dict[str, object],
+        acompletion: object = None,
+        litellm_params: object = None,
+        logger_fn: object = None,
+        headers: object = None,
+        timeout: object = None,
+        client: object = None,
+    ) -> NoReturn:
         _fail("subscription_unsupported_request", model)
 
-    async def astreaming(self, *, model: str, **kwargs):
+    def astreaming(
+        self,
+        model: str,
+        messages: list[object],
+        api_base: object,
+        custom_prompt_dict: object,
+        model_response: object,
+        print_verbose: Callable[..., object],
+        encoding: object,
+        api_key: object,
+        logging_obj: object,
+        optional_params: dict[str, object],
+        acompletion: object = None,
+        litellm_params: object = None,
+        logger_fn: object = None,
+        headers: object = None,
+        timeout: object = None,
+        client: object = None,
+    ) -> NoReturn:
+        # LiteLLM calls this without awaiting it, so the refusal raises at the call.
         _fail("subscription_unsupported_request", model)
-        yield  # LiteLLM consumes this method as an async iterator.
 
 
 subscription_provider = SubscriptionProvider()

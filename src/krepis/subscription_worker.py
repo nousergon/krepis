@@ -11,13 +11,12 @@ import threading
 import time
 from typing import Optional
 
-from .claude_adapter import ClaudeSpec
-from .codex_adapter import CodexSpec, ServedEvidence
+from .codex_adapter import ServedEvidence
 from .content_service import NativeRoute, WorkloadBinding
 from .native_cli import NativeExecutionError
 from .native_receipts import ReceiptStore, TransportReceipt
-from .native_runners import RUNNERS
-from .subscription_wire import VERSION, SubscriptionRequest, frame, read_frame, remaining
+from .native_runners import NativeSpec, for_spec
+from .subscription_wire import BUSY, VERSION, SubscriptionRequest, frame, read_frame, remaining
 from .workload_admission import ContentRequest, admit_content
 
 _LOG = logging.getLogger(__name__)
@@ -36,7 +35,7 @@ class SubscriptionWindowExhausted(RuntimeError):
 @dataclass(frozen=True)
 class SubscriptionDeployment:
     route: NativeRoute
-    spec: ClaudeSpec | CodexSpec
+    spec: NativeSpec
     binding: WorkloadBinding
 
 
@@ -72,8 +71,9 @@ def dispatch(request: SubscriptionRequest, deployment: SubscriptionDeployment, *
         return ServedEvidence(observed.execution_id, observed.thread_id, observed.adapter_id,
                               observed.qualification_ref, observed.served_model, observed.receipt_id)
 
-    runner = next(item for item in RUNNERS.values() if type(spec) is item.spec)
-    adapter = runner.adapter(spec, served_evidence=evidence, cancelled=cancelled)
+    # One registered row supplies both the adapter and its window markers.
+    runner = for_spec(spec)
+    adapter = runner.build(spec, served_evidence=evidence, cancelled=cancelled)
     writer.authorize(request.execution_id, spec.adapter_id, spec.qualification_ref, spec.upstream_host,
                      expires_at=time.time() + deadline - time.monotonic())
     # The existing adapters start their own relative clock. Recompute after the
@@ -111,11 +111,11 @@ class SubscriptionWorker:
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self.busy:
-            writer.close()
+            await self._refuse_busy(reader, writer)
             return
         self.busy = True
         request = None
-        payload = {}
+        payload: dict[str, object] = {}
         reason = "invalid_request"
         start = time.monotonic()
         receipt = None
@@ -135,7 +135,7 @@ class SubscriptionWorker:
         finally:
             try:
                 if request is not None:
-                    reply = {"version": VERSION, "execution_id": request.execution_id}
+                    reply: dict[str, object] = {"version": VERSION, "execution_id": request.execution_id}
                     reply.update(payload if reason == "completed" else {"error": reason})
                     with suppress(OSError, ValueError, TimeoutError, asyncio.TimeoutError):
                         budget = remaining(request.deadline_ns)
@@ -156,6 +156,32 @@ class SubscriptionWorker:
                     await asyncio.wait_for(writer.wait_closed(), timeout=budget)
                 except (OSError, TimeoutError, asyncio.TimeoutError):
                     writer.transport.abort()
+
+    async def _refuse_busy(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Refuse with the fixed busy frame: nothing was admitted, so nothing was sent."""
+        start = time.monotonic()
+        reason = "subscription_busy"
+        try:
+            self.authorize_peer(writer.get_extra_info("socket"))
+        except OSError:  # PermissionError, or a failed peer-credential lookup
+            reason = "refused_unauthorized_peer"
+        try:
+            if reason == "subscription_busy":
+                # Take the request off the socket first. Closing with unread
+                # input resets the connection, and the peer would lose the refusal.
+                with suppress(OSError, ValueError, TimeoutError, asyncio.TimeoutError):
+                    await asyncio.wait_for(read_frame(reader), timeout=5)
+                with suppress(OSError, TimeoutError, asyncio.TimeoutError):
+                    writer.write(frame(BUSY))
+                    await asyncio.wait_for(writer.drain(), timeout=1)
+        finally:
+            writer.close()
+            _LOG.info("%s", json.dumps({"event": "subscription_request", "reason": reason,
+                                        "elapsed_ms": int((time.monotonic() - start) * 1000)}))
+            try:
+                await asyncio.wait_for(writer.wait_closed(), timeout=1)
+            except (OSError, TimeoutError, asyncio.TimeoutError):
+                writer.transport.abort()
 
     async def _run(self, request: SubscriptionRequest, reader: asyncio.StreamReader) -> SubscriptionResult:
         budget = remaining(request.deadline_ns)
