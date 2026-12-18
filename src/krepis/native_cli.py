@@ -57,6 +57,14 @@ def first_marker(captured: bytes, markers: Sequence[str]) -> Optional[str]:
     return next((marker for marker in markers if marker in text), None)
 
 
+class NativeExecutionError(RuntimeError):
+    """Bounded failure report, with exact diagnostic lines kept as fixed markers."""
+
+    def __init__(self, code: int, marker: Optional[str], diagnostic_markers: frozenset[str]) -> None:
+        super().__init__("native execution failed: exit " + str(code) + (" (" + marker + ")" if marker else ""))
+        self.diagnostic_markers = diagnostic_markers
+
+
 def run_supervised(command: list[str], *, cwd: Path, environment: dict[str, str], stdin: int,
                    deadline: float, cancelled: Callable[[], bool],
                    markers: Sequence[str]) -> bytes:
@@ -101,8 +109,8 @@ def run_supervised(command: list[str], *, cwd: Path, environment: dict[str, str]
             raise TimeoutError("native execution deadline exceeded") from exc
         if code != 0:
             marker = first_marker(bytes(output) + b"\n" + bytes(diagnostics), markers)
-            raise RuntimeError("native execution failed: exit " + str(code)
-                               + (" (" + marker + ")" if marker else ""))
+            lines = set(diagnostics.decode("utf-8", "replace").splitlines())
+            raise NativeExecutionError(code, marker, frozenset(lines.intersection(markers)))
         return bytes(output)
     finally:
         # Kill the session even if the leader exited with children holding
