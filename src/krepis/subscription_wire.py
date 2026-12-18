@@ -24,6 +24,8 @@ _EXECUTION = re.compile(r"[0-9a-f]{32}")
 # A busy worker's refusal, sent before it accepts any request. It carries no
 # execution id because nothing was admitted, so nothing can have been sent.
 BUSY: Mapping[str, object] = {"version": VERSION, "error": "subscription_unavailable"}
+# A definite policy refusal before any CLI ran: nothing was sent upstream.
+REFUSED = "subscription_refused"
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:

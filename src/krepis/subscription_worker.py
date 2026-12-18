@@ -16,7 +16,7 @@ from .content_service import NativeRoute, WorkloadBinding
 from .native_cli import NativeExecutionError
 from .native_receipts import ReceiptStore, TransportReceipt
 from .native_runners import NativeSpec, for_spec
-from .subscription_wire import BUSY, VERSION, SubscriptionRequest, frame, read_frame, remaining
+from .subscription_wire import BUSY, REFUSED, VERSION, SubscriptionRequest, frame, read_frame, remaining
 from .workload_admission import AdmissionRefused, ContentRequest, admit_content
 
 _LOG = logging.getLogger(__name__)
@@ -129,7 +129,7 @@ class SubscriptionWorker:
             reason = "subscription_unavailable"
         except AdmissionRefused:
             # A definite policy denial before any CLI ran: nothing was sent.
-            reason = "subscription_refused"
+            reason = REFUSED
         except Exception:
             if request is not None:
                 reason = "subscription_outcome_unknown"
