@@ -5,10 +5,12 @@ from __future__ import annotations
 import io
 import json
 import threading
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from botocore.exceptions import ClientError
 from packaging.requirements import Requirement
 
@@ -48,43 +50,46 @@ class _FakeS3:
         return {"ETag": etag}
 
 
-def _claim(fake: _FakeS3) -> tuple[bool, str]:
-    boto3 = MagicMock()
-    boto3.client.return_value = fake
-    with patch.dict("sys.modules", {"boto3": boto3}):
-        return _dedup.claim_marker("b", "k", dedup_window_min=1440, dedup_key="k")
-
-
-def test_concurrent_claims_have_exactly_one_winner() -> None:
+@pytest.fixture
+def claim_s3() -> Iterator[_FakeS3]:
     fake = _FakeS3()
+    # Worker threads share one client patch for the lifetime of the test.
+    with patch("boto3.client", return_value=fake):
+        yield fake
+
+
+def _claim() -> tuple[bool, str]:
+    return _dedup.claim_marker("b", "k", dedup_window_min=1440, dedup_key="k")
+
+
+def test_concurrent_claims_have_exactly_one_winner(claim_s3: _FakeS3) -> None:
     results: list[bool] = []
     barrier = threading.Barrier(30)
 
     def run() -> None:
         barrier.wait()
-        results.append(_claim(fake)[0])
+        results.append(_claim()[0])
 
     threads = [threading.Thread(target=run) for _ in range(30)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    assert len(results) == len(threads)
     assert results.count(True) == 1
 
 
-def test_inside_window_is_not_claimed_and_expired_is() -> None:
-    fake = _FakeS3()
-    assert _claim(fake)[0] is True
-    assert _claim(fake)[0] is False
+def test_inside_window_is_not_claimed_and_expired_is(claim_s3: _FakeS3) -> None:
+    assert _claim()[0] is True
+    assert _claim()[0] is False
     old = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    fake.objs["k"] = (json.dumps({"last_published_at": old}).encode(), '"old"')
-    assert _claim(fake)[0] is True
+    claim_s3.objs["k"] = (json.dumps({"last_published_at": old}).encode(), '"old"')
+    assert _claim()[0] is True
 
 
-def test_unreadable_marker_fails_open() -> None:
-    fake = _FakeS3()
-    fake.get_object = MagicMock(side_effect=ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"))  # type: ignore[method-assign]
-    assert _claim(fake)[0] is True
+def test_unreadable_marker_fails_open(claim_s3: _FakeS3) -> None:
+    claim_s3.get_object = MagicMock(side_effect=ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"))  # type: ignore[method-assign]
+    assert _claim()[0] is True
 
 
 def _observe_episode(s3, deliveries, ready, in_fallback):
@@ -192,8 +197,6 @@ def test_concurrent_keyed_senders_send_exactly_one_page_after_failed_send() -> N
     import multiprocessing
     from multiprocessing.managers import SyncManager
     from queue import Empty
-
-    import pytest
 
     worker_count = 5
     ctx = multiprocessing.get_context("spawn")
