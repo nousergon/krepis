@@ -19,6 +19,7 @@ from typing import Callable, Optional, cast
 
 from .content_dispatch import ContentResult, DispatchJournal
 from .model_registry import Registry
+from .subscription_wire import valid_route_id
 from .workload_admission import (
     AdmissionRefused, ContentCandidate, ContentProfile, ContentRequest, admit_content,
 )
@@ -97,7 +98,8 @@ def resolve_subscription_route(source: Registry, group: str, route_id: str) -> N
     if type(section.get("schema_version")) is not int or section["schema_version"] != 1:
         raise ServiceRefused("unsupported native content registry")
     registry = Registry(source.path, section)
-    if (route_id not in registry.live_group_ids(group, transport="native")
+    if (not valid_route_id(route_id)
+            or route_id not in registry.live_group_ids(group, transport="native")
             or registry.models[route_id].get("router_qualified") is not True):
         raise ServiceRefused("subscription route unavailable")
     return _route(registry, group, route_id, registry.snapshot_revision())

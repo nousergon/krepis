@@ -12,6 +12,14 @@ from typing import cast
 VERSION = 1
 MAX_FRAME_BYTES = 512 * 1024
 _ROUTE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+
+
+def valid_route_id(value: object) -> bool:
+    """The one subscription route id contract: qualification, resolution and the
+    wire all ask this, so a route that resolves can always be called."""
+    return isinstance(value, str) and _ROUTE.fullmatch(value) is not None
+
+
 _EXECUTION = re.compile(r"[0-9a-f]{32}")
 # A busy worker's refusal, sent before it accepts any request. It carries no
 # execution id because nothing was admitted, so nothing can have been sent.
@@ -69,7 +77,7 @@ class SubscriptionRequest:
             raise ValueError("invalid subscription request fields")
         route_id, execution_id, deadline_ns, text = (
             value["route_id"], value["execution_id"], value["deadline_ns"], value["text"])
-        if (not isinstance(route_id, str) or not _ROUTE.fullmatch(route_id)
+        if (not isinstance(route_id, str) or not valid_route_id(route_id)
                 or not isinstance(execution_id, str) or not _EXECUTION.fullmatch(execution_id)
                 or type(deadline_ns) is not int or not 0 < deadline_ns < 2**63
                 or not isinstance(text, str) or not text.strip()):
