@@ -87,7 +87,12 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
-from typing import Final, Sequence
+from typing import TYPE_CHECKING, Final, Sequence
+
+from botocore.exceptions import ClientError
+
+if TYPE_CHECKING:
+    import boto3
 
 logger = logging.getLogger(__name__)
 
@@ -328,6 +333,7 @@ def find_by_idempotency_key(
     subnets: Sequence[str],
     *,
     region: str = "us-east-1",
+    session: boto3.Session | None = None,
 ) -> tuple[str, str] | None:
     """``(instance_id, market)`` of the instance an earlier launch with this
     key created, in ANY state, or ``None`` if the probe found none.
@@ -349,7 +355,7 @@ def find_by_idempotency_key(
     import boto3
 
     tokens = _all_tokens(idempotency_key, instance_types, subnets)
-    ec2 = boto3.client("ec2", region_name=region)
+    ec2 = (session or boto3).client("ec2", region_name=region)
     ordered = sorted(tokens)
     for start in range(0, len(ordered), _PROBE_CHUNK):
         chunk = ordered[start : start + _PROBE_CHUNK]
@@ -409,6 +415,7 @@ def launch_self_starting(
     extra_tags: dict[str, str] | None = None,
     force_on_demand: bool = False,
     region: str = "us-east-1",
+    session: boto3.Session | None = None,
 ) -> SelfStartingLaunch:
     """Launch a box that runs its own job from user-data, replay-safely.
 
@@ -439,6 +446,13 @@ def launch_self_starting(
     render_self_starting_user_data(...)``. It is readable through
     ``DescribeInstanceAttribute``, so it must carry references, never secrets.
 
+    ``session`` is the boto3 session every EC2 call here (the probe and each
+    RunInstances) is made with: pass one built from the credentials the launch
+    must run as. Never lend credentials through ``os.environ`` instead: boto3's
+    default session keeps the first credentials it resolved, so once anything
+    in the process has used it, variables set later are ignored and the launch
+    runs as the process's own identity. ``None`` uses the default session.
+
     Raises :class:`SpotLaunchError` (or a subclass) when spot and on-demand are
     both exhausted, or on any non-capacity RunInstances error.
     """
@@ -453,7 +467,7 @@ def launch_self_starting(
     probe_degraded = False
     try:
         found = find_by_idempotency_key(
-            idempotency_key, instance_types, subnets, region=region
+            idempotency_key, instance_types, subnets, region=region, session=session
         )
     except Exception as exc:  # noqa: BLE001 - recorded on the result + logged; tokens still hold
         # The per-attempt ClientTokens remain in force, so a replay reaching
@@ -499,6 +513,7 @@ def launch_self_starting(
             region=region,
             user_data=user_data,
             idempotency_key=idempotency_key,
+            session=session,
         )
 
     try:
@@ -529,7 +544,7 @@ def launch_self_starting(
             )
     except IdempotencyConflict:
         found = find_by_idempotency_key(
-            idempotency_key, instance_types, subnets, region=region
+            idempotency_key, instance_types, subnets, region=region, session=session
         )
         if found is None:
             raise
@@ -657,6 +672,7 @@ def launch(
     region: str = "us-east-1",
     user_data: str | None = None,
     idempotency_key: str | None = None,
+    session: boto3.Session | None = None,
 ) -> str:
     """Launch a spot, rotating across instance_types × subnets on capacity error.
 
@@ -682,6 +698,8 @@ def launch(
             parameters, which EC2 would reject as ``IdempotentParameterMismatch``.
             Callers that also rotate markets should use
             :func:`launch_self_starting`, which probes every token first.
+        session: boto3 session the RunInstances calls are made with; ``None``
+            uses boto3's default session (see :func:`launch_self_starting`).
 
     Returns:
         Instance ID of the first successful launch.
@@ -700,9 +718,8 @@ def launch(
     _check_user_data(user_data)
 
     import boto3
-    from botocore.exceptions import ClientError
 
-    ec2 = boto3.client("ec2", region_name=region)
+    ec2 = (session or boto3).client("ec2", region_name=region)
     sg_ids = list(security_group_ids)
 
     capacity_attempts: list[str] = []
@@ -807,7 +824,12 @@ def launch(
     )
 
 
-def classify_termination(instance_id: str, *, region: str = "us-east-1") -> dict[str, str]:
+def classify_termination(
+    instance_id: str,
+    *,
+    region: str = "us-east-1",
+    session: boto3.Session | None = None,
+) -> dict[str, str]:
     """Classify why a (spot) instance is terminating/terminated.
 
     Returns a dict with keys ``classification`` (``"reclaim"`` | ``"other"`` |
@@ -830,9 +852,8 @@ def classify_termination(instance_id: str, *, region: str = "us-east-1") -> dict
        ``StateTransitionReason`` (see module notes — the field-mismatch fix).
     """
     import boto3
-    from botocore.exceptions import ClientError
 
-    ec2 = boto3.client("ec2", region_name=region)
+    ec2 = (session or boto3).client("ec2", region_name=region)
     result = {
         "classification": "unknown",
         "state": "",
