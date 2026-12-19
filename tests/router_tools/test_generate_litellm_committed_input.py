@@ -42,13 +42,13 @@ def _init_repo(repo: Path) -> None:
 def repo_with_dirty_registry(tmp_path: Path) -> Path:
     """A git repo whose committed registry is valid and whose worktree copy is not."""
 
-    repo = tmp_path / "alpha-engine-config"
-    (repo / "private-docs").mkdir(parents=True)
+    repo = tmp_path / "registry-repo"
+    (repo / "fixtures").mkdir(parents=True)
     _init_repo(repo)
 
-    registry = repo / "private-docs" / "LLM_MODEL_REGISTRY.yaml"
+    registry = repo / "fixtures" / "LLM_MODEL_REGISTRY.yaml"
     shutil.copyfile(REAL_REGISTRY, registry)
-    _git(repo, "add", "private-docs/LLM_MODEL_REGISTRY.yaml")
+    _git(repo, "add", "fixtures/LLM_MODEL_REGISTRY.yaml")
     _git(repo, "commit", "-q", "-m", "valid registry")
 
     registry.write_text(CORRUPT_YAML)
@@ -58,7 +58,7 @@ def repo_with_dirty_registry(tmp_path: Path) -> Path:
 def _run_generator(repo: Path, *args: str) -> subprocess.CompletedProcess:
     environ = dict(os.environ)
     environ["LLM_MODEL_REGISTRY_PATH"] = str(
-        repo / "private-docs" / "LLM_MODEL_REGISTRY.yaml"
+        repo / "fixtures" / "LLM_MODEL_REGISTRY.yaml"
     )
     return subprocess.run(
         [sys.executable, "-m", "krepis.generate_litellm_proxy_config", *args],
@@ -101,12 +101,12 @@ def test_working_tree_mode_still_exposes_the_invalid_edit(repo_with_dirty_regist
 def test_provenance_names_the_canonical_path_and_the_committed_sha(
     repo_with_dirty_registry,
 ):
-    """Four digests at one SHA is what made the incident unreadable."""
+    """The stamp identifies both the canonical file and the consumed commit."""
     result = _run_generator(repo_with_dirty_registry)
     assert result.returncode == 0, result.stderr[-2000:]
     prov = yaml.safe_load(result.stdout)["general_settings"]["x_registry_provenance"]
 
-    canonical = repo_with_dirty_registry / "private-docs" / "LLM_MODEL_REGISTRY.yaml"
+    canonical = repo_with_dirty_registry / "fixtures" / "LLM_MODEL_REGISTRY.yaml"
     assert prov["registry_path"] == str(canonical), (
         "the stamp must name the real registry, not the temp file the bytes "
         "were materialised into"
@@ -117,7 +117,7 @@ def test_provenance_names_the_canonical_path_and_the_committed_sha(
     assert prov["git_sha"] == head
 
     committed = _git(
-        repo_with_dirty_registry, "show", "HEAD:private-docs/LLM_MODEL_REGISTRY.yaml"
+        repo_with_dirty_registry, "show", "HEAD:fixtures/LLM_MODEL_REGISTRY.yaml"
     ).stdout.encode()
     assert prov["registry_sha256"] == hashlib.sha256(committed).hexdigest()
     assert prov["registry_sha256"] != hashlib.sha256(canonical.read_bytes()).hexdigest()
@@ -153,13 +153,13 @@ def _case_uncommitted_registry_raises_rather_than_falling_back(tmp_path: Path):
     from krepis import generate_litellm_proxy_config as gen
 
     repo = tmp_path / "repo"
-    (repo / "private-docs").mkdir(parents=True)
+    (repo / "fixtures").mkdir(parents=True)
     _init_repo(repo)
     (repo / "seed").write_text("x")
     _git(repo, "add", "seed")
     _git(repo, "commit", "-q", "-m", "seed")
 
-    registry = repo / "private-docs" / "LLM_MODEL_REGISTRY.yaml"
+    registry = repo / "fixtures" / "LLM_MODEL_REGISTRY.yaml"
     registry.write_text("model_groups: {}\n")
     with pytest.raises(gen.RegistryNotCommittedError) as excinfo:
         gen.committed_registry_blob(registry)

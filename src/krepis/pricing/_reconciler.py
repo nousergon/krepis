@@ -155,16 +155,28 @@ def per_1m(per_token: Any) -> float | None:
         return None
 
 
-def normalise_litellm(card: dict) -> dict:
+# Registry key, canonical price-card key, LiteLLM key.
+_CACHE_READ_PRICE_FIELDS = (
+    "cost_per_1m_cache_read", "cache_read_per_1m", "cache_read_input_token_cost"
+)
+LITELLM_PRICE_FIELDS = (
+    ("cost_per_1m_input", "input_per_1m", "input_cost_per_token"),
+    ("cost_per_1m_output", "output_per_1m", "output_cost_per_token"),
+    _CACHE_READ_PRICE_FIELDS,
+)
+
+
+def normalise_litellm(card: dict[str, object]) -> dict[str, object]:
     """Normalise a litellm price card into canonical field names."""
+    prices = {
+        canonical: per_1m(card.get(upstream))
+        for _, canonical, upstream in LITELLM_PRICE_FIELDS
+    }
+    _, cache_canonical, cache_upstream = _CACHE_READ_PRICE_FIELDS
+    if card.get(cache_upstream) is None:
+        prices[cache_canonical] = per_1m(card.get("input_cost_per_token_cache_hit"))
     return {
-        "input_per_1m": per_1m(card.get("input_cost_per_token")),
-        "output_per_1m": per_1m(card.get("output_cost_per_token")),
-        "cache_read_per_1m": per_1m(
-            card.get("cache_read_input_token_cost")
-            if card.get("cache_read_input_token_cost") is not None
-            else card.get("input_cost_per_token_cache_hit")
-        ),
+        **prices,
         "max_context_tokens": card.get("max_input_tokens"),
         "max_output_tokens": card.get("max_output_tokens"),
     }

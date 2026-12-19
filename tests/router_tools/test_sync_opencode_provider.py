@@ -71,7 +71,7 @@ def _config(tmp_path: Path, models: dict | None = None) -> Path:
                         "npm": "@ai-sdk/openai-compatible",
                         "name": "DeepSeek",
                         "options": {
-                            "baseURL": "http://127.0.0.1:19972",
+                            "baseURL": "http://router.example.invalid",
                             "apiKey": "unused",
                         },
                         "models": {
@@ -85,7 +85,7 @@ def _config(tmp_path: Path, models: dict | None = None) -> Path:
                         "npm": "@ai-sdk/openai-compatible",
                         "name": "LiteLLM Router",
                         "options": {
-                            "baseURL": "http://127.0.0.1:19980/v1",
+                            "baseURL": "http://relay.example.invalid/v1",
                             "apiKey": SECRET,
                         },
                         "models": models
@@ -213,7 +213,7 @@ def test_jsonc_comment_fails_loud_and_names_the_line(tmp_path):
     cfg.write_text('{\n  // comment\n  "provider": {}\n}\n')
     r = _run(cfg, _registry(tmp_path), "--check")
     assert r.returncode == 1
-    assert "JSONC comment" in r.stderr and "line 2" in r.stderr
+    assert "plain JSON" in r.stderr and "Line 2" in r.stderr
 
 
 def test_missing_litellm_block_is_an_error(tmp_path):

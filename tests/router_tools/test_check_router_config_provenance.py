@@ -165,7 +165,11 @@ class TestExitCodes:
         argv = ["c", "--config", "/x.yaml"]
         with (
             mock.patch.object(sys, "argv", argv),
-            mock.patch.object(prov, "find_registry", return_value=Path("/r.yaml")),
+            mock.patch.object(
+                prov.model_registry,
+                "find_registry",
+                return_value=Path("/r.yaml"),
+            ),
         ):
             if isinstance(result_or_exc, Exception):
                 ctx = mock.patch.object(prov, "compare", side_effect=result_or_exc)
@@ -267,7 +271,7 @@ class TestGeneratorDrift:
     def test_a_generator_only_change_IS_stale(self, tmp_path, registry, generator):
         """THE regression. The registry is byte-identical; only the code that"""
         cfg = self._cfg(tmp_path, registry, generator)
-        generator.write_bytes(b"# derivation v2 - the I5846 fix\n")
+        generator.write_bytes(b"# derivation v2\n")
         r = prov.compare(cfg, registry, generator)
         assert r["stale"] is True
         assert r["generator_stale"] is True
@@ -320,7 +324,7 @@ class TestLiveStampCoversTheGenerator:
 
 
 class TestKrepisDrift:
-    """The derivation lives in krepis since #7089 (I7062), so the two digests"""
+    """Track the generator and registry derivation digests independently."""
 
     def _cfg(self, tmp_path, registry, generator, *, version, digest):
         cfg = tmp_path / "c.yaml"
@@ -443,7 +447,7 @@ class TestCommittedHeadStamps:
         import subprocess
 
         repo = tmp_path / "repo"
-        (repo / "private-docs").mkdir(parents=True)
+        (repo / "fixtures").mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=30)  # noqa: S607 — git from PATH
         for key, value in (("user.email", "t@example.invalid"), ("user.name", "t")):
             subprocess.run(
@@ -451,7 +455,7 @@ class TestCommittedHeadStamps:
                 check=True,
                 timeout=30,
             )
-        registry = repo / "private-docs" / "LLM_MODEL_REGISTRY.yaml"
+        registry = repo / "fixtures" / "LLM_MODEL_REGISTRY.yaml"
         registry.write_bytes(b"model_groups:\n  low: [a]\n")
         subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, timeout=30)  # noqa: S607 — git from PATH
         subprocess.run(
@@ -510,7 +514,7 @@ class TestCommittedHeadStamps:
     def test_a_stamp_without_registry_source_still_reads_the_working_tree(
         self, tmp_path, registry
     ):
-        """Stamps predating I9397 recorded working-tree bytes; treat them so."""
+        """Older stamps without an input mode describe working-tree bytes."""
         cfg = tmp_path / "c.yaml"
         cfg.write_text(yaml.safe_dump(_config(registry.read_bytes())))
         assert not prov.compare(cfg, registry)["registry_stale"]
@@ -535,4 +539,23 @@ def test_provider_rpm_file_change_marks_generated_config_stale(tmp_path, monkeyp
     path.write_text('{"deepseek": 375}')
     result = prov.compare(config_path, registry_path)
     assert result["provider_rpm_stale"] is True
+    assert result["stale"] is True
+
+
+def test_proxy_settings_file_change_marks_generated_config_stale(tmp_path, monkeypatch):
+    import json
+
+    from krepis import generate_litellm_proxy_config as generator
+
+    registry = Path(__file__).parent / "fixtures" / "registry.yaml"
+    path = tmp_path / "proxy-settings.json"
+    path.write_text(json.dumps({"proxy_batch_write_at": 23}))
+    monkeypatch.setenv("LITELLM_PROXY_SETTINGS_PATH", str(path))
+    config = tmp_path / "proxy.yaml"
+    config.write_text(yaml.safe_dump(generator.generate(registry)))
+
+    assert prov.compare(config, registry)["proxy_settings_stale"] is False
+    path.write_text(json.dumps({"proxy_batch_write_at": 29}))
+    result = prov.compare(config, registry)
+    assert result["proxy_settings_stale"] is True
     assert result["stale"] is True

@@ -20,7 +20,7 @@ def _model(**over):
         "name": "Alpha",
         "provider": "deepseek",
         "route": "egress_proxy",
-        "api_base": "http://127.0.0.1:19990",
+        "api_base": "http://egress.example.invalid",
         "upstream_host": "provider.example.invalid",
         "model": "alpha-1",
         "status": "active",
@@ -52,8 +52,8 @@ def _chain(cfg, group) -> list[str]:
     return []
 
 
-def _case_fallbacks_are_dual_keyed_on_group_and_qualified_primary(tmp_path):
-    """config-I6727 / krepis-PR118 shape: the chain must engage whether the"""
+def test_fallbacks_are_dual_keyed_on_group_and_qualified_primary(tmp_path):
+    """Both the alias and its qualified primary must engage the fallback chain."""
     models = [_model(id="alpha"), _model(id="beta", provider="xai", model="beta-1")]
     cfg = g.generate(_write(tmp_path, models, {"low": ["alpha", "beta"]}))
     assert _chain(cfg, "low") == ["beta"]
@@ -90,7 +90,7 @@ def _case_egress_proxy_route_uses_openai_wire_and_placeholder():
     assert g._api_key_env(e) == "os.environ/EGRESS_PROXY_PLACEHOLDER"
 
 
-def _case_no_active_entry_requires_a_credential_the_shim_does_not_resolve():
+def test_no_active_entry_requires_a_credential_the_shim_does_not_resolve():
     cfg = g.generate(REGISTRY_PATH)
     unresolved_by_shim = {
         "os.environ/ANTHROPIC_API_KEY",
@@ -107,7 +107,7 @@ def _case_no_active_entry_requires_a_credential_the_shim_does_not_resolve():
     )
 
 
-def _case_deprecated_models_are_not_reachable(tmp_path):
+def test_deprecated_models_are_not_reachable(tmp_path):
     models = [
         _model(id="alpha"),
         _model(id="beta", provider="xai", model="beta-1"),
@@ -120,7 +120,7 @@ def _case_deprecated_models_are_not_reachable(tmp_path):
     assert cfg["router_settings"]["model_group_alias"]["low"] == "low-alpha"
 
 
-def _case_deprecated_model_inside_a_group_is_dropped_from_the_chain(tmp_path):
+def test_deprecated_model_inside_a_group_is_dropped_from_the_chain(tmp_path):
     """Runtime backstop for a registry that predates the validator."""
     models = [
         _model(id="alpha"),
@@ -132,7 +132,7 @@ def _case_deprecated_model_inside_a_group_is_dropped_from_the_chain(tmp_path):
     assert "museum" not in _names(cfg)
 
 
-def _case_deprecated_primary_does_not_become_the_group_alias(tmp_path):
+def test_deprecated_primary_does_not_become_the_group_alias(tmp_path):
     """A deprecated model first in a chain must not become the group's"""
     models = [
         _model(id="museum", provider="gemini", model="gone-1", status="deprecated"),
@@ -147,7 +147,7 @@ def _case_deprecated_primary_does_not_become_the_group_alias(tmp_path):
     assert "gone-1" not in low[0]["litellm_params"]["model"]
 
 
-def _case_unavailable_models_are_not_reachable(tmp_path):
+def test_unavailable_models_are_not_reachable(tmp_path):
     """An unfunded/unservable member must not be emitted as reachable depth."""
     models = [
         _model(id="alpha"),
@@ -164,7 +164,7 @@ def _case_unavailable_models_are_not_reachable(tmp_path):
     assert "broke" not in _names(cfg)
 
 
-def _case_unavailable_member_is_dropped_from_the_chain(tmp_path):
+def test_unavailable_member_is_dropped_from_the_chain(tmp_path):
     models = [
         _model(id="alpha"),
         _model(id="beta", provider="xai", model="beta-1"),
@@ -181,8 +181,8 @@ def _case_unavailable_member_is_dropped_from_the_chain(tmp_path):
     assert "broke" not in _names(cfg)
 
 
-def _case_unavailable_primary_does_not_become_the_group_alias(tmp_path):
-    """The I6371 failure shape: an unfunded primary lying to every consumer."""
+def test_unavailable_primary_does_not_become_the_group_alias(tmp_path):
+    """An unavailable primary cannot be exposed through a group alias."""
     models = [
         _model(
             id="broke",
@@ -197,7 +197,7 @@ def _case_unavailable_primary_does_not_become_the_group_alias(tmp_path):
     assert cfg["router_settings"]["model_group_alias"].get("low") == "low-alpha"
 
 
-def _case_live_registry_emits_no_unavailable_models():
+def test_live_registry_emits_no_unavailable_models():
     """The four members marked unavailable on 2026-08-09 stay unreachable"""
     cfg = g.generate(REGISTRY_PATH)
     doc = yaml.safe_load(REGISTRY_PATH.read_text())
@@ -210,16 +210,16 @@ def _case_live_registry_emits_no_unavailable_models():
             assert f"{group}-{mid}" not in _chain(cfg, group)
 
 
-def _case_egress_proxy_entry_carries_api_base_and_upstream_header(tmp_path):
+def test_egress_proxy_entry_carries_api_base_and_upstream_header(tmp_path):
     models = [_model(id="alpha"), _model(id="beta", provider="xai", model="beta-1")]
     cfg = g.generate(_write(tmp_path, models, {"low": ["alpha", "beta"]}))
     alpha = [m for m in cfg["model_list"] if m["model_name"] == "alpha"][0]
     p = alpha["litellm_params"]
-    assert p["api_base"] == "http://127.0.0.1:19990"
+    assert p["api_base"] == "http://egress.example.invalid"
     assert p["extra_headers"]["X-Upstream-Host"] == "provider.example.invalid"
 
 
-def _case_group_alias_and_fallback_chain_follow_registry_order(tmp_path):
+def test_group_alias_and_fallback_chain_follow_registry_order(tmp_path):
     models = [
         _model(id="alpha"),
         _model(id="beta", provider="xai", model="beta-1"),
@@ -234,13 +234,13 @@ def _case_group_alias_and_fallback_chain_follow_registry_order(tmp_path):
     assert _chain(cfg, "med") == ["beta", "gamma"]
 
 
-def _case_unknown_group_member_is_skipped_not_fatal(tmp_path):
+def test_unknown_group_member_is_skipped_not_fatal(tmp_path):
     models = [_model(id="alpha"), _model(id="beta", provider="xai", model="beta-1")]
     cfg = g.generate(_write(tmp_path, models, {"low": ["alpha", "beta", "ghost"]}))
     assert "ghost" not in _names(cfg)
 
 
-def _case_live_registry_generates_a_config_with_no_deprecated_models():
+def test_live_registry_generates_a_config_with_no_deprecated_models():
     doc = yaml.safe_load(REGISTRY_PATH.read_text())
     deprecated = {m["id"] for m in doc["models"] if m.get("status") == "deprecated"}
     cfg = g.generate(REGISTRY_PATH)
@@ -248,12 +248,6 @@ def _case_live_registry_generates_a_config_with_no_deprecated_models():
     assert not (deprecated & _names(cfg)), (
         f"deprecated models reachable in generated config: {deprecated & _names(cfg)}"
     )
-
-
-def _case_live_registry_generates_all_four_groups():
-    cfg = g.generate(REGISTRY_PATH)
-    aliases = cfg["router_settings"]["model_group_alias"]
-    assert {"low", "med", "high", "ultra"} <= set(aliases)
 
 
 _CASES_LIVE_GROUP_ALIASES_HAVE_A_RESOLVABLE_PRIMARY = ["low", "med", "high", "ultra"]
@@ -273,7 +267,7 @@ def test_live_group_aliases_have_a_resolvable_primary(folded_case):
             assert entry[0]["litellm_params"].get("model")
 
 
-def _case_no_tpm_is_emitted_unless_the_registry_declares_one(tmp_path):
+def test_no_tpm_is_emitted_unless_the_registry_declares_one(tmp_path):
     cfg = g.generate(_write(tmp_path, [_model(id="alpha")], {"low": ["alpha"]}))
     for m in cfg["model_list"]:
         assert "tpm" not in m["litellm_params"], (
@@ -282,21 +276,21 @@ def _case_no_tpm_is_emitted_unless_the_registry_declares_one(tmp_path):
         )
 
 
-def _case_a_declared_tpm_below_the_floor_is_raised_to_it(tmp_path):
+def test_a_declared_tpm_below_the_floor_is_raised_to_it(tmp_path):
     models = [_model(id="alpha", tpm=25_000)]
     cfg = g.generate(_write(tmp_path, models, {"low": ["alpha"]}))
     for m in cfg["model_list"]:
         assert m["litellm_params"]["tpm"] == g._MIN_ADMISSIBLE_TPM
 
 
-def _case_a_declared_tpm_above_the_floor_is_honoured(tmp_path):
+def test_a_declared_tpm_above_the_floor_is_honoured(tmp_path):
     models = [_model(id="alpha", tpm=5_000_000)]
     cfg = g.generate(_write(tmp_path, models, {"low": ["alpha"]}))
     for m in cfg["model_list"]:
         assert m["litellm_params"]["tpm"] == 5_000_000
 
 
-def _case_no_emitted_deployment_carries_an_unroutable_tpm():
+def test_no_emitted_deployment_carries_an_unroutable_tpm():
     """The live-registry guard. This is the test that must stay red if anyone"""
     cfg = g.generate(REGISTRY_PATH)
     offenders = {
@@ -310,7 +304,7 @@ def _case_no_emitted_deployment_carries_an_unroutable_tpm():
     )
 
 
-def _case_rpm_is_still_emitted_from_provider_defaults(tmp_path):
+def test_rpm_is_still_emitted_from_provider_defaults(tmp_path, monkeypatch):
     """rpm models a real published limit and stays defaulted — only tpm,"""
     models = [
         _model(id="alpha", provider="deepseek"),
@@ -318,15 +312,18 @@ def _case_rpm_is_still_emitted_from_provider_defaults(tmp_path):
     ]
     rpm_path = tmp_path / "rpm.json"
     rpm_path.write_text(json.dumps({"deepseek": 125}))
-    with pytest.MonkeyPatch.context() as patch:
+    with monkeypatch.context() as patch:
         patch.setenv("LITELLM_PROVIDER_RPM_PATH", str(rpm_path))
+        settings = tmp_path / "settings.json"
+        settings.write_text(json.dumps({"default_rpm": 71}))
+        patch.setenv("LITELLM_PROXY_SETTINGS_PATH", str(settings))
         cfg = g.generate(_write(tmp_path, models, {"low": ["alpha", "beta"]}))
     by_name = {m["model_name"]: m["litellm_params"] for m in cfg["model_list"]}
     assert by_name["alpha"]["rpm"] == 125
-    assert by_name["beta"]["rpm"] == 50
+    assert by_name["beta"]["rpm"] == 71
 
 
-def _case_anthropic_messages_is_pinned_to_chat_completions():
+def test_anthropic_messages_is_pinned_to_chat_completions():
     """Without this flag litellm bridges Anthropic /v1/messages to the OpenAI"""
     cfg = g.generate(REGISTRY_PATH)
     assert (
@@ -388,14 +385,14 @@ def test_provenance_stamps_the_generator_as_well_as_the_registry():
     assert prov["generator_sha256"]
 
 
-def _case_database_url_is_a_reference_not_a_baked_value(tmp_path):
+def test_database_url_is_a_reference_not_a_baked_value(tmp_path):
     """Same discipline as master_key: `os.environ/DATABASE_URL`, resolved by"""
     reg = _write(tmp_path, [_model()], {})
     cfg = g.generate(reg)
     assert cfg["general_settings"]["database_url"] == "os.environ/DATABASE_URL"
 
 
-def _case_database_url_sits_alongside_master_key_in_general_settings(tmp_path):
+def test_database_url_sits_alongside_master_key_in_general_settings(tmp_path):
     """Both credentials the router resolves from its own process environment"""
     reg = _write(tmp_path, [_model()], {})
     cfg = g.generate(reg)
@@ -417,18 +414,16 @@ def _ultra_shaped(tmp_path):
     return g.generate(_write(tmp_path, models, {"ultra": ["alpha", "beta"]}))
 
 
-def _case_group_primary_key_keeps_the_group_chain_not_a_capability_chain(tmp_path):
+def test_group_primary_key_keeps_the_group_chain_not_a_capability_chain(tmp_path):
     cfg = _ultra_shaped(tmp_path)
     assert _chain(cfg, "ultra") == ["beta"]
     assert _chain(cfg, "ultra-alpha") == ["beta"], (
-        "the group's primary deployment name carried an EMPTY chain because a "
-        "capability whose only capable member is that primary overwrote it — "
-        "alpha-engine-config-I10399, measured as a hard 429 on the Director's "
-        "weekly plan call"
+        "A single-member capability group must preserve the primary deployment's "
+        "fallback chain."
     )
 
 
-def _case_capability_scoped_names_are_derived_from_the_declared_capabilities(tmp_path):
+def test_capability_scoped_names_are_derived_from_the_declared_capabilities(tmp_path):
     cfg = _ultra_shaped(tmp_path)
     names = _names(cfg)
     assert "ultra-cap-streaming" in names
@@ -457,7 +452,7 @@ def test_capability_group_name_matches_the_krepis_resolver():
             ) == krouter.capability_group_name(group, caps)
 
 
-def _case_no_fallback_key_is_declared_twice():
+def test_no_fallback_key_is_declared_twice():
     """A key declared twice is a chain that depends on iteration order."""
     cfg = g.generate(REGISTRY_PATH)
     seen: dict[str, int] = {}
@@ -467,7 +462,7 @@ def _case_no_fallback_key_is_declared_twice():
     assert not [k for k, n in seen.items() if n > 1], seen
 
 
-def _case_every_addressable_name_exists_and_keeps_its_redundancy():
+def test_every_addressable_name_exists_and_keeps_its_redundancy():
     """The registry->config->resolver boundary, against the LIVE registry."""
     from krepis import model_registry as mr
 
@@ -508,7 +503,7 @@ def _excluded_ids(registry_doc) -> set[str]:
     }
 
 
-def _case_no_group_alias_or_chain_can_reach_an_excluded_row():
+def test_no_group_alias_or_chain_can_reach_an_excluded_row():
     doc = yaml.safe_load(REGISTRY_PATH.read_text())
     excluded = _excluded_ids(doc)
     assert excluded, "the guard would pass vacuously — no row declares an exclusion"
@@ -535,7 +530,7 @@ def _case_no_group_alias_or_chain_can_reach_an_excluded_row():
 
 
 def test_no_anthropic_entry_is_reachable_through_a_group(transport_contract_registry):
-    """The ruling stated directly, at the derivation layer. A by-name call is"""
+    """Anthropic API entries must stay out of the generic fallback groups."""
     doc = yaml.safe_load(transport_contract_registry.read_text())
     models = {m["id"]: m for m in doc["models"] if isinstance(m, dict)}
     reachable: set[str] = set()
@@ -553,24 +548,30 @@ def test_no_anthropic_entry_is_reachable_through_a_group(transport_contract_regi
     assert not offenders, f"model_groups reaches excluded Anthropic entries {offenders}"
 
 
-def _case_direct_entry_emits_its_declared_api_base(tmp_path):
+def test_direct_entry_emits_its_declared_api_base(tmp_path):
     reg = _write(
         tmp_path,
-        [_model(route="direct", api_base="http://127.0.0.1:19993", upstream_host=None)],
+        [
+            _model(
+                route="direct",
+                api_base="http://unavailable.example.invalid",
+                upstream_host=None,
+            )
+        ],
         {},
     )
     cfg = g.generate(reg)
     params = next(
         m["litellm_params"] for m in cfg["model_list"] if m["model_name"] == "alpha"
     )
-    assert params["api_base"] == "http://127.0.0.1:19993"
+    assert params["api_base"] == "http://unavailable.example.invalid"
 
 
 def test_a_direct_entry(tmp_path, folded_case) -> None:
     cases = (
         (
             "never_carries_an_upstream_header",
-            "http://127.0.0.1:19993",
+            "http://unavailable.example.invalid",
             "provider.example.invalid",
             "extra_headers",
         ),
@@ -599,18 +600,18 @@ def test_a_direct_entry(tmp_path, folded_case) -> None:
             assert expected not in params
 
 
-def _case_the_live_chaos_probe_group_dials_the_local_always_503_listener():
+def test_probe_group_preserves_its_declared_endpoint():
     cfg = g.generate(REGISTRY_PATH)
     chaos = [m for m in cfg["model_list"] if "chaos" in m["model_name"]]
     assert chaos, "the chaos_probe seam emitted no deployments at all"
     for m in chaos:
-        assert m["litellm_params"].get("api_base") == "http://127.0.0.1:19993", m[
-            "model_name"
-        ]
+        assert (
+            m["litellm_params"].get("api_base") == "http://unavailable.example.invalid"
+        ), m["model_name"]
         assert "extra_headers" not in m["litellm_params"], m["model_name"]
 
 
-def _case_a_row_with_a_price_card_emits_per_token_prices(tmp_path):
+def test_a_row_with_a_price_card_emits_per_token_prices(tmp_path):
     reg = _write(
         tmp_path,
         [
@@ -631,7 +632,7 @@ def _case_a_row_with_a_price_card_emits_per_token_prices(tmp_path):
     assert params["cache_read_input_token_cost"] == pytest.approx(0.25 / 1_000_000)
 
 
-def _case_a_row_with_no_price_card_emits_no_pricing_keys(tmp_path):
+def test_a_row_with_no_price_card_emits_no_pricing_keys(tmp_path):
     reg = _write(tmp_path, [_model()], {})
     cfg = g.generate(reg)
     params = next(
@@ -642,7 +643,7 @@ def _case_a_row_with_no_price_card_emits_no_pricing_keys(tmp_path):
     assert "cache_read_input_token_cost" not in params
 
 
-def _case_an_explicit_zero_card_emits_an_explicit_zero_price(tmp_path):
+def test_an_explicit_zero_card_emits_an_explicit_zero_price(tmp_path):
     reg = _write(
         tmp_path,
         [_model(cost_per_1m_input=0, cost_per_1m_output=0, cost_per_1m_cache_read=0)],
@@ -657,7 +658,7 @@ def _case_an_explicit_zero_card_emits_an_explicit_zero_price(tmp_path):
     assert params["cache_read_input_token_cost"] == 0.0
 
 
-def _case_a_partial_card_emits_only_the_declared_fields(tmp_path):
+def test_a_partial_card_emits_only_the_declared_fields(tmp_path):
     reg = _write(
         tmp_path,
         [_model(cost_per_1m_input=1.5, cost_per_1m_output=2.5)],
@@ -701,52 +702,80 @@ def test_no_live_model_list_entry_lacks_a_price_when_its_registry_row_has_one():
     )
 
 
-NEON_KEYSTORE_SUSPEND_TIMEOUT_SECONDS = 300
-MIN_BUDGET_RESCHEDULER_SECONDS = 3600
+@pytest.fixture
+def proxy_settings(tmp_path, monkeypatch):
+    db_idle_seconds = 17
+    settings = {
+        "proxy_budget_rescheduler_min_time": db_idle_seconds + 8,
+        "proxy_budget_rescheduler_max_time": db_idle_seconds + 15,
+        "proxy_batch_write_at": 41,
+        "deployment_timeout": 43,
+        "request_timeout": 47,
+        "cooldown_time": 53,
+    }
+    path = tmp_path / "proxy-settings.json"
+    path.write_text(json.dumps(settings))
+    monkeypatch.setenv("LITELLM_PROXY_SETTINGS_PATH", str(path))
+    return settings
 
 
-def _case_budget_rescheduler_interval_is_declared(tmp_path):
-    """Absent, litellm falls back to PROXY_BUDGET_RESCHEDULER_MIN_TIME=597"""
-    reg = _write(tmp_path, [_model()], {})
-    gs = g.generate(reg)["general_settings"]
-    assert "proxy_budget_rescheduler_min_time" in gs
-    assert "proxy_budget_rescheduler_max_time" in gs
+def test_router_batches_spend_without_disabling_spend_metrics(tmp_path, proxy_settings):
+    cfg = g.generate(_write(tmp_path, [_model()], {"fast": ["alpha"]}))
+    settings = cfg["general_settings"]
+    assert settings["proxy_batch_write_at"] == proxy_settings["proxy_batch_write_at"]
+    assert not settings.get("disable_spend_logs", False)
+    assert not settings.get("disable_spend_updates", False)
 
 
-def _case_router_batches_spend_without_disabling_spend_metrics(tmp_path):
-    settings = g.generate(_write(tmp_path, [_model()], {"fast": ["alpha"]}))
-    assert settings["general_settings"]["proxy_batch_write_at"] == 1800
-    assert not settings["general_settings"].get("disable_spend_logs", False)
-    assert not settings["general_settings"].get("disable_spend_updates", False)
+def test_budget_rescheduler_interval_preserves_caller_settings(
+    tmp_path, proxy_settings
+):
+    cfg = g.generate(_write(tmp_path, [_model()], {}))
+    settings = cfg["general_settings"]
+    low = "proxy_budget_rescheduler_min_time"
+    high = "proxy_budget_rescheduler_max_time"
+    assert settings[low] == proxy_settings[low]
+    assert settings[high] == proxy_settings[high]
+    assert settings[high] >= settings[low]
 
 
-def _case_budget_rescheduler_interval_clears_the_neon_suspend_timeout(tmp_path):
-    """Strictly greater. At parity the poller wakes the endpoint at the instant"""
-    reg = _write(tmp_path, [_model()], {})
-    gs = g.generate(reg)["general_settings"]
+def test_router_uses_caller_timeouts_and_cooldown(tmp_path, proxy_settings):
+    cfg = g.generate(_write(tmp_path, [_model()], {}))
+    assert cfg["router_settings"]["cooldown_time"] == proxy_settings["cooldown_time"]
     assert (
-        gs["proxy_budget_rescheduler_min_time"] > NEON_KEYSTORE_SUSPEND_TIMEOUT_SECONDS
+        cfg["litellm_settings"]["request_timeout"] == proxy_settings["request_timeout"]
+    )
+    assert (
+        cfg["model_list"][0]["litellm_params"]["timeout"]
+        == proxy_settings["deployment_timeout"]
     )
 
 
-def _case_budget_rescheduler_interval_holds_the_widened_floor(tmp_path):
-    """Guards the regression of someone restoring litellm's stock 597/605"""
-    reg = _write(tmp_path, [_model()], {})
-    gs = g.generate(reg)["general_settings"]
-    assert gs["proxy_budget_rescheduler_min_time"] >= MIN_BUDGET_RESCHEDULER_SECONDS
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"proxy_budget_rescheduler_min_time": 19}, "set together"),
+        (
+            {
+                "proxy_budget_rescheduler_min_time": 19,
+                "proxy_budget_rescheduler_max_time": 17,
+            },
+            "at least",
+        ),
+        ({"proxy_batch_write_at": True}, "positive integer"),
+        ({"unknown_key": 19}, "supported key"),
+    ],
+    ids=["unpaired", "inverted", "non-integer", "unknown-key"],
+)
+def test_rejects_invalid_proxy_settings(tmp_path, monkeypatch, settings, error):
+    path = tmp_path / "proxy-settings.json"
+    path.write_text(json.dumps(settings))
+    monkeypatch.setenv("LITELLM_PROXY_SETTINGS_PATH", str(path))
+    with pytest.raises(ValueError, match=error):
+        g.generate(_write(tmp_path, [_model()], {}))
 
 
-def _case_budget_rescheduler_max_is_not_below_min(tmp_path):
-    """litellm computes its interval as min + rand(0, min(30, max - min)); a"""
-    reg = _write(tmp_path, [_model()], {})
-    gs = g.generate(reg)["general_settings"]
-    assert (
-        gs["proxy_budget_rescheduler_max_time"]
-        >= gs["proxy_budget_rescheduler_min_time"]
-    )
-
-
-def _case_store_model_in_db_stays_off(tmp_path):
+def test_store_model_in_db_stays_off(tmp_path):
     """Not cosmetic, and not unrelated to the two settings above: with"""
     reg = _write(tmp_path, [_model()], {})
     assert g.generate(reg)["litellm_settings"]["store_model_in_db"] is False
@@ -775,7 +804,7 @@ def test_native_entries_never_enter_api_picker(tmp_path, folded_case):
             check_row(row_path, status)
 
 
-def _case_native_rows_do_not_change_api_deployments_or_fallbacks(tmp_path):
+def test_native_rows_do_not_change_api_deployments_or_fallbacks(tmp_path):
     models = [_model(), _model(id="beta", provider="openrouter", route="openrouter")]
     before = g.generate(_write(tmp_path, models, {"low": ["alpha", "beta"]}))
     native = {"id": "native", "execution_transport": "native", "status": "active"}
@@ -812,197 +841,6 @@ def test_unknown_execution_transport_fails_closed(tmp_path, folded_case):
             row_path = tmp_path / str(case_index)
             row_path.mkdir()
             check_row(row_path, generate)
-
-
-def test_fallbacks_are_dual_keyed_on_group_and_qualified_primary(
-    folded_case, tmp_path_factory
-) -> None:
-    cases = (
-        (
-            "test_fallbacks_are_dual_keyed_on_group_and_qualified_primary",
-            lambda: _case_fallbacks_are_dual_keyed_on_group_and_qualified_primary(
-                tmp_path
-            ),
-        ),
-        (
-            "test_no_active_entry_requires_a_credential_the_shim_does_not_resolve",
-            lambda: _case_no_active_entry_requires_a_credential_the_shim_does_not_resolve(),
-        ),
-        (
-            "test_deprecated_models_are_not_reachable",
-            lambda: _case_deprecated_models_are_not_reachable(tmp_path),
-        ),
-        (
-            "test_deprecated_model_inside_a_group_is_dropped_from_the_chain",
-            lambda: _case_deprecated_model_inside_a_group_is_dropped_from_the_chain(
-                tmp_path
-            ),
-        ),
-        (
-            "test_deprecated_primary_does_not_become_the_group_alias",
-            lambda: _case_deprecated_primary_does_not_become_the_group_alias(tmp_path),
-        ),
-        (
-            "test_unavailable_models_are_not_reachable",
-            lambda: _case_unavailable_models_are_not_reachable(tmp_path),
-        ),
-        (
-            "test_unavailable_member_is_dropped_from_the_chain",
-            lambda: _case_unavailable_member_is_dropped_from_the_chain(tmp_path),
-        ),
-        (
-            "test_unavailable_primary_does_not_become_the_group_alias",
-            lambda: _case_unavailable_primary_does_not_become_the_group_alias(tmp_path),
-        ),
-        (
-            "test_live_registry_emits_no_unavailable_models",
-            lambda: _case_live_registry_emits_no_unavailable_models(),
-        ),
-        (
-            "test_egress_proxy_entry_carries_api_base_and_upstream_header",
-            lambda: _case_egress_proxy_entry_carries_api_base_and_upstream_header(
-                tmp_path
-            ),
-        ),
-        (
-            "test_group_alias_and_fallback_chain_follow_registry_order",
-            lambda: _case_group_alias_and_fallback_chain_follow_registry_order(
-                tmp_path
-            ),
-        ),
-        (
-            "test_unknown_group_member_is_skipped_not_fatal",
-            lambda: _case_unknown_group_member_is_skipped_not_fatal(tmp_path),
-        ),
-        (
-            "test_live_registry_generates_a_config_with_no_deprecated_models",
-            lambda: _case_live_registry_generates_a_config_with_no_deprecated_models(),
-        ),
-        (
-            "test_live_registry_generates_all_four_groups",
-            lambda: _case_live_registry_generates_all_four_groups(),
-        ),
-        (
-            "test_no_tpm_is_emitted_unless_the_registry_declares_one",
-            lambda: _case_no_tpm_is_emitted_unless_the_registry_declares_one(tmp_path),
-        ),
-        (
-            "test_a_declared_tpm_below_the_floor_is_raised_to_it",
-            lambda: _case_a_declared_tpm_below_the_floor_is_raised_to_it(tmp_path),
-        ),
-        (
-            "test_a_declared_tpm_above_the_floor_is_honoured",
-            lambda: _case_a_declared_tpm_above_the_floor_is_honoured(tmp_path),
-        ),
-        (
-            "test_no_emitted_deployment_carries_an_unroutable_tpm",
-            lambda: _case_no_emitted_deployment_carries_an_unroutable_tpm(),
-        ),
-        (
-            "test_rpm_is_still_emitted_from_provider_defaults",
-            lambda: _case_rpm_is_still_emitted_from_provider_defaults(tmp_path),
-        ),
-        (
-            "test_anthropic_messages_is_pinned_to_chat_completions",
-            lambda: _case_anthropic_messages_is_pinned_to_chat_completions(),
-        ),
-        (
-            "test_database_url_is_a_reference_not_a_baked_value",
-            lambda: _case_database_url_is_a_reference_not_a_baked_value(tmp_path),
-        ),
-        (
-            "test_database_url_sits_alongside_master_key_in_general_settings",
-            lambda: _case_database_url_sits_alongside_master_key_in_general_settings(
-                tmp_path
-            ),
-        ),
-        (
-            "test_group_primary_key_keeps_the_group_chain_not_a_capability_chain",
-            lambda: _case_group_primary_key_keeps_the_group_chain_not_a_capability_chain(
-                tmp_path
-            ),
-        ),
-        (
-            "test_capability_scoped_names_are_derived_from_the_declared_capabilities",
-            lambda: _case_capability_scoped_names_are_derived_from_the_declared_capabilities(
-                tmp_path
-            ),
-        ),
-        (
-            "test_no_fallback_key_is_declared_twice",
-            lambda: _case_no_fallback_key_is_declared_twice(),
-        ),
-        (
-            "test_every_addressable_name_exists_and_keeps_its_redundancy",
-            lambda: _case_every_addressable_name_exists_and_keeps_its_redundancy(),
-        ),
-        (
-            "test_no_group_alias_or_chain_can_reach_an_excluded_row",
-            lambda: _case_no_group_alias_or_chain_can_reach_an_excluded_row(),
-        ),
-        (
-            "test_direct_entry_emits_its_declared_api_base",
-            lambda: _case_direct_entry_emits_its_declared_api_base(tmp_path),
-        ),
-        (
-            "test_the_live_chaos_probe_group_dials_the_local_always_503_listener",
-            lambda: _case_the_live_chaos_probe_group_dials_the_local_always_503_listener(),
-        ),
-        (
-            "test_a_row_with_a_price_card_emits_per_token_prices",
-            lambda: _case_a_row_with_a_price_card_emits_per_token_prices(tmp_path),
-        ),
-        (
-            "test_a_row_with_no_price_card_emits_no_pricing_keys",
-            lambda: _case_a_row_with_no_price_card_emits_no_pricing_keys(tmp_path),
-        ),
-        (
-            "test_an_explicit_zero_card_emits_an_explicit_zero_price",
-            lambda: _case_an_explicit_zero_card_emits_an_explicit_zero_price(tmp_path),
-        ),
-        (
-            "test_a_partial_card_emits_only_the_declared_fields",
-            lambda: _case_a_partial_card_emits_only_the_declared_fields(tmp_path),
-        ),
-        (
-            "test_router_batches_spend_without_disabling_spend_metrics",
-            lambda: _case_router_batches_spend_without_disabling_spend_metrics(
-                tmp_path
-            ),
-        ),
-        (
-            "test_budget_rescheduler_interval_is_declared",
-            lambda: _case_budget_rescheduler_interval_is_declared(tmp_path),
-        ),
-        (
-            "test_budget_rescheduler_interval_clears_the_neon_suspend_timeout",
-            lambda: _case_budget_rescheduler_interval_clears_the_neon_suspend_timeout(
-                tmp_path
-            ),
-        ),
-        (
-            "test_budget_rescheduler_interval_holds_the_widened_floor",
-            lambda: _case_budget_rescheduler_interval_holds_the_widened_floor(tmp_path),
-        ),
-        (
-            "test_budget_rescheduler_max_is_not_below_min",
-            lambda: _case_budget_rescheduler_max_is_not_below_min(tmp_path),
-        ),
-        (
-            "test_store_model_in_db_stays_off",
-            lambda: _case_store_model_in_db_stays_off(tmp_path),
-        ),
-        (
-            "test_native_rows_do_not_change_api_deployments_or_fallbacks",
-            lambda: _case_native_rows_do_not_change_api_deployments_or_fallbacks(
-                tmp_path
-            ),
-        ),
-    )
-    for label, run_case in cases:
-        with folded_case(case=label):
-            tmp_path = tmp_path_factory.mktemp("scenario")
-            run_case()
 
 
 def test_route_openrouter_wins_over_provider_for_wire_format(folded_case) -> None:

@@ -27,7 +27,6 @@ from krepis import model_registry as _mr
 from krepis.model_registry import RegistryMapping
 from krepis.router import resolve_router_credential
 
-DEFAULT_ROUTER_URL = os.environ.get("LITELLM_ROUTER_URL", "http://127.0.0.1:8980")
 DEFAULT_TIMEOUT = 120
 
 _INCONCLUSIVE_HTTP = frozenset({429, 500, 502, 503, 504})
@@ -223,11 +222,8 @@ def _configured_upstream_hosts() -> frozenset[str]:
 
 
 def _find_registry() -> Path:
-    env_path = os.environ.get("LLM_MODEL_REGISTRY_PATH")
-    if env_path and not Path(env_path).is_file():
-        raise ProbeError(f"LLM_MODEL_REGISTRY_PATH={env_path} but no such file")
     try:
-        return _mr.find_registry()
+        return _mr.find_registry(configured_only=True)
     except FileNotFoundError as exc:
         raise ProbeError(str(exc)) from exc
 
@@ -665,7 +661,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="Probe declared LLM capabilities against router responses."
     )
-    ap.add_argument("--router-url", default=DEFAULT_ROUTER_URL)
+    router_url = os.environ.get("LITELLM_ROUTER_URL")
+    ap.add_argument(
+        "--router-url",
+        default=router_url,
+        required=not router_url,
+        help="router base URL (defaults to LITELLM_ROUTER_URL)",
+    )
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     ap.add_argument(
         "--only",

@@ -14,9 +14,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Protocol, cast
 
-from krepis import generate_litellm_proxy_config
-
-_MAX_WALK_DEPTH = 8
+from krepis import generate_litellm_proxy_config, model_registry
 
 
 class ProvenanceError(RuntimeError):
@@ -67,32 +65,6 @@ def find_running_config() -> Path:
             return Path(argv[offset])
     raise ProvenanceError(
         "no running 'litellm --config ...' process found — is the router up?"
-    )
-
-
-def find_registry() -> Path:
-    import os
-
-    env_path = os.environ.get("LLM_MODEL_REGISTRY_PATH")
-    if env_path:
-        p = Path(env_path)
-        if p.is_file():
-            return p
-        raise ProvenanceError(f"LLM_MODEL_REGISTRY_PATH={env_path} but no such file")
-
-    cwd = Path.cwd().resolve()
-    for _ in range(_MAX_WALK_DEPTH):
-        for candidate in (
-            cwd / "private-docs" / "LLM_MODEL_REGISTRY.yaml",
-            cwd / "alpha-engine-config" / "private-docs" / "LLM_MODEL_REGISTRY.yaml",
-        ):
-            if candidate.is_file():
-                return candidate
-        if cwd.parent == cwd:
-            break
-        cwd = cwd.parent
-    raise ProvenanceError(
-        "LLM_MODEL_REGISTRY.yaml not found — set LLM_MODEL_REGISTRY_PATH"
     )
 
 
@@ -185,6 +157,12 @@ def compare(
         raise ProvenanceError(f"could not read provider RPM defaults: {exc}") from exc
     stamped_provider_rpm = stamp.get("provider_rpm_sha256")
     provider_rpm_stale = stamped_provider_rpm != live_provider_rpm
+    try:
+        _, live_proxy_settings = generate_litellm_proxy_config.proxy_settings_config()
+    except (OSError, ValueError) as exc:
+        raise ProvenanceError(f"could not read proxy settings: {exc}") from exc
+    stamped_proxy_settings = stamp.get("proxy_settings_sha256")
+    proxy_settings_stale = stamped_proxy_settings != live_proxy_settings
     result: dict[str, object] = {
         "config": str(config_path),
         "registry": str(registry_path),
@@ -207,13 +185,20 @@ def compare(
         "stale": registry_stale
         or generator_stale
         or krepis_stale
-        or provider_rpm_stale,
+        or provider_rpm_stale
+        or proxy_settings_stale,
     }
     if stamped_provider_rpm is not None or live_provider_rpm is not None:
         result.update(
             config_provider_rpm_sha256=stamped_provider_rpm,
             live_provider_rpm_sha256=live_provider_rpm,
             provider_rpm_stale=provider_rpm_stale,
+        )
+    if stamped_proxy_settings is not None or live_proxy_settings is not None:
+        result.update(
+            config_proxy_settings_sha256=stamped_proxy_settings,
+            live_proxy_settings_sha256=live_proxy_settings,
+            proxy_settings_stale=proxy_settings_stale,
         )
     return result
 
@@ -233,8 +218,9 @@ def main() -> None:
 
     try:
         config_path = args.config if args.config else find_running_config()
-        result = compare(config_path, find_registry())
-    except ProvenanceError as exc:
+        registry_path = model_registry.find_registry(configured_only=True)
+        result = compare(config_path, registry_path)
+    except (OSError, ProvenanceError) as exc:
         print(f"PROVENANCE CHECK COULD NOT RUN: {exc}", file=sys.stderr)
         sys.exit(2)
 
@@ -250,6 +236,8 @@ def main() -> None:
             which.append("KREPIS")
         if result.get("provider_rpm_stale"):
             which.append("PROVIDER RPM")
+        if result.get("proxy_settings_stale"):
+            which.append("PROXY SETTINGS")
         print(
             f"STALE ({' + '.join(which)}) — the router is serving a config "
             f"that the current inputs would no longer produce.\n"

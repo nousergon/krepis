@@ -55,7 +55,7 @@ models:
     provider: deepseek
     route: direct
     status: active
-    api_base: http://127.0.0.1:19993
+    api_base: http://unavailable.example.invalid
 model_groups:
   low: [alpha, beta]
   med: [alpha, beta]

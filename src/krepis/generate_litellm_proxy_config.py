@@ -5,7 +5,13 @@ HEAD blob by default. Use --working-tree to validate local edits, or
 --emit-opencode-models to write an OpenCode provider models map instead.
 
 Set LITELLM_PROVIDER_RPM_PATH to a JSON file mapping provider names to default
-requests per minute. A registry row's explicit rpm takes precedence."""
+requests per minute. A registry row's explicit rpm takes precedence.
+
+Set LITELLM_PROXY_SETTINGS_PATH to a JSON object with any of
+deployment_timeout, request_timeout, cooldown_time, default_rpm, and
+proxy_batch_write_at. Set proxy_budget_rescheduler_min_time and
+proxy_budget_rescheduler_max_time together. All values are positive integers.
+Omitted settings are left to LiteLLM."""
 
 from __future__ import annotations
 
@@ -22,10 +28,7 @@ from typing import cast
 import krepis as _krepis
 import yaml as _yaml  # serialisation of the OUTPUT only — the registry is never parsed here
 from krepis import model_registry as _mr
-
-_DEPLOYMENT_TIMEOUT_SECONDS = 600
-
-_DEFAULT_RPM = 50
+from krepis.pricing._reconciler import LITELLM_PRICE_FIELDS
 
 _MIN_ADMISSIBLE_TPM = _mr.MIN_ADMISSIBLE_TPM
 
@@ -48,17 +51,10 @@ def _extra_body(entry: _mr.RegistryEntryArg) -> _mr.RegistryMapping | None:
     return _mr.extra_body(entry)
 
 
-_COST_FIELD_MAP = (
-    ("cost_per_1m_input", "input_cost_per_token"),
-    ("cost_per_1m_output", "output_cost_per_token"),
-    ("cost_per_1m_cache_read", "cache_read_input_token_cost"),
-)
-
-
 def _cost_params(entry: _mr.RegistryEntryArg) -> dict[str, float]:
     """Per-token ``litellm_params`` pricing derived from the registry's"""
     params: dict[str, float] = {}
-    for registry_key, litellm_key in _COST_FIELD_MAP:
+    for registry_key, _, litellm_key in LITELLM_PRICE_FIELDS:
         value = entry.get(registry_key)
         if value is None:
             continue
@@ -67,13 +63,15 @@ def _cost_params(entry: _mr.RegistryEntryArg) -> dict[str, float]:
 
 
 def _rpm_tpm(
-    entry: _mr.RegistryEntryArg, provider_rpm: Mapping[str, int]
-) -> tuple[int, int | None]:
+    entry: _mr.RegistryEntryArg,
+    provider_rpm: Mapping[str, int],
+    default_rpm: int | None,
+) -> tuple[int | None, int | None]:
     """Return (rpm, tpm) for an entry."""
     provider = entry.get("provider", "")
-    rpm = entry.get("rpm", provider_rpm.get(provider, _DEFAULT_RPM))
+    rpm = entry.get("rpm", provider_rpm.get(provider, default_rpm))
     tpm = _mr.declared_tpm(entry, _MIN_ADMISSIBLE_TPM)
-    return cast("int", rpm), tpm
+    return cast("int | None", rpm), tpm
 
 
 def provider_rpm_config() -> tuple[dict[str, int], str | None]:
@@ -93,6 +91,52 @@ def provider_rpm_config() -> tuple[dict[str, int], str | None]:
             )
         defaults[provider] = rpm
     return defaults, hashlib.sha256(raw).hexdigest()
+
+
+_SCHEDULER_MIN = "proxy_budget_rescheduler_min_time"
+_SCHEDULER_MAX = "proxy_budget_rescheduler_max_time"
+_GENERAL_TIMING_KEYS = (_SCHEDULER_MIN, _SCHEDULER_MAX, "proxy_batch_write_at")
+_PROXY_SETTINGS = (
+    *_GENERAL_TIMING_KEYS,
+    "deployment_timeout",
+    "request_timeout",
+    "cooldown_time",
+    "default_rpm",
+)
+
+
+def proxy_settings_config() -> tuple[dict[str, int], str | None]:
+    """Load and fingerprint caller-owned LiteLLM settings."""
+    path = os.environ.get("LITELLM_PROXY_SETTINGS_PATH")
+    if not path:
+        return {}, None
+
+    raw = Path(path).read_bytes()
+    data: object = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("proxy settings file must contain a JSON object")
+
+    settings: dict[str, int] = {}
+    for key, value in cast("dict[str, object]", data).items():
+        if key not in _PROXY_SETTINGS or type(value) is not int or value <= 0:
+            raise ValueError(
+                f"invalid proxy setting {key!r}: expected a supported key with a positive integer"
+            )
+        settings[key] = value
+
+    if (_SCHEDULER_MIN in settings) != (_SCHEDULER_MAX in settings):
+        raise ValueError(
+            "proxy budget rescheduler minimum and maximum must be set together"
+        )
+    if (
+        _SCHEDULER_MIN in settings
+        and settings[_SCHEDULER_MAX] < settings[_SCHEDULER_MIN]
+    ):
+        raise ValueError(
+            "proxy budget rescheduler maximum must be at least the minimum"
+        )
+
+    return settings, hashlib.sha256(raw).hexdigest()
 
 
 def _krepis_module_digest() -> str | None:
@@ -256,6 +300,7 @@ def generate(
     groups: dict[str, list[str]] = registry.groups
     models = registry.models
     provider_rpm, provider_rpm_sha256 = provider_rpm_config()
+    proxy_settings, proxy_settings_sha256 = proxy_settings_config()
 
     model_list: list[dict[str, object]] = []
     seen_names: set[str] = set()
@@ -289,11 +334,13 @@ def generate(
         if eb:
             params["extra_body"] = eb
 
-        rpm, tpm = _rpm_tpm(entry, provider_rpm)
-        params["rpm"] = rpm
+        rpm, tpm = _rpm_tpm(entry, provider_rpm, proxy_settings.get("default_rpm"))
+        if rpm is not None:
+            params["rpm"] = rpm
         if tpm is not None:
             params["tpm"] = tpm
-        params["timeout"] = _DEPLOYMENT_TIMEOUT_SECONDS
+        if "deployment_timeout" in proxy_settings:
+            params["timeout"] = proxy_settings["deployment_timeout"]
 
         params.update(_cost_params(entry))
         return params
@@ -412,13 +459,17 @@ def generate(
     )
     if provider_rpm_sha256 is not None:
         stamp["provider_rpm_sha256"] = provider_rpm_sha256
+    if proxy_settings_sha256 is not None:
+        stamp["proxy_settings_sha256"] = proxy_settings_sha256
 
     config: dict[str, object] = {
         "general_settings": {
             "master_key": "os.environ/LITELLM_MASTER_KEY",
-            "proxy_budget_rescheduler_min_time": 3600,
-            "proxy_budget_rescheduler_max_time": 3630,
-            "proxy_batch_write_at": 1800,
+            **{
+                key: proxy_settings[key]
+                for key in _GENERAL_TIMING_KEYS
+                if key in proxy_settings
+            },
             "database_url": "os.environ/DATABASE_URL",
             "x_registry_provenance": stamp,
         },
@@ -426,13 +477,21 @@ def generate(
         "router_settings": {
             "fallbacks": fallbacks,
             "model_group_alias": group_aliases,
-            "cooldown_time": 120,
+            **(
+                {"cooldown_time": proxy_settings["cooldown_time"]}
+                if "cooldown_time" in proxy_settings
+                else {}
+            ),
             "num_retries": 0,
             "routing_strategy": "usage-based-routing",
             "enable_pre_call_checks": True,
         },
         "litellm_settings": {
-            "request_timeout": 600,
+            **(
+                {"request_timeout": proxy_settings["request_timeout"]}
+                if "request_timeout" in proxy_settings
+                else {}
+            ),
             "use_chat_completions_url_for_anthropic_messages": True,
             "drop_params": True,
             "set_verbose": False,
@@ -491,7 +550,7 @@ def _resolve_cli_registry(
     working_tree: bool,
 ) -> tuple[contextlib.AbstractContextManager[tuple[Path, str | None]], Path, str]:
     """Return ``(path to consume, canonical path, git SHA or None, source)``."""
-    canonical = _mr.find_registry()
+    canonical = _mr.find_registry(configured_only=True)
     if working_tree:
         return contextlib.nullcontext((canonical, None)), canonical, "working-tree"
     return materialised_committed_registry(canonical), canonical, "committed-head"
@@ -533,7 +592,7 @@ def main() -> None:
                 git_sha=git_sha,
                 registry_source=source,
             )
-    except (FileNotFoundError, RegistryNotCommittedError) as exc:
+    except (OSError, ValueError, RegistryNotCommittedError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
 

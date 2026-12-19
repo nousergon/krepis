@@ -270,7 +270,7 @@ class TestRun:
 
     def test_missing_registry_is_a_probe_error(self, monkeypatch, tmp_path):
         monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(tmp_path / "nope.yaml"))
-        with pytest.raises(probe.ProbeError, match="no such file"):
+        with pytest.raises(probe.ProbeError, match="that file does not exist"):
             probe.run("http://r", 5)
 
 
@@ -441,7 +441,11 @@ class TestClosesWhen:
 class TestExitCodes:
     def _main(self, results, argv):
         with (
-            mock.patch.object(sys, "argv", ["p", *argv]),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["p", "--router-url", "https://router.example.invalid", *argv],
+            ),
             mock.patch.object(probe, "run", return_value=results),
         ):
             with pytest.raises(SystemExit) as e:
@@ -460,7 +464,9 @@ class TestExitCodes:
     def test_all_healthy_exits_zero(self):
         healthy = [{"id": "x", "healthy": True, "findings": [self._finding("ok")]}]
         with (
-            mock.patch.object(sys, "argv", ["p"]),
+            mock.patch.object(
+                sys, "argv", ["p", "--router-url", "https://router.example.invalid"]
+            ),
             mock.patch.object(probe, "run", return_value=healthy),
         ):
             probe.main()  # must NOT raise SystemExit
@@ -471,7 +477,9 @@ class TestExitCodes:
 
     def test_cannot_run_exits_two(self):
         with (
-            mock.patch.object(sys, "argv", ["p"]),
+            mock.patch.object(
+                sys, "argv", ["p", "--router-url", "https://router.example.invalid"]
+            ),
             mock.patch.object(
                 probe, "run", side_effect=probe.ProbeError("no registry")
             ),
@@ -483,7 +491,11 @@ class TestExitCodes:
     def test_json_output_is_parseable(self, capsys):
         healthy = [{"id": "x", "healthy": True, "findings": [self._finding("ok")]}]
         with (
-            mock.patch.object(sys, "argv", ["p", "--json"]),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["p", "--router-url", "https://router.example.invalid", "--json"],
+            ),
             mock.patch.object(probe, "run", return_value=healthy),
         ):
             probe.main()  # must NOT raise SystemExit
@@ -495,7 +507,7 @@ class TestUrlSchemeValidation:
         def check_case(url):
             assert probe._validate_url(url) == url
 
-        cases = ["http://127.0.0.1:8980", "https://r.example"]
+        cases = ["http://127.0.0.1:43123", "https://r.example"]
         for case_index, url in enumerate(cases, start=1):
             with folded_case(row=case_index):
                 check_case(url)
@@ -752,7 +764,9 @@ class TestInconclusive:
             }
         ]
         with (
-            mock.patch.object(sys, "argv", ["probe"]),
+            mock.patch.object(
+                sys, "argv", ["probe", "--router-url", "https://router.example.invalid"]
+            ),
             mock.patch.object(probe, "run", return_value=results),
         ):
             probe.main()  # no SystemExit: inconclusive is not a failure

@@ -1,8 +1,10 @@
 """Sync the LiteLLM provider models map in an OpenCode config.
 
 Use --check to report drift or --apply to update the models map.
-Specify --path or OPENCODE_CONFIG to select the file. The registry
-defaults to its committed HEAD blob. Use --working-tree to check edits."""
+Specify --path or OPENCODE_CONFIG to select the file. The config must be
+plain JSON. JSONC comments and trailing commas are unsupported. Set
+LLM_MODEL_REGISTRY_PATH to the registry. Its committed HEAD blob is used by
+default. Use --working-tree to check edits."""
 
 from __future__ import annotations
 
@@ -40,24 +42,16 @@ def load_config(path: Path) -> dict[str, object]:
             f"{path} not found. This file is machine-local and is not created by "
             "any repo — a fresh machine has no OpenCode config until one is written."
         )
-    raw = path.read_text()
     try:
-        return cast("dict[str, object]", json.loads(raw))
+        data: object = json.loads(path.read_text())
     except json.JSONDecodeError as exc:
-        hint = ""
-        line = (
-            raw.splitlines()[exc.lineno - 1]
-            if 0 < exc.lineno <= len(raw.splitlines())
-            else ""
-        )
-        if line.lstrip().startswith("//") or "/*" in line:
-            hint = (
-                "  This looks like a JSONC comment. Comments are valid in .jsonc but "
-                "not parseable here; remove it or sync this block by hand."
-            )
         _fail(
-            f"{path} is not parseable as JSON at line {exc.lineno}: {exc.msg}\n    {line.strip()}\n{hint}"
+            f"{path} must contain plain JSON (no JSONC comments or trailing commas). "
+            f"Line {exc.lineno}, column {exc.colno}: {exc.msg}"
         )
+    if not isinstance(data, dict):
+        _fail(f"{path} must contain a top-level JSON object.")
+    return cast("dict[str, object]", data)
 
 
 def _provider_block(cfg: dict[str, object], path: Path) -> dict[str, object]:
@@ -89,7 +83,10 @@ def main() -> None:
     cfg = load_config(path)
     block = _provider_block(cfg, path)
     have = cast("dict[str, object]", block.get("models") or {})
-    registry_path = find_registry()
+    try:
+        registry_path = find_registry(configured_only=True)
+    except FileNotFoundError as exc:
+        _fail(str(exc))
     if "--working-tree" in argv:
         want = generate_opencode_models(registry_path)
     else:
