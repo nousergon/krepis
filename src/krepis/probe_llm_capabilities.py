@@ -205,7 +205,7 @@ def _configured_upstream_hosts() -> frozenset[str]:
     try:
         routes = import_module("nousergon_lib.egress.routes")
         upstream_hosts = cast(Callable[[str], frozenset[str]], routes.upstream_hosts)
-        return upstream_hosts(table)
+        hosts = upstream_hosts(table)
     except (
         AttributeError,
         ImportError,
@@ -217,6 +217,9 @@ def _configured_upstream_hosts() -> frozenset[str]:
         raise ProbeError(
             f"could not derive this host's egress-proxy route table: {exc}"
         ) from exc
+    if not hosts:
+        raise ProbeError(f"published egress-proxy route table {table!r} is empty")
+    return hosts
 
 
 def _find_registry() -> Path:

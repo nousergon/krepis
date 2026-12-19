@@ -758,3 +758,14 @@ class TestInconclusive:
             probe.main()  # no SystemExit: inconclusive is not a failure
         err = capsys.readouterr().err
         assert "inconclusive" in err and "m" in err
+
+
+def test_empty_published_egress_route_table_fails_closed(monkeypatch):
+    monkeypatch.setenv("LITELLM_EGRESS_ROUTE_TABLE", "fixture")
+    provider = mock.Mock()
+    provider.upstream_hosts.return_value = frozenset()
+    monkeypatch.setattr(probe, "import_module", lambda _: provider)
+
+    with pytest.raises(probe.ProbeError, match="route table 'fixture' is empty"):
+        probe._configured_upstream_hosts()
+    provider.upstream_hosts.assert_called_once_with("fixture")
