@@ -25,6 +25,7 @@ from typing import Callable, cast
 
 from krepis import model_registry as _mr
 from krepis.model_registry import RegistryMapping
+from krepis.router import resolve_router_credential
 
 DEFAULT_ROUTER_URL = os.environ.get("LITELLM_ROUTER_URL", "http://127.0.0.1:8980")
 DEFAULT_TIMEOUT = 120
@@ -186,8 +187,8 @@ def _post_stream(
 
 
 def resolve_api_key() -> str:
-    """Read the router key supplied by the invoking environment."""
-    key = os.environ.get("LITELLM_MASTER_KEY", "").strip()
+    """Resolve the key through the shared router credential chain."""
+    key = resolve_router_credential()
     if not key:
         raise ProbeError(
             "LITELLM_MASTER_KEY is required to authenticate with the router"
