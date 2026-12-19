@@ -51,8 +51,13 @@ from __future__ import annotations
 
 import json
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Optional, SupportsFloat, SupportsIndex, Union, cast
+
+Document = Mapping[str, object]
+Catalogue = Mapping[str, Document]
+_FloatInput = Union[str, SupportsFloat, SupportsIndex]
 
 _LITELLM_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
@@ -102,7 +107,7 @@ class UnknownOpenRouterModel(ReconcileError):
 # ── upstream loaders ────────────────────────────────────────────────────────
 
 
-def _fetch_json(url: str) -> Any:
+def _fetch_json(url: str) -> object:
     """GET *url* over HTTPS and decode JSON. Any failure is fatal.
 
     The scheme is enforced rather than assumed: ``urlopen`` will happily
@@ -126,36 +131,40 @@ def _fetch_json(url: str) -> Any:
         raise ReconcileError(f"could not load {url}: {exc}") from exc
 
 
-def load_litellm_prices(offline: str | None = None) -> dict:
+def load_litellm_prices(offline: Optional[str] = None) -> Catalogue:
     """Return the litellm price database keyed by litellm model name."""
     if offline:
-        return json.loads(Path(offline).read_text())
-    return _fetch_json(_LITELLM_URL)
+        return cast(Catalogue, json.loads(Path(offline).read_text()))
+    return cast(Catalogue, _fetch_json(_LITELLM_URL))
 
 
-def load_openrouter_models(offline: str | None = None) -> dict:
+def load_openrouter_models(offline: Optional[str] = None) -> Catalogue:
     """Return OpenRouter's model catalogue keyed by model id (slug)."""
     if offline:
-        doc = json.loads(Path(offline).read_text())
+        doc = cast(Document, json.loads(Path(offline).read_text()))
     else:
-        doc = _fetch_json(_OPENROUTER_URL)
-    return {m["id"]: m for m in doc.get("data", []) if "id" in m}
+        doc = cast(Document, _fetch_json(_OPENROUTER_URL))
+    return {
+        cast(str, model["id"]): model
+        for model in cast("list[Document]", doc.get("data", []))
+        if "id" in model
+    }
 
 
 # ── normalisation helpers ───────────────────────────────────────────────────
 
 
-def per_1m(per_token: Any) -> float | None:
+def per_1m(per_token: object) -> Optional[float]:
     """Convert an upstream per-token price to per-1M-tokens."""
     if per_token in (None, ""):
         return None
     try:
-        return round(float(per_token) * 1_000_000, 10)
+        return round(float(cast(_FloatInput, per_token)) * 1_000_000, 10)
     except (TypeError, ValueError):
         return None
 
 
-def normalise_litellm(card: dict) -> dict:
+def normalise_litellm(card: Document) -> dict[str, object]:
     """Normalise a litellm price card into canonical field names."""
     return {
         "input_per_1m": per_1m(card.get("input_cost_per_token")),
@@ -170,10 +179,10 @@ def normalise_litellm(card: dict) -> dict:
     }
 
 
-def normalise_openrouter(model: dict) -> dict:
+def normalise_openrouter(model: Document) -> dict[str, object]:
     """Normalise an OpenRouter catalogue entry into canonical field names."""
-    pricing = model.get("pricing", {}) or {}
-    top = model.get("top_provider", {}) or {}
+    pricing = cast(Document, model.get("pricing") or {})
+    top = cast(Document, model.get("top_provider") or {})
     return {
         "input_per_1m": per_1m(pricing.get("prompt")),
         "output_per_1m": per_1m(pricing.get("completion")),
@@ -186,7 +195,10 @@ def normalise_openrouter(model: dict) -> dict:
 # ── comparison ──────────────────────────────────────────────────────────────
 
 
-def values_agree(ours: Any, theirs: Any, *, price_field: bool = False) -> bool:
+def values_agree(
+    ours: object, theirs: object, *, price_field: bool = False,
+    price_relative_tolerance: float = _PRICE_REL_TOL,
+) -> bool:
     """True when *ours* matches *theirs* within the tolerance for the field type.
 
     Prices get a band (FX-denominated upstreams drift); limits are exact.
@@ -194,12 +206,12 @@ def values_agree(ours: Any, theirs: Any, *, price_field: bool = False) -> bool:
     if ours is None or theirs is None:
         return ours is None and theirs is None
     try:
-        a, b = float(ours), float(theirs)
+        a, b = float(cast(_FloatInput, ours)), float(cast(_FloatInput, theirs))
     except (TypeError, ValueError):
         return ours == theirs
     if a == b:
         return True
-    tol = _PRICE_REL_TOL if price_field else _REL_TOL
+    tol = price_relative_tolerance if price_field else _REL_TOL
     scale = max(abs(a), abs(b))
     return abs(a - b) <= tol * scale
 
@@ -208,9 +220,9 @@ def upstream_for(
     provider: str,
     model: str,
     route: str,
-    litellm_db: dict,
-    openrouter_db: dict,
-) -> tuple[str | None, str | None, dict | None]:
+    litellm_db: Catalogue,
+    openrouter_db: Catalogue,
+) -> tuple[Optional[str], Optional[str], Optional[dict[str, object]]]:
     """Resolve ``(provider, model, route)`` against the route-appropriate source.
 
     Returns ``(source_name, matched_key, canonical_fields)``; all three are
@@ -248,10 +260,10 @@ def check_card_against_upstream(
     provider: str,
     route: str,
     upstream_model: str,
-    card_fields: dict,
-    litellm_db: dict,
-    openrouter_db: dict,
-) -> list[dict]:
+    card_fields: Document,
+    litellm_db: Catalogue,
+    openrouter_db: Catalogue,
+) -> list[dict[str, object]]:
     """Compare one rate card's prices against upstream.
 
     *card_fields* is a dict of price/limit values using canonical field names
@@ -283,7 +295,7 @@ def check_card_against_upstream(
     if upstream is None:
         return []  # hand-maintained, no upstream to compare against
 
-    drifts = []
+    drifts: list[dict[str, object]] = []
     for field in _PRICE_FIELDS + _LIMIT_FIELDS:
         ours = card_fields.get(field)
         theirs = upstream.get(field)

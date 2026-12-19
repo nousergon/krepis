@@ -12,235 +12,82 @@ reason preserves the corresponding declared registry value.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
-import urllib.request
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Optional, SupportsFloat, SupportsIndex, Union, cast
+from typing import Optional, cast
 
 import yaml
 from .model_registry import entry_transport
 
-_LITELLM_URL = (
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/"
-    "model_prices_and_context_window.json"
+from .pricing._reconciler import (
+    Catalogue,
+    Document,
+    ReconcileError,
+    UnknownOpenRouterModel,
+    load_litellm_prices,
+    load_openrouter_models,
+    upstream_for,
+    values_agree,
 )
-_OPENROUTER_URL = "https://openrouter.ai/api/v1/models"
 
-_HTTP_TIMEOUT = 30
-
-# Registry field -> how to read it out of each upstream payload shape.
-# Prices are stored per 1M tokens; both upstreams report per-token.
-_PRICE_FIELDS = (
-    "cost_per_1m_input",
-    "cost_per_1m_output",
-    "cost_per_1m_cache_read",
-)
+_PRICE_FIELD_MAP = {
+    "cost_per_1m_input": "input_per_1m",
+    "cost_per_1m_output": "output_per_1m",
+    "cost_per_1m_cache_read": "cache_read_per_1m",
+}
+_PRICE_FIELDS = tuple(_PRICE_FIELD_MAP)
 _LIMIT_FIELDS = (
     "max_context_tokens",
     "max_output_tokens",
 )
 _RECONCILED_FIELDS = _PRICE_FIELDS + _LIMIT_FIELDS
 
-# Context limits are published as integers. The small band only absorbs
-# floating-point representation noise. Prices use a wider band for currency
-# conversion fluctuations in upstream feeds.
-_REL_TOL = 1e-9
+# Registry checks allow for currency conversion fluctuations in upstream feeds.
 _PRICE_REL_TOL = 0.05
-
-# provider -> the prefixes to try in litellm's key space, in order.
-# litellm keys are inconsistently prefixed (some bare, some provider/model),
-# so we try qualified first then bare rather than guessing one convention.
-_Document = Mapping[str, object]
-_Catalogue = Mapping[str, _Document]
 _Finding = dict[str, object]
-_FloatInput = Union[str, SupportsFloat, SupportsIndex]
-
-_LITELLM_PREFIXES = {
-    "deepseek": ("deepseek/", ""),
-    "xai": ("xai/", ""),
-    "moonshot": ("moonshot/", ""),
-    "zhipu": ("zhipu/", ""),
-    "anthropic": ("anthropic/", ""),
-    "gemini": ("gemini/", ""),
-}
-
-
-class ReconcileError(RuntimeError):
-    """Fatal problem loading a source or the registry."""
-
-
-class UnknownOpenRouterModel(ReconcileError):
-    """A registry slug is absent from OpenRouter's catalogue.
-
-    Distinct from "unsourced": OpenRouter publishes the complete set of
-    models it can serve, so an absent slug is a DEAD entry that 404s when
-    a fallback reaches it — not merely a model we lack a price for.
-    """
-
-
-# ── upstream loaders ─────────────────────────────────────────────────────
-
-
-def _fetch_json(url: str) -> object:
-    """GET *url* over HTTPS and decode JSON. Any failure is fatal.
-
-    The scheme is enforced rather than assumed: ``urlopen`` will happily
-    open ``file:`` and other schemes, so a URL reaching here from anywhere
-    but the two module constants could read local disk and pass it off as
-    upstream pricing. This function decides prices — the cheap guard is
-    worth more than the assumption that callers behave.
-    """
-    if not url.startswith("https://"):
-        raise ReconcileError(
-            f"refusing to fetch {url!r}: only https:// sources are permitted"
-        )
-    try:
-        with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT) as resp:  # noqa: S310 — scheme enforced above
-            if resp.status != 200:
-                raise ReconcileError(f"{url} returned HTTP {resp.status}")
-            return json.loads(resp.read().decode("utf-8"))
-    except ReconcileError:
-        raise
-    except Exception as exc:  # network, DNS, TLS, JSON — all fatal
-        raise ReconcileError(f"could not load {url}: {exc}") from exc
-
-
-def load_litellm_prices(offline: Optional[str] = None) -> _Catalogue:
-    """Return the litellm price database keyed by litellm model name."""
-    if offline:
-        return cast(_Catalogue, json.loads(Path(offline).read_text()))
-    return cast(_Catalogue, _fetch_json(_LITELLM_URL))
-
-
-def load_openrouter_models(offline: Optional[str] = None) -> _Catalogue:
-    """Return OpenRouter's model catalogue keyed by model id (slug)."""
-    if offline:
-        doc = cast(_Document, json.loads(Path(offline).read_text()))
-    else:
-        doc = cast(_Document, _fetch_json(_OPENROUTER_URL))
-    return {
-        cast(str, row["id"]): row
-        for row in cast("list[_Document]", doc.get("data", []))
-        if "id" in row
-    }
-
-
-# ── normalization ────────────────────────────────────────────────────────
-
-
-def _per_1m(per_token: object) -> Optional[float]:
-    """Convert an upstream per-token price to per-1M-tokens."""
-    if per_token in (None, ""):
-        return None
-    try:
-        return round(float(cast(_FloatInput, per_token)) * 1_000_000, 10)
-    except (TypeError, ValueError):
-        return None
-
-
-def _norm_litellm(card: _Document) -> _Document:
-    """Normalize a litellm price card into registry field names."""
-    return {
-        "cost_per_1m_input": _per_1m(card.get("input_cost_per_token")),
-        "cost_per_1m_output": _per_1m(card.get("output_cost_per_token")),
-        # litellm exposes the cache-hit rate under two spellings depending on
-        # provider; cache_read_input_token_cost is the modern one.
-        "cost_per_1m_cache_read": _per_1m(
-            card.get("cache_read_input_token_cost")
-            if card.get("cache_read_input_token_cost") is not None
-            else card.get("input_cost_per_token_cache_hit")
-        ),
-        "max_context_tokens": card.get("max_input_tokens"),
-        "max_output_tokens": card.get("max_output_tokens"),
-        "_supports_prompt_caching": card.get("supports_prompt_caching"),
-        "_supports_function_calling": card.get("supports_function_calling"),
-        "_supports_response_schema": card.get("supports_response_schema"),
-    }
-
-
-def _norm_openrouter(model: _Document) -> _Document:
-    """Normalize an OpenRouter catalogue entry into registry field names."""
-    pricing = cast(_Document, model.get("pricing") or {})
-    top = cast(_Document, model.get("top_provider") or {})
-    return {
-        "cost_per_1m_input": _per_1m(pricing.get("prompt")),
-        "cost_per_1m_output": _per_1m(pricing.get("completion")),
-        "cost_per_1m_cache_read": _per_1m(pricing.get("input_cache_read")),
-        "max_context_tokens": model.get("context_length"),
-        "max_output_tokens": top.get("max_completion_tokens"),
-        "_supports_prompt_caching": None,  # OpenRouter does not report this
-        "_supports_function_calling": None,
-        "_supports_response_schema": None,
-    }
-
-
-# ── lookup ───────────────────────────────────────────────────────────────
 
 
 def resolve_upstream(
-    entry: _Document, litellm_db: _Catalogue, openrouter_db: _Catalogue
-) -> tuple[Optional[str], Optional[str], Optional[_Document]]:
+    entry: Document, litellm_db: Catalogue, openrouter_db: Catalogue
+) -> tuple[Optional[str], Optional[str], Optional[Document]]:
     """Resolve *entry* against the route-appropriate upstream source.
 
     Returns ``(source_name, matched_key, normalized_fields)``; all three are
     ``None`` when the model appears in no upstream source (legitimately
     possible — those stay manual and are reported as such).
     """
-    route = entry.get("route", "")
+    route = cast(str, entry.get("route", ""))
     provider = cast(str, entry.get("provider", ""))
     model = cast(str, entry.get("model", ""))
-
-    if route == "openrouter":
-        hit = openrouter_db.get(model)
-        if hit is not None:
-            return "openrouter", model, _norm_openrouter(hit)
-        # OpenRouter's /models response is a COMPLETE catalogue of what that
-        # route can serve, not merely a price list. A registry slug absent
-        # from it is not "unpriced" — it is a model OpenRouter cannot serve,
-        # i.e. a dead entry that will 404 the moment a fallback reaches it.
-        # Distinguish it from the litellm case below, where absence really
-        # does just mean "not in that price database".
-        raise UnknownOpenRouterModel(
-            f"{entry.get('id', '?')!r}: model {model!r} is not in OpenRouter's "
-            "catalogue — this entry can never be served. Check the slug "
-            "against https://openrouter.ai/api/v1/models."
-        )
-
-    # direct / egress_proxy → what the provider charges us directly.
-    for prefix in _LITELLM_PREFIXES.get(provider, ("",)):
-        key = f"{prefix}{model}"
-        card = litellm_db.get(key)
-        if card is not None:
-            return "litellm", key, _norm_litellm(card)
-    return None, None, None
-
-
-def _values_agree(ours: object, theirs: object, field: str = "") -> bool:
-    """True when *ours* matches *theirs* within the tolerance for *field*.
-
-    Prices get a band (FX-denominated upstreams drift); limits are exact.
-    """
-    if ours is None or theirs is None:
-        return ours is None and theirs is None
     try:
-        a, b = float(cast(_FloatInput, ours)), float(cast(_FloatInput, theirs))
-    except (TypeError, ValueError):
-        return ours == theirs
-    if a == b:
-        return True
-    tol = _PRICE_REL_TOL if field in _PRICE_FIELDS else _REL_TOL
-    scale = max(abs(a), abs(b))
-    return abs(a - b) <= tol * scale
+        source, key, upstream = upstream_for(
+            provider, model, route, litellm_db, openrouter_db
+        )
+    except UnknownOpenRouterModel as exc:
+        raise UnknownOpenRouterModel(f"{entry.get('id', '?')!r}: {exc}") from exc
+    if upstream is None:
+        return source, key, None
+
+    registry_fields = {
+        field: upstream.get(_PRICE_FIELD_MAP.get(field, field))
+        for field in _RECONCILED_FIELDS
+    }
+    card: Document = litellm_db[cast(str, key)] if source == "litellm" else {}
+    for capability in (
+        "supports_prompt_caching",
+        "supports_function_calling",
+        "supports_response_schema",
+    ):
+        registry_fields[f"_{capability}"] = card.get(capability)
+    return source, key, registry_fields
 
 
 # ── reconciliation ───────────────────────────────────────────────────────
 
 
 def reconcile(
-    registry: _Document, litellm_db: _Catalogue, openrouter_db: _Catalogue
+    registry: Document, litellm_db: Catalogue, openrouter_db: Catalogue
 ) -> tuple[list[_Finding], list[_Finding], list[_Finding], list[_Finding]]:
     """Compare every model entry against upstream.
 
@@ -259,7 +106,7 @@ def reconcile(
     advisories: list[_Finding] = []
     dead: list[_Finding] = []
 
-    for entry in cast("list[_Document]", registry.get("models", [])):
+    for entry in cast("list[Document]", registry.get("models", [])):
         if entry_transport(entry) != "api":
             continue  # Subscription execution has no API price card.
         mid = entry.get("id", "<no id>")
@@ -283,12 +130,17 @@ def reconcile(
             )
             continue
 
-        overrides = cast(_Document, entry.get("pricing_overrides") or {})
+        overrides = cast(Document, entry.get("pricing_overrides") or {})
 
         for field in _RECONCILED_FIELDS:
             ours = entry.get(field)
             theirs = upstream.get(field)
-            if _values_agree(ours, theirs, field):
+            if values_agree(
+                ours,
+                theirs,
+                price_field=field in _PRICE_FIELDS,
+                price_relative_tolerance=_PRICE_REL_TOL,
+            ):
                 continue
             if theirs is None:
                 # Upstream does not publish this field (e.g. OpenRouter omits
@@ -312,7 +164,7 @@ def reconcile(
 
         # Advisory: capability booleans we do NOT auto-apply.
         if upstream.get("_supports_prompt_caching") is not None:
-            caps = cast(_Document, entry.get("capabilities") or {})
+            caps = cast(Document, entry.get("capabilities") or {})
             ours_pc = bool(caps.get("prompt_caching", False)) or bool(
                 caps.get("automatic_prefix_caching", False)
             )
@@ -526,7 +378,7 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     path = cast(Path, args.registry)
     try:
-        registry = cast(_Document, yaml.safe_load(path.read_text()))
+        registry = cast(Document, yaml.safe_load(path.read_text()))
     except Exception as exc:
         print(f"❌ could not load registry {path}: {exc}", file=sys.stderr)
         sys.exit(1)

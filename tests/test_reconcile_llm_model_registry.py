@@ -23,6 +23,7 @@ import pytest
 import yaml
 
 from krepis import reconcile_llm_model_registry as r
+from krepis.pricing._reconciler import per_1m
 
 
 # ── fixtures ─────────────────────────────────────────────────────────────
@@ -155,10 +156,10 @@ def test_same_model_prices_differently_by_route() -> None:
 
 
 def test_per_token_is_scaled_to_per_1m() -> None:
-    assert r._per_1m(6e-09) == pytest.approx(0.006)
-    assert r._per_1m("0.0000003") == pytest.approx(0.3)
-    assert r._per_1m(None) is None
-    assert r._per_1m("") is None
+    assert per_1m(6e-09) == pytest.approx(0.006)
+    assert per_1m("0.0000003") == pytest.approx(0.3)
+    assert per_1m(None) is None
+    assert per_1m("") is None
 
 
 # ── drift detection ──────────────────────────────────────────────────────
