@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
             print('{"event":"agent_swap","outcome":"install_in_progress"}')
             return 0
         s3 = slot.s3_client(settings.region)
-        runtime = live.BoxRuntime(root, repo, s3, agent=args.agent, settings=settings, deployment=deployment)
+        runtime = live.BoxRuntime(root, repo, agent=args.agent, settings=settings, deployment=deployment)
         publish = partial(publish_result, root, s3=s3, settings=settings, deployment=deployment,
                           agent=args.agent, queue_metrics=queue)
         gate = live.object_file(root / "gate.json")

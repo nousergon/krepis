@@ -13,7 +13,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from shlex import quote
-from typing import BinaryIO, Protocol, cast
+from typing import cast
 
 from . import context, secret_files, slot, swap
 from .settings import Settings
@@ -35,17 +35,12 @@ class LiveSettings:
     container_name: str
     config_target: str
     description: str
-    archive_prefix: str
     committed_hold: str
     installed_hold: str
     install_lock: str
     cadence: int
     health_fresh_seconds: int
     state_tables: tuple[str, ...] = ()
-
-
-class Reader(Protocol):
-    def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]: ...
 
 
 def _checked(run: slot.Runner, argv: list[str], timeout: float = 60) -> str:
@@ -63,37 +58,13 @@ def object_file(path: Path) -> dict[str, object]:
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
 
 
-def ensure_image(record: dict[str, object], work: Path, s3: Reader, run: slot.Runner,
-                 *, settings: Settings, deployment: LiveSettings, ref: str) -> None:
-    """Use the local tested image, or load its hash-checked OCI archive from the bench."""
+def ensure_image(record: dict[str, object], run: slot.Runner, *, settings: Settings, ref: str) -> None:
+    """Verify that the tested image is present locally at the recorded digest."""
     if run([settings.podman, "image", "exists", ref], timeout=60).returncode:
-        key = record.get("image_archive_key")
-        digest = record.get("image_archive_sha256")
-        if not isinstance(key, str) or not key.startswith(deployment.archive_prefix.rstrip("/") + "/") or not key.endswith("/image.oci.tar"):
-            raise swap.Refused("slot image is not local and has no bench archive")
-        if not isinstance(digest, str) or len(digest) != 64:
-            raise swap.Refused("bench image has no archive hash")
-        archive = work / "image.oci.tar"
-        try:
-            body = cast(BinaryIO, s3.get_object(Bucket=settings.bucket, Key=key)["Body"])
-            try:
-                with archive.open("wb") as output:
-                    shutil.copyfileobj(body, output)
-            finally:
-                body.close()
-            with archive.open("rb") as source:
-                hasher = hashlib.sha256()
-                for block in iter(lambda: source.read(1024 * 1024), b""):
-                    hasher.update(block)
-                actual = hasher.hexdigest()
-            if actual != digest:
-                raise swap.Refused("bench image archive hash mismatch")
-            _checked(run, [settings.podman, "load", "--input", str(archive)], timeout=600)
-        finally:
-            archive.unlink(missing_ok=True)
-    loaded = _checked(run, [settings.podman, "image", "inspect", "--format", "{{.Digest}}", ref])
-    if loaded != record["image_digest"]:
-        raise swap.Refused("loaded image does not match the slot digest")
+        raise swap.Refused("slot image is not local")
+    digest = _checked(run, [settings.podman, "image", "inspect", "--format", "{{.Digest}}", ref])
+    if digest != record["image_digest"]:
+        raise swap.Refused("local image does not match the slot digest")
 
 
 def process_health(path: Path, *, since: float, now: float, failed_before: int, freshness: int) -> str | None:
@@ -218,9 +189,9 @@ def backup_state(source: Path, destination: Path, required_tables: tuple[str, ..
 
 
 class BoxRuntime:
-    def __init__(self, root: Path, repo: Path, s3: Reader, *, agent: str, settings: Settings,
+    def __init__(self, root: Path, repo: Path, *, agent: str, settings: Settings,
                  deployment: LiveSettings, run: slot.Runner = slot.run_command) -> None:
-        self.root, self.repo, self.s3, self.run = root, repo, s3, run
+        self.root, self.repo, self.run = root, repo, run
         self.agent, self.settings, self.deployment = agent, settings, deployment
         self.health_path = Path(deployment.state + ".health.json")
         self.failed_before = 0
@@ -229,8 +200,7 @@ class BoxRuntime:
         if not Path(self.deployment.generator).is_file():
             raise swap.Refused("pinned Quadlet generator is not installed")
         repository = self.settings.image_repository(self.agent)
-        ensure_image(record, self.root, self.s3, self.run, settings=self.settings,
-                     deployment=self.deployment, ref=f"{repository}@{record['image_digest']}")
+        ensure_image(record, self.run, settings=self.settings, ref=f"{repository}@{record['image_digest']}")
         image_dir = self.root / str(record["image_digest"]).replace(":", "-")
         image_dir.mkdir(exist_ok=True)
         # Stage pinned role files from the same git objects the slot built, never HEAD.

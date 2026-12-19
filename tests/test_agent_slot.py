@@ -47,7 +47,7 @@ def deployment(tmp_path):
         root=str(tmp_path / "rollouts"), credential_dir=str(tmp_path / "credentials"), python="/usr/bin/python3",
         image_uid=1000, account="assistant", container_name="assistant",
         config_target="/etc/agent/config.json", description="Example assistant",
-        archive_prefix="bench/runs", committed_hold="images/assistant/hold.json",
+        committed_hold="images/assistant/hold.json",
         installed_hold=str(tmp_path / "hold.json"), install_lock=str(tmp_path / "lock"),
         cadence=20, health_fresh_seconds=60,
     )
@@ -95,8 +95,6 @@ def test_context_uses_only_candidate_commit(candidate, tmp_path, settings):
     after = context.stage(repo, sha, AGENT, tmp_path / "second", settings.layout)
     assert before == after
     assert before["base_image"] == "sample-base"
-    assert before["lock_sha256"] == ""
-    assert not (tmp_path / "second/assistant/src").exists()
     assert "Dirty" not in (tmp_path / "second/assistant/role/CONTEXT.md").read_text()
 
 
@@ -193,27 +191,6 @@ def test_ramfs_is_required_before_resolving_any_secret(tmp_path):
     assert resolved == [] and list(destination.iterdir()) == []
 
 
-def test_live_archives_are_loaded_only_after_matching_digest(tmp_path, settings, deployment):
-    store, calls = ObjectStore(), []
-    data = b"sample image"
-    key = "bench/runs/run/image.oci.tar"
-    store.objects[settings.bucket, key] = data
-
-    def run(argv, *, timeout):
-        calls.append(argv[1])
-        return subprocess.CompletedProcess(argv, int(argv[2] == "exists"), DIGEST, "")
-
-    record = {"image_digest": DIGEST, "image_archive_key": key, "image_archive_sha256": "a" * 64}
-    args = dict(settings=settings, deployment=deployment, ref=f"{settings.image_repository(AGENT)}@{DIGEST}")
-    with pytest.raises(swap.Refused, match="hash mismatch"):
-        live.ensure_image(record, tmp_path, store, run, **args)
-    assert calls == ["image"]
-    record["image_archive_sha256"] = hashlib.sha256(data).hexdigest()
-    live.ensure_image(record, tmp_path, store, run, **args)
-    assert calls == ["image", "image", "load", "image"]
-    assert not (tmp_path / "image.oci.tar").exists()
-
-
 def test_promotion_publication_retries_same_id_after_metrics_failure(tmp_path, settings, deployment):
     store = ObjectStore()
     gate = {"verdict": "pass", "image_digest": DIGEST, "cases": [{"passed": True}]}
@@ -308,7 +285,7 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
 
     root = Path(deployment.root)
     root.mkdir()
-    runtime = live.BoxRuntime(root, repo, ObjectStore(), agent=AGENT, settings=settings,
+    runtime = live.BoxRuntime(root, repo, agent=AGENT, settings=settings,
                               deployment=deployment, run=run)
     staged = context.stage(repo, sha, AGENT, tmp_path / "reference", settings.layout)
     record = {"ops_sha": sha, "image_digest": DIGEST, "inputs_sha256": staged["agent_inputs_sha256"]}
@@ -328,7 +305,7 @@ def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settin
     Path(deployment.generator).touch()
     monkeypatch.setattr(live, "ensure_image", lambda *args, **kwargs: None)
     Path(deployment.root).mkdir()
-    runtime = live.BoxRuntime(Path(deployment.root), repo, ObjectStore(), agent=AGENT,
+    runtime = live.BoxRuntime(Path(deployment.root), repo, agent=AGENT,
                               settings=settings, deployment=deployment)
     with pytest.raises(swap.Refused, match="slot inputs differ"):
         runtime.prepare({"image_digest": DIGEST, "ops_sha": sha, "inputs_sha256": "another-context"})
@@ -403,28 +380,25 @@ def test_secret_files_reports_partial_cleanup_without_replacing_the_result(tmp_p
     assert len(failures) == 1 and "still mounted" in failures[0]
 
 
-def test_packaged_context_preserves_the_legacy_lock_and_pinned_policy(candidate, tmp_path, settings):
+def test_packaged_context_preserves_the_pinned_policy(candidate, tmp_path, settings):
     repo, old = candidate
     policy = (repo / "images/assistant/brief.md").read_bytes()
     pin = {"policies": {"repo": "project", "commit": old, "path": "images/assistant/brief.md",
                         "sha256": hashlib.sha256(policy).hexdigest()}}
     (repo / "policy.json").write_text(json.dumps(pin))
-    (repo / "runtime.lock").write_text("sample==1.0\n")
+    config_path = repo / "images/assistant/settings.json"
+    config = json.loads(config_path.read_text())
+    config["policy_context_sha256"] = pin["policies"]["sha256"]
+    config_path.write_text(json.dumps(config))
     agent_yaml = repo / "images/assistant/agent.yaml"
     agent_yaml.write_text(agent_yaml.read_text().replace("  base: sample-base\n",
                                                           "  base: sample-base\n  policies_pin: policy.json\n"))
     git(repo, "add", ".")
-    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "legacy")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "pin policy")
     sha = git(repo, "rev-parse", "HEAD")
-    layout = replace(settings.layout, legacy_base="sample-base", lock="runtime.lock",
-                     platform_args=("--platform", "manylinux2014_x86_64"),
-                     source_roots=("images/assistant",), required_sources=("images/assistant/brief.md",))
-    out = tmp_path / "legacy"
-    info = context.stage(repo, sha, AGENT, out, layout)
-    assert info["lock_sha256"] == hashlib.sha256(b"sample==1.0\n").hexdigest()
-    assert (out / "base/pip-platform.args").read_text() == "--platform\nmanylinux2014_x86_64\n"
+    out = tmp_path / "out"
+    context.stage(repo, sha, AGENT, out, settings.layout)
     assert (out / "assistant/role/pinned-policies.md").read_bytes() == policy
-    assert (out / "assistant/src/images/assistant/brief.md").read_bytes() == policy
 
 
 def test_cli_build_slot_and_swap_share_config_and_keep_recovery_available(candidate, tmp_path, settings,

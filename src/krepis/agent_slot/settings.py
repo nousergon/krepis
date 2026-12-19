@@ -28,11 +28,9 @@ class Settings:
     slot_cadence: int
     mount: str
     umount: str
-    budget_files: tuple[str, ...] = ()
     notices: tuple[str, ...] = ()
     command_prefixes: tuple[str, ...] = ()
     command_replies: tuple[str, ...] = ()
-    spot_module: str | None = None
     metrics_module: str | None = None
     metrics_table: str | None = None
     metrics_dir: str | None = None

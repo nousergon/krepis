@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -56,8 +55,6 @@ SCRIPT_DEADLINE_S = 900
 #: Paths inside the container.
 SLOT_MOUNT = "/slot"
 ROLE_DIR = "/etc/agent/role"
-#: A socket path that never exists: the subscription leg refuses before any send.
-NO_NATIVE_SOCKET = f"{SLOT_MOUNT}/no-native-router.sock"
 VERDICTS = ("pass", "fail", "unknown")
 
 
@@ -71,8 +68,6 @@ class Slot:
     """What the slot needs beyond the image: read from agents/<name>/agent.yaml at the SHA."""
 
     config: str  # the agent's committed runtime config, a path in this repository
-    installed_config: str | None  # the live release's rendered config on the box: its model menu
-    registry: str | None  # the model registry the live unit reads (LLM_MODEL_REGISTRY_PATH)
     env: dict[str, str]  # the live unit's model-route environment, names only, no secrets
     secrets: dict[str, str] = field(default_factory=dict)  # target environment variable -> SSM parameter
     prompts: tuple[Prompt, ...] | None = None
@@ -116,8 +111,6 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Sl
     live_secrets = _secrets(live.get("secrets", {}), f"{where}: live.secrets", {**env, **secrets})
     text = ctx.text
     return Slot(config=text(row, "config", "slot"),
-                installed_config=text(row, "installed_config", "slot") if "installed_config" in row else None,
-                registry=text(row, "registry", "slot") if "registry" in row else None,
                 env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
                 prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None)
 
@@ -147,13 +140,8 @@ def reusable(last: dict[str, object] | None, inputs: str, now: float, *, runner_
     return verdict == "unknown" and isinstance(at, (int, float)) and now - at < RETRY_S
 
 
-def slot_config(committed: dict[str, object], installed: dict[str, object], *, role: bytes,
-                policies: bytes | None, legacy: bool = True) -> dict[str, object]:
-    """The config the slot runs: the agent's committed config at the SHA, enabled, with the
-    installed release's model menu (`models`: which registry models this release can serve,
-    and `models_omitted`: the rest with the reason a pick is refused), the role files the image
-    carries pinned by sha256, a fresh state database, and nothing that reaches out: no
-    native router socket, no heartbeat, no issue filing."""
+def slot_config(committed: dict[str, object], *, role: bytes, policies: bytes | None) -> dict[str, object]:
+    """Enable the committed config for the bench with fresh state and pinned role files."""
     config = dict(committed)
     config.update({"enabled": True, "state_path": f"{SLOT_MOUNT}/state/state.db",
                    "context_path": f"{ROLE_DIR}/CONTEXT.md",
@@ -161,19 +149,6 @@ def slot_config(committed: dict[str, object], installed: dict[str, object], *, r
     if policies is not None:
         config.update({"policy_context_path": f"{ROLE_DIR}/pinned-policies.md",
                        "policy_context_sha256": hashlib.sha256(policies).hexdigest()})
-    if not legacy:
-        return config
-    config["native_inference"] = {"socket_path": NO_NATIVE_SOCKET}
-    if "models" in installed:
-        config["models"] = installed["models"]
-    if "models_omitted" in installed:
-        config["models_omitted"] = installed["models_omitted"]
-    api = config.get("api_models")
-    if isinstance(api, dict):
-        config["api_models"] = {**cast(dict[str, object], api),
-                                "qualifications_dir": f"{SLOT_MOUNT}/qualifications"}
-    for key in ("heartbeat", "issues"):
-        config.pop(key, None)
     return config
 
 
@@ -300,12 +275,6 @@ def build_image(run: Runner, *, name: str, tag: str, context_dir: Path, cgroup: 
     return f"localhost/{name}@{digest}"
 
 
-def budget_files(settings: Settings) -> tuple[Path, ...]:
-    """Return the configured runtime inputs that exist on this runner."""
-    paths = (Path(path) for path in settings.budget_files)
-    return tuple(path for path in paths if path.is_file())
-
-
 def run_argv(image: str, slot: Slot, run_dir: Path, *, agent: str, cgroup: str,
              settings: Settings, secrets: Path | None = None) -> list[str]:
     """Run the isolated container below the caller's delegated service cgroup."""
@@ -313,9 +282,6 @@ def run_argv(image: str, slot: Slot, run_dir: Path, *, agent: str, cgroup: str,
             "--read-only", "--read-only-tmpfs=true", "--cap-drop=all",
             "--security-opt=no-new-privileges", "--userns=auto", "--network=host",
             f"--volume={run_dir}:{SLOT_MOUNT}:rw,U"]
-    if slot.registry is not None:
-        argv += [f"--env=AWS_REGION={settings.region}", f"--env=LLM_MODEL_REGISTRY_PATH={SLOT_MOUNT}/registry.yaml"]
-        argv += [f"--volume={path}:{path}:ro" for path in budget_files(settings)]
     argv += [f"--env={k}={v}" for k, v in sorted(slot.env.items())]
     if secrets is not None:
         # Credentials are ramfs files read through NAME_FILE, never values in the OCI config.
@@ -340,58 +306,12 @@ def _json_file(path: Path) -> dict[str, object] | None:
     return cast(dict[str, object], value) if isinstance(value, dict) else None
 
 
-def prepare_run_dir(run_dir: Path, *, config: dict[str, object], events: list[dict[str, str]],
-                    registry: Path | None, qualifications: Path | None) -> None:
+def prepare_run_dir(run_dir: Path, *, config: dict[str, object], events: list[dict[str, str]]) -> None:
     """Everything the container reads, copied into one directory it owns (`:U`), so a
     user-namespaced container never needs the live agent's private files' permissions."""
     (run_dir / "state").mkdir(parents=True)
-    (run_dir / "qualifications").mkdir()
     (run_dir / "config.json").write_text(json.dumps(config, sort_keys=True))
     (run_dir / "events.json").write_text(json.dumps(events, sort_keys=True))
-    if registry is not None:
-        shutil.copyfile(registry, run_dir / "registry.yaml")
-    if qualifications is not None and qualifications.is_dir():
-        for proof in sorted(qualifications.glob("*.json")):
-            shutil.copyfile(proof, run_dir / "qualifications" / proof.name)
-
-
-def model_events(stdout: str) -> list[dict[str, object]]:
-    """Keep model-chain diagnostics and fixed renderer refusals, never replies."""
-    fields = {"model_drill": ("target", "outcome", "check", "detail"),
-              "model_fallback": ("event_id", "chosen", "served"),
-              "structured_output": ("event_id", "structured_output_rung"),
-              "block": ("kind", "outcome", "reason")}
-    events: list[dict[str, object]] = []
-    for line in stdout.splitlines():
-        try:
-            value: object = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(value, dict):
-            continue
-        row = cast(dict[str, object], value)
-        kind = row.get("event")
-        if not isinstance(kind, str) or kind not in fields:
-            continue
-        if kind == "structured_output" and row.get("structured_output_rung") not in (
-                "native", "tool_emulation", "prompt_only"):
-            continue
-        if kind == "block" and (row.get("kind") != "claim" or row.get("outcome") != "unverified"
-                or row.get("reason") not in ("conversation carries a fact marker", "no citation",
-                                             "source not injected", "quote empty", "quote not in source",
-                                             "text shares no word with its quote")):
-            continue  # Publish only the renderer's fixed reasons, never model-supplied text.
-        event: dict[str, object] = {"event": kind, **{k: row[k] for k in fields[kind]
-                                      if k in row and (row[k] is None or isinstance(row[k], str))}}
-        if kind == "model_fallback" and isinstance(row.get("refused"), list):
-            refused: list[dict[str, object]] = []
-            for item in cast(list[object], row["refused"]):
-                if isinstance(item, dict):
-                    entry = cast(dict[str, object], item)
-                    refused.append({k: entry[k] for k in ("model", "reason") if isinstance(entry.get(k), str)})
-            event["refused"] = refused
-        events.append(event)
-    return events
 
 
 def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup: str,
@@ -418,18 +338,10 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     policies_path = work / "ctx" / agent / "role" / "pinned-policies.md"
     policies = policies_path.read_bytes() if policies_path.is_file() else None
     committed = ctx.mapping(json.loads(ctx.show(repo, sha, slot.config)), slot.config)
-    installed = (_json_file(Path(slot.installed_config)) or {}) if slot.installed_config is not None else {}
-    config = slot_config(committed, installed, role=role, policies=policies, legacy=slot.registry is not None)
-    api = config.get("api_models")
-    # The live proofs are where the INSTALLED release keeps them: the installed config names the
-    # directory, never the committed one, so the path is the box's fact read from the box's config
-    # (and a test's config file), not a literal the code reaches for wherever it runs.
-    live_proofs = cast(dict[str, object], installed.get("api_models") or {}).get("qualifications_dir")
+    config = slot_config(committed, role=role, policies=policies)
     events = script_events(sha, prompts)
     run_dir = work / "run"
-    registry = Path(slot.registry) if slot.registry is not None else None
-    prepare_run_dir(run_dir, config=config, events=events, registry=registry,
-                    qualifications=Path(str(live_proofs)) if isinstance(api, dict) and live_proofs else None)
+    prepare_run_dir(run_dir, config=config, events=events)
     started = time.monotonic()
     cleanup: list[str] = []
     resolve = resolve_secret or partial(secret_files.ssm_secret, region=settings.region)
@@ -450,7 +362,7 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     verdict, reason = verdict_of(cases)
     return {"inputs_sha256": staged["agent_inputs_sha256"], "image": image,
             "image_digest": image.rsplit("@", 1)[1], "verdict": verdict, "reason": reason,
-            "cases": cases, "model_events": model_events((proc.stdout or "") + "\n" + (proc.stderr or "")), "build_s": build_s, "run_s": run_s,
+            "cases": cases, "build_s": build_s, "run_s": run_s,
             **({"cleanup_error": "; ".join(cleanup)[:400]} if cleanup else {})}
 
 
@@ -543,12 +455,11 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
                 record["inputs_sha256"] = inputs
                 if reusable(last, inputs, now.timestamp(), runner_version=version):
                     assert last is not None
-                    record.update({k: last.get(k) for k in ("inputs_sha256", "image_digest", "verdict",
-                                                             "reason", "cases", "model_events", "build_s", "run_s")})
+                    record.update({k: last.get(k) for k in ("inputs_sha256", "image", "image_digest", "verdict",
+                                                             "reason", "cases", "build_s", "run_s")})
                     record.update(reused=last.get("ops_sha") != sha,
                                   reused_from=last.get("reused_from") or last.get("ops_sha"))
                     reached_at = last.get("at")
-                    record.update({k: last.get(k) for k in ("image", "image_archive_key", "image_archive_sha256")})
                 else:
                     executed = True
                     record.update(execute_fn(agent=agent, sha=sha, repo=repo, run=run, work=work,
@@ -569,11 +480,9 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
     if error:
         record["store_error"] = f"metrics not queued: {error}"
     publish(s3, record, settings)
-    remembered = {k: record.get(k) for k in ("agent", "ops_sha", "inputs_sha256", "runner_version", "image_digest", "verdict",
-                                             "reason", "cases", "model_events", "run_id", "reused", "reused_from",
-                                             "build_s", "run_s")}
+    remembered = {k: record.get(k) for k in ("agent", "ops_sha", "inputs_sha256", "runner_version", "image", "image_digest",
+                                            "verdict", "reason", "cases", "run_id", "reused", "reused_from", "build_s", "run_s")}
     remembered["at"] = reached_at if isinstance(reached_at, (int, float)) else now.timestamp()
-    remembered.update({k: record.get(k) for k in ("image", "image_archive_key", "image_archive_sha256")})
     tmp_path = last_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(remembered, sort_keys=True))
     os.replace(tmp_path, last_path)
@@ -592,10 +501,6 @@ def main(argv: list[str] | None = None) -> int:
     settings, _ = Settings.load(args.config)
     repo = args.repo or Path(settings.repo)
     state_dir = Path(settings.state_root) / args.agent
-    execute_fn = execute
-    if settings.spot_module:
-        spot = load_integration("agent_slot_worker", settings.spot_module)
-        execute_fn = partial(spot.bench_execute, config_path=args.config)
     if not settings.metrics_module or not settings.metrics_dir or not settings.metrics_table:
         parser.error("slot metrics integration, table and migrations are required")
     integration = load_integration("agent_slot_metrics", settings.metrics_module)
@@ -608,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"event": "agent_slot_metrics", "status": "error", "reason": type(exc).__name__}))
     record = slot_run(agent=args.agent, s3=s3_client(settings.region), repo=repo,
                       state_dir=state_dir, run=run_command, settings=settings, now=datetime.now(timezone.utc),
-                      cgroup=enter_leaf(own_cgroup(PROC_CGROUP.read_text())), execute_fn=execute_fn,
+                      cgroup=enter_leaf(own_cgroup(PROC_CGROUP.read_text())), execute_fn=execute,
                       store_fn=partial(metrics.queue_metrics, outbox=outbox))
     print(json.dumps({k: record.get(k) for k in ("agent", "ops_sha", "verdict", "reason", "reused",
                                                  "image_digest", "unchanged", "store_error")}, sort_keys=True))

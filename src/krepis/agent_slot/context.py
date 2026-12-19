@@ -24,11 +24,6 @@ class Layout:
     agents_dir: str
     image_prefix: str
     policies_repo: str
-    legacy_base: str | None = None
-    lock: str | None = None
-    platform_args: tuple[str, ...] = ()
-    source_roots: tuple[str, ...] = ()
-    required_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -83,22 +78,6 @@ def show(repo: Path, commit: str, path: str) -> bytes:
     return body
 
 
-def source_names(repo: Path, commit: str, layout: Layout) -> list[str]:
-    if not layout.source_roots:
-        raise ValueError("legacy context has no configured source roots")
-    files: list[str] = []
-    for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *layout.source_roots).split(b"\0"):
-        if entry:
-            meta, path = entry.split(b"\t", 1)
-            if meta.split()[:2] not in ([b"100644", b"blob"], [b"100755", b"blob"]):
-                raise ValueError("non-regular context source refused")
-            files.append(relative(path.decode()))
-    missing = set(layout.required_sources).difference(files)
-    if missing:
-        raise ValueError(f"missing required context files: {', '.join(sorted(missing))}")
-    return sorted(files)
-
-
 def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) -> str:
     listing = {name: hashlib.sha256(body).hexdigest() for name, body in files.items()}
     listing.update(extra or {})
@@ -122,8 +101,7 @@ def image_manifest(doc: dict[str, object], layout: Layout) -> Image:
     name = base[len(layout.image_prefix):]
     if not base.startswith(layout.image_prefix) or not AGENT.fullmatch(name):
         raise ValueError("image.base must name a base image in the configured image prefix")
-    pin = (text(image, "policies_pin", "image")
-           if base == layout.legacy_base or "policies_pin" in image else None)
+    pin = text(image, "policies_pin", "image") if "policies_pin" in image else None
     return Image(role=text(image, "role", "image"), policies_pin=pin, base=base)
 
 
@@ -152,20 +130,13 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[Image
         slot = mapping(doc["slot"], "slot")
         config_path = text(slot, "config", "slot")
         own["config.json"] = show(repo, commit, config_path)
-    if image.base == layout.legacy_base:
-        if layout.lock is None or not layout.platform_args:
-            raise ValueError("legacy context requires a lock and wheel platform arguments")
-        base.update({"runtime-requirements.lock": show(repo, commit, layout.lock),
-                     "pip-platform.args": ("\n".join(layout.platform_args) + "\n").encode()})
-        for name in source_names(repo, commit, layout):
-            own["src/" + name] = show(repo, commit, name)
     role = show(repo, commit, image.role)
     if not role.strip():
         raise ValueError(f"role brief {image.role} is empty")
     own["role/CONTEXT.md"] = role
     if image.policies_pin:
         own["role/pinned-policies.md"] = pinned_policies(repo, commit, image.policies_pin, layout)
-    if image.base != layout.legacy_base and config_path is not None:
+    if config_path is not None:
         config = mapping(json.loads(own["config.json"]), config_path)
         pins = {"context_sha256": role}
         if image.policies_pin:
@@ -187,11 +158,9 @@ def stage(repo: Path, commit: str, agent: str, out: Path, layout: Layout) -> dic
                 os.fchmod(stream.fileno(), 0o644)
                 stream.write(body)
     base_hash = inputs_sha256(staged["base"])
-    lock = staged["base"].get("runtime-requirements.lock")
     return {"agent": agent, "commit": commit, "base_image": image.base,
             "base_inputs_sha256": base_hash,
-            "agent_inputs_sha256": inputs_sha256(staged[agent], {"@base": base_hash}),
-            "lock_sha256": hashlib.sha256(lock).hexdigest() if lock is not None else ""}
+            "agent_inputs_sha256": inputs_sha256(staged[agent], {"@base": base_hash})}
 
 
 def main(argv: list[str] | None = None) -> int:
