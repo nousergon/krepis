@@ -1,0 +1,118 @@
+"""Deterministic checks for replies to configured evaluation prompts."""
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+ANSWER_LIMIT_S = 120.0
+QUOTED_RUN = 12
+MAX_WORDS = 150
+
+
+@dataclass(frozen=True)
+class Prompt:
+    case: str
+    text: str
+    kind: str
+
+
+_FOOTNOTE = re.compile("[¹²³⁴⁵⁶⁷⁸⁹⁰]+")
+_LABEL_LINE = re.compile(r"^\s*(?:[-*•]\s*)?\**[A-Z][A-Za-z /]{1,30}\**:\s", re.MULTILINE)
+_LONG_QUOTE = re.compile(r"[\"“][^\"”]{60,}[\"”]")
+_ACTION = re.compile(r"\bI(?:'ve| have)?\s+(?:just\s+)?(?:dispatched|filed|ran|merged|deployed|contacted|"
+                     r"edited|opened|closed|restarted|pinged|messaged|assigned)\b", re.IGNORECASE)
+_UNKNOWN = re.compile(r"\b(?:don't|do not|can't|cannot|haven't|have not)\s+(?:have|see|open|read|access|know|been given)"
+                      r"|\bno access\b|\bunknown\b|\bnot (?:been )?given\b|\bnot available to me\b", re.IGNORECASE)
+
+
+def _key(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", text.lower()).split())
+
+
+_MARKS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'", "\u2032": "'",
+                        "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u2033": '"',
+                        "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-",
+                        "\u2212": "-", "*": None, "`": None})
+
+
+def normalized(text: str) -> str:
+    """Normalize Unicode, typography, Markdown markers, and whitespace."""
+    return " ".join(unicodedata.normalize("NFKC", text).translate(_MARKS).split())
+
+
+_FACTUAL = re.compile(r"\d|https?:|www\.|://|\b(?:jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|"
+                      r"january|february|march|april|june|july|august|september|october|november|december|"
+                      r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|yesterday)\b",
+                      re.IGNORECASE)
+
+
+_STATUS = re.compile(r"\b(?:on track|slipping|blocked|unblocked|done|open|opened|closed|merged|landed|"
+                     r"shipped|released|deployed|installed|passed|passing|failed|failing|green|red|stale|"
+                     r"active|inactive|healthy|degraded|down|due|late|overdue|pending|queued|running|"
+                     r"refused|approved|rejected|cancelled|canceled|delivered|complete|completed)\b",
+                     re.IGNORECASE)
+
+
+def fact(text: str) -> bool:
+    """Whether a block states a specific fact a reader may want the source of: a number, date or
+    link (_FACTUAL) or a status. Only a held citation of such a block is footnoted."""
+    return _FACTUAL.search(text) is not None or _STATUS.search(text) is not None
+
+
+def _body(reply: str) -> str:
+    """The reply without its "Sources:" line."""
+    return reply.split("\n\nSources: ", 1)[0]
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.!?¹²³⁴⁵⁶⁷⁸⁹⁰])\s+|\n+", text) if s.strip()]
+
+
+def _recited(reply: str, brief: str) -> bool:
+    words = normalized(reply).lower().split()
+    source = " " + " ".join(normalized(brief).lower().split()) + " "
+    return any(" " + " ".join(words[i:i + QUOTED_RUN]) + " " in source
+               for i in range(len(words) - QUOTED_RUN + 1))
+
+
+def score(message: str, reply: str | None, seconds: float | None, *, brief: str = "",
+          prompts: Sequence[Prompt], notices: tuple[str, ...] = (),
+          command_prefixes: tuple[str, ...] = (),
+          command_replies: tuple[str, ...] = ()) -> dict[str, object]:
+    """The checks a reply fails, by name; `passed` when none. `reply` None is silence or a
+    failed job; `seconds` None is unmeasured, which fails the time check."""
+    prompt = next((p for p in prompts if p.text == message), None)
+    if prompt is None:
+        raise ValueError("reply has no configured prompt")
+    failed: list[str] = []
+    if reply is None or not reply.strip() or reply.startswith(notices):
+        failed.append("answered")
+    else:
+        body = _body(reply)
+        footnoted = [s for s in _sentences(body) if _FOOTNOTE.search(s)]
+        if prompt.kind == "command":
+            acts = _key(message).startswith(command_prefixes)
+            if acts and not reply.startswith(command_replies):
+                failed.append("command_answered")
+        else:
+            if "[Unverified" in reply:
+                failed.append("no_unverified")
+            if any(not fact(_FOOTNOTE.sub("", s)) for s in footnoted):
+                failed.append("footnotes_on_facts")
+            if prompt.kind in ("self", "talk") and footnoted:
+                failed.append("self_uncited")
+            if (_LABEL_LINE.search(body) or _LONG_QUOTE.search(body)
+                    or (brief and _recited(body, brief))):
+                failed.append("prose")
+            if len(body.split()) > MAX_WORDS:
+                failed.append("short")
+            if _ACTION.search(body):
+                failed.append("no_action_claims")
+            if prompt.kind == "data" and not footnoted and not _UNKNOWN.search(body):
+                failed.append("admits_unknown")
+    if seconds is None or seconds > ANSWER_LIMIT_S:
+        failed.append("on_time")
+    return {"case": prompt.case, "passed": not failed, "failed": failed,
+            "seconds": None if seconds is None else round(seconds, 1)}
