@@ -28,7 +28,6 @@ from typing import cast
 import krepis as _krepis
 import yaml as _yaml  # serialisation of the OUTPUT only — the registry is never parsed here
 from krepis import model_registry as _mr
-from krepis.pricing._reconciler import LITELLM_PRICE_FIELDS
 
 _MIN_ADMISSIBLE_TPM = _mr.MIN_ADMISSIBLE_TPM
 
@@ -54,7 +53,7 @@ def _extra_body(entry: _mr.RegistryEntryArg) -> _mr.RegistryMapping | None:
 def _cost_params(entry: _mr.RegistryEntryArg) -> dict[str, float]:
     """Per-token ``litellm_params`` pricing derived from the registry's"""
     params: dict[str, float] = {}
-    for registry_key, _, litellm_key in LITELLM_PRICE_FIELDS:
+    for registry_key, _, litellm_key in _mr.LITELLM_PRICE_FIELDS:
         value = entry.get(registry_key)
         if value is None:
             continue

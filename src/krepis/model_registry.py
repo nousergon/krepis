@@ -160,6 +160,17 @@ MIN_ADMISSIBLE_TPM = 1_000_000
 #: flag itself is unknown.
 ROUTABLE_CAPABILITIES = ("tool_choice", "streaming", "batches")
 
+# Registry key, canonical price-card key, LiteLLM key.
+LITELLM_CACHE_READ_PRICE_FIELDS = (
+    "cost_per_1m_cache_read", "cache_read_per_1m", "cache_read_input_token_cost"
+)
+LITELLM_PRICE_FIELDS = (
+    ("cost_per_1m_input", "input_per_1m", "input_cost_per_token"),
+    ("cost_per_1m_output", "output_per_1m", "output_cost_per_token"),
+    LITELLM_CACHE_READ_PRICE_FIELDS,
+)
+
+
 _MAX_WALK_DEPTH = 8
 
 

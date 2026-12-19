@@ -54,6 +54,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from krepis.model_registry import LITELLM_CACHE_READ_PRICE_FIELDS, LITELLM_PRICE_FIELDS
+
 _LITELLM_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
     "model_prices_and_context_window.json"
@@ -155,24 +157,13 @@ def per_1m(per_token: Any) -> float | None:
         return None
 
 
-# Registry key, canonical price-card key, LiteLLM key.
-_CACHE_READ_PRICE_FIELDS = (
-    "cost_per_1m_cache_read", "cache_read_per_1m", "cache_read_input_token_cost"
-)
-LITELLM_PRICE_FIELDS = (
-    ("cost_per_1m_input", "input_per_1m", "input_cost_per_token"),
-    ("cost_per_1m_output", "output_per_1m", "output_cost_per_token"),
-    _CACHE_READ_PRICE_FIELDS,
-)
-
-
 def normalise_litellm(card: dict[str, object]) -> dict[str, object]:
     """Normalise a litellm price card into canonical field names."""
     prices = {
         canonical: per_1m(card.get(upstream))
         for _, canonical, upstream in LITELLM_PRICE_FIELDS
     }
-    _, cache_canonical, cache_upstream = _CACHE_READ_PRICE_FIELDS
+    _, cache_canonical, cache_upstream = LITELLM_CACHE_READ_PRICE_FIELDS
     if card.get(cache_upstream) is None:
         prices[cache_canonical] = per_1m(card.get("input_cost_per_token_cache_hit"))
     return {
