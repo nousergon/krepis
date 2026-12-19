@@ -160,6 +160,17 @@ MIN_ADMISSIBLE_TPM = 1_000_000
 #: flag itself is unknown.
 ROUTABLE_CAPABILITIES = ("tool_choice", "streaming", "batches")
 
+# Registry key, canonical price-card key, LiteLLM key.
+LITELLM_CACHE_READ_PRICE_FIELDS = (
+    "cost_per_1m_cache_read", "cache_read_per_1m", "cache_read_input_token_cost"
+)
+LITELLM_PRICE_FIELDS = (
+    ("cost_per_1m_input", "input_per_1m", "input_cost_per_token"),
+    ("cost_per_1m_output", "output_per_1m", "output_cost_per_token"),
+    LITELLM_CACHE_READ_PRICE_FIELDS,
+)
+
+
 _MAX_WALK_DEPTH = 8
 
 
@@ -199,7 +210,9 @@ class CapabilityUnavailableError(RuntimeError):
         )
 
 
-def find_registry(explicit: Optional[Path] = None) -> Path:
+def find_registry(
+    explicit: Optional[Path] = None, *, configured_only: bool = False
+) -> Path:
     """Locate ``LLM_MODEL_REGISTRY.yaml``. Fails closed.
 
     Order: *explicit* argument, then ``$LLM_MODEL_REGISTRY_PATH``, then a
@@ -208,6 +221,8 @@ def find_registry(explicit: Optional[Path] = None) -> Path:
     ``alpha-engine-config/`` child at each level, which is what makes this work
     from a sibling repo or a worktree).
 
+    Set configured_only to require an explicit path or environment setting.
+
     There is exactly ONE source of truth (R1), so a miss raises rather than
     falling back to any built-in list. A hardcoded model list reachable when
     discovery fails is a per-consumer copy of the registry, which is the thing
@@ -215,18 +230,21 @@ def find_registry(explicit: Optional[Path] = None) -> Path:
     """
     if explicit is not None:
         p = Path(explicit)
-        if p.exists():
+        if p.is_file():
             return p
         raise RegistryNotFoundError(f"registry path {p} does not exist")
 
     env_path = os.environ.get("LLM_MODEL_REGISTRY_PATH")
     if env_path:
         p = Path(env_path)
-        if p.exists():
+        if p.is_file():
             return p
         raise RegistryNotFoundError(
             "LLM_MODEL_REGISTRY_PATH=%s but that file does not exist" % env_path
         )
+
+    if configured_only:
+        raise RegistryNotFoundError("set LLM_MODEL_REGISTRY_PATH to a registry file")
 
     cwd = Path.cwd().resolve()
     for _ in range(_MAX_WALK_DEPTH):
@@ -234,7 +252,7 @@ def find_registry(explicit: Optional[Path] = None) -> Path:
             cwd / "private-docs" / "LLM_MODEL_REGISTRY.yaml",
             cwd / "alpha-engine-config" / "private-docs" / "LLM_MODEL_REGISTRY.yaml",
         ):
-            if candidate.exists():
+            if candidate.is_file():
                 return candidate
         if cwd.parent == cwd:
             break

@@ -1,0 +1,8 @@
+{
+  "check_id": "fixture-registry",
+  "label": "Fixture registry",
+  "cadence_minutes": 13,
+  "registry_uri": "s3://fixture-bucket/registry.yaml",
+  "consumers": {"fixture": "Synthetic consumer."},
+  "failure_impact": "The fixture registry is stale"
+}
