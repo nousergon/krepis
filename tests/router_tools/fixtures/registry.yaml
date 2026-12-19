@@ -1,0 +1,64 @@
+schema_version: 1
+models:
+  - id: alpha
+    name: Alpha
+    provider: deepseek
+    model: fixture-alpha
+    route: egress_proxy
+    api_base: http://proxy.example.invalid
+    upstream_host: provider.example.invalid
+    status: active
+    tpm: 5000000
+    cost_per_1m_input: 1.25
+    cost_per_1m_output: 2.50
+    cost_per_1m_cache_read: 0.25
+    capabilities:
+      tool_choice: true
+      streaming: true
+  - id: beta
+    name: Beta
+    provider: xai
+    model: fixture-beta
+    route: egress_proxy
+    status: active
+    capabilities:
+      tool_choice: true
+      streaming: true
+  - id: unavailable-model
+    model: fixture-unavailable
+    provider: openrouter
+    route: openrouter
+    status: unavailable
+  - id: retired-one
+    model: fixture-retired-one
+    provider: openrouter
+    route: openrouter
+    status: deprecated
+  - id: retired-two
+    model: fixture-retired-two
+    provider: openrouter
+    route: openrouter
+    status: deprecated
+  - id: retired-three
+    model: fixture-retired-three
+    provider: openrouter
+    route: openrouter
+    status: deprecated
+  - id: by-name
+    model: fixture-by-name
+    provider: anthropic
+    route: egress_proxy
+    status: active
+    excluded_from_group_reason: Fixture for the callable-by-name contract.
+  - id: chaos-sample
+    model: fixture-chaos
+    provider: deepseek
+    route: direct
+    status: active
+    api_base: http://127.0.0.1:19993
+model_groups:
+  low: [alpha, beta]
+  med: [alpha, beta]
+  high: [beta, alpha]
+  ultra: [alpha, beta]
+  chaos_probe: [chaos-sample]
