@@ -8,6 +8,8 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Callable, cast
 
+from pydantic import TypeAdapter
+
 from . import live, metrics, slot
 from .settings import Settings
 from .swap import (
@@ -20,9 +22,9 @@ from .swap import (
 
 
 def publish_result(root: Path, gate: dict[str, object], result: dict[str, object],
-                   s3: slot._S3, now: float, *, settings: Settings,
+                   s3: slot.ObjectStore, now: float, *, settings: Settings,
                    deployment: live.LiveSettings, agent: str,
-                   queue_metrics: Callable[[dict[str, object]], str | None]) -> dict[str, object]:  # pyright: ignore[reportPrivateUsage] -- same record transport as the slot
+                   queue_metrics: Callable[[dict[str, object]], str | None]) -> dict[str, object]:
     from datetime import datetime, timezone
 
     event = {**gate, **result}
@@ -92,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     details = agents.get(args.agent)
     if not isinstance(details, dict):
         parser.error("agent has no live deployment")
-    deployment = live.LiveSettings(**details)
+    deployment = TypeAdapter(live.LiveSettings).validate_python(details)
     repo = args.repo or Path(settings.repo)
     queue = partial(metrics.queue_metrics, outbox=Path(settings.state_root) / "metrics-outbox")
     root = Path(deployment.root)

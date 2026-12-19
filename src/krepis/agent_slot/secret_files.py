@@ -54,7 +54,7 @@ def unmount(directory: Path, *, binary: str) -> None:
     subprocess.run([binary, str(directory)], check=True, capture_output=True, timeout=30)
 
 
-def env(targets: list[str]) -> dict[str, str]:
+def file_bindings(targets: list[str]) -> dict[str, str]:
     return {f"{target}_FILE": f"{MOUNT}/{target}" for target in sorted(targets)}
 
 
@@ -103,19 +103,19 @@ def remove(directory: Path, *, mounts: str = "/proc/self/mounts",
             try:
                 path.unlink(missing_ok=True)
             except OSError as error:
-                failed.append(f"cannot delete {path.name} ({type(error).__name__})")
+                failed.append(f"cannot delete a credential file ({type(error).__name__})")
     except Exception as error:  # noqa: BLE001  # enumeration failed; still release the mount
-        failed.append(f"cannot list {directory} ({type(error).__name__})")
+        failed.append(f"cannot enumerate credential files ({type(error).__name__})")
     try:
         if mounted(directory, mounts) == (str(directory), MEMORY_FS):
             release(directory)
             if mounted(directory, mounts) == (str(directory), MEMORY_FS):
-                failed.append(f"{directory} is still mounted")
+                failed.append("credential directory is still mounted")
     except Exception as error:  # noqa: BLE001
-        failed.append(f"cannot release {directory} ({type(error).__name__})")
+        failed.append(f"cannot release credential mount ({type(error).__name__})")
     shutil.rmtree(directory, ignore_errors=True)
     if directory.exists():
-        failed.append(f"cannot remove {directory}")
+        failed.append("cannot remove credential directory")
     for reason in failed:
         print(f"agent-secrets: {reason}", file=sys.stderr)
     return failed
@@ -124,7 +124,7 @@ def remove(directory: Path, *, mounts: str = "/proc/self/mounts",
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "write":
         refs = cast(dict[str, object], json.loads(Path(argv[1]).read_text()))
-        write(Path(cast(str, refs["dir"])), cast(dict[str, str], refs["secrets"]),
+        write(Path(cast(str, refs["dir"])), cast(dict[str, str], refs["parameters"]),
               partial(ssm_secret, region=cast(str, refs["region"])),
               uid=cast(int, refs["uid"]), gid=cast(int, refs["gid"]),
               mount=partial(mount_ramfs, binary=cast(str, refs["mount"])))

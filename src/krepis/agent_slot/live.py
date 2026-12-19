@@ -28,7 +28,7 @@ class LiveSettings:
     activation_config: str
     state: str
     root: str
-    secrets: str
+    credential_dir: str
     python: str
     image_uid: int
     account: str
@@ -123,11 +123,11 @@ def quadlet(digest: str, *, uid: int, gid: int, memory_max: int,
         raise swap.Refused("invalid digest or qualified service limits")
     bindings = stage = ""
     if refs is not None and targets:
-        bindings = f"Volume={deployment.secrets}:{secret_files.MOUNT}:ro\n" + "".join(
-            f"Environment={k}={v}\n" for k, v in secret_files.env(targets).items())
+        bindings = f"Volume={deployment.credential_dir}:{secret_files.MOUNT}:ro\n" + "".join(
+            f"Environment={k}={v}\n" for k, v in secret_files.file_bindings(targets).items())
         tool = f"{quote(deployment.python)} -I -m krepis.agent_slot.secret_files"
         stage = (f"ExecStartPre={tool} write {quote(str(refs))}\n"
-                 f"ExecStopPost=-{tool} remove {quote(deployment.secrets)} {quote(umount)}\n")
+                 f"ExecStopPost=-{tool} remove {quote(deployment.credential_dir)} {quote(umount)}\n")
     return f"""[Unit]
 Description={deployment.description}
 After=network-online.target
@@ -263,16 +263,16 @@ class BoxRuntime:
                                   "--property=MemoryMax,TasksMax"]).splitlines()
         limits = dict(line.split("=", 1) for line in caps if "=" in line)
         identity = pwd.getpwnam(self.deployment.account)
-        wanted = {**manifest.secrets, **manifest.live_secrets}
+        parameter_refs = {**manifest.secrets, **manifest.live_secrets}
         # Names only: the unit's ExecStartPre reads the values from SSM onto a ramfs.
         refs = image_dir / "secrets.json"
-        swap.atomic_json(refs, {"dir": self.deployment.secrets, "uid": identity.pw_uid, "gid": identity.pw_gid,
+        swap.atomic_json(refs, {"dir": self.deployment.credential_dir, "uid": identity.pw_uid, "gid": identity.pw_gid,
                                 "region": self.settings.region, "mount": self.settings.mount,
-                                "secrets": wanted})
+                                "parameters": parameter_refs})
         content = quadlet(str(record["image_digest"]), uid=identity.pw_uid, gid=identity.pw_gid,
                           memory_max=int(limits["MemoryMax"]), tasks_max=int(limits["TasksMax"]),
                           config=image_dir / "config.json", image_repository=repository,
-                          deployment=self.deployment, umount=self.settings.umount, refs=refs, targets=list(wanted))
+                          deployment=self.deployment, umount=self.settings.umount, refs=refs, targets=list(parameter_refs))
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
         preserve_bundle(self.root, Path(self.deployment.bundle_unit))
         backup_state(Path(self.deployment.state), image_dir / "before.db",

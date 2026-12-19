@@ -5,8 +5,11 @@ import importlib.util
 import json
 import sys
 from dataclasses import dataclass
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import ModuleType
+
+from pydantic import TypeAdapter
 
 from .context import Layout, mapping
 
@@ -37,8 +40,9 @@ class Settings:
     @classmethod
     def load(cls, path: Path) -> tuple[Settings, dict[str, object]]:
         doc = mapping(json.loads(path.read_text()), "deployment")
-        layout = Layout(**mapping(doc["layout"], "layout"))
-        return cls(layout=layout, **mapping(doc["slot"], "slot")), mapping(doc.get("live", {}), "live")
+        slot = mapping(doc["slot"], "slot")
+        settings = TypeAdapter(Settings).validate_python({**slot, "layout": doc["layout"]})
+        return settings, mapping(doc.get("live", {}), "live")
 
     def image_repository(self, agent: str) -> str:
         return f"localhost/{self.layout.image_prefix}{agent}"
@@ -49,7 +53,7 @@ class Settings:
 
 def load_integration(name: str, path: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
+    if spec is None or not isinstance(spec.loader, SourceFileLoader):
         raise ValueError(f"integration module is unreadable: {path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module

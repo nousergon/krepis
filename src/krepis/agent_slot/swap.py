@@ -78,7 +78,7 @@ def gate_reason(gate: dict[str, object], *, agent: str, image_repository: str) -
 
 def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: str) -> dict[str, object]:
     failed = str(state["current"])
-    previous = cast(str | None, state.get("previous"))
+    previous = cast("str | None", state.get("previous"))
     # Do not clear pending until restoring the old runtime succeeds. A failed rollback is
     # retried by ExecStopPost and on the next invocation, never mistaken for a healthy swap.
     runtime.activate(previous)

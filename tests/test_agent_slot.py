@@ -44,7 +44,7 @@ def deployment(tmp_path):
         unit="assistant.service", bundle_unit=str(tmp_path / "assistant.service"),
         quadlet_path=str(tmp_path / "assistant.container"), generator=str(tmp_path / "generator"),
         activation_config=str(tmp_path / "enabled.json"), state=str(tmp_path / "state.db"),
-        root=str(tmp_path / "rollouts"), secrets=str(tmp_path / "credentials"), python="/usr/bin/python3",
+        root=str(tmp_path / "rollouts"), credential_dir=str(tmp_path / "credentials"), python="/usr/bin/python3",
         image_uid=1000, account="assistant", container_name="assistant",
         config_target="/etc/agent/config.json", description="Example assistant",
         archive_prefix="bench/runs", committed_hold="images/assistant/hold.json",

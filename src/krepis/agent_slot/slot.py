@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -320,7 +320,7 @@ def run_argv(image: str, slot: Slot, run_dir: Path, *, agent: str, cgroup: str,
     if secrets is not None:
         # Credentials are ramfs files read through NAME_FILE, never values in the OCI config.
         argv += [f"--volume={secrets}:{secret_files.MOUNT}:ro,U"]
-        argv += [f"--env={k}={v}" for k, v in secret_files.env(list(slot.secrets)).items()]
+        argv += [f"--env={k}={v}" for k, v in secret_files.file_bindings(list(slot.secrets)).items()]
     return argv + [image, "script", "--config", f"{SLOT_MOUNT}/config.json",
                    "--events", f"{SLOT_MOUNT}/events.json", "--outbox", f"{SLOT_MOUNT}/outbox.jsonl",
                    "--results", f"{SLOT_MOUNT}/results.json",
@@ -459,15 +459,15 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
 # ---------------------------------------------------------------------------
 
 
-class _S3(Protocol):
+class ObjectStore(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]: ...
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object: ...
 
 
-def s3_client(region: str) -> _S3:  # pragma: no cover - live
+def s3_client(region: str) -> ObjectStore:  # pragma: no cover - live
     import boto3  # pyright: ignore[reportMissingTypeStubs]
-    return cast(_S3, boto3.client("s3", region_name=region))  # pyright: ignore[reportUnknownMemberType]
+    return cast(ObjectStore, boto3.client("s3", region_name=region))  # pyright: ignore[reportUnknownMemberType]
 
 
 def check_id(agent: str) -> str:
@@ -495,7 +495,7 @@ def envelope(record: dict[str, object], cadence_minutes: int) -> dict[str, objec
             "cadence_minutes": cadence_minutes, "deep_link": None, "findings": findings}
 
 
-def publish(s3: _S3, record: dict[str, object], settings: Settings) -> None:
+def publish(s3: ObjectStore, record: dict[str, object], settings: Settings) -> None:
     agent = str(record["agent"])
     prefix = settings.check_path(check_id(agent))
     keys: list[tuple[str, dict[str, object]]] = [(f"{prefix}/latest.json", envelope(record, settings.slot_cadence))]
@@ -507,7 +507,7 @@ def publish(s3: _S3, record: dict[str, object], settings: Settings) -> None:
                       ContentType="application/json")
 
 
-def slot_run(*, agent: str, s3: _S3, repo: Path, state_dir: Path, run: Runner, settings: Settings, now: datetime, cgroup: str,
+def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: Runner, settings: Settings, now: datetime, cgroup: str,
              store_fn: Callable[[dict[str, object]], str | None],
              execute_fn: Callable[..., dict[str, object]] = execute) -> dict[str, object]:
     ran_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")

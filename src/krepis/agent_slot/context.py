@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import cast
 
 import yaml
+from pydantic import TypeAdapter
 
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
@@ -38,9 +39,12 @@ class Image:
 
 
 def mapping(value: object, what: str) -> dict[str, object]:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+    if not isinstance(value, dict):
         raise ValueError(f"{what} must be a string-keyed mapping")
-    return cast(dict[str, object], value)
+    items = cast(dict[object, object], value)
+    if not all(isinstance(key, str) for key in items):
+        raise ValueError(f"{what} must be a string-keyed mapping")
+    return cast(dict[str, object], items)
 
 
 def text(row: dict[str, object], key: str, what: str) -> str:
@@ -82,7 +86,7 @@ def show(repo: Path, commit: str, path: str) -> bytes:
 def source_names(repo: Path, commit: str, layout: Layout) -> list[str]:
     if not layout.source_roots:
         raise ValueError("legacy context has no configured source roots")
-    files = []
+    files: list[str] = []
     for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *layout.source_roots).split(b"\0"):
         if entry:
             meta, path = entry.split(b"\t", 1)
@@ -201,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.out.exists() and any(args.out.iterdir()):
         parser.error("--out must be absent or empty")
     doc = mapping(json.loads(args.config.read_text()), "deployment")
-    layout = Layout(**mapping(doc.get("layout"), "layout"))
+    layout = TypeAdapter(Layout).validate_python(doc.get("layout"))
     print(json.dumps(stage(args.repo, args.commit, args.agent, args.out, layout), sort_keys=True))
     return 0
 
