@@ -14,6 +14,8 @@ from importlib import import_module
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Protocol, cast
 
+from krepis import generate_litellm_proxy_config
+
 _MAX_WALK_DEPTH = 8
 
 
@@ -134,13 +136,6 @@ def _live_krepis() -> tuple[str | None, str | None]:
     return version, digest
 
 
-def _generator():
-    """The generator module, imported lazily from beside this file."""
-    from krepis import generate_litellm_proxy_config as _gen
-
-    return _gen
-
-
 def compare(
     config_path: Path, registry_path: Path, generator_path: Path = GENERATOR_PATH
 ) -> dict[str, object]:
@@ -150,7 +145,9 @@ def compare(
     registry_source = stamp.get("registry_source", "working-tree")
     if registry_source == "committed-head":
         try:
-            live_bytes, _sha = _generator().committed_registry_blob(registry_path)
+            live_bytes, _sha = generate_litellm_proxy_config.committed_registry_blob(
+                registry_path
+            )
         except Exception as exc:  # noqa: BLE001
             print(
                 f"warning: cannot read the committed registry blob for "
@@ -183,7 +180,7 @@ def compare(
         krepis_stale = stamped_krepis_version != live_krepis_version
 
     try:
-        _, live_provider_rpm = _generator().provider_rpm_config()
+        _, live_provider_rpm = generate_litellm_proxy_config.provider_rpm_config()
     except (OSError, ValueError) as exc:
         raise ProvenanceError(f"could not read provider RPM defaults: {exc}") from exc
     stamped_provider_rpm = stamp.get("provider_rpm_sha256")
