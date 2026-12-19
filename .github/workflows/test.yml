@@ -10,6 +10,8 @@ permissions:
 on:
   pull_request:
     branches: [main]
+  # The merge queue tests each PR on top of current main before it merges.
+  merge_group:
   push:
     branches: [main]
 
