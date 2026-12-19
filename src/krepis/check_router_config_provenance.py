@@ -9,10 +9,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import subprocess
 import sys
+from importlib import import_module
 from pathlib import Path
-from typing import cast
+from typing import Callable, Iterable, Iterator, Protocol, cast
 
 _MAX_WALK_DEPTH = 8
 
@@ -21,25 +21,48 @@ class ProvenanceError(RuntimeError):
     """The check could not run — distinct from a config being stale."""
 
 
-def find_running_config() -> Path:
-    """Ask the OS which config the live litellm process was started with."""
+class RouterProcess(Protocol):
+    @property
+    def pid(self) -> int: ...
+
+    @property
+    def info(self) -> dict[str, object]: ...
+
+    def terminate(self) -> None: ...
+
+
+def _processes() -> Iterable[RouterProcess]:
     try:
-        res = subprocess.run(
-            ["ps", "-eo", "args"],  # noqa: S607 — ps from PATH, portable laptop/EC2
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except Exception as exc:  # noqa: BLE001
+        psutil = import_module("psutil")
+    except ImportError as exc:
+        raise ProvenanceError(
+            "process discovery requires krepis[router-tools]"
+        ) from exc
+    process_iter = cast(
+        "Callable[[list[str]], Iterable[RouterProcess]]", psutil.process_iter
+    )
+    return process_iter(["cmdline"])
+
+
+def running_routers(flag: str) -> Iterator[tuple[RouterProcess, list[str]]]:
+    """Find running LiteLLM CLI processes whose argv contains the given flag."""
+    try:
+        for process in _processes():
+            argv = cast("list[str]", process.info.get("cmdline") or [])
+            if flag in argv and any(Path(arg).name == "litellm" for arg in argv[:3]):
+                yield process, argv
+    except ProvenanceError:
+        raise
+    except Exception as exc:
         raise ProvenanceError(f"could not list processes: {exc}") from exc
 
-    for line in res.stdout.splitlines():
-        if "litellm" in line and "--config" in line:
-            parts = line.split()
-            try:
-                return Path(parts[parts.index("--config") + 1])
-            except (ValueError, IndexError):
-                continue
+
+def find_running_config() -> Path:
+    """Read the config path from the argv of the running LiteLLM process."""
+    for _, argv in running_routers("--config"):
+        offset = argv.index("--config") + 1
+        if offset < len(argv):
+            return Path(argv[offset])
     raise ProvenanceError(
         "no running 'litellm --config ...' process found — is the router up?"
     )

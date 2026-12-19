@@ -98,35 +98,44 @@ class TestFindRunningConfig:
     """argv is authoritative; a /tmp glob is the inference we're replacing."""
 
     def _case_reads_config_path_from_process_argv(self):
-        ps = mock.Mock(
-            stdout=(
-                "/usr/bin/python3\n"
-                "/usr/bin/python3.11 /home/test/.local/bin/litellm "
-                "--config /tmp/litellm_config.generated.6764.yaml --port 8980\n"
-            )
-        )  # noqa: S108 — fixture string, never written
-        with mock.patch.object(prov.subprocess, "run", return_value=ps):
+        processes = [
+            mock.Mock(info={"cmdline": ["/usr/bin/python3"]}),
+            mock.Mock(
+                info={
+                    "cmdline": [
+                        "/usr/bin/python3.11",
+                        "/home/test/.local/bin/litellm",
+                        "--config",
+                        "/tmp/litellm_config.generated.6764.yaml",
+                        "--port",
+                        "8980",
+                    ]
+                }
+            ),
+        ]
+        with mock.patch.object(prov, "_processes", return_value=processes):
             assert prov.find_running_config() == Path(
                 "/tmp/litellm_config.generated.6764.yaml"
-            )  # noqa: S108 — fixture string
+            )
 
     def _case_no_router_process_raises(self):
-        with mock.patch.object(
-            prov.subprocess, "run", return_value=mock.Mock(stdout="bash\nsshd\n")
-        ):
+        processes = [
+            mock.Mock(info={"cmdline": ["bash"]}),
+            mock.Mock(info={"cmdline": ["sshd"]}),
+        ]
+        with mock.patch.object(prov, "_processes", return_value=processes):
             with pytest.raises(prov.ProvenanceError, match="no running"):
                 prov.find_running_config()
 
     def _case_does_not_pick_newest_tmp_file(self, tmp_path):
-        """Several generated configs accumulate per restart; choosing by"""
-        ps = mock.Mock(
-            stdout=(
-                "litellm --config /tmp/litellm_config.generated.1724.yaml --port 8980\n"
-            )
-        )  # noqa: S108 — fixture string, never written
-        with mock.patch.object(prov.subprocess, "run", return_value=ps):
-            got = prov.find_running_config()
-        assert got.name == "litellm_config.generated.1724.yaml"
+        older = tmp_path / "litellm_config.generated.1724.yaml"
+        older.write_text("model_list: []")
+        (tmp_path / "litellm_config.generated.1725.yaml").write_text("model_list: []")
+        process = mock.Mock(
+            info={"cmdline": ["litellm", "--config", str(older), "--port", "8980"]}
+        )
+        with mock.patch.object(prov, "_processes", return_value=[process]):
+            assert prov.find_running_config() == older
 
     def test_reads_config_path_from_process_argv(
         self, folded_case, tmp_path_factory

@@ -447,16 +447,9 @@ def test_capability_group_name_is_the_sorted_capability_set():
 
 
 def test_capability_group_name_matches_the_krepis_resolver():
-    """Cross-implementation contract, self-arming."""
-    import krepis
+    """Check the resolver and generator use the same wire names."""
     from krepis import router as krouter
 
-    if not hasattr(krouter, "capability_group_name"):
-        pytest.skip(
-            f"installed krepis {krepis.__version__} predates "
-            "krepis.router.capability_group_name (alpha-engine-config-I10399); "
-            "this check arms itself as soon as the pin is bumped"
-        )
     for group in ("low", "ultra"):
         for caps in g.capability_subsets():
             assert g.capability_group_name(

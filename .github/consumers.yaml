@@ -28,6 +28,9 @@ runtime_prerequisites:
     version: "8.30.1"
     sha256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
     used_by: [krepis.session_dlp]
+  git:
+    preinstalled: true
+    used_by: [krepis.generate_litellm_proxy_config]
   bash:
     # rss_budget runs its generated wrapper under bash. Present on every
     # runner and image the fleet builds on; declared so the guard below has
@@ -58,7 +61,7 @@ consumers:
     requirements: requirements.txt
     test_deps: [pytest, moto]
     test: pytest tests/ -q
-    provides: [gitleaks, bash]
+    provides: [gitleaks, bash, git]
   - repo: nousergon/crucible-backtester
     # Floor-pins krepis (`krepis[openai]>=0.59.53`, measured 2026-10-04), so it
     # is the consumer most exposed to a release on publish: it takes the
@@ -71,7 +74,7 @@ consumers:
     requirements: requirements.txt
     test_deps: [pytest, hypothesis]
     test: pytest tests/ -q
-    provides: [gitleaks, bash]
+    provides: [gitleaks, bash, git]
     # Its suite imports live crucible-executor source and reads nousergon-data's
     # Step Function definitions, exactly as its own ci.yml checks them out.
     siblings:

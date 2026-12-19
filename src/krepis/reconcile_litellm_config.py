@@ -13,11 +13,12 @@ import sys
 import time
 from pathlib import Path
 
+from krepis import check_router_config_provenance as prov
+
 log = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_DIR = Path.cwd()
 CONFIG_FILENAME = "litellm_config.generated.yaml"
-DEFAULT_LITELLM_PORT = 8980
 REGENERATE_TIMEOUT = 30  # seconds
 
 GEN_PYTHON = os.environ.get("GEN_PYTHON", sys.executable)
@@ -30,8 +31,6 @@ def _resolve_config_path() -> Path:
         return Path(env_dir) / CONFIG_FILENAME
 
     try:
-        from krepis import check_router_config_provenance as prov
-
         running = prov.find_running_config()
         log.info("using the running router's own config path: %s", running)
         return running
@@ -45,23 +44,9 @@ def _resolve_config_path() -> Path:
         return DEFAULT_CONFIG_DIR / CONFIG_FILENAME
 
 
-def _find_litellm_pid() -> int | None:
-    """Return the PID of the running litellm process, or None."""
-    try:
-        res = subprocess.run(
-            ["/usr/bin/pgrep", "-f", "litellm.*--port"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except Exception:
-        return None
-    if res.returncode != 0 or not res.stdout.strip():
-        return None
-    try:
-        return int(res.stdout.strip().splitlines()[0])
-    except (ValueError, IndexError):
-        return None
+def _find_litellm_process() -> prov.RouterProcess | None:
+    match = next(prov.running_routers("--port"), None)
+    return match[0] if match else None
 
 
 def _run_provenance_check(config_path: Path) -> int:
@@ -154,25 +139,30 @@ def _cleanup_old_tmp(config_dir: Path) -> None:
 
 def _restart_litellm(config_path: Path) -> bool:
     """Restart the running litellm process. Returns True on success."""
-    pid = _find_litellm_pid()
-    if pid is None:
+    try:
+        process = _find_litellm_process()
+    except prov.ProvenanceError as exc:
+        log.error("could not find the running router: %s", exc)
+        return False
+    if process is None:
         log.warning(
             "no running litellm process found to restart — config is ready at %s",
             config_path,
         )
         return True  # config is ready for next launch — not a failure
 
-    log.info("restarting litellm (pid=%s) with config %s", pid, config_path)
+    log.info("restarting litellm (pid=%s) with config %s", process.pid, config_path)
     try:
-        subprocess.run(["/usr/bin/kill", str(pid)], timeout=5)
+        process.terminate()
     except Exception as exc:
-        log.error("could not signal litellm pid %s: %s", pid, exc)
+        log.error("could not signal litellm pid %s: %s", process.pid, exc)
         return False
 
     for _ in range(15):
         time.sleep(1)
-        if _find_litellm_pid() is not None and _find_litellm_pid() != pid:
-            log.info("litellm restarted (new pid=%s)", _find_litellm_pid())
+        replacement = _find_litellm_process()
+        if replacement is not None and replacement.pid != process.pid:
+            log.info("litellm restarted (new pid=%s)", replacement.pid)
             return True
     log.warning("litellm did not restart within 15s — systemd may still be recovering")
     return True  # don't treat systemd recovery latency as failure
