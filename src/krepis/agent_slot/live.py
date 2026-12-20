@@ -19,17 +19,6 @@ from .settings import Settings
 
 
 @dataclass(frozen=True)
-class HealthPublishSettings:
-    check_id: str
-    label: str
-    cadence_minutes: int
-    stale_after_s: int
-    record_key: str
-    details_key: str
-    metrics_outbox: str
-
-
-@dataclass(frozen=True)
 class LiveSettings:
     unit: str
     bundle_unit: str
@@ -52,7 +41,6 @@ class LiveSettings:
     health_fresh_seconds: int
     state_tables: tuple[str, ...] = ()
     health_path: str | None = None
-    health_publish: HealthPublishSettings | None = None
 
 
 def _checked(run: slot.Runner, argv: list[str], timeout: float = 60) -> str:

@@ -15,6 +15,7 @@ from krepis.agent_slot import (
     publish_agens_health,
     secret_files,
 )
+from krepis.agent_slot.publish_agens_health import HealthPublishSettings
 from krepis.agent_slot.settings import Settings
 from tests import test_agent_slot
 
@@ -51,7 +52,7 @@ def test_health_refuses_missing_stale_or_degraded_heartbeat(tmp_path: Path, body
 def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_path: Path,
                                                                         settings: Settings) -> None:
     outbox = tmp_path / "outbox"
-    health = live.HealthPublishSettings("sample_check", "Sample worker", 5, 300,
+    health = HealthPublishSettings("sample_check", "Sample worker", 5, 300,
                                         "worker/health.json", "worker", str(outbox))
     heartbeat = tmp_path / "heartbeat.json"
     s3 = test_agent_slot.ObjectStore()
@@ -91,18 +92,20 @@ def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_pat
     assert envelope["findings"] == [{"key": "state", "detail": "healthy"}]
 
 
-def config_file(path: Path, settings: Settings, deployment: live.LiveSettings) -> Path:
+def config_file(path: Path, settings: Settings, deployment: live.LiveSettings, *,
+                health: dict[str, object]) -> Path:
     fields = asdict(settings)
     layout = fields.pop("layout")
-    path.write_text(json.dumps({"slot": fields, "layout": layout, "live": {"worker": asdict(deployment)}}))
+    agent = {**asdict(deployment), "health_publish": health}
+    path.write_text(json.dumps({"slot": fields, "layout": layout, "live": {"worker": agent}}))
     return path
 
 
 def test_stop_post_reads_the_same_check_identity_and_cadence(tmp_path: Path, settings: Settings,
                                                             deployment: live.LiveSettings) -> None:
-    health = live.HealthPublishSettings("sample_check", "Sample worker", 17, 300,
+    health = HealthPublishSettings("sample_check", "Sample worker", 17, 300,
                                         "worker/health.json", "worker", str(tmp_path / "outbox"))
-    config = config_file(tmp_path / "config.json", settings, replace(deployment, health_publish=health))
+    config = config_file(tmp_path / "config.json", settings, deployment, health=asdict(health))
     writer = tmp_path / "writer.py"
     writer.write_text("def main(args):\n    assert args == ['sample_check', '17', 'Sample worker']\n    return 19\n")
     assert publish_agens_health.main(
@@ -115,7 +118,8 @@ def test_migration_updates_installed_and_rollback_units_and_is_idempotent(
 ) -> None:
     helper = str(tmp_path / "old helpers" / "secret.py")
     settings = replace(settings, legacy_secret_helper=helper)
-    config = config_file(tmp_path / "config.json", settings, deployment)
+    # Existing deployments used a shorter publication config that the migrator need not read.
+    config = config_file(tmp_path / "config.json", settings, deployment, health={"check_id": "sample_check"})
     candidate = Path(deployment.root) / "sha256-example" / "worker.container"
     candidate.parent.mkdir(parents=True)
     refs = candidate.parent / "secrets.json"

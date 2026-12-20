@@ -10,6 +10,7 @@ import argparse
 import json
 import runpy
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
@@ -18,7 +19,19 @@ from typing import Protocol, cast
 from pydantic import TypeAdapter
 
 from . import live, metrics, slot
+from .context import mapping
 from .settings import Settings, load_integration
+
+
+@dataclass(frozen=True)
+class HealthPublishSettings:
+    check_id: str
+    label: str
+    cadence_minutes: int
+    stale_after_s: int
+    record_key: str
+    details_key: str
+    metrics_outbox: str
 
 
 class BuildEnvelope(Protocol):
@@ -68,7 +81,7 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
 
 
 def publish(record: dict[str, object], *, now: datetime, settings: Settings,
-            health: live.HealthPublishSettings, s3: slot.ObjectStore, build: BuildEnvelope,
+            health: HealthPublishSettings, s3: slot.ObjectStore, build: BuildEnvelope,
             write_window: Callable[[datetime], datetime | None],
             write_health: Callable[[dict[str, object]], str | None]) -> None:
     state = str(record["state"])
@@ -101,10 +114,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--emit-stop-post", type=Path, metavar="WRITER")
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
-    deployment = TypeAdapter(live.LiveSettings).validate_python(agents[args.agent])
-    health = deployment.health_publish
-    if health is None:
+    raw = mapping(agents[args.agent], "live agent")
+    deployment = TypeAdapter(live.LiveSettings).validate_python(raw)
+    if "health_publish" not in raw:
         parser.error("agent health publication settings are required")
+    health = TypeAdapter(HealthPublishSettings).validate_python(raw["health_publish"])
     if args.emit_stop_post:
         writer = cast(Callable[[list[str]], int], runpy.run_path(str(args.emit_stop_post))["main"])
         return writer([health.check_id, str(health.cadence_minutes), health.label])
