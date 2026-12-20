@@ -34,6 +34,7 @@ class Settings:
     metrics_module: str | None = None
     metrics_table: str | None = None
     metrics_dir: str | None = None
+    legacy_secret_helper: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> tuple[Settings, dict[str, object]]:
