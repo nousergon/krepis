@@ -12,7 +12,6 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from shlex import quote
 from typing import cast
 
 from . import context, secret_files, slot, swap
@@ -41,6 +40,7 @@ class LiveSettings:
     cadence: int
     health_fresh_seconds: int
     state_tables: tuple[str, ...] = ()
+    health_path: str | None = None
 
 
 def _checked(run: slot.Runner, argv: list[str], timeout: float = 60) -> str:
@@ -96,9 +96,9 @@ def quadlet(digest: str, *, uid: int, gid: int, memory_max: int,
     if refs is not None and targets:
         bindings = f"Volume={deployment.credential_dir}:{secret_files.MOUNT}:ro\n" + "".join(
             f"Environment={k}={v}\n" for k, v in secret_files.file_bindings(targets).items())
-        tool = f"{quote(deployment.python)} -I -m krepis.agent_slot.secret_files"
-        stage = (f"ExecStartPre={tool} write {quote(str(refs))}\n"
-                 f"ExecStopPost=-{tool} remove {quote(deployment.credential_dir)} {quote(umount)}\n")
+        start = secret_files.hook_command(deployment.python, "write", str(refs))
+        stop = secret_files.hook_command(deployment.python, "remove", deployment.credential_dir, umount)
+        stage = f"ExecStartPre={start}\nExecStopPost=-{stop}\n"
     return f"""[Unit]
 Description={deployment.description}
 After=network-online.target
