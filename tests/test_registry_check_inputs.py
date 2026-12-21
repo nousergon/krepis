@@ -100,6 +100,30 @@ def test_model_inputs_require_distinct_groups(
 
 
 @pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("schema_version", 2, "expected schema_version 1"),
+        ("minimum_capability_depth", "2", "valid integer"),
+    ],
+)
+def test_model_inputs_reject_invalid_version_and_type(
+    key: str,
+    value: object,
+    message: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_validators"
+    policy = yaml.safe_load((fixtures / "inputs.yaml").read_text())
+    target = policy if key == "schema_version" else policy["model"]
+    target[key] = value
+    path = tmp_path / "inputs.yaml"
+    path.write_text(yaml.safe_dump(policy))
+    assert _model_validator(path) == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
     ("kind", "option"),
     [("model", "--api-output"), ("callsite", "--write-necessity-baseline")],
 )

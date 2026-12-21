@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import Annotated, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, PositiveInt, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from ._registry_check_inputs import Name, load_input
 
@@ -18,7 +18,7 @@ class ModelInputs(BaseModel):
     conditional_proxy_hosts: set[Name]
     disjoint_groups: tuple[Name, Name]
     api_only_groups: set[Name]
-    minimum_capability_depth: PositiveInt
+    minimum_capability_depth: Annotated[int, Field(strict=True, gt=0)]
 
     @field_validator("disjoint_groups")
     @classmethod
@@ -40,13 +40,21 @@ class CallsiteInputs(BaseModel):
     custodial_hosts: set[Name]
     proxy_reachable_hosts: set[Name]
     target_required_hosts: set[Name]
-    compelled_enabled: bool
+    compelled_enabled: StrictBool
 
 
 class _InputFile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal[1]
+    schema_version: StrictInt
+
+    @field_validator("schema_version")
+    @classmethod
+    def validate_version(cls, version: int) -> int:
+        if version != 1:
+            raise ValueError("expected schema_version 1")
+        return version
+
     model: dict[str, object]
     callsite: dict[str, object]
 

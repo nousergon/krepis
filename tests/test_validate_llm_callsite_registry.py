@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from krepis import validate_llm_callsite_registry as v
+from krepis._registry_check_inputs import InputError
 from krepis.validate_llm_callsite_registry import (
     check_necessity_ratchet,
     emitted_callsite_ids,
@@ -463,11 +464,11 @@ def test_retired_calls_cannot_claim_a_measured_cache_floor(
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        ({"schema_version": True}, "malformed necessity baseline metadata"),
-        ({"schema_version": 2}, "malformed necessity baseline metadata"),
-        ({"generated_from": "other.yaml"}, "malformed necessity baseline metadata"),
-        ({"unrecorded_ids": {}}, "unrecorded_ids must be a list"),
-        ({"unrecorded_ids": [None]}, "unrecorded_ids must be a list"),
+        ({"schema_version": True}, "valid integer"),
+        ({"schema_version": 2}, "expected schema_version 1"),
+        ({"generated_from": "other.yaml"}, "expected generated_from"),
+        ({"unrecorded_ids": {}}, "valid list"),
+        ({"unrecorded_ids": [None]}, "valid string"),
         ({"unrecorded_ids": ["a_bad_id"]}, "unrecorded_ids must be a list"),
         ({"unrecorded_ids": ["duplicate", "duplicate"]}, "duplicate unrecorded_ids"),
     ],
@@ -489,9 +490,8 @@ def test_necessity_baseline_rejects_invalid_allowances(
             }
         )
     )
-    with pytest.raises(SystemExit):
+    with pytest.raises(InputError, match=message):
         v.load_necessity_baseline(path, Path("fixture.yaml"))
-    assert message in capsys.readouterr().err
 
 
 def test_callsite_audits_distinguish_delegated_registered_and_retired_rows(
@@ -675,7 +675,7 @@ def test_pinned_model_must_be_a_real_api_registry_identity(
 @pytest.mark.parametrize(
     ("text", "message"),
     [
-        ("schema_version: 1\ncallsites: [oops]\n", "is not a mapping"),
+        ("schema_version: 1\ncallsites: [oops]\n", "callsites.0"),
         ("schema_version: 1\ncallsites: []\n", ""),
     ],
 )
@@ -703,47 +703,40 @@ def test_duplicate_callsite_id_is_rejected_before_audit(
 @pytest.mark.parametrize(
     ("manifest", "message"),
     [
-        ("callsites: [false]", "row must be a mapping"),
-        ("callsites: [{}]", "row needs an id"),
-        ("callsites: missing", "must be a mapping or list"),
+        ("callsites: [false]", "callsites"),
+        ("callsites: [{}]", "id"),
+        ("callsites: missing", "callsites"),
     ],
 )
 def test_delegated_manifest_cannot_silently_hide_invalid_rows(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], manifest: str, message: str
+    tmp_path: Path, manifest: str, message: str
 ) -> None:
     path = tmp_path / "delegated.yaml"
     path.write_text(manifest)
-    with pytest.raises(SystemExit):
+    with pytest.raises(InputError, match=message):
         v._delegated_ids(path)
-    assert message in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
     ("doc", "message"),
     [
-        ({"models": [], "model_groups": []}, "expected a models list"),
-        (
-            {"models": [], "model_groups": {}, "native_registry": []},
-            "native_registry must be a mapping",
-        ),
-        (
-            {"models": [], "model_groups": {}, "native_registry": {}},
-            "native_registry.models must be a list",
-        ),
-        (
-            {"models": [], "model_groups": {}, "native_registry": {"models": ["oops"]}},
-            "native model must be a mapping",
-        ),
+        ({"models": [], "model_groups": []}, "model_groups"),
+        ({"models": [None], "model_groups": {}}, "models.0"),
+        ({"models": [{"id": "sample", "execution_transport": "wrong"}], "model_groups": {}},
+         "invalid execution transport"),
+        ({"models": [], "model_groups": {}, "native_registry": []}, "native_registry"),
+        ({"models": [], "model_groups": {}, "native_registry": {}}, "native_registry.models"),
+        ({"models": [], "model_groups": {}, "native_registry": {"models": ["oops"]}},
+         "native_registry.models.0"),
     ],
 )
 def test_model_index_refuses_invalid_consumer_registries(
-    tmp_path: Path, doc: object, message: str, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, doc: dict[str, object], message: str
 ) -> None:
     path = tmp_path / "model.yaml"
-    path.write_text(yaml.safe_dump(doc))
-    with pytest.raises(SystemExit):
+    path.write_text(yaml.safe_dump({"schema_version": 1, **doc}))
+    with pytest.raises(InputError, match=message):
         v._model_index(path, set())
-    assert message in capsys.readouterr().err
 
 
 def test_model_index_uses_native_providers_without_exposing_native_as_api(
@@ -753,6 +746,7 @@ def test_model_index_uses_native_providers_without_exposing_native_as_api(
     path.write_text(
         yaml.safe_dump(
             {
+                "schema_version": 1,
                 "models": [
                     {"id": "unnamed"},
                     {
