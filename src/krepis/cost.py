@@ -128,9 +128,9 @@ class PriceCard(BaseModel):
     date.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    model_name: str
+    model_name: str = Field(min_length=1, pattern=r"\S")
     effective_from: date
     input_per_1m: float = Field(ge=0.0)
     output_per_1m: float = Field(ge=0.0)

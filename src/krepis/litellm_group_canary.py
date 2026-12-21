@@ -158,6 +158,10 @@ class AdmissionFinding(TypedDict):
     detail: str
 
 
+def _http_error_detail(url: str, error: urllib.error.HTTPError) -> str:
+    return read_source(url, lambda: error.read().decode(errors="replace"))[:300]
+
+
 def probe_group(
     group: str, expected_primary: str, *, router_url: str, api_key: str, timeout: int
 ) -> ProbeResult:
@@ -183,7 +187,7 @@ def probe_group(
             timeout,
         )
     except urllib.error.HTTPError as exc:
-        detail = read_source(url, lambda: exc.read().decode(errors="replace"))[:300]
+        detail = _http_error_detail(url, exc)
         result["detail"] = f"HTTP {exc.code}: {detail}"
         return result
     except InputError:
@@ -240,7 +244,7 @@ def probe_group_anthropic(
             timeout,
         )
     except urllib.error.HTTPError as exc:
-        detail = read_source(url, lambda: exc.read().decode(errors="replace"))[:300]
+        detail = _http_error_detail(url, exc)
         if _is_admission_refusal(detail):
             result["detail"] = (
                 f"HTTP {exc.code}: the router ADMITTED NO DEPLOYMENT — this is "
