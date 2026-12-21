@@ -9,7 +9,7 @@ from .settings import Deployment
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser, _ = host_cli.arguments("krepis.agent_slot", __doc__)
+    parser = host_cli.arguments("krepis.agent_slot", __doc__)
     _ = host_cli.deployment(parser, parser.parse_args(argv), Deployment, render)
     return 0
 

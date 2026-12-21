@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
+import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Callable, NoReturn, cast
 
 import pytest
 import yaml
 
 from krepis import reconcile_litellm_config
+from krepis.check_router_config_provenance import ProvenanceError
 from krepis.router_host import serve as host
 from krepis.router_host.__main__ import main
 from krepis.router_host.settings import Deployment
@@ -92,6 +94,8 @@ def _set(section: str, **values: object) -> dict[str, object]:
     yaml.safe_dump(_set("router", environment={"LITELLM_MASTER_KEY": "LEAKED"})),
     yaml.safe_dump(_set("router.secrets", database_url="postgresql://u:LEAKED@host/db")),
     "router: {secrets: {master_key: LEAKED: x",
+    "router: !!int LEAKED",
+    yaml.safe_dump(_set("systemd", reconcile_dead_man_minutes=10)),
     yaml.safe_dump(_set("router", user="router\nExecStartPre=+/bin/true")),
     yaml.safe_dump(_set("router", user="")),
     yaml.safe_dump(_set("router", region="r\nUser=root")),
@@ -99,9 +103,9 @@ def _set(section: str, **values: object) -> dict[str, object]:
     yaml.safe_dump(_set("systemd.restart_metric", namespace="X\nUser=root")),
     yaml.safe_dump(_set("systemd.restart_metric", dimensions={"Host": "a b"})),
     yaml.safe_dump(_set("systemd.restart_metric", dimensions={"Result": "ok"})),
-], ids=["shadowed-secret", "literal-dsn", "broken-yaml", "user-directive", "empty-user", "region-directive",
+], ids=["shadowed-secret", "literal-dsn", "broken-yaml", "wrong-tag", "dead-man-too-short", "user-directive", "empty-user", "region-directive",
         "metric-specifier", "namespace-directive", "dimension-space", "dimension-collision"])
-def test_config_check_refuses_injection_and_never_prints_a_value(
+def test_config_check_refuses_a_bad_value_and_never_prints_a_value(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str,
 ) -> None:
     config = tmp_path / "router.yaml"
@@ -142,7 +146,7 @@ def test_serve_passes_secrets_only_to_litellm_never_to_logs(
     deployment = router(tmp_path)
     calls: list[tuple[str, list[str], dict[str, str]]] = []
     with pytest.raises(Exec):
-        host.serve(deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec(calls))
+        host.serve(deployment.router, fetch=lambda _name: f"{MASTER_KEY}\n", execve=capture_exec(calls))
     [(path, argv, env)] = calls
     config = str(tmp_path / "litellm" / reconcile_litellm_config.CONFIG_FILENAME)
     assert argv == [path, "--config", config, "--port", "4000", "--host", "127.0.0.1"]
@@ -178,11 +182,14 @@ def test_serve_degrades_only_to_the_last_stamped_config_when_generation_fails(
 ) -> None:
     stub_generation(monkeypatch, tmp_path, ok=False)
     deployment = router(tmp_path)
-    with pytest.raises(host.Refused, match="no generated config"):
+    with pytest.raises(host.Refused, match="no stamped config"):
         host.serve(deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec([]))
     last = tmp_path / "litellm" / reconcile_litellm_config.CONFIG_FILENAME
     last.parent.mkdir(parents=True)
     last.write_text("general_settings: {}\n")
+    with pytest.raises(host.Refused, match="no stamped config"):  # its age could not be told
+        host.serve(deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec([]))
+    last.write_text("general_settings: {x_registry_provenance: {registry_sha256: abc}}\n")
     calls: list[tuple[str, list[str], dict[str, str]]] = []
     with pytest.raises(Exec):
         host.serve(deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec(calls))
@@ -239,35 +246,48 @@ def test_serve_refuses_a_key_store_that_litellm_could_not_open(tmp_path: Path, l
         host.ensure_prisma_client(deployment.router, run)
 
 
+def test_serve_refuses_when_a_prisma_step_hangs(tmp_path: Path) -> None:
+    """Under Type=simple systemd counts serve as started, so nothing else would end a hung step."""
+    deployment = router(tmp_path)
+    litellm = Path(deployment.router.litellm_bin)
+    litellm.parent.mkdir()
+    litellm.write_text(f"#!{sys.executable}\n")
+
+    def run(cmd: list[str], *, timeout: float, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    with pytest.raises(host.Refused) as refused:
+        host.ensure_prisma_client(deployment.router, run)
+    assert refused.value.__context__ is None
+
+
 class Host:
-    """A host whose provenance check, generator and litellm process are scripted."""
+    """A host whose systemd, provenance check and generator are scripted."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
         self.deployment = router(root)
-        self.pid: int | None = os.getpid()
-        self.restarts = 0
-        self.on_restart: Callable[[], None] = lambda: None
+        self.pid = os.getpid()
+        self.listens = True
+        self.freshness = 0
+        self.stopped: list[int] = []
+        self.on_stop: Callable[[], None] = lambda: None
         stub_generation(monkeypatch, root, ok=True)
-        self.accepts = True
 
-        def fresh(_path: Path) -> int:
-            return 0
+        def freshness(_path: Path) -> int:
+            return self.freshness
 
-        def accepts(_router: object) -> bool:
-            return self.accepts
+        def owns_port(pid: int, port: int) -> bool:
+            return self.listens and (pid, port) == (self.pid, self.deployment.router.listen.port)
 
-        monkeypatch.setattr(host, "accepts_connections", accepts)
-        monkeypatch.setattr(reconcile_litellm_config, "_run_provenance_check", fresh)
-        monkeypatch.setattr(reconcile_litellm_config, "find_litellm_process", self._process)
-        monkeypatch.setattr(reconcile_litellm_config, "restart_litellm", self._restart)
+        def kill(pid: int, number: int) -> None:
+            assert number == signal.SIGTERM
+            self.stopped.append(pid)
+            self.on_stop()
 
-    def _process(self) -> SimpleNamespace | None:
-        return None if self.pid is None else SimpleNamespace(pid=self.pid)
-
-    def _restart(self, _path: Path) -> bool:
-        self.restarts += 1
-        self.on_restart()
-        return True
+        monkeypatch.setattr(host, "main_pid", lambda: self.pid)
+        monkeypatch.setattr(host, "owns_port", owns_port)
+        monkeypatch.setattr(host.os, "kill", kill)
+        monkeypatch.setattr(reconcile_litellm_config, "run_provenance_check", freshness)
 
     def start(self) -> None:
         with pytest.raises(Exec):
@@ -282,6 +302,12 @@ def _new_release(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
     monkeypatch.setattr(host.sys, "prefix", "/srv/example/next")
 
 
+def _new_litellm(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
+    litellm = Path(box.deployment.router.litellm_bin)
+    litellm.parent.mkdir()
+    litellm.symlink_to("/srv/example/next/litellm")
+
+
 def _new_config(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
     config = Path(box.deployment.router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
     config.write_text("model_list: [changed]\n")
@@ -293,40 +319,96 @@ def _new_port(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
     box.deployment = box.deployment.model_copy(update={"router": moved})
 
 
+def _no_record(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
+    (Path(box.deployment.router.config_dir) / host.STARTED_WITH).unlink()
+
+
 def _other_process(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
-    box.pid = -1  # a second serve wrote the record and failed to bind; the old process still serves
+    box.pid += 1  # the record was written by a serve that is no longer the unit's process
 
 
-@pytest.mark.parametrize("drift", [_new_release, _new_config, _new_port, _other_process])
-def test_reconcile_succeeds_only_when_the_live_process_runs_what_is_installed(
+@pytest.mark.parametrize("drift", [
+    _new_release, _new_litellm, _new_config, _new_port, _no_record, _other_process])
+def test_reconcile_stops_only_the_supervised_process_and_succeeds_only_on_the_installed_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: Callable[[pytest.MonkeyPatch, Host], None],
 ) -> None:
     box = Host(monkeypatch, tmp_path)
     box.start()
-    assert (box.reconcile(), box.restarts) == (0, 0)
+    assert (box.reconcile(), box.stopped) == (0, [])
     drift(monkeypatch, box)
-    assert (box.reconcile(), box.restarts) == (1, 1)  # asked to restart, still the old process
-    box.on_restart = box.start
-    assert (box.reconcile(), box.restarts) == (0, 2)
+    old = box.pid
+    assert (box.reconcile(), box.stopped) == (1, [old])  # asked to stop, still the old process
+    box.on_stop = box.start
+    assert (box.reconcile(), box.stopped) == (0, [old, old])
 
 
-def test_reconcile_fails_when_litellm_does_not_serve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reconcile_restores_a_deleted_config_without_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     box = Host(monkeypatch, tmp_path)
     box.start()
-    box.accepts = False  # draining, or restarting in a loop
-    assert box.reconcile() == 1
-    box.accepts, box.pid = True, None
-    assert (box.reconcile(), box.restarts) == (1, 0)
+    (Path(box.deployment.router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME).unlink()
+    assert (box.reconcile(), box.stopped) == (0, [])
 
 
-def test_only_a_listening_port_counts_as_serving(tmp_path: Path) -> None:
+def test_reconcile_keeps_the_running_process_when_a_stale_config_cannot_be_regenerated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    box = Host(monkeypatch, tmp_path)
+    box.start()
+    box.freshness = 1
+    stub_generation(monkeypatch, tmp_path, ok=False)
+    assert (box.reconcile(), box.stopped) == (1, [])
+
+
+def test_the_supervised_process_is_the_one_systemd_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text('#!/bin/sh\n[ "$*" = "show litellm-proxy.service -p MainPID --value" ] && echo 4242\n')
+    systemctl.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    assert host.main_pid() == 4242
+
+
+@pytest.mark.parametrize("fault, code", [
+    ({"listens": False}, 1),  # another process holds the port, or litellm is still starting or failing to
+    ({"pid": 0}, 1),
+    ({"freshness": 2}, 2),
+])
+def test_reconcile_never_reports_success_or_restarts_when_litellm_does_not_serve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: dict[str, object], code: int,
+) -> None:
+    box = Host(monkeypatch, tmp_path)
+    box.start()
+    for name, value in fault.items():
+        setattr(box, name, value)
+    assert (box.reconcile(), box.stopped) == (code, [])
+
+
+@pytest.mark.parametrize("error", [
+    FileNotFoundError("systemctl"), subprocess.TimeoutExpired("systemctl", 15), ProvenanceError("denied")])
+def test_reconcile_reports_unknown_when_the_process_cannot_be_examined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: Exception,
+) -> None:
+    box = Host(monkeypatch, tmp_path)
+    box.start()
+
+    def main_pid() -> int:
+        raise error
+
+    monkeypatch.setattr(host, "main_pid", main_pid)
+    assert (box.reconcile(), box.stopped) == (2, [])
+    assert json.loads(capsys.readouterr().err.splitlines()[-1])["outcome"] == "could_not_run"
+
+
+def test_a_port_counts_only_for_the_process_that_listens_on_it() -> None:
     with socket.create_server(("127.0.0.1", 0)) as server:
         port = cast(int, server.getsockname()[1])
-        base = router(tmp_path).router
-        listen = base.listen.model_copy(update={"port": port})
-        moved = base.model_copy(update={"listen": listen})
-        assert host.accepts_connections(moved)
-    assert not host.accepts_connections(moved)
+        assert host.owns_port(os.getpid(), port)
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as other:
+            assert not host.owns_port(other.pid, port)
+            _ = other.communicate(b"\n")
+        assert not host.owns_port(other.pid, port)  # it exited
+    assert not host.owns_port(os.getpid(), port)
 
 
 def test_reconcile_applies_a_new_release_without_a_git_repository(
@@ -337,29 +419,19 @@ def test_reconcile_applies_a_new_release_without_a_git_repository(
     box = Host(monkeypatch, tmp_path)
     box.start()
     monkeypatch.setattr(reconcile_litellm_config, "regenerate_config", regenerate)
-    release = Path(box.deployment.router.inputs.registry)
-    release.parent.mkdir()
-    release.write_text("models: []\n")
-    checks = iter([1, 0])
+    registry = Path(box.deployment.router.inputs.registry)
+    registry.parent.mkdir()
+    registry.write_text("models: []\n")
+    box.freshness = 1
     generated: list[list[str]] = []
 
     def generate(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         generated.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, "model_list: [new]\n", "")
 
-    def check(_path: Path) -> int:
-        return next(checks)
-
-    monkeypatch.setattr(reconcile_litellm_config, "_run_provenance_check", check)
     monkeypatch.setattr(reconcile_litellm_config.subprocess, "run", generate)
-    stub = box.start
-
-    def restarted() -> None:
-        monkeypatch.setattr(reconcile_litellm_config, "regenerate_config", lambda: True)
-        stub()
-
-    box.on_restart = restarted
-    assert (box.reconcile(), box.restarts) == (0, 1)
+    box.on_stop = box.start
+    assert (box.reconcile(), box.stopped) == (0, [os.getpid()])
     assert generated[0][-1] == "--working-tree"  # the installed file; there is no commit to read
 
 

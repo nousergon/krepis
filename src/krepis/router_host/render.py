@@ -60,7 +60,7 @@ Group={router.user}
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths={router.config_dir}
-TimeoutStartSec={unit.restart_window_s + unit.reconcile_timeout_s}
+TimeoutStartSec={unit.reconcile_run_s}
 """
     timer = f"""[Unit]
 Description=Reconcile LiteLLM config every {unit.reconcile_minutes} minutes

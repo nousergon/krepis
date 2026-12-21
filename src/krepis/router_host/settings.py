@@ -11,6 +11,7 @@ from pydantic import (
     PositiveInt,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 
 from krepis.agent_slot.settings import DeploySettings, StrictModel, UnitPath
@@ -97,16 +98,26 @@ class Systemd(StrictModel):
     start_limit_burst: PositiveInt = 5
     restart_s: PositiveInt = 10
     timeout_start_s: PositiveInt = 30
-    timeout_stop_s: PositiveInt = Field(default=300, description="Drain window for in-flight requests.")
+    timeout_stop_s: PositiveInt = Field(default=300, description="How long systemd waits for a stop before it kills litellm.")
     reconcile_minutes: Annotated[int, Field(strict=True, ge=1, le=59)] = 10
     reconcile_dead_man_minutes: PositiveInt = 30
     reconcile_timeout_s: PositiveInt = Field(default=60, description="Beyond the time a full restart may take.")
     restart_metric: RestartMetric | None = None
 
+    @model_validator(mode="after")
+    def _dead_man_outlasts_a_run(self) -> Systemd:
+        if self.reconcile_dead_man_minutes * 60 <= self.reconcile_minutes * 60 + self.reconcile_run_s:
+            raise ValueError("reconcile_dead_man_minutes must outlast one interval plus one full run")
+        return self
+
     @property
     def restart_window_s(self) -> int:
-        """The longest a restart takes: drain, systemd's delay, start."""
+        """The longest a restart takes: stop, systemd's delay, start."""
         return self.timeout_stop_s + self.restart_s + self.timeout_start_s
+
+    @property
+    def reconcile_run_s(self) -> int:
+        return self.restart_window_s + self.reconcile_timeout_s
 
 
 class Deployment(StrictModel):

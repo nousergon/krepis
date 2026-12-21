@@ -45,12 +45,12 @@ def _resolve_config_path() -> Path:
         return DEFAULT_CONFIG_DIR / CONFIG_FILENAME
 
 
-def find_litellm_process() -> prov.RouterProcess | None:
+def _find_litellm_process() -> prov.RouterProcess | None:
     match = next(prov.running_routers("--port"), None)
     return match[0] if match else None
 
 
-def _run_provenance_check(config_path: Path) -> int:
+def run_provenance_check(config_path: Path) -> int:
     """Run the provenance drift checker. Returns its exit code."""
     cmd = [
         sys.executable,
@@ -152,7 +152,7 @@ def _cleanup_old_tmp(config_dir: Path) -> None:
 def restart_litellm(config_path: Path) -> bool:
     """Restart the running litellm process. Returns True on success."""
     try:
-        process = find_litellm_process()
+        process = _find_litellm_process()
     except prov.ProvenanceError as exc:
         log.error("could not find the running router: %s", exc)
         return False
@@ -172,7 +172,7 @@ def restart_litellm(config_path: Path) -> bool:
 
     for _ in range(15):
         time.sleep(1)
-        replacement = find_litellm_process()
+        replacement = _find_litellm_process()
         if replacement is not None and replacement.pid != process.pid:
             log.info("litellm restarted (new pid=%s)", replacement.pid)
             return True
@@ -197,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
 
     config_path = _resolve_config_path()
 
-    check_exit = _run_provenance_check(config_path)
+    check_exit = run_provenance_check(config_path)
 
     if check_exit == 0:
         log.info("config is fresh — no action needed")
@@ -230,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     if not restart_litellm(config_path):
         return 1
 
-    fresh_check = _run_provenance_check(config_path)
+    fresh_check = run_provenance_check(config_path)
     if fresh_check == 0:
         log.info("reconcile complete — config is now fresh")
         return 0

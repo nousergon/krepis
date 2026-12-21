@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Protocol, TypeVar, cast
 
 import yaml
+from pydantic import ValidationError
 
 
 class _Deployment(Protocol):
@@ -26,9 +27,8 @@ class _Deployment(Protocol):
 D = TypeVar("D", bound=_Deployment)
 
 
-def arguments(prog: str, description: str | None, *, commands: Sequence[str] = (),
-              render_required: bool = True) -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
-    """``(parser, its deploy subparser)``. *commands* are extra ones that take only ``--config``."""
+def arguments(prog: str, description: str | None, *, commands: Sequence[str] = ()) -> argparse.ArgumentParser:
+    """The parser. *commands* are extra ones that take only ``--config``."""
     parser = argparse.ArgumentParser(prog=f"python -m {prog}", description=description)
     top = parser.add_subparsers(dest="command", required=True)
     config = top.add_parser("config").add_subparsers(dest="config_command", required=True)
@@ -36,9 +36,9 @@ def arguments(prog: str, description: str | None, *, commands: Sequence[str] = (
     deploy = top.add_parser("deploy")
     for command in (config.add_parser("check"), deploy, *(top.add_parser(name) for name in commands)):
         _ = command.add_argument("--config", type=Path, required=True)
-    _ = deploy.add_argument("--render", type=Path, required=render_required, metavar="DIR",
+    _ = deploy.add_argument("--render", type=Path, required=True, metavar="DIR",
                             help="write the systemd units and exit")
-    return parser, deploy
+    return parser
 
 
 def deployment(parser: argparse.ArgumentParser, args: argparse.Namespace, model: type[D],
@@ -49,12 +49,17 @@ def deployment(parser: argparse.ArgumentParser, args: argparse.Namespace, model:
         return None
     try:
         loaded = cast(D, model.load(cast(Path, args.config)))
-        if args.command == "deploy" and args.render is not None:
-            _ = render(loaded, cast(Path, args.render))
     except yaml.YAMLError as error:
         mark = cast("yaml.Mark | None", getattr(error, "problem_mark", None))
         # The error's own text quotes the line, which can hold a value that belongs in a secret store.
         parser.error("invalid YAML" + (f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""))
-    except (ValueError, OSError) as error:
-        parser.error(str(error))
+    except (ValidationError, OSError) as error:
+        parser.error(str(error))  # the models hide the rejected input
+    except ValueError:
+        parser.error("invalid YAML: a value does not fit its type tag")
+    if args.command == "deploy":
+        try:
+            _ = render(loaded, cast(Path, args.render))
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
     return loaded

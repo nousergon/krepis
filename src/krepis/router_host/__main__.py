@@ -10,7 +10,7 @@ from .settings import Deployment
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser, _ = host_cli.arguments("krepis.router_host", __doc__, commands=("serve", "reconcile"))
+    parser = host_cli.arguments("krepis.router_host", __doc__, commands=("serve", "reconcile"))
     args = parser.parse_args(argv)
     deployment = host_cli.deployment(parser, args, Deployment, render)
     if deployment is not None and args.command == "reconcile":
