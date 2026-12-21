@@ -1,0 +1,11 @@
+{
+  "predecessor": "check_model_group_membership_drift.py",
+  "argv": [
+    "--repo-root",
+    ".."
+  ],
+  "changes": [],
+  "returncode": 0,
+  "stdout": "OK: 4 group-declaring model(s) checked against ../LLM_MODEL_REGISTRY.yaml, no unexplained membership...",
+  "stderr": ""
+}

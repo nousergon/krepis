@@ -1,0 +1,297 @@
+"""No registry check exits 0 on an input it did not examine.
+
+The table is generated. Every file option of every CLI is broken as a file, and
+every field of its document is renamed, given the wrong type and, when the
+schema requires it, removed. The schemas come from the pydantic models, so a
+field added to a model without a fixture value, or an option added to a CLI
+without a table entry, fails here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib
+import json
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Annotated, Any, Literal, NamedTuple, Optional, Union, get_args, get_origin
+
+import pytest
+import requests
+import yaml
+from pydantic import BaseModel
+
+from krepis import _registry_check as boundary
+from krepis.model_registry import ModelRegistryDocument, NativeMetadata
+
+FIXTURES = Path(__file__).parent / "fixtures" / "registry_checks"
+
+
+class Cli(NamedTuple):
+    module: str
+    #: File option -> (fixture, schema). None: another repository owns the
+    #: schema, and the fixture holds only the fields the check reads.
+    inputs: dict[str, tuple[str, Optional[type[BaseModel]]]]
+    #: Option -> why a broken value cannot reach a pass.
+    other: dict[str, str] = {}
+
+
+CLIS = [
+    Cli("reconcile_llm_model_registry", {
+        "--registry": ("model_registry.yaml", ModelRegistryDocument),
+        "--offline-litellm": ("litellm.json", None),
+        "--offline-openrouter": ("openrouter.json", None),
+    }),
+]
+
+
+_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def documents(cli: Cli) -> dict[str, Any]:
+    return {
+        option: yaml.safe_load((FIXTURES / name).read_text(encoding="utf-8"))
+        for option, (name, _) in cli.inputs.items()
+    }
+
+
+def run(cli: Cli, docs: dict[str, Any], tmp_path: Path) -> int:
+    """Run the CLI in process. A value may be a document, or bytes for a raw file."""
+    argv: list[str] = []
+    for option, (name, _) in cli.inputs.items():
+        path, value = tmp_path / name, docs[option]
+        if isinstance(value, bytes):
+            path.write_bytes(value)
+        elif value is not None:
+            text = json.dumps(value) if path.suffix == ".json" else yaml.dump(value, Dumper=_DUMPER)
+            path.write_text(text, encoding="utf-8")
+        argv += [option, str(path)]
+    return importlib.import_module(f"krepis.{cli.module}").main(argv)
+
+
+# ── Generated mutations ─────────────────────────────────────────────────────
+
+Mutation = tuple[str, Callable[[Any], None]]
+_WRONG = [["wrong"]]
+
+
+def _unwrap(annotation: Any) -> Iterator[Any]:
+    """The alternatives an annotation allows, without Annotated and Optional."""
+    if get_origin(annotation) is Annotated:
+        yield from _unwrap(get_args(annotation)[0])
+    elif get_origin(annotation) is Union:
+        for part in get_args(annotation):
+            yield from _unwrap(part)
+    else:
+        yield annotation
+
+
+def _nested(annotation: Any, value: Any, path: tuple[Any, ...]) -> Iterator[tuple[type[BaseModel], tuple[Any, ...]]]:
+    """Every model instance inside *value*, with its path."""
+    for kind in _unwrap(annotation):
+        origin, args = get_origin(kind), get_args(kind)
+        if isinstance(kind, type) and issubclass(kind, BaseModel) and isinstance(value, dict):
+            yield kind, path
+        elif origin is list and isinstance(value, list):
+            for index, item in enumerate(value):
+                yield from _nested(args[0], item, (*path, index))
+        elif origin is dict and isinstance(value, dict):
+            for key, item in value.items():
+                yield from _nested(args[1], item, (*path, key))
+
+
+def _at(document: Any, path: tuple[Any, ...]) -> Any:
+    for key in path:
+        document = document[key]
+    return document
+
+
+def _breaks(path: tuple[Any, ...], key: str, *, required: bool, enum: bool = False) -> Iterator[Mutation]:
+    where = ".".join(map(str, (*path, key)))
+
+    def rename(document: Any) -> None:
+        node = _at(document, path)
+        node[f"{key}_x"] = node.pop(key)
+
+    yield f"{where} renamed", rename
+    yield f"{where} wrong type", lambda document: _at(document, path).update({key: _WRONG})
+    if required:
+        yield f"{where} removed", lambda document: _at(document, path).pop(key)
+    if enum:
+        yield f"{where} not in the enum", lambda document: _at(document, path).update({key: "bogus"})
+
+
+def from_schema(schema: type[BaseModel], document: Any) -> tuple[list[Mutation], set[str]]:
+    """Breaks of every declared field, and the fields the fixture never shows."""
+    mutations: list[Mutation] = []
+    declared: set[str] = set()
+    shown: set[str] = set()
+    todo: list[tuple[type[BaseModel], tuple[Any, ...]]] = [(schema, ())]
+    while todo:
+        model, path = todo.pop()
+        node = _at(document, path)
+        for name, field in model.model_fields.items():
+            declared.add(f"{model.__name__}.{name}")
+            if name not in node or f"{model.__name__}.{name}" in shown:
+                todo += _nested(field.annotation, node.get(name), (*path, name))
+                continue
+            shown.add(f"{model.__name__}.{name}")
+            enum = any(get_origin(kind) is Literal for kind in _unwrap(field.annotation))
+            mutations += _breaks(path, name, required=field.is_required(), enum=enum)
+            todo += _nested(field.annotation, node[name], (*path, name))
+    return mutations, declared - shown
+
+
+def from_document(document: Any, path: tuple[Any, ...] = ()) -> Iterator[Mutation]:
+    """Breaks of every key, for a document that holds only what the check reads."""
+    if isinstance(document, dict):
+        for key, value in document.items():
+            yield from _breaks(path, key, required=True)
+            yield from from_document(value, (*path, key))
+    elif isinstance(document, list):
+        for index, value in enumerate(document):
+            yield from from_document(value, (*path, index))
+
+
+FILE_BREAKS: dict[str, Any] = {
+    "missing": None,
+    "empty": b"",
+    "null": b"null",
+    "scalar": b"text",
+    "list": b"[]",
+    "empty mapping": b"{}",
+    "not UTF-8": b"\xff\xfe{}",
+    "truncated": b'{"schema_version": 1, "models": [',
+    "repeated key": b'{"schema_version": 1, "schema_version": 1}',
+    "deeply nested": b"[" * 100_000,
+}
+
+TABLE = [(cli, option) for cli in CLIS for option in cli.inputs]
+IDS = [f"{cli.module}{option}" for cli, option in TABLE]
+
+
+@pytest.mark.parametrize("cli", CLIS, ids=[cli.module for cli in CLIS])
+def test_fixture_passes_and_every_option_is_in_the_table(
+    cli: Cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(cli, documents(cli), tmp_path) == 0, capsys.readouterr().err
+    seen: list[str] = []
+
+    def capture(parser: argparse.ArgumentParser, _argv: object = None) -> None:
+        seen.extend(name for action in parser._actions for name in action.option_strings)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", capture)
+    with pytest.raises(SystemExit):
+        importlib.import_module(f"krepis.{cli.module}").main([])
+    assert set(seen) - {"-h", "--help"} == set(cli.inputs) | set(cli.other)
+
+
+@pytest.mark.parametrize(("cli", "option"), TABLE, ids=IDS)
+def test_no_broken_input_passes(
+    cli: Cli, option: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    good = documents(cli)
+    schema = cli.inputs[option][1]
+    mutations, missing = from_schema(schema, good[option]) if schema else (list(from_document(good[option])), set())
+    assert not missing, "the fixture shows no value for these fields"
+
+    passed: list[str] = []
+    for label, content in FILE_BREAKS.items():
+        case = tmp_path / label
+        case.mkdir()
+        if run(cli, {**good, option: content}, case) != 2:
+            passed.append(f"file {label}")
+    for label, mutate in mutations:
+        broken = copy.deepcopy(good[option])
+        mutate(broken)
+        if run(cli, {**good, option: broken}, tmp_path) == 0 or "OK:" in capsys.readouterr().out:
+            passed.append(label)
+    assert not passed
+    assert len(mutations) > 5
+
+
+# ── The boundary itself ─────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("error", [RecursionError, MemoryError, OSError, KeyError, RuntimeError])
+def test_a_crash_is_exit_2_names_only_its_type_and_keeps_findings(
+    error: type[Exception], capsys: pytest.CaptureFixture[str]
+) -> None:
+    def check(ledger: boundary.Ledger) -> None:
+        ledger.owe("row")
+        ledger.expect("row", False, "row is wrong")
+        raise error("sk-secret")
+
+    assert boundary.run_check("rows", check) == 2
+    captured = capsys.readouterr()
+    assert "FINDING: row is wrong" in captured.out
+    assert f"UNMEASURED: {error.__name__} stopped the check" in captured.err
+    assert "sk-secret" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize(("steps", "status"), [
+    ([], 2),
+    ([("owe", "a")], 2),
+    ([("owe", "a"), ("expect", "a", True, "")], 0),
+    ([("owe", "a"), ("expect", "a", False, "wrong")], 1),
+    ([("owe", "a"), ("expect", "a", False, "wrong"), ("owe", "b")], 2),
+    ([("owe", "a"), ("expect", "a", True, ""), ("leave", "a", "half read")], 2),
+    ([("owe", "a"), ("waive", "a", "declared")], 2),
+    ([("owe", "a"), ("owe", "a")], 2),
+    ([("expect", "never owed", True, "")], 2),
+], ids=["nothing owed", "forgotten", "compared", "finding", "finding and forgotten",
+        "partly read", "only waived", "given twice", "never owed"])
+def test_only_a_comparison_settles_an_owed_item(steps: list[tuple[Any, ...]], status: int) -> None:
+    published: list[bool] = []
+
+    def check(ledger: boundary.Ledger) -> None:
+        for name, *args in steps:
+            getattr(ledger, name)(*args)
+
+    assert boundary.run_check("items", check, lambda: published.append(True)) == status
+    assert bool(published) is (status == 0)
+
+
+@pytest.mark.parametrize("text", [
+    'key: "sk-secret\n', "a: [sk-secret, : }", "!sk-secret x", "models: sk-secret", "sk-secret: 1\nsk-secret: 2",
+])
+def test_an_input_error_never_quotes_a_value(text: str) -> None:
+    with pytest.raises(boundary.InputError) as exc:
+        boundary.parse("file", text, ModelRegistryDocument.model_validate)
+    assert "sk-secret" not in str(exc.value).replace("sk-secret: Extra inputs", "")
+
+
+@pytest.mark.parametrize(("status", "problem"), [(302, "TooManyRedirects"), (404, "HTTP 404"), (500, "HTTP 500")])
+def test_fetch_refuses_redirects_and_never_quotes_the_answer(
+    monkeypatch: pytest.MonkeyPatch, status: int, problem: str
+) -> None:
+    asked: list[str] = []
+
+    class Answers(requests.adapters.HTTPAdapter):
+        def send(self, request: requests.PreparedRequest, **_: Any) -> requests.Response:  # type: ignore[override]
+            asked.append(str(request.url))
+            response = requests.Response()
+            response.status_code, response.reason, response.url = status, "sk-secret", str(request.url)
+            response.headers["Location"] = "https://elsewhere.example.com/"
+            response._content, response.request = b"sk-secret", request
+            response.raw = None
+            return response
+
+    monkeypatch.setattr(requests.sessions, "HTTPAdapter", Answers)
+    monkeypatch.setattr(boundary, "request_with_retry", lambda url, **kw: _once(url, **kw))
+    with pytest.raises(boundary.InputError) as exc:
+        boundary.fetch_text("https://example.com/prices")
+    assert str(exc.value) == f"https://example.com/prices: {problem}"
+    assert asked == ["https://example.com/prices"]
+
+
+def _once(url: str, **kwargs: Any) -> requests.Response:
+    from krepis.http_retry import request_with_retry
+    return request_with_retry(url, max_attempts=1, **kwargs)
+
+
+def test_native_metadata_matches_the_released_wire_contract() -> None:
+    contract = json.loads((Path(boundary.__file__).parent / "native_entry_schema.json").read_text())
+    assert set(NativeMetadata.model_fields) == set(contract["required"]) == set(contract["properties"])

@@ -1,0 +1,16 @@
+{
+  "predecessor": "reconcile_llm_model_registry.py",
+  "argv": [
+    "--registry",
+    "LLM_MODEL_REGISTRY.yaml",
+    "--check",
+    "--offline-litellm",
+    "litellm.json",
+    "--offline-openrouter",
+    "openrouter.json"
+  ],
+  "changes": [],
+  "returncode": 0,
+  "stdout": "Sources: litellm=2 models, openrouter=1 models\n\n✅ No price or context-limit drift vs upstream.",
+  "stderr": ""
+}
