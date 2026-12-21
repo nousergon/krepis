@@ -337,7 +337,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         openrouter_db = load_openrouter_models(
             cast(Optional[str], args.offline_openrouter)
         )
-    except ReconcileError as exc:
+    except (ReconcileError, OSError, ValueError) as exc:
         # Fail loud: a reconciler that silently skips its sources reports
         # "no drift" for the wrong reason, which is worse than not running.
         print(f"❌ {exc}", file=sys.stderr)

@@ -14,9 +14,11 @@ advisories, and round-trip ``--apply`` edits.
 
 from __future__ import annotations
 
-from pathlib import Path
-
+import builtins
 import json
+import runpy
+import sys
+from pathlib import Path
 
 import pytest
 import yaml
@@ -446,30 +448,8 @@ def test_subscription_metadata_is_not_reconciled_to_api_prices() -> None:
 def test_check_cli_fails_only_when_catalogue_prices_drift(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], drift: bool
 ) -> None:
-    registry = tmp_path / "registry.yaml"
     model = _entry(cost_per_1m_input=2.4) if drift else _entry()
-    registry.write_text(
-        yaml.safe_dump(
-            {
-                "schema_version": 1,
-                "models": [model],
-                "model_groups": {"example": [model["id"]]},
-            }
-        )
-    )
-    litellm = tmp_path / "litellm.json"
-    litellm.write_text(json.dumps(_litellm_db()))
-    openrouter = tmp_path / "openrouter.json"
-    openrouter.write_text(json.dumps({"data": list(_openrouter_db().values())}))
-    args = [
-        "--registry",
-        str(registry),
-        "--check",
-        "--offline-litellm",
-        str(litellm),
-        "--offline-openrouter",
-        str(openrouter),
-    ]
+    args = [*_offline_cli(tmp_path, model), "--check"]
     if drift:
         with pytest.raises(SystemExit) as exc:
             r.main(args)
@@ -512,3 +492,133 @@ def test_apply_keeps_inline_comments_on_updated_values(tmp_path: Path) -> None:
     text = path.read_text()
     assert text.startswith("# Registry notes\n")
     assert "cost_per_1m_input: 1.0 # Keep this inline note" in text
+
+
+def _offline_cli(tmp_path: Path, *models: dict[str, object]) -> list[str]:
+    registry = tmp_path / "registry.yaml"
+    registry.write_text(yaml.safe_dump({"schema_version": 1, "models": list(models)}))
+    litellm = tmp_path / "litellm.json"
+    litellm.write_text(json.dumps(_litellm_db()))
+    openrouter = tmp_path / "openrouter.json"
+    openrouter.write_text(json.dumps({"data": list(_openrouter_db().values())}))
+    return [
+        "--registry",
+        str(registry),
+        "--offline-litellm",
+        str(litellm),
+        "--offline-openrouter",
+        str(openrouter),
+    ]
+
+
+def test_apply_explains_missing_round_trip_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import_module = builtins.__import__
+
+    def without_ruamel(name: str, *args: object, **kwargs: object) -> object:
+        if name == "ruamel.yaml":
+            raise ImportError(name)
+        return import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_ruamel)
+    with pytest.raises(r.ReconcileError, match=r"requires krepis\[registry\]"):
+        r.apply_drifts(tmp_path / "registry.yaml", [])
+
+
+def test_apply_refuses_ambiguous_entry(tmp_path: Path) -> None:
+    path = _write(tmp_path)
+    original = _YAML_FIXTURE.replace("id: beta", "id: alpha")
+    path.write_text(original)
+    with pytest.raises(r.ReconcileError, match="unique entry for 'alpha'"):
+        r.apply_drifts(
+            path, [{"id": "alpha", "field": "max_output_tokens", "theirs": 1}]
+        )
+    assert path.read_text() == original
+
+
+def test_module_reports_dead_unsourced_and_advisory_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _offline_cli(
+        tmp_path,
+        _entry(id="unservable", route="openrouter", model="fixture/absent"),
+        _entry(id="unpriced", model="fixture-unpriced"),
+        _entry(id="advisory", capabilities={}),
+        _entry(
+            id="override",
+            pricing_overrides={"cost_per_1m_input": ""},
+            cost_per_1m_input=42,
+        ),
+    )
+    name = r.__name__
+    monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "argv", [name, *args, "--check"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_module(name, run_name="__main__")
+
+    assert exc.value.code == 1
+    report = capsys.readouterr()
+    assert report.err == ""
+    assert "unservable" in report.out and "DEAD entr" in report.out
+    assert "unpriced" in report.out and "no upstream source" in report.out
+    assert "advisory" in report.out and "ours=False upstream=True" in report.out
+    assert "override present but unjustified" in report.out
+
+
+@pytest.mark.parametrize(
+    ("failure", "message", "code"),
+    [
+        ("both-modes", "mutually exclusive", 2),
+        ("missing-registry", "could not load registry", 1),
+        ("missing-catalogue", "absent.json", 1),
+        ("dead-route", "refusing to --apply", 1),
+        ("missing-anchor", "has no 'status:' anchor", 1),
+    ],
+)
+def test_cli_refuses_unsafe_reconciliation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+    message: str,
+    code: int,
+) -> None:
+    model = _entry(cost_per_1m_input=42)
+    if failure == "dead-route":
+        model.update(route="openrouter", model="fixture/absent")
+    if failure == "missing-anchor":
+        del model["status"]
+        del model["cost_per_1m_input"]
+    args = _offline_cli(tmp_path, model)
+    args.append("--apply")
+    if failure == "both-modes":
+        args.append("--check")
+    if failure == "missing-registry":
+        args[1] = str(tmp_path / "absent.yaml")
+    if failure == "missing-catalogue":
+        args[3] = str(tmp_path / "absent.json")
+    path = tmp_path / "registry.yaml"
+    original = path.read_bytes()
+
+    with pytest.raises(SystemExit) as exc:
+        r.main(args)
+
+    assert exc.value.code == code
+    assert message in capsys.readouterr().err
+    assert path.read_bytes() == original
+
+
+def test_cli_apply_reports_updates_and_leaves_the_corrected_registry_untouched(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = [*_offline_cli(tmp_path, _entry(cost_per_1m_input=42)), "--apply"]
+    r.main(args)
+    assert "Applied 1 corrected value(s)" in capsys.readouterr().out
+    path = tmp_path / "registry.yaml"
+    assert yaml.safe_load(path.read_text())["models"][0]["cost_per_1m_input"] == 0.6
+    saved = path.stat()
+
+    r.main(args)
+
+    assert "Nothing to apply" in capsys.readouterr().out
+    assert path.stat().st_mtime_ns == saved.st_mtime_ns

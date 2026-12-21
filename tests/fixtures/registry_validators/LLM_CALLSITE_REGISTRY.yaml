@@ -1,0 +1,31 @@
+schema_version: 1
+callsites:
+- id: synthetic-call
+  repo: example
+  file: task.py
+  function: invoke
+  provider: litellm
+  model: standard
+  transport: krepis_llm
+  model_group: standard
+  status: active
+  context_delivery:
+    mechanism: none
+    source: n/a
+    summary: Fixture
+  cache:
+    bucket: 3
+    hit_rate_floor: null
+    floor_status: not_applicable
+    ttl: n/a
+    why: Single request
+  dlp_coverage:
+    mechanism: session_dlp
+    execution_host: laptop
+    tier: voluntary
+  inference_necessity:
+    status: not_applicable
+    reason: Synthetic check
+  trace_capture: full
+  grounded_output: required
+  requires_streaming: true
