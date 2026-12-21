@@ -16,8 +16,10 @@ next one, and days past that limit are reported as not covered. Per day it
 owes every call: one is graded only when its requested name resolves through
 the generated proxy config, its served model matches one registry row and that
 row has a price card. A failed call for a name the router does not offer is a
-client's mistake it refused, counted in ``rejected_requests``. Any other call
-is ungraded with a reason, and the three counts must equal the rows read. It
+client's mistake it refused, counted in ``rejected_requests``, and a finding
+when one name is refused :data:`TRAFFIC_MIN_CALLS` times. Any other call is
+ungraded with a reason. The three counts must equal the rows read, and a day
+with no graded call is unmeasured. It
 also owes every group with :data:`TRAFFIC_MIN_CALLS` graded calls, a finding
 when callers got errors or mostly a fallback; a smaller one is listed in
 ``low_traffic``, neither owed nor healthy. A model is a finding when calls
@@ -85,7 +87,7 @@ ATTRIBUTION_COLUMNS = ("metadata", "request_tags")
 ATTRIBUTION_FIELDS = ("callsite_id", "run_id", "trace_id", "span_id")
 CALLSITE_TAG = "callsite:"
 ATTRIBUTION_MAX_CHARS = 200
-#: Fewer graded calls than this in a day say too little about a group to grade it.
+#: Fewer calls than this in a day say too little about a group, or a name not offered, to grade it.
 TRAFFIC_MIN_CALLS = 10
 TRAFFIC_ERROR_SHARE = 0.10
 TRAFFIC_PRIMARY_SHARE = 0.50
@@ -257,7 +259,11 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
             reasons[why] += 1
         else:
             calls.append(call)
-    account.tally(f"calls:{day}", read=len(rows), graded=len(calls) + sum(rejected.values()), ungraded=reasons)
+    account.tally(f"calls:{day}", read=len(rows), graded=len(calls), ungraded=reasons, refused=sum(rejected.values()))
+    wanted = [n for n in rejected.values() if n >= TRAFFIC_MIN_CALLS]
+    if wanted:  # not a typo: a consumer depends on a name the router lacks, perhaps a dropped group
+        account.owe(f"not_offered:{day}")
+        account.find(f"not_offered:{day}", f"{len(wanted)} names are requested but not offered, {sum(wanted)} calls refused")
     groups: dict[str, Counter[str]] = {}
     chaos: set[str] = set()
     zero: dict[str, Counter[str]] = {}

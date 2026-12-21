@@ -759,6 +759,25 @@ def test_a_refused_request_for_an_unknown_name_is_counted_without_the_name(tmp_p
     assert "typo" not in repr(rec.checks)
 
 
+@pytest.mark.parametrize(("names", "detail"), [
+    ({"gone": 9, "typo": 9}, None),
+    ({"gone": 10, "typo": 1}, "1 names are requested but not offered, 10 calls refused"),
+    ({"gone": 10, "lost": 12}, "2 names are requested but not offered, 22 calls refused"),
+])
+def test_a_name_consumers_keep_asking_for_and_the_router_lacks_is_a_finding(tmp_path, names, detail):
+    refused = [_spend(status="failure", model="", model_group=name) for name, n in names.items() for _ in range(n)]
+    _, code, found, rec = _export(tmp_path, [_spend(), *refused])
+    assert (code, found) == ((EXIT_FINDING, {"not_offered:2026-12-20": detail}) if detail else (0, {}))
+    assert "gone" not in repr(rec.checks)
+
+
+@pytest.mark.parametrize("calls", [1, 10])
+def test_a_day_whose_calls_were_all_refused_is_unmeasured(tmp_path, calls):
+    _, code, found, rec = _export(tmp_path, [_spend(status="failure", model="", model_group="gone")] * calls)
+    assert (code, rec.checks[0]["status"]) == (2, "error")
+    assert found["calls:2026-12-20"] == f"{calls} read, all refused, none graded"
+
+
 @pytest.mark.parametrize(("calls", "code"), [(9, 0), (10, EXIT_FINDING)])
 def test_a_group_with_too_few_calls_is_listed_not_graded(tmp_path, calls, code):
     payload, got, found, rec = _export(tmp_path, [_spend(status="failure", model="")] * calls)

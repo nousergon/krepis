@@ -190,15 +190,19 @@ class Account:
     def unmeasured(self, item: str, reason: str) -> None:
         self._end(item, _End("unmeasured", reason))
 
-    def tally(self, item: str, *, read: int, graded: int, ungraded: Mapping[str, int]) -> None:
-        """Owe and end a batch of *read* things, each graded or ungraded with a reason."""
+    def tally(self, item: str, *, read: int, graded: int, ungraded: Mapping[str, int], refused: int = 0) -> None:
+        """Owe and end a batch of *read* things, each graded, ungraded with a reason, or
+        *refused* before there was anything to grade. A batch with none graded is unmeasured."""
         self.owe(item)
         if not read:
             self.unmeasured(item, "none to grade")
-        elif graded + sum(ungraded.values()) != read:
-            self.unmeasured(item, f"{read} read, {graded} graded and {sum(ungraded.values())} ungraded do not add up")
+        elif graded + refused + sum(ungraded.values()) != read:
+            self.unmeasured(item, f"{read} read, {graded} graded, {refused} refused and "
+                                  f"{sum(ungraded.values())} ungraded do not add up")
         elif ungraded:
             self.unmeasured(item, f"{read} read, ungraded: " + ", ".join(f"{n} {why}" for why, n in sorted(ungraded.items())))
+        elif not graded:
+            self.unmeasured(item, f"{read} read, all refused, none graded")
         else:
             self.ok(item)
 
