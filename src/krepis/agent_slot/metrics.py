@@ -7,11 +7,17 @@ import json
 import re
 import tempfile
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
 
+from .secret_files import ssm_secret
+from .settings import HealthPublishSettings
+
+MIGRATIONS = Path(__file__).with_name("sql")
+SLOT_RUNS_TABLE = "praxis.agent_slot_runs"
 STORE_COLUMNS = ("run_id", "agent", "ops_sha", "inputs_sha256", "image_digest", "verdict", "reason",
                  "reused", "cases", "passed", "build_s", "run_s", "ran_at", "runner_version")
 
@@ -28,6 +34,7 @@ def migration_statements(directory: Path) -> list[str]:
     out: list[str] = []
     for path in sorted(directory.glob("[0-9][0-9][0-9][0-9]_*.sql")):
         body = re.sub(r"--[^\n]*", "", path.read_text())
+        body = body.replace("{slot_runs_table}", SLOT_RUNS_TABLE)
         out.extend(s.strip() for s in body.split(";") if s.strip())
     if not out:
         raise FileNotFoundError(f"no migrations under {directory}")
@@ -48,14 +55,11 @@ class _Connection(Protocol):
     def close(self) -> None: ...
 
 
-def store(record: dict[str, object], *, connect: Callable[[], _Connection],
-          table: str, migrations: Path) -> str | None:
+def store(record: dict[str, object], *, connect: Callable[[], _Connection]) -> str | None:
     """Write the run's row; an error string on failure, never raised."""
     conn: _Connection | None = None
     try:
-        if not re.fullmatch(r"[a-z_][a-z_0-9]*(?:\.[a-z_][a-z_0-9]*)?", table):
-            raise ValueError("invalid database table name")
-        statements = migration_statements(migrations)
+        statements = migration_statements(MIGRATIONS)
         conn = connect()
         cur = conn.cursor()
         for sql in statements:
@@ -65,7 +69,7 @@ def store(record: dict[str, object], *, connect: Callable[[], _Connection],
         if "swap" in record:
             columns.append("swap")
             values.append(json.dumps(record["swap"], sort_keys=True))
-        cur.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ("
+        cur.execute(f"INSERT INTO {SLOT_RUNS_TABLE} ({', '.join(columns)}) VALUES ("
                     + ", ".join(["%s"] * len(columns)) + ") ON CONFLICT (run_id) DO NOTHING", values)
         conn.commit()
         return None
@@ -118,3 +122,73 @@ def flush_metrics(outbox: Path, *, window_at: Callable[[datetime], datetime | No
                 raise RuntimeError("agent slot metrics flush failed")
             pending.unlink()
         _ = stamp.write_text(window.isoformat())
+
+
+def metrics_write_window(now: datetime) -> datetime | None:
+    """Return the router window identity for the first five minutes of each UTC hour."""
+    utc = now.astimezone(timezone.utc)
+    return utc.replace(minute=0, second=0, microsecond=0) if utc.minute < 5 else None
+
+
+def connect_store(parameter: str, *, region: str) -> _Connection:
+    """Read the DSN on demand and keep connection diagnostics free of credentials."""
+    driver = import_module("psycopg2")
+    try:
+        dsn = ssm_secret(parameter, region=region)
+    except Exception:
+        raise RuntimeError("could not read metrics DSN from SSM") from None
+    if "-pooler." in dsn:
+        raise ValueError("metrics DSN must use the direct PostgreSQL endpoint")
+    try:
+        return cast(_Connection, driver.connect(
+            dsn, connect_timeout=20, application_name="agent_slot",
+            options="-c statement_timeout=30s -c lock_timeout=5s",
+        ))
+    except Exception:
+        raise RuntimeError("could not connect to the metrics database") from None
+
+
+HEALTH_COLUMNS = (
+    "run_id", "key", "kind", "name", "doing", "started_at", "last_seen", "state_changed_at",
+    "ended_at", "outcome", "reason", "call_count", "source", "updated_at",
+)
+HEALTH_UPSERT = (
+    f"INSERT INTO praxis.runs AS r ({', '.join(HEALTH_COLUMNS)}) "
+    f"VALUES ({', '.join(['%s'] * len(HEALTH_COLUMNS))}) ON CONFLICT (run_id) DO UPDATE SET "
+    "doing = EXCLUDED.doing, last_seen = EXCLUDED.last_seen, state_changed_at = EXCLUDED.state_changed_at, "
+    "ended_at = EXCLUDED.ended_at, outcome = EXCLUDED.outcome, reason = EXCLUDED.reason, "
+    "call_count = EXCLUDED.call_count, updated_at = EXCLUDED.updated_at WHERE r.source = EXCLUDED.source"
+)
+
+
+def health_record_row(sample: dict[str, object], updated: datetime, *,
+                      health: HealthPublishSettings) -> tuple[object, ...] | None:
+    """Build the configured daily run row for the praxis.runs contract."""
+    try:
+        at = datetime.strptime(str(sample.get("observed_at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    details = sample.get(health.details_key)
+    jobs = cast(dict[str, object], details).get("jobs") if isinstance(details, dict) else None
+    counters = cast(dict[str, object], jobs) if isinstance(jobs, dict) else {}
+    delivered, failed = counters.get("delivered"), counters.get("failed")
+    return (
+        f"{health.run_id_prefix}{at.date().isoformat()}", health.run_key, health.run_key, health.run_name,
+        json.dumps({"failed": failed if type(failed) is int else None}),
+        at, at, at, at, str(sample.get("state") or "unobserved"), str(sample.get("state_reason") or "")[:300],
+        delivered if type(delivered) is int else None, health.run_source, updated,
+    )
+
+
+def write_health_record(sample: dict[str, object], *, connect: Callable[[], _Connection],
+                        health: HealthPublishSettings) -> str | None:
+    row = health_record_row(sample, datetime.now(timezone.utc), health=health)
+    if row is None:
+        return "Agens health sample has no valid observed_at"
+    try:
+        with closing(connect()) as conn:
+            _ = conn.cursor().execute(HEALTH_UPSERT, row)
+            conn.commit()
+    except Exception as error:
+        return f"Agens health write failed ({type(error).__name__})"
+    return None
