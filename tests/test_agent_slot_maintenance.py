@@ -50,7 +50,9 @@ def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_pat
     outbox = tmp_path / "outbox"
     health = HealthPublishSettings(check_id="sample_check", label="Sample worker", cadence_minutes=5,
                                    stale_after_s=300, record_key="worker/health.json",
-                                   details_key="worker", metrics_outbox=str(outbox))
+                                   details_key="worker", metrics_outbox=str(outbox),
+                                   run_id_prefix="worker:", run_key="worker-health",
+                                   run_name="Worker health", run_source="worker-publisher")
     heartbeat = tmp_path / "heartbeat.json"
     s3 = test_agent_slot.ObjectStore()
     sent: list[dict[str, object]] = []

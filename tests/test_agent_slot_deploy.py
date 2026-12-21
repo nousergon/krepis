@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,8 @@ import yaml
 
 from krepis.agent_slot.__main__ import main
 from krepis.agent_slot.metrics import HEALTH_COLUMNS, write_health_record
-from krepis.agent_slot.settings import LiveSettings, Settings
+from krepis.agent_slot.render import render
+from krepis.agent_slot.settings import Deployment, LiveSettings, Settings
 from tests import test_agent_slot
 
 deployment = test_agent_slot.deployment
@@ -46,7 +48,20 @@ def test_render_keeps_the_committed_systemd_directives(
     }
 
 
-def test_daily_agens_health_upsert_keeps_its_run_id_and_counters() -> None:
+def test_second_agent_renders_and_upserts_with_its_configured_identity(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    document = test_agent_slot.config_document(settings, deployment, agent="worker")
+    document["slot"]["state_root"] = "/var/lib/example-slot"
+    document["live"]["worker"]["root"] = "/var/lib/example-agent/worker"
+    config = Deployment.model_validate(document)
+    health = config.live["worker"].health_publish
+    assert health is not None
+    output = tmp_path / "units"
+    render(config, output)
+    units = {path.name: path.read_text() for path in output.iterdir()}
+    assert "--agent worker" in units["worker-health.service"]
+    assert "Unit=worker-health.service" in units["worker-health.timer"].splitlines()
     writes: list[tuple[str, tuple[object, ...]]] = []
 
     class Connection:
@@ -69,9 +84,13 @@ def test_daily_agens_health_upsert_keeps_its_run_id_and_counters() -> None:
         "state_reason": "agent disconnected",
         "sample": {"jobs": {"delivered": 7, "failed": 2}},
     }
-    assert write_health_record(sample, connect=Connection, details_key="sample") is None
+    assert write_health_record(sample, connect=Connection, health=health) is None
     [(sql, parameters)] = writes
     row = dict(zip(HEALTH_COLUMNS, parameters))
     assert "INSERT INTO praxis.runs" in sql
-    assert row["run_id"] == "gen-health:agens:2025-01-02"
+    assert row["run_id"] == "worker-checks:2025-01-02"
+    assert row["key"] == row["kind"] == "worker-heartbeat"
+    assert row["name"] == "Worker heartbeat"
+    assert row["source"] == "worker-publisher"
+    assert re.search(r"\bgen\b|gen-", str((units, row)), re.IGNORECASE) is None
     assert row["call_count"] == 7 and row["doing"] == '{"failed": 2}'

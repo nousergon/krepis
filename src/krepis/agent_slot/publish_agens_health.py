@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
                            health.stale_after_s, health.details_key)
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
             build=cast(BuildEnvelope, envelope.build), write_window=metrics.metrics_write_window,
-            write_health=partial(metrics.write_health_record, connect=connect, details_key=health.details_key))
+            write_health=partial(metrics.write_health_record, connect=connect, health=health))
     return 0
 
 

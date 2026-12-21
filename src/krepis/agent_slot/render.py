@@ -99,6 +99,8 @@ RestartPreventExitStatus=2
 StandardOutput=journal
 StandardError=journal
 """
+    health_base = f"{unit.agent}-health"
+    health_service_name = f"{health_base}.service"
     health_service = f"""[Unit]
 Description=Publish {health.label}
 Wants=network-online.target
@@ -120,7 +122,7 @@ X-DeadManStaleness={duration(health.stale_after_s)}
 [Timer]
 OnCalendar={calendar}
 AccuracySec=30s
-Unit=gen-health.service
+Unit={health_service_name}
 
 [Install]
 WantedBy=timers.target
@@ -130,7 +132,7 @@ WantedBy=timers.target
         ("agent-slot@.service", slot_service),
         ("agent-slot@.timer", slot_timer),
         ("agent-swap@.service", swap_service),
-        ("gen-health.service", health_service),
-        ("gen-health.timer", health_timer),
+        (health_service_name, health_service),
+        (f"{health_base}.timer", health_timer),
     ):
         _ = (directory / name).write_text(body, encoding="utf-8")

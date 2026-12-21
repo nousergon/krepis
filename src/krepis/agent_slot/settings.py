@@ -60,6 +60,10 @@ class HealthPublishSettings(StrictModel):
     record_key: str
     details_key: str
     metrics_outbox: str
+    run_id_prefix: str = Field(min_length=1, description="Prefix immediately before the UTC date in the daily run ID.")
+    run_key: str = Field(min_length=1, description="Value for both the run key and kind.")
+    run_name: str = Field(min_length=1)
+    run_source: str = Field(min_length=1)
 
 
 class LiveSettings(StrictModel):
@@ -94,7 +98,7 @@ class Release(StrictModel):
 
 
 class DeploySettings(StrictModel):
-    release: Release
+    release: Release = Field(description="MG-3b uses this to install the pinned host release.")
 
 
 class ImagePin(StrictModel):
@@ -120,7 +124,7 @@ class Deployment(StrictModel):
     slot: SlotSettings
     live: dict[str, LiveSettings]
     deploy: DeploySettings
-    image: ImagePin
+    image: ImagePin = Field(description="MG-3b uses this to select the pinned deployment image.")
     systemd: SystemdSettings
 
     @model_validator(mode="after")

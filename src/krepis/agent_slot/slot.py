@@ -502,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     repo = args.repo or Path(settings.repo)
     state_dir = Path(settings.state_root) / args.agent
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
-    store = partial(metrics.store, connect=connect, table="praxis.agent_slot_runs", migrations=metrics.MIGRATIONS)
+    store = partial(metrics.store, connect=connect)
     outbox = Path(settings.state_root) / "metrics-outbox"
     try:
         metrics.flush_metrics(outbox, window_at=metrics.metrics_write_window, store_row=store)

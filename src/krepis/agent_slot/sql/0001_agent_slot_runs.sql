@@ -1,6 +1,6 @@
 CREATE SCHEMA IF NOT EXISTS praxis;
 
-CREATE TABLE IF NOT EXISTS praxis.agent_slot_runs (
+CREATE TABLE IF NOT EXISTS {slot_runs_table} (
     run_id text PRIMARY KEY,
     agent text NOT NULL,
     ops_sha text NOT NULL,
@@ -18,4 +18,4 @@ CREATE TABLE IF NOT EXISTS praxis.agent_slot_runs (
 );
 
 CREATE INDEX IF NOT EXISTS agent_slot_runs_agent_ran_at
-    ON praxis.agent_slot_runs (agent, ran_at);
+    ON {slot_runs_table} (agent, ran_at);

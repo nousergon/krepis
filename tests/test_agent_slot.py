@@ -311,10 +311,9 @@ def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settin
     assert not Path(deployment.quadlet_path).exists()
 
 
-def test_metrics_make_schema_and_run_row_one_transaction(tmp_path):
+def test_metrics_make_schema_and_run_row_one_transaction():
     from krepis.agent_slot import metrics
 
-    (tmp_path / "0001_table.sql").write_text("-- Description\nCREATE TABLE example (run_id text);\n")
     executions = []
 
     class Connection:
@@ -335,9 +334,15 @@ def test_metrics_make_schema_and_run_row_one_transaction(tmp_path):
 
     row = {"run_id": "example", "agent": AGENT, "ran_at": "2026-01-01T00:00:00Z",
            "verdict": "pass", "reason": "qualified", "swap": {"outcome": "kept"}}
-    assert metrics.store(row, connect=Connection, table="example", migrations=tmp_path) is None
-    assert executions[0] == ("CREATE TABLE example (run_id text)", None)
-    sql, params = executions[1]
+    assert metrics.store(row, connect=Connection) is None
+    schema, table, index, runner_version, swap, insert, *_ = executions
+    assert schema[0] == "CREATE SCHEMA IF NOT EXISTS praxis"
+    assert table[0].startswith(f"CREATE TABLE IF NOT EXISTS {metrics.SLOT_RUNS_TABLE} (")
+    assert index[0].endswith(f"ON {metrics.SLOT_RUNS_TABLE} (agent, ran_at)")
+    assert runner_version[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS runner_version ")
+    assert swap[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS swap ")
+    sql, params = insert
+    assert sql.startswith(f"INSERT INTO {metrics.SLOT_RUNS_TABLE} (")
     assert "ON CONFLICT (run_id) DO NOTHING" in sql
     assert params[0] == "example" and json.loads(params[-1]) == row["swap"]
     assert executions[-2:] == ["commit", "close"]
@@ -346,7 +351,7 @@ def test_metrics_make_schema_and_run_row_one_transaction(tmp_path):
         def commit(self):
             raise RuntimeError("database offline")
 
-    assert metrics.store(row, connect=Broken, table="example", migrations=tmp_path) == "RuntimeError: database offline"
+    assert metrics.store(row, connect=Broken) == "RuntimeError: database offline"
     assert executions[-2:] == ["rollback", "close"]
 
 
@@ -411,6 +416,10 @@ def config_document(settings, deployment, *, agent=AGENT):
         "record_key": "sample/health.json",
         "details_key": "sample",
         "metrics_outbox": "/var/lib/example/health-outbox",
+        "run_id_prefix": f"{agent}-checks:",
+        "run_key": f"{agent}-heartbeat",
+        "run_name": f"{agent.title()} heartbeat",
+        "run_source": f"{agent}-publisher",
     }
     return {
         "layout": layout,

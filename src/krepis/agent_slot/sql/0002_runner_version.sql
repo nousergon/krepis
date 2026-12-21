@@ -1,1 +1,1 @@
-ALTER TABLE praxis.agent_slot_runs ADD COLUMN IF NOT EXISTS runner_version text NOT NULL DEFAULT '';
+ALTER TABLE {slot_runs_table} ADD COLUMN IF NOT EXISTS runner_version text NOT NULL DEFAULT '';

@@ -14,8 +14,10 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from .secret_files import ssm_secret
+from .settings import HealthPublishSettings
 
 MIGRATIONS = Path(__file__).with_name("sql")
+SLOT_RUNS_TABLE = "praxis.agent_slot_runs"
 STORE_COLUMNS = ("run_id", "agent", "ops_sha", "inputs_sha256", "image_digest", "verdict", "reason",
                  "reused", "cases", "passed", "build_s", "run_s", "ran_at", "runner_version")
 
@@ -32,6 +34,7 @@ def migration_statements(directory: Path) -> list[str]:
     out: list[str] = []
     for path in sorted(directory.glob("[0-9][0-9][0-9][0-9]_*.sql")):
         body = re.sub(r"--[^\n]*", "", path.read_text())
+        body = body.replace("{slot_runs_table}", SLOT_RUNS_TABLE)
         out.extend(s.strip() for s in body.split(";") if s.strip())
     if not out:
         raise FileNotFoundError(f"no migrations under {directory}")
@@ -52,14 +55,11 @@ class _Connection(Protocol):
     def close(self) -> None: ...
 
 
-def store(record: dict[str, object], *, connect: Callable[[], _Connection],
-          table: str, migrations: Path) -> str | None:
+def store(record: dict[str, object], *, connect: Callable[[], _Connection]) -> str | None:
     """Write the run's row; an error string on failure, never raised."""
     conn: _Connection | None = None
     try:
-        if not re.fullmatch(r"[a-z_][a-z_0-9]*(?:\.[a-z_][a-z_0-9]*)?", table):
-            raise ValueError("invalid database table name")
-        statements = migration_statements(migrations)
+        statements = migration_statements(MIGRATIONS)
         conn = connect()
         cur = conn.cursor()
         for sql in statements:
@@ -69,7 +69,7 @@ def store(record: dict[str, object], *, connect: Callable[[], _Connection],
         if "swap" in record:
             columns.append("swap")
             values.append(json.dumps(record["swap"], sort_keys=True))
-        cur.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ("
+        cur.execute(f"INSERT INTO {SLOT_RUNS_TABLE} ({', '.join(columns)}) VALUES ("
                     + ", ".join(["%s"] * len(columns)) + ") ON CONFLICT (run_id) DO NOTHING", values)
         conn.commit()
         return None
@@ -162,27 +162,27 @@ HEALTH_UPSERT = (
 
 
 def health_record_row(sample: dict[str, object], updated: datetime, *,
-                      details_key: str) -> tuple[object, ...] | None:
-    """Preserve the daily Agens run identity and the existing praxis.runs contract."""
+                      health: HealthPublishSettings) -> tuple[object, ...] | None:
+    """Build the configured daily run row for the praxis.runs contract."""
     try:
         at = datetime.strptime(str(sample.get("observed_at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
-    details = sample.get(details_key)
+    details = sample.get(health.details_key)
     jobs = cast(dict[str, object], details).get("jobs") if isinstance(details, dict) else None
     counters = cast(dict[str, object], jobs) if isinstance(jobs, dict) else {}
     delivered, failed = counters.get("delivered"), counters.get("failed")
     return (
-        f"gen-health:agens:{at.date().isoformat()}", "gen-health", "gen-health", "Gen health",
+        f"{health.run_id_prefix}{at.date().isoformat()}", health.run_key, health.run_key, health.run_name,
         json.dumps({"failed": failed if type(failed) is int else None}),
         at, at, at, at, str(sample.get("state") or "unobserved"), str(sample.get("state_reason") or "")[:300],
-        delivered if type(delivered) is int else None, "gen-qualification", updated,
+        delivered if type(delivered) is int else None, health.run_source, updated,
     )
 
 
 def write_health_record(sample: dict[str, object], *, connect: Callable[[], _Connection],
-                        details_key: str) -> str | None:
-    row = health_record_row(sample, datetime.now(timezone.utc), details_key=details_key)
+                        health: HealthPublishSettings) -> str | None:
+    row = health_record_row(sample, datetime.now(timezone.utc), health=health)
     if row is None:
         return "Agens health sample has no valid observed_at"
     try:
