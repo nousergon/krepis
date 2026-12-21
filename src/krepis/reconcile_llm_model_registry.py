@@ -17,7 +17,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Optional, cast
 
-from pydantic import ConfigDict, StrictBool, StrictFloat, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictFloat, StrictInt, StrictStr
 
 from ._registry_check_inputs import InputError, ModelRegistryInput, ModelRow, load_input, model_document, read_file
 from .model_registry import LITELLM_PRICE_FIELDS, entry_transport
@@ -47,6 +47,13 @@ _PRICE_REL_TOL = 0.05
 _Finding = dict[str, object]
 
 
+class _CachingCapabilities(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    prompt_caching: Optional[StrictBool] = None
+    automatic_prefix_caching: Optional[StrictBool] = None
+
+
 class _ReconciliationRow(ModelRow):
     model_config = ConfigDict(extra="allow", strict=True)
 
@@ -55,7 +62,7 @@ class _ReconciliationRow(ModelRow):
     model: Optional[StrictStr] = None
     execution_transport: Optional[StrictStr] = None
     pricing_overrides: Optional[dict[str, StrictStr]] = None
-    capabilities: Optional[dict[str, StrictBool]] = None
+    capabilities: Optional[_CachingCapabilities] = None
     cost_per_1m_input: Optional[StrictFloat] = None
     cost_per_1m_output: Optional[StrictFloat] = None
     cost_per_1m_cache_read: Optional[StrictFloat] = None

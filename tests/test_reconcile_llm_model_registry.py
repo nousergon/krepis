@@ -91,7 +91,10 @@ def _entry(**over: object) -> dict[str, object]:
         "cost_per_1m_cache_read": 0.006,
         "max_context_tokens": 1_000_000,
         "max_output_tokens": 9000,
-        "capabilities": {"prompt_caching": False, "automatic_prefix_caching": True},
+        "capabilities": {
+            "prompt_caching": False, "automatic_prefix_caching": True,
+            "cache_min_tokens": 1024, "cache_min_tokens_source": "measured",
+        },
     }
     e.update(over)
     return e
