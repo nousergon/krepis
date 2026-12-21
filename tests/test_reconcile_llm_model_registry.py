@@ -446,12 +446,12 @@ def test_subscription_metadata_is_not_reconciled_to_api_prices() -> None:
     assert r.reconcile({"models": [row]}, {}, {}) == ([], [], [], [])
 
 
-@pytest.mark.parametrize("drift", [False, True])
+@pytest.mark.parametrize("drift, mode", [(False, ["--check"]), (True, ["--check"]), (True, [])])
 def test_check_cli_fails_only_when_catalogue_prices_drift(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], drift: bool
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], drift: bool, mode: list[str]
 ) -> None:
     model = _entry(cost_per_1m_input=2.4) if drift else _entry()
-    args = [*_offline_cli(tmp_path, model), "--check"]
+    args = [*_offline_cli(tmp_path, model), *mode]
     if drift:
         with pytest.raises(SystemExit) as exc:
             r.main(args)

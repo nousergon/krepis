@@ -155,7 +155,10 @@ def test_model_validation_prevents_unusable_route_declarations(
         _validate(tmp_path, doc)
 
     assert exc.value.code == (2 if field in {"cost_per_1m_input", "status", "execution_transport"} else 1)
-    assert message in capsys.readouterr().err
+    diagnostic = capsys.readouterr().err
+    assert message in diagnostic
+    if field == "id":
+        assert diagnostic.count("duplicate model id 'second'") == 2
 
 
 @pytest.mark.parametrize(

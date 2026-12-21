@@ -17,9 +17,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Optional, cast
 
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictFloat, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
-from ._registry_check_inputs import InputError, ModelRegistryInput, ModelRow, load_input, model_document, read_file
+from ._registry_check_inputs import InputError, ModelRegistryInput, ModelRow, Name, load_input, model_document, read_file
 from .model_registry import LITELLM_PRICE_FIELDS, entry_transport
 from .pricing._reconciler import (
     Catalogue,
@@ -58,8 +58,8 @@ class _ReconciliationRow(ModelRow):
     model_config = ConfigDict(extra="allow", strict=True)
 
     route: Optional[StrictStr] = None
-    provider: Optional[StrictStr] = None
-    model: Optional[StrictStr] = None
+    provider: Optional[Name] = None
+    model: Optional[Name] = None
     execution_transport: Optional[StrictStr] = None
     pricing_overrides: Optional[dict[str, StrictStr]] = None
     capabilities: Optional[_CachingCapabilities] = None
@@ -68,6 +68,17 @@ class _ReconciliationRow(ModelRow):
     cost_per_1m_cache_read: Optional[StrictFloat] = None
     max_context_tokens: Optional[StrictInt] = None
     max_output_tokens: Optional[StrictInt] = None
+
+
+    @model_validator(mode="after")
+    def require_upstream_identity(self) -> "_ReconciliationRow":
+        transport = entry_transport(self.model_dump(exclude_unset=True))
+        if transport == "api" and self.status != "deprecated":
+            if not (self.provider and self.model):
+                raise ValueError("API rows require provider and model")
+            if self.route not in {"direct", "egress_proxy", "openrouter"}:
+                raise ValueError("API rows require a recognized route")
+        return self
 
 
 class _ReconciliationInput(ModelRegistryInput):
@@ -348,7 +359,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     ap.add_argument(
         "--registry", required=True, type=Path, help="model registry YAML path"
     )
-    ap.add_argument("--check", action="store_true", help="exit 1 on drift (CI mode)")
+    ap.add_argument("--check", action="store_true", help="report drift without writing (default)")
     ap.add_argument(
         "--apply", action="store_true", help="rewrite drifted values in place"
     )
@@ -405,9 +416,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         return
 
     _report(drifts, unsourced, advisories, dead)
-    # A dead entry fails --check even with zero price drift: an unservable
-    # fallback is a worse defect than a stale number.
-    if args.check and (drifts or dead):
+    if drifts or dead:
         sys.exit(1)
 
 

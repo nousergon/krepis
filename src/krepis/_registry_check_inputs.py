@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable, Hashable
 from http.client import HTTPException
 from pathlib import Path
-from typing import Annotated, Literal, Optional, TypeVar, cast
+from typing import Annotated, Literal, NoReturn, Optional, TypeVar, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, StringConstraints, TypeAdapter
@@ -55,6 +55,17 @@ def read_file(path: Path) -> str:
     return read_source(path, lambda: path.read_text(encoding="utf-8"))
 
 
+
+def _json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    mapping = dict(pairs)
+    if len(mapping) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return mapping
+
+
+def _invalid_json_constant(token: str) -> NoReturn:
+    raise ValueError(f"{token} is not a JSON value")
+
 def read_input(
     source: object,
     read: Callable[[], str],
@@ -66,7 +77,9 @@ def read_input(
     text = read_source(source, read)
     try:
         value: object = (
-            json.loads(text) if format == "json" else yaml.load(text, Loader=RegistryLoader)
+            json.loads(text, object_pairs_hook=_json_object, parse_constant=_invalid_json_constant)
+            if format == "json"
+            else yaml.load(text, Loader=RegistryLoader)
         )
         return validate(value)
     except (ValueError, yaml.YAMLError, RecursionError) as exc:
