@@ -557,8 +557,8 @@ def test_a_zero_priced_call_is_found_beside_paid_ones_and_attributed(tmp_path):
 
 
 def test_both_grades_use_only_the_last_24_hours(tmp_path):
-    old = [_spend(startTime=_utcnow() - timedelta(hours=30), spend=0, model="openai/m-beta")] * 20
-    record, code, payload, _ = _export(tmp_path, [*old, _spend()])
+    old = [_spend(startTime=_utcnow() - timedelta(hours=30), spend=0)] * 20
+    record, code, payload, _ = _export(tmp_path, [*old, _spend(model="openai/m-beta")])
     assert (code, record["findings"], payload["traffic_health"]["calls"]) == (0, [], 1)
     assert len(payload["spend_records"]) == 21  # the export itself is the whole table
 
