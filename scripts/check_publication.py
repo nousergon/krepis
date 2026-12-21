@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse deployment identifiers in the agent slot package and its tests."""
+"""Refuse deployment identifiers in the agent slot and router probe packages and their tests."""
 from __future__ import annotations
 
 import re
@@ -22,6 +22,7 @@ PATTERNS = {
 def main() -> int:
     tracked = subprocess.check_output([
         "git", "ls-files", "-z", "--", "src/krepis/agent_slot", "tests/test_agent_slot*.py",
+        "src/krepis/router_probes", "tests/test_router_probes.py",
     ])
     findings = 0
     for name in tracked.decode().split("\0"):

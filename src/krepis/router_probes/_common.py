@@ -1,0 +1,155 @@
+"""What the router probes share: exit codes, step logs, the Postgres row
+writer, and the host I/O a run reaches through (injected, so tests never touch
+a network, a database or a bucket)."""
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime
+from importlib import import_module
+from typing import Protocol, TypedDict, cast
+
+from .settings import RouterProbeSettings
+
+#: Measured everything it was given; nothing to report.
+EXIT_OK = 0
+#: Measured everything it was given; something needs attention.
+EXIT_FINDING = 1
+#: Could not measure all of its input: empty, malformed or partly unexaminable.
+EXIT_UNMEASURABLE = 2
+
+
+def log_step(logger: logging.Logger, step: str, *, run_id: str, outcome: str, **fields: object) -> None:
+    """One structured line per key step: what ran, on what, the outcome, the run id."""
+    logger.info(json.dumps({"step": step, "run_id": run_id, "outcome": outcome, **fields},
+                           sort_keys=True, default=str))
+
+
+def finding(key: object, detail: object) -> dict[str, object]:
+    """One check-envelope finding."""
+    return {"key": str(key), "detail": str(detail)[:500]}
+
+
+def run_stamp(when: datetime) -> str:
+    return when.strftime("%Y%m%dT%H%M%SZ")
+
+
+def exit_code(*, measured_all: bool, finding: bool) -> int:
+    if not measured_all:
+        return EXIT_UNMEASURABLE
+    return EXIT_FINDING if finding else EXIT_OK
+
+
+class Cursor(Protocol):
+    def execute(self, sql: str, params: Sequence[object] | None = ...) -> object: ...
+
+
+class Connection(Protocol):
+    def cursor(self) -> Cursor: ...
+
+    def commit(self) -> None: ...
+
+    def rollback(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+class StoreOutcome(TypedDict):
+    table: str
+    rows: int
+    error: str | None
+
+
+def write_rows(connect: Callable[[], Connection], *, ddl: Sequence[str], table: str,
+               columns: Sequence[str], rows: Sequence[Sequence[object]]) -> StoreOutcome:
+    """Apply the table's re-runnable DDL and insert the run's rows in one
+    transaction, keyed ``(run_id, model)``. Returns the error; never raises, so
+    a database outage costs the record its rows and never the record."""
+    conn: Connection | None = None
+    try:
+        conn = connect()
+        cur = conn.cursor()
+        for statement in ddl:
+            _ = cur.execute(statement)
+        if rows:
+            one = "(" + ", ".join(["%s"] * len(columns)) + ")"
+            _ = cur.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES "
+                            + ", ".join([one] * len(rows)) + " ON CONFLICT (run_id, model) DO NOTHING",
+                            [v for row in rows for v in row])
+        conn.commit()
+        return {"table": table, "rows": len(rows), "error": None}
+    except Exception as exc:  # noqa: BLE001 - returned and surfaced on the check
+        if conn is not None:
+            with suppress(Exception):
+                conn.rollback()
+        return {"table": table, "rows": len(rows), "error": f"{type(exc).__name__}: {exc}"[:300].replace("\n", " ")}
+    finally:
+        if conn is not None:
+            with suppress(Exception):
+                conn.close()
+
+
+class PublishCheck(Protocol):
+    def __call__(self, *, check_id: str, label: str, status: str, summary: str, cadence_minutes: int,
+                 findings: list[dict[str, object]], deep_link: str | None,
+                 extra: Mapping[str, object]) -> None: ...
+
+
+class Alert(Protocol):
+    def __call__(self, message: str, *, severity: str, source: str, dedup_key: str,
+                 details_url: str | None) -> None: ...
+
+
+class _ObjectStore(Protocol):
+    def put_object(self, **kwargs: object) -> None: ...
+
+
+@dataclass(frozen=True)
+class HostIO:
+    """Everything a run reaches outside the process."""
+
+    connect: Callable[[], Connection]
+    put_object: Callable[[str, str, bytes, str | None], None]
+    publish_check: PublishCheck
+    alert: Alert
+    get_secret: Callable[[str], str]
+
+
+def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:  # pragma: no cover - live AWS, Postgres
+    from functools import partial
+
+    import boto3  # pyright: ignore[reportMissingTypeStubs]
+
+    from krepis.agent_slot.metrics import connect_store
+    from krepis.alerts import publish
+    from krepis.secrets import get_secret
+
+    s3 = cast(_ObjectStore, boto3.client("s3", region_name=settings.region))  # pyright: ignore[reportUnknownMemberType]
+
+    def put_object(bucket: str, key: str, body: bytes, encoding: str | None) -> None:
+        extra = {"ContentEncoding": encoding} if encoding else {}
+        s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json", **extra)
+
+    def publish_check(*, check_id: str, label: str, status: str, summary: str, cadence_minutes: int,
+                      findings: list[dict[str, object]], deep_link: str | None,
+                      extra: Mapping[str, object]) -> None:
+        fcr = import_module("nousergon_lib.fleet_check_result")
+        envelope = cast("dict[str, object]", fcr.build(
+            check_id=check_id, label=label, status=status, summary=summary,
+            cadence_minutes=cadence_minutes, findings=findings, deep_link=deep_link))
+        envelope.update(extra)
+        _ = fcr.emit(envelope)
+
+    def alert(message: str, *, severity: str, source: str, dedup_key: str, details_url: str | None) -> None:
+        _ = publish(message, severity=severity, source=source, dedup_key=dedup_key,
+                    dedup_window_min=60 * 12, details_url=details_url)
+
+    def secret(name: str) -> str:
+        return str(get_secret(name, required=True))
+
+    return HostIO(connect=partial(connect_store, settings.metrics_dsn_parameter, region=settings.region,
+                                  application_name=application_name),
+                  put_object=put_object, publish_check=publish_check, alert=alert, get_secret=secret)
