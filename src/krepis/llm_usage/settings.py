@@ -28,15 +28,22 @@ class DailySettings(StrictModel):
     day_start_hour: Annotated[int, Field(strict=True, ge=0, le=23)] = 0
     recompute_days: PositiveInt = Field(
         default=3, description="Closed days each run recomputes; keep it inside the spend log's retention.")
-    max_gap_hours: PositiveInt = Field(
-        default=12, description="Longest normal time without a call from a source. A source whose newest call is "
-        "older than this at a day's end leaves the day partial; an outage that ended by then is not detected.")
+    max_gap_hours: Annotated[int, Field(strict=True, ge=1, le=22)] = Field(
+        default=12, description="Longest normal time between two calls of one source. A longer gap leaves every day it "
+        "touches partial. A shorter outage is not detected. Below 23, so that an empty day is always partial.")
     categories: dict[Name, Name] = Field(
         default_factory=dict, description="Category to a PostgreSQL pattern on the call site; the first match wins. "
         "Only a daily run judges the patterns: check-config accepts one PostgreSQL would refuse.")
     export: S3Object
     export_days: PositiveInt = 60
     check_id: Name = "llm_usage_daily"
+
+    @field_validator("categories")
+    @classmethod
+    def no_total_name(cls, value: dict[str, str]) -> dict[str, str]:
+        if "ALL" in value:
+            raise ValueError("ALL names the totals")
+        return value
 
     @field_validator("timezone")
     @classmethod

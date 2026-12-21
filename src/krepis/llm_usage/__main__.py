@@ -74,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument("--since", type=date.fromisoformat, help="daily: recompute every closed day from this one")
     args = parser.parse_args(argv)
     command = cast(str, args.command)
+    if command != "daily" and args.since is not None:
+        parser.error("--since applies to daily only")
     try:
         settings = Settings.load(cast(Path, args.config))
     except Exception:  # noqa: BLE001 - YAML and validation errors quote the config

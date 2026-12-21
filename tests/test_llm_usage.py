@@ -11,6 +11,8 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from krepis.agent_slot import metrics
+from krepis.llm import LLMResult, LLMUsage
+from krepis.llm_trace import TraceContext, build_trace_record
 from krepis.llm_usage import __main__ as cli
 from krepis.llm_usage import daily, provider_spend
 from krepis.llm_usage.settings import Settings
@@ -64,7 +66,6 @@ def connection():
 
 START, END = datetime(2030, 3, 10, 0, tzinfo=timezone.utc), datetime(2030, 3, 10, 23, tzinfo=timezone.utc)
 MIDDAY = START + timedelta(hours=5)
-OLD, LATER = START - timedelta(days=30), START + timedelta(days=30)
 
 
 def router(conn, request_id, *, at=MIDDAY, status="success", tokens=100, out=10, spend=0.5, caller=None, tags=(),
@@ -75,17 +76,27 @@ def router(conn, request_id, *, at=MIDDAY, status="success", tokens=100, out=10,
         json.dumps({"spend_logs_metadata": caller, **metadata}), json.dumps(list(tags)), cache_hit))
 
 
-def trace(conn, span, *, status="success", cost=0.25, edge=None, at=MIDDAY, usage=None):
-    conn.cursor().execute("INSERT INTO usage.traces VALUES (%s,'t',%s,%s,1000,'draft.write','model-b',%s,%s,40,4,10,%s,"
-                          "'run-1',%s)", (span, span, at, "model-b" if status == "success" else None, status, cost,
+def trace(conn, span, *, status="success", cost=0.25, edge=None, at=MIDDAY, usage=None, tokens=40):
+    conn.cursor().execute("INSERT INTO usage.traces VALUES (%s,'t',%s,%s,1000,'draft.write','model-b',%s,%s,%s,4,10,%s,"
+                          "'run-1',%s)", (span, span, at, "model-b" if status == "success" else None, status, tokens, cost,
                                           json.dumps({"krepis": {"route": {"edge_request_id": edge}, "usage": usage}})))
 
 
-def history(conn, *, until=LATER):
-    """Both sources reach past every day under test, on both sides."""
-    for name, at in {"old": OLD, "new": until}.items():
-        router(conn, name, at=at)
-        trace(conn, name, at=at)
+def steady(conn, source, start=START - timedelta(days=4), end=START + timedelta(days=16)):
+    """A failed call without usage every ten hours: it proves the source was up and adds only to the call counts."""
+    while start < end:
+        if source == "router":
+            router(conn, f"beat-{start}", at=start, status="failure", tokens=0, out=0, spend=0, tags=["callsite:beat"])
+        else:
+            conn.cursor().execute("INSERT INTO usage.traces VALUES (%s,'t',%s,%s,NULL,'beat','beat',NULL,'failed',0,0,0,"
+                                  "NULL,NULL,'{}')", (f"beat-{start}", f"beat-{start}", start))
+        start += timedelta(hours=10)
+
+
+def history(conn):
+    """Both sources are up around every day under test."""
+    steady(conn, "router")
+    steady(conn, "trace")
 
 
 def run(conn, settings, *, now=NOW, **kwargs):
@@ -101,6 +112,16 @@ def run(conn, settings, *, now=NOW, **kwargs):
 
 def total(rows, day=DAY):
     return rows[str(day), "ALL", "ALL", "ALL"]
+
+
+def calls(rows, day=DAY):
+    """The day's calls without the steady ones."""
+    return total(rows, day)["calls"] - sum(row["calls"] for (at, _, category, _), row in rows.items()
+                                           if at == str(day) and category == "beat")
+
+
+def states(rows, day=DAY):
+    return [rows[str(day), source, "ALL", "ALL"]["state"] for source in ("router", "trace", "ALL")]
 
 
 def test_failures_missing_prices_and_calls_seen_twice_are_not_misreported(connection, settings):
@@ -130,7 +151,7 @@ def test_failures_missing_prices_and_calls_seen_twice_are_not_misreported(connec
     assert (everything["runs"], everything["input_tokens_p50"], everything["state"]) == (2, 100, "complete")
     details = [row for (at, _, category, _), row in rows.items() if at == day and category != "ALL"]
     for column in ("calls", "calls_failed", "calls_unknown", "calls_unpriced", "input_tokens", "output_tokens", "spend_usd"):
-        assert everything[column] == sum(row[column] for row in details), column
+        assert everything[column] == sum(row[column] or 0 for row in details), column
 
 
 def test_a_reported_zero_is_kept_and_an_unreported_figure_is_unknown(connection, settings):
@@ -163,9 +184,8 @@ def test_a_call_traced_and_routed_on_two_sides_of_a_boundary_is_counted_once(
     rows, _ = run(connection, settings, now=NOW + timedelta(days=1))
     # Each call is on its router row's day.
     expected = {DAY: 1, DAY + timedelta(days=1): 1} if routed == 0 else {DAY - timedelta(days=1): 1, DAY: 1}
-    assert {date.fromisoformat(day): row["calls"] for (day, source, *_), row in rows.items()
-            if source == "ALL" and row["calls"]} == expected
-    assert not [row for (_, source, category, _), row in rows.items() if source == "trace" and category != "ALL"]
+    assert {day: calls(rows, day) for day in map(date.fromisoformat, {key[0] for key in rows}) if calls(rows, day)} == expected
+    assert not [key for key in rows if key[1] == "trace" and key[2] == "drafts"]
 
 
 def test_a_day_is_the_configured_local_window(connection, settings):
@@ -182,68 +202,107 @@ def test_late_rows_are_absorbed_and_an_outage_is_resumed_from_the_table(connecti
     history(connection)
     router(connection, "a")
     trace(connection, "a")
-    assert total(run(connection, settings)[0])["calls"] == 2
+    assert calls(run(connection, settings)[0]) == 2
     router(connection, "late")
-    assert total(run(connection, settings)[0])["calls"] == 3
+    assert calls(run(connection, settings)[0]) == 3
     for offset in range(1, 11):
         router(connection, f"day-{offset}", at=MIDDAY + timedelta(days=offset))
-    rows, _ = run(connection, settings, now=NOW + timedelta(days=10))
-    assert [total(rows, DAY + timedelta(days=offset))["calls"] for offset in range(1, 11)] == [1] * 10
+    rows, error = run(connection, settings, now=NOW + timedelta(days=10))
+    assert error is None
+    assert [calls(rows, DAY + timedelta(days=offset)) for offset in range(1, 11)] == [1] * 10
 
 
 def test_a_quiet_source_is_unknown_in_the_table_and_fails_only_the_newest_day(connection, settings):
-    history(connection)
-    router(connection, "a")
+    steady(connection, "router")
+    steady(connection, "trace", end=START)
+    steady(connection, "trace", start=END + timedelta(hours=1))
     rows, error = run(connection, settings)
     assert error == "usage unknown for 2030-03-09: no complete record from trace"
     quiet = rows[str(DAY), "trace", "ALL", "ALL"]
-    assert (quiet["state"], quiet["calls"], quiet["spend_usd"]) == ("partial", None, None)
-    assert total(rows)["state"] == "partial"
-    router(connection, "next", at=MIDDAY + timedelta(days=1))
-    trace(connection, "next", at=MIDDAY + timedelta(days=1))
-    rows, error = run(connection, settings, now=NOW + timedelta(days=1))
-    assert error is None
-    assert rows[str(DAY), "trace", "ALL", "ALL"]["state"] == "partial"
+    assert (quiet["calls"], quiet["calls_failed"], quiet["spend_usd"]) == (None, None, None)
+    assert states(rows) == ["complete", "partial", "partial"]
+    rows, error = run(connection, settings, now=NOW + timedelta(days=2))
+    assert (error, states(rows)) == (None, ["complete", "partial", "partial"])
 
 
-def test_a_stored_day_survives_a_source_that_no_longer_retains_it(connection, settings):
+@pytest.mark.parametrize(("stopped", "resumed", "partial_days"), [
+    (START + timedelta(hours=5), END + timedelta(hours=2), [0, 1]),  # 20 hours across the day's end.
+    (START - timedelta(days=3), END - timedelta(hours=1), [-2, -1, 0]),  # Four days, ending within the day.
+    (START + timedelta(hours=5), START + timedelta(hours=18), [0]),  # 13 hours inside the day.
+    (START + timedelta(hours=5), START + timedelta(hours=16), []),  # 11 hours: within the longest normal gap.
+])
+def test_an_outage_stays_visible_on_every_day_it_touches(connection, settings, stopped, resumed, partial_days):
+    steady(connection, "trace")
+    steady(connection, "router", end=stopped)
+    router(connection, "last", at=stopped)
+    router(connection, "future", at=NOW + timedelta(days=900))  # A wrong clock proves nothing.
+    settled = NOW + timedelta(days=2)
+    if resumed < NOW:
+        steady(connection, "router", start=resumed)
+    rows, error = run(connection, settings)
+    assert (error is None) == (0 not in partial_days)
+    if resumed >= NOW:
+        steady(connection, "router", start=resumed)
+    for _ in range(2):
+        rows, _ = run(connection, settings, now=settled, since=DAY - timedelta(days=2))
+        assert [n for n in range(-2, 3) if "partial" in states(rows, DAY + timedelta(days=n))] == partial_days
+
+
+def test_a_source_that_kept_fewer_calls_never_replaces_its_stored_day(connection, settings):
     history(connection)
     router(connection, "a")
-    router(connection, "b", at=MIDDAY + timedelta(hours=1))
-    trace(connection, "a")
-    assert total(run(connection, settings)[0])["calls"] == 3
-    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE request_id <> %s', ("b",))
+    trace(connection, "a", at=END - timedelta(hours=2))
+    before = total(run(connection, settings)[0])
+    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "startTime" < %s', (MIDDAY,))
+    trace(connection, "late")
+    rows, error = run(connection, settings)
+    assert "stored rows kept, the source now holds fewer calls: " in error
+    assert "2030-03-09 router" in error and "2030-03-09 trace" not in error
+    # The late trace row still arrives, and the total adds up without inventing a percentile.
+    assert (calls(rows), total(rows)["spend_usd"]) == (3, before["spend_usd"] + 0.25)
+    assert (total(rows)["input_tokens"], total(rows)["input_tokens_p50"]) == (before["input_tokens"] + 40, None)
+
+
+@pytest.mark.parametrize("router_up", [True, False])
+def test_a_rerun_after_the_sources_were_emptied_reports_that_nothing_was_written(connection, settings, router_up):
+    steady(connection, "trace")
+    steady(connection, "router", end=START + timedelta(days=16) if router_up else MIDDAY)
+    stored, _ = run(connection, settings)
+    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"; DELETE FROM usage.traces')
     connection.commit()
-    assert total(run(connection, settings)[0])["calls"] == 3
+    rows, error = run(connection, settings, since=DAY)
+    assert "2030-03-09 router, 2030-03-09 trace" in error
+    assert {key: row for key, row in rows.items() if key[0] == str(DAY)} == {
+        key: row for key, row in stored.items() if key[0] == str(DAY)}
 
 
-def verdict(connection, settings, **kwargs):
-    rows, error = run(connection, settings, **kwargs)
-    return total(rows)["state"], error is None
+def test_the_summary_names_the_days_written(connection, settings):
+    history(connection)
+    summary = daily.run(connection, settings.daily, lambda _: None, now=NOW)
+    assert summary.startswith("wrote 2030-03-07, 2030-03-08, 2030-03-09; ")
 
 
-def test_a_rerun_cannot_turn_a_partial_day_healthy(connection, settings):
-    trace(connection, "old", at=OLD)
-    trace(connection, "new", at=LATER)
-    trace(connection, "a")
-    router(connection, "back", at=MIDDAY)  # The spend log came back at midday, after the day began.
-    router(connection, "new", at=LATER)
-    assert verdict(connection, settings) == ("partial", False)
-    router(connection, "late", at=MIDDAY + timedelta(hours=1))
+def test_a_failed_call_traced_by_krepis_has_unknown_usage(connection, settings):
+    record, _ = build_trace_record(
+        LLMResult(text="", model="m", provider="openai", usage=LLMUsage(), raw_request={}), callsite_id="draft.x",
+        context=TraceContext(trace_id="a" * 32), span_id="b" * 16, started_at=MIDDAY, ended_at=MIDDAY, duration_ms=1.0,
+        request_model="m", error=RuntimeError("x"), capture="hash_only", capture_reason="test", library_version="0")
+    usage = record["gen_ai"]
+    history(connection)
+    connection.cursor().execute(
+        "INSERT INTO usage.traces VALUES ('c',%s,%s,%s,1,'draft.x','m',NULL,'failed',%s,%s,%s,%s,'r',%s)",
+        (record["trace_id"], record["span_id"], MIDDAY, usage["usage.input_tokens"], usage["usage.output_tokens"],
+         usage["usage.cache_read.input_tokens"], 0, json.dumps(record, default=str)))
+    row = run(connection, settings)[0][str(DAY), "trace", "drafts", "m"]
+    assert (row["calls_failed"], row["input_tokens"], row["output_tokens"], row["cached_tokens"], row["spend_usd"]) == (
+        1, None, None, None, None)
+
+
+def test_a_call_site_named_all_is_not_a_total(connection, settings):
+    history(connection)
+    router(connection, "a", tags=["callsite:ALL"], model="ALL")
     rows, error = run(connection, settings)
-    assert (total(rows)["calls"], total(rows)["state"]) == (3, "partial")
-    assert error == "usage unknown for 2030-03-09: no complete record from router"
-
-
-def test_a_source_that_stopped_during_the_day_is_not_complete(connection, settings):
-    history(connection, until=END - timedelta(hours=1))
-    connection.cursor().execute("DELETE FROM usage.traces WHERE call_id = 'new'")
-    trace(connection, "first", at=START)
-    rows, error = run(connection, settings)
-    assert error == "usage unknown for 2030-03-09: no complete record from trace"
-    assert rows[str(DAY), "router", "ALL", "ALL"]["state"] == "complete"
-    trace(connection, "resumed", at=END - timedelta(hours=11))
-    assert verdict(connection, settings) == ("complete", True)
+    assert (error, rows[str(DAY), "router", "unattributed", "ALL"]["calls"]) == (None, 1)
 
 
 def test_days_skipped_by_a_manual_run_are_still_filled(connection, settings):
@@ -377,6 +436,8 @@ def test_the_billed_total_is_published_for_the_current_month_only(monkeypatch, t
     ("daily", CONFIG.replace("usage.traces", "usage.traces; DROP TABLE x"), None),
     ("daily", CONFIG.replace("region-1", "[hidden-value"), None),
     ("check-config", "other: {}", None),
+    ("check-config", CONFIG.replace("reviews:", "ALL:"), None),
+    ("check-config", CONFIG.replace("recompute_days: 3", "max_gap_hours: 23"), None),
 ])
 def test_input_that_was_not_examined_never_exits_zero(monkeypatch, tmp_path, capsys, command, config, reply):
     def unreachable(*_args, **_kwargs):
@@ -386,6 +447,12 @@ def test_input_that_was_not_examined_never_exits_zero(monkeypatch, tmp_path, cap
     assert (code, published) == (2, [])
     assert all(checks)
     assert "hidden-value" not in "".join(capsys.readouterr())
+
+
+def test_since_is_refused_for_provider_spend(tmp_path):
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["provider-spend", "--config", str(tmp_path / "config.yaml"), "--since", "2030-03-01"])
+    assert stopped.value.code == 2
 
 
 def test_a_lost_check_record_fails_the_run(monkeypatch, tmp_path):
