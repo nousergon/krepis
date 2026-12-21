@@ -1,0 +1,56 @@
+"""The command line that ``nousergon_lib.host_release`` calls on every host package.
+
+A host package is one typed deployment model plus a function that renders its
+systemd units. Both arrive here, so ``config check``, ``config schema`` and
+``deploy --render`` behave the same for each of them.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Protocol, TypeVar, cast
+
+import yaml
+
+
+class _Deployment(Protocol):
+    @classmethod
+    def load(cls, path: Path) -> _Deployment: ...
+
+    @classmethod
+    def model_json_schema(cls) -> dict[str, object]: ...
+
+
+D = TypeVar("D", bound=_Deployment)
+
+
+def arguments(prog: str, description: str | None, *, commands: Sequence[str] = (),
+              render_required: bool = True) -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
+    """``(parser, its deploy subparser)``. *commands* are extra ones that take only ``--config``."""
+    parser = argparse.ArgumentParser(prog=f"python -m {prog}", description=description)
+    top = parser.add_subparsers(dest="command", required=True)
+    config = top.add_parser("config").add_subparsers(dest="config_command", required=True)
+    _ = config.add_parser("schema")
+    deploy = top.add_parser("deploy")
+    for command in (config.add_parser("check"), deploy, *(top.add_parser(name) for name in commands)):
+        _ = command.add_argument("--config", type=Path, required=True)
+    _ = deploy.add_argument("--render", type=Path, required=render_required, metavar="DIR",
+                            help="write the systemd units and exit")
+    return parser, deploy
+
+
+def deployment(parser: argparse.ArgumentParser, args: argparse.Namespace, model: type[D],
+               render: Callable[[D, Path], object]) -> D | None:
+    """Load the deployment, rendering it if asked; ``None`` after printing the schema. Exits 2 if invalid."""
+    if args.command == "config" and args.config_command == "schema":
+        print(json.dumps(model.model_json_schema(), indent=2))
+        return None
+    try:
+        loaded = cast(D, model.load(cast(Path, args.config)))
+        if args.command == "deploy" and args.render is not None:
+            _ = render(loaded, cast(Path, args.render))
+    except (ValueError, OSError, yaml.YAMLError) as error:
+        parser.error(str(error))
+    return loaded
