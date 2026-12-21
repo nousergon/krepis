@@ -71,7 +71,7 @@ def _run_provenance_check(config_path: Path) -> int:
     return res.returncode
 
 
-def _regenerate_config() -> bool:
+def regenerate_config() -> bool:
     """Regenerate the config to the durable path. Returns True on success."""
     config_dir = Path(os.environ.get("CONFIG_DIR", DEFAULT_CONFIG_DIR))
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -168,7 +168,7 @@ def _restart_litellm(config_path: Path) -> bool:
     return True  # don't treat systemd recovery latency as failure
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [reconcile_litellm_config] %(message)s",
@@ -181,7 +181,7 @@ def main() -> int:
         action="store_true",
         help="check only, do not regenerate or restart",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     config_path = _resolve_config_path()
 
@@ -199,7 +199,7 @@ def main() -> int:
             log.info("no generated config exists — regenerating")
             if args.dry_run:
                 log.info("DRY RUN: would regenerate config")
-            elif _regenerate_config():
+            elif regenerate_config():
                 log.info("config regenerated from scratch")
                 return 0
             else:
@@ -211,7 +211,7 @@ def main() -> int:
         return 0
 
     log.info("config is STALE — regenerating")
-    if not _regenerate_config():
+    if not regenerate_config():
         return 1
 
     log.info("restarting litellm with new config")

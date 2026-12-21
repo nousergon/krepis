@@ -1,0 +1,14 @@
+[Unit]
+Description=LiteLLM config reconcile: regenerate and restart on input change
+After=litellm-proxy.service
+Requires=litellm-proxy.service
+
+[Service]
+Type=oneshot
+ExecStart=/srv/example/venv/bin/python -I -m krepis.router_host reconcile --config /etc/example/router.yaml
+User=router
+Group=router
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/srv/example/litellm /srv/example/registry-checkout
+TimeoutStartSec=60
