@@ -179,6 +179,8 @@ def test_unmeasurable_input(
     ("catalogue", "body"),
     [
         ("litellm", b"not JSON"),
+        ("litellm", b'{"fixture":{},"fixture":{}}'),
+        ("litellm", b'{"fixture":{"input_cost_per_token":NaN}}'),
         ("litellm", b'{"fixture": {"max_input_tokens": "wrong"}}'),
         ("openrouter", b'{"error": "not a catalogue"}'),
         ("openrouter", b'{"data": [{"id": false}]}'),
@@ -225,3 +227,18 @@ def _deny_read(input_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read)
+
+
+@pytest.mark.parametrize("row", [
+    {"id": "sample", "execution_transport": "invalid"},
+    {"id": "sample", "provider": "fixture"},
+    {"id": "sample", "provider": "fixture", "model": "sample", "route": "invalid"},
+])
+def test_reconciler_requires_measurable_api_identity(
+    row: dict[str, object], input_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    input_path.write_text(json.dumps({"schema_version": 1, "models": [row]}))
+    assert _reconciler(input_path) == 2
+    assert capsys.readouterr().err.startswith(f"Unmeasurable: {input_path}: ")
