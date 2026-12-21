@@ -3,19 +3,20 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 from zoneinfo import ZoneInfo
 
 from .settings import DailySettings
 
-#: A call that began just before the day ended may still be running; until this passes it would count as failed.
-SETTLE = timedelta(hours=2)
-
 
 class Unmeasured(Exception):
     """An input was missing or empty; the message names what was not measured."""
+
+
+class Busy(Exception):
+    """Another run holds the table's lock, and with it the export and the check record."""
 
 
 class Cursor(Protocol):
@@ -30,19 +31,9 @@ class Connection(Protocol):
     def commit(self) -> None: ...
 
 
-def window(day: date, settings: DailySettings) -> tuple[datetime, datetime]:
-    zone = ZoneInfo(settings.timezone)
-    start, end = (datetime.combine(d, time(settings.day_start_hour), zone).astimezone(timezone.utc)
-                  for d in (day, day + timedelta(days=1)))
-    return start, end
-
-
-def closed_days(now: datetime, settings: DailySettings) -> list[date]:
-    """The lookback's closed days, oldest first."""
-    latest = now.astimezone(ZoneInfo(settings.timezone)).date()
-    while window(latest, settings)[1] + SETTLE > now:
-        latest -= timedelta(days=1)
-    return [latest - timedelta(days=n) for n in reversed(range(settings.lookback_days))]
+def last_closed(now: datetime, settings: DailySettings) -> date:
+    local = now.astimezone(ZoneInfo(settings.timezone)).replace(tzinfo=None)
+    return (local - timedelta(hours=settings.day_start_hour, days=1)).date()
 
 
 def _sql(name: str, settings: DailySettings) -> str:
@@ -51,44 +42,45 @@ def _sql(name: str, settings: DailySettings) -> str:
             .replace("{trace_table}", settings.trace_table))
 
 
-def write_day(cursor: Cursor, day: date, settings: DailySettings) -> list[str]:
-    """Replace the day's rows. Returns the sources that held no call, whose usage is unknown."""
-    start, end = window(day, settings)
-    cursor.execute(
-        'SELECT (SELECT count(*) FROM "LiteLLM_SpendLogs" WHERE "startTime" >= %(start)s::timestamptz '
-        """AT TIME ZONE 'UTC' AND "startTime" < %(end)s::timestamptz AT TIME ZONE 'UTC'), """
-        f"(SELECT count(*) FROM {settings.trace_table} WHERE started_at >= %(start)s AND started_at < %(end)s)",
-        {"start": start, "end": end})
-    empty = [source for source, count in zip(("router", "trace"), cursor.fetchall()[0]) if not count]
-    cursor.execute(f"DELETE FROM {settings.table} WHERE day = %s", (day,))
-    cursor.execute(_sql("day.sql", settings), {
-        "day": day, "start": start, "end": end, "state": "partial" if empty else "complete",
-        "categories": json.dumps(list(settings.categories.items()))})
-    return empty
+def lock(connection: Connection, settings: DailySettings) -> None:
+    """Hold the table's lock until the connection closes, or raise Busy after the connection's lock_timeout."""
+    try:
+        connection.cursor().execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (settings.table,))
+    except Exception as exc:
+        if getattr(exc, "pgcode", None) == "55P03":
+            raise Busy("another run holds the usage table; nothing was measured") from None
+        raise
+    connection.commit()
 
 
 def run(connection: Connection, settings: DailySettings, publish: Callable[[bytes], None], *,
-        now: datetime, day: date | None = None) -> str:
-    """Fill `day`, or every closed day not yet complete, and export. Raises Unmeasured after exporting."""
+        now: datetime, since: date | None = None) -> str:
+    """Recompute the last closed days, or every day from `since`, and export. The caller holds `lock`.
+
+    The table is the checkpoint: after an outage the run resumes from its last day. Raises Unmeasured,
+    after exporting, when the newest closed day is not covered; older gaps stay `partial` in the table.
+    """
+    last = last_closed(now, settings)
+    if since is not None and since > last:
+        raise Unmeasured("the requested day has not closed; nothing was measured")
     cursor = connection.cursor()
     cursor.execute("SET application_name = 'krepis_llm_usage'")
     cursor.execute(_sql("schema.sql", settings))
-    days = closed_days(now, settings)
-    if day is None:
-        cursor.execute(f"SELECT DISTINCT day FROM {settings.table} WHERE state = 'complete'")
-        done = {row[0] for row in cursor.fetchall()}
-        days = [d for d in days if d not in done]
-    elif day > days[-1]:
-        raise Unmeasured(f"{day} has not closed; nothing was measured")
-    else:
-        days = [day]
-    gaps = [f"{d} {source}" for d in days for source in write_day(cursor, d, settings)]
+    connection.commit()
+    cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    cursor.execute(f"SELECT max(day) FROM {settings.table}")
+    stored = cast("date | None", cursor.fetchall()[0][0])
+    recent = last - timedelta(days=settings.recompute_days - 1)
+    first = since or (min(recent, stored + timedelta(days=1)) if stored else recent)
+    cursor.execute(_sql("days.sql", settings), {
+        "first": first, "last": last, "zone": settings.timezone, "hour": settings.day_start_hour,
+        "categories": json.dumps(list(settings.categories.items()))})
+    gaps = [str(row[0]) for row in cursor.fetchall()]
     cursor.execute(f"SELECT to_jsonb(t) FROM {settings.table} t WHERE day > %s ORDER BY day DESC, source, category, model",
-                   (closed_days(now, settings)[-1] - timedelta(days=settings.export_days),))
+                   (last - timedelta(days=settings.export_days),))
     rows = [row[0] for row in cursor.fetchall()]
     connection.commit()
-    if rows:
-        publish(json.dumps({"schema_version": 1, "generated_utc": now.isoformat(), "rows": rows}).encode())
+    publish(json.dumps({"schema_version": 1, "generated_utc": now.isoformat(), "rows": rows}).encode())
     if gaps:
-        raise Unmeasured("no calls recorded, usage unknown: " + ", ".join(gaps))
-    return f"{len(days)} day(s) written, {len(rows)} row(s) exported"
+        raise Unmeasured(f"usage unknown for {last}: no complete record from " + ", ".join(gaps))
+    return f"{first} to {last} written, {len(rows)} row(s) exported"

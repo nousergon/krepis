@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import types
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
+from krepis.agent_slot import metrics
 from krepis.llm_usage import __main__ as cli
 from krepis.llm_usage import daily, provider_spend
 from krepis.llm_usage.settings import Settings
@@ -23,7 +26,7 @@ llm_usage:
     trace_table: usage.traces
     timezone: America/New_York
     day_start_hour: 19
-    lookback_days: 1
+    recompute_days: 3
     categories: {reviews: "^review", drafts: "draft"}
     export: {bucket: example-bucket, key: usage.json}
   provider_spend: {key_parameter: example-key, reading: {bucket: example-bucket, key: billed.json}}
@@ -51,7 +54,7 @@ def connection():
             SET timezone = 'Asia/Tokyo';
             CREATE TABLE "LiteLLM_SpendLogs" (request_id text, model text, "startTime" timestamp, "endTime" timestamp,
                 status text, prompt_tokens int, completion_tokens int, spend double precision, metadata jsonb,
-                request_tags jsonb);
+                request_tags jsonb, cache_hit text);
             CREATE TABLE usage.traces (call_id text, trace_id text, span_id text, started_at timestamptz,
                 duration_ms double precision, callsite text, request_model text, response_model text, status text,
                 tokens_in bigint, tokens_out bigint, tokens_cached bigint, cost_usd_estimate double precision,
@@ -59,76 +62,190 @@ def connection():
         yield conn
 
 
-def router(conn, request_id, *, at=NOW - timedelta(hours=20), status="success", tokens=100, spend=0.5, caller=None,
-           tags=(), **metadata):
+START, END = datetime(2030, 3, 10, 0, tzinfo=timezone.utc), datetime(2030, 3, 10, 23, tzinfo=timezone.utc)
+MIDDAY = START + timedelta(hours=5)
+OLD = START - timedelta(days=30)
+
+
+def router(conn, request_id, *, at=MIDDAY, status="success", tokens=100, out=10, spend=0.5, caller=None, tags=(),
+           cache_hit="", **metadata):
     at = at.replace(tzinfo=None)
-    conn.cursor().execute('INSERT INTO "LiteLLM_SpendLogs" VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', (
-        request_id, "model-a", at, at + timedelta(seconds=2), status, tokens, tokens // 10, spend,
-        json.dumps({"spend_logs_metadata": caller, **metadata}), json.dumps(list(tags))))
+    conn.cursor().execute('INSERT INTO "LiteLLM_SpendLogs" VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', (
+        request_id, "model-a", at, at + timedelta(seconds=2), status, tokens, out, spend,
+        json.dumps({"spend_logs_metadata": caller, **metadata}), json.dumps(list(tags)), cache_hit))
 
 
-def trace(conn, span, *, status="success", cost=0.25, edge=None, at=NOW - timedelta(hours=20)):
+def trace(conn, span, *, status="success", cost=0.25, edge=None, at=MIDDAY):
     conn.cursor().execute("INSERT INTO usage.traces VALUES (%s,'t',%s,%s,1000,'draft.write','model-b',%s,%s,40,4,10,%s,"
                           "'run-1',%s)", (span, span, at, "model-b" if status == "success" else None, status, cost,
                                           json.dumps({"krepis": {"route": {"edge_request_id": edge}}})))
 
 
-def run(conn, settings, **kwargs):
-    published: list[bytes] = []
+def history(conn):
+    """Both sources reach back past every day under test."""
+    router(conn, "old", at=OLD)
+    trace(conn, "old", at=OLD)
+
+
+def run(conn, settings, *, now=NOW, **kwargs):
+    """The exported rows by day, source, category and model, and the error."""
+    published, error = [], None
     try:
-        daily.run(conn, settings.daily, published.append, now=NOW, **kwargs)
-    finally:
-        rows = json.loads(published[-1])["rows"] if published else []
-    return {(row["source"], row["category"], row["model"]): row for row in rows}
+        daily.run(conn, settings.daily, published.append, now=now, **kwargs)
+    except daily.Unmeasured as exc:
+        error = str(exc)
+    rows = json.loads(published[-1])["rows"] if published else []
+    return {(row["day"], row["source"], row["category"], row["model"]): row for row in rows}, error
+
+
+def total(rows, day=DAY):
+    return rows[str(day), "ALL", "ALL", "ALL"]
 
 
 def test_failures_missing_prices_and_calls_seen_twice_are_not_misreported(connection, settings):
+    history(connection)
     router(connection, "a", caller={"callsite_id": "review.pr", "run_id": "r1"}, attempted_fallbacks=1,
            usage_object={"prompt_tokens_details": {"cached_tokens": 60}})
     router(connection, "b", tags=["callsite:review.pr"], tokens=300, spend=0)
-    router(connection, "c", status="failure", tokens=0, spend=0)
+    router(connection, "c", status="failure", tokens=0, out=0, spend=0)
     router(connection, "d", caller={"trace_id": "t", "span_id": "same-span"})
     trace(connection, "same-span")
     trace(connection, "same-edge", edge="a")
     trace(connection, "direct")
-    trace(connection, "died", status="started", cost=None)
-    rows = run(connection, settings)
+    trace(connection, "died", status="failed", cost=None)
+    rows, error = run(connection, settings)
+    day = str(DAY)
 
-    reviews = rows["router", "reviews", "model-a"]
+    assert error is None
+    reviews = rows[day, "router", "reviews", "model-a"]
     assert (reviews["calls"], reviews["calls_failed"], reviews["calls_unpriced"], reviews["calls_fallback"]) == (2, 0, 1, 1)
     assert (reviews["input_tokens"], reviews["cached_tokens"], reviews["input_tokens_p50"]) == (400, 60, 200)
     assert (reviews["spend_usd"], reviews["latency_ms_p50"], reviews["runs"]) == (0.5, 2000, 1)
-    unknown = rows["router", "unattributed", "model-a"]
+    unknown = rows[day, "router", "unattributed", "model-a"]
     assert (unknown["calls"], unknown["calls_failed"], unknown["calls_fallback"], unknown["runs"]) == (2, 1, None, None)
-    drafts = rows["trace", "drafts", "model-b"]
+    drafts = rows[day, "trace", "drafts", "model-b"]
     assert (drafts["calls"], drafts["calls_failed"], drafts["spend_usd"]) == (2, 1, 0.25)
-    total = rows["ALL", "ALL", "ALL"]
-    assert (total["calls"], total["calls_failed"], total["spend_usd"], total["state"]) == (6, 2, 1.25, "complete")
+    everything = total(rows)
+    assert (everything["runs"], everything["input_tokens_p50"], everything["state"]) == (2, 100, "complete")
+    details = [row for (at, source, _, _), row in rows.items() if at == day and source != "ALL"]
+    for column in ("calls", "calls_failed", "calls_unknown", "calls_unpriced", "input_tokens", "output_tokens", "spend_usd"):
+        assert everything[column] == sum(row[column] for row in details), column
 
 
-def test_a_day_is_the_configured_local_window_and_is_filled_once(connection, settings):
-    start, end = daily.window(DAY, settings.daily)
-    assert end - start == timedelta(hours=23)
-    for name, at in {"before": start - timedelta(seconds=1), "first": start,
-                     "last": end - timedelta(seconds=1), "after": end}.items():
+def test_a_reported_zero_is_kept_and_an_unreported_figure_is_unknown(connection, settings):
+    history(connection)
+    router(connection, "zero-output", tags=["callsite:zero"], out=0)
+    router(connection, "with-output", tags=["callsite:zero"], out=100)
+    router(connection, "cached", tags=["callsite:cached"], spend=0, cache_hit="True")
+    router(connection, "no-usage", tags=["callsite:none"], tokens=0, out=0, spend=0, status=None)
+    trace(connection, "never-finished", status="started", cost=None)
+    rows, _ = run(connection, settings)
+    day = str(DAY)
+    assert rows[day, "router", "zero", "model-a"]["output_tokens_p95"] == 95
+    cached = rows[day, "router", "cached", "model-a"]
+    assert (cached["spend_usd"], cached["calls_unpriced"]) == (0, 0)
+    for row in (rows[day, "router", "none", "model-a"], rows[day, "trace", "drafts", "model-b"]):
+        assert (row["calls_failed"], row["calls_unknown"], row["calls_unpriced"], row["spend_usd"]) == (0, 1, 1, None)
+    assert rows[day, "router", "none", "model-a"]["input_tokens"] is None
+
+
+@pytest.mark.parametrize("identity", [{"edge": "straddle"}, {}])
+@pytest.mark.parametrize(("traced", "routed"), [(-1, 0), (0, -1)])
+def test_a_call_traced_and_routed_on_two_sides_of_a_boundary_is_counted_once(
+        connection, settings, identity, traced, routed):
+    history(connection)
+    for name, boundary in {"start": START, "end": END}.items():
+        span = {"trace_id": "t", "span_id": name} if not identity else None
+        router(connection, f"straddle-{name}", at=boundary + timedelta(seconds=routed), caller=span)
+        trace(connection, name, at=boundary + timedelta(seconds=traced),
+              edge=f"straddle-{name}" if identity else None)
+    rows, _ = run(connection, settings, now=NOW + timedelta(days=1))
+    # Each call is on its router row's day.
+    expected = {DAY: 1, DAY + timedelta(days=1): 1} if routed == 0 else {DAY - timedelta(days=1): 1, DAY: 1}
+    assert {date.fromisoformat(day): row["calls"] for (day, source, *_), row in rows.items() if source == "ALL"} == expected
+    assert not [row for (_, source, category, _), row in rows.items() if source == "trace" and category != "ALL"]
+
+
+def test_a_day_is_the_configured_local_window(connection, settings):
+    history(connection)
+    for name, at in {"before": START - timedelta(seconds=1), "first": START,
+                     "last": END - timedelta(seconds=1), "after": END}.items():
         router(connection, name, at=at)
-        trace(connection, name, at=at)
-    assert run(connection, settings)["router", "unattributed", "model-a"]["calls"] == 2
-    router(connection, "late", at=start)
-    assert run(connection, settings)["router", "unattributed", "model-a"]["calls"] == 2
-    assert run(connection, settings, day=DAY)["router", "unattributed", "model-a"]["calls"] == 3
-    # A call still running when the day ends must not be recorded as failed.
-    assert daily.closed_days(end + timedelta(minutes=30), settings.daily) == [DAY - timedelta(days=1)]
+    row = run(connection, settings)[0][str(DAY), "router", "unattributed", "model-a"]
+    assert row["calls"] == 2
+    assert [datetime.fromisoformat(row[edge]) for edge in ("day_start", "day_end")] == [START, END]
+    assert daily.last_closed(END - timedelta(seconds=1), settings.daily) == DAY - timedelta(days=1)
+    assert daily.last_closed(END, settings.daily) == DAY
 
 
-def test_an_empty_source_is_reported_and_retried_not_stored_as_zero(connection, settings):
-    with pytest.raises(daily.Unmeasured, match="2030-03-09 router, 2030-03-09 trace"):
-        run(connection, settings)
-    trace(connection, "only")
-    with pytest.raises(daily.Unmeasured, match="2030-03-09 router$"):
-        run(connection, settings)
-    router(connection, "restored")
-    assert {row["state"] for row in run(connection, settings).values()} == {"complete"}
+def test_late_rows_are_absorbed_and_an_outage_is_resumed_from_the_table(connection, settings):
+    history(connection)
+    router(connection, "a")
+    trace(connection, "a")
+    assert total(run(connection, settings)[0])["calls"] == 2
+    router(connection, "late")
+    assert total(run(connection, settings)[0])["calls"] == 3
+    for offset in range(1, 11):
+        router(connection, f"day-{offset}", at=MIDDAY + timedelta(days=offset))
+    rows, _ = run(connection, settings, now=NOW + timedelta(days=10))
+    assert [total(rows, DAY + timedelta(days=offset))["calls"] for offset in range(1, 11)] == [1] * 10
+
+
+def test_a_quiet_source_is_unknown_in_the_table_and_fails_only_the_newest_day(connection, settings):
+    history(connection)
+    router(connection, "a")
+    rows, error = run(connection, settings)
+    assert error == "usage unknown for 2030-03-09: no complete record from trace"
+    quiet = rows[str(DAY), "trace", "ALL", "ALL"]
+    assert (quiet["state"], quiet["calls"], quiet["spend_usd"]) == ("partial", None, None)
+    assert total(rows)["state"] == "partial"
+    router(connection, "next", at=MIDDAY + timedelta(days=1))
+    trace(connection, "next", at=MIDDAY + timedelta(days=1))
+    rows, error = run(connection, settings, now=NOW + timedelta(days=1))
+    assert error is None
+    assert rows[str(DAY), "trace", "ALL", "ALL"]["state"] == "partial"
+
+
+def test_a_stored_day_survives_a_source_that_no_longer_retains_it(connection, settings):
+    history(connection)
+    router(connection, "a")
+    router(connection, "b", at=MIDDAY + timedelta(hours=1))
+    trace(connection, "a")
+    assert total(run(connection, settings)[0])["calls"] == 3
+    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE request_id <> %s', ("b",))
+    connection.commit()
+    assert total(run(connection, settings)[0])["calls"] == 3
+
+
+def test_overlapping_runs_cannot_publish_out_of_order(connection, settings, monkeypatch, tmp_path, capsys):
+    """The first run holds the lock through its check record; a second run stops before it reads or writes."""
+    import psycopg2
+
+    def connect(*_args, **_kwargs):
+        return psycopg2.connect(os.environ["KREPIS_TEST_DSN"], options="-c lock_timeout=100ms")
+
+    history(connection)
+    router(connection, "a")
+    trace(connection, "a")
+    connection.commit()
+    path = tmp_path / "config.yaml"
+    path.write_text(CONFIG)
+    published, checks, second = [], [], []
+
+    def report(*args):
+        checks.append(args[2])
+        if len(checks) == 1:
+            second.append(cli.main(["daily", "--config", str(path)]))
+        return True
+
+    monkeypatch.setattr(cli, "datetime", type("Clock", (), {"now": staticmethod(lambda _zone: NOW)}))
+    monkeypatch.setattr(cli, "connect_store", connect)
+    monkeypatch.setattr(cli, "publisher", lambda *_: published.append)
+    monkeypatch.setattr(cli, "report", report)
+    assert cli.main(["daily", "--config", str(path)]) == 0
+    assert (second, checks, len(published)) == ([2], [None], 1)
+    assert "another run holds the usage table" in capsys.readouterr().err
+    assert cli.main(["daily", "--config", str(path)]) == 0
 
 
 class Reply:
@@ -174,17 +291,20 @@ def test_the_billed_total_is_published_for_the_current_month_only(monkeypatch, t
     ("daily", CONFIG, None),  # The database is unreachable.
     ("daily", "", None),
     ("daily", "llm_usage: {region: region-1}", None),
+    ("daily", CONFIG.replace("daily:", "hidden-value:"), None),
     ("daily", CONFIG.replace("New_York", "Nowhere"), None),
     ("daily", CONFIG.replace("usage.traces", "usage.traces; DROP TABLE x"), None),
+    ("daily", CONFIG.replace("region-1", "[hidden-value"), None),
     ("check-config", "other: {}", None),
 ])
-def test_input_that_was_not_examined_never_exits_zero(monkeypatch, tmp_path, command, config, reply):
+def test_input_that_was_not_examined_never_exits_zero(monkeypatch, tmp_path, capsys, command, config, reply):
     def unreachable(*_args, **_kwargs):
         raise RuntimeError("could not connect")
     monkeypatch.setattr(cli, "connect_store", unreachable)
     code, published, checks = cli_run(monkeypatch, tmp_path, command, config, reply=reply)
     assert (code, published) == (2, [])
     assert all(checks)
+    assert "hidden-value" not in "".join(capsys.readouterr())
 
 
 def test_a_lost_check_record_fails_the_run(monkeypatch, tmp_path):
@@ -193,16 +313,28 @@ def test_a_lost_check_record_fails_the_run(monkeypatch, tmp_path):
     assert cli_run(monkeypatch, tmp_path, "check-config")[0] == 0
 
 
-def test_an_error_that_quotes_the_key_is_reported_without_it(monkeypatch, tmp_path, capsys, caplog):
-    def quoting(_period, key):  # As the HTTP stack does for a key with a trailing newline.
-        raise ValueError(f"Invalid header value: Bearer {key}")
-    checks: list[str] = []
+@pytest.mark.parametrize("command", ["daily", "provider-spend"])
+@pytest.mark.parametrize("emitter", ["present", "broken"])
+def test_a_credential_never_reaches_output_logs_or_the_check(monkeypatch, tmp_path, capsys, caplog, command, emitter):
+    """Through the real HTTP adapter and the real connect wrapper, with values both of them quote in errors."""
+    checks: list[object] = []
+
+    def emit_result(**fields):
+        checks.append(fields)
+        if emitter == "broken":
+            raise ValueError("hidden-value")
+        return "stored"
+
     path = tmp_path / "config.yaml"
     path.write_text(CONFIG)
-    monkeypatch.setattr(provider_spend.run, "__kwdefaults__", {"get": quoting})
-    monkeypatch.setattr(cli, "ssm_secret", lambda *_, **__: "hidden-value")
+    monkeypatch.setitem(sys.modules, "nousergon_lib", types.ModuleType("nousergon_lib"))
+    monkeypatch.setitem(sys.modules, "nousergon_lib.fleet_check_result", types.SimpleNamespace(emit_result=emit_result))
+    monkeypatch.setattr(cli, "ssm_secret", lambda *_, **__: "hidden\n-value hidden-value")
+    monkeypatch.setattr(metrics, "ssm_secret", lambda *_, **__: "hidden-value")
     monkeypatch.setattr(cli, "publisher", lambda *_: None)
-    monkeypatch.setattr(cli, "report", lambda _id, _label, error, *_: checks.append(error) or True)
-    assert cli.main(["provider-spend", "--config", str(path)]) == 2
-    assert len(checks) == 1 and checks[0].startswith("failed: ")
-    assert "hidden-value" not in "".join([*checks, *capsys.readouterr(), caplog.text])
+    assert cli.main([command, "--config", str(path)]) == 2
+    captured = capsys.readouterr()
+    assert checks[0]["status"] == "error"
+    assert checks[0]["summary"].startswith("failed: ")
+    assert ("check record not published" in captured.err) == (emitter == "broken")
+    assert "hidden" not in "".join([*map(str, checks), *captured, caplog.text])

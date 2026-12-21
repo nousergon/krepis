@@ -25,7 +25,8 @@ class DailySettings(StrictModel):
     trace_table: Relation = Field(description="Existing table of llm_trace.v1 rows.")
     timezone: Name
     day_start_hour: Annotated[int, Field(strict=True, ge=0, le=23)] = 0
-    lookback_days: PositiveInt = Field(default=7, description="Closed days a run fills when not yet complete.")
+    recompute_days: PositiveInt = Field(
+        default=3, description="Closed days each run recomputes; keep it inside the spend log's retention.")
     categories: dict[Name, Name] = Field(
         default_factory=dict, description="Category to a PostgreSQL pattern on the call site; the first match wins.")
     export: S3Object
