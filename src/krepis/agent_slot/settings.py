@@ -106,7 +106,9 @@ class Release(StrictModel):
 
 
 class Source(StrictModel):
-    repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")]
+    url: Annotated[str, StringConstraints(pattern=r"^https://[a-z0-9.-]+/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*\.git$")] = Field(
+        description="The configuration repository's HTTPS clone URL: https://<host>/<owner>/<name>.git.",
+    )
     checkout: UnitPath
     config: RelativePath = Field(description="This file, relative to the checkout.")
     lock: RelativePath = Field(description="The hash lock deploy.release.lock_sha256 pins, relative to the checkout.")
@@ -127,6 +129,11 @@ class DeploySettings(StrictModel):
     def current(self, *parts: str) -> str:
         """A path inside the active release, as the rendered units name it."""
         return "/".join((self.root.rstrip("/"), "current", *parts))
+
+    @property
+    def owner_and_name(self) -> tuple[str, str]:
+        owner, name = self.source.url.removesuffix(".git").split("/")[-2:]
+        return owner, name
 
     @property
     def config_name(self) -> str:

@@ -46,7 +46,7 @@ def spec(deployment: Deployment) -> ReleaseSpec:
     source = deploy.source
     name = deploy.config_name
     root = Path(deploy.root)
-    owner, repository = source.repository.split("/")
+    owner, repository = deploy.owner_and_name
 
     def credential_helper(bin_dir: Path) -> str:
         root.mkdir(parents=True, exist_ok=True)
@@ -84,7 +84,7 @@ def spec(deployment: Deployment) -> ReleaseSpec:
         home=Path(deployment.systemd.home),
         root=root,
         python=deploy.python,
-        source_repo=f"https://github.com/{source.repository}.git",
+        source_repo=source.url,
         source_branch=source.branch,
         checkout=Path(source.checkout),
         config_path=Path(source.config),

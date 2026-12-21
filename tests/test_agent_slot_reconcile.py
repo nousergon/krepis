@@ -28,7 +28,7 @@ class Host:
         self.units.mkdir()
         self.document = document
         self.document["deploy"].update(root=str(self.root), source={
-            "repository": "example/host-config", "checkout": str(self.checkout),
+            "url": "https://example.com/example/host-config.git", "checkout": str(self.checkout),
             "config": "agent/config.yaml", "lock": "agent/host.lock"})
         self.commit, self.calls = "a" * 40, list[list[str]]()
 

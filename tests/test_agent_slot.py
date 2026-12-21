@@ -430,9 +430,9 @@ def config_document(settings, deployment, *, agent=AGENT):
         "image": {"ref": "example/assistant:v1", "digest": DIGEST},
         "deploy": {
             "release": {"version": "1.2.3", "lock_sha256": "a" * 64},
-            "root": "/opt/example",
+            "root": "/srv/example",
             "python": "/usr/bin/python3",
-            "source": {"repository": "example/host-config", "checkout": "/opt/example/source",
+            "source": {"url": "https://example.com/example/host-config.git", "checkout": "/srv/example/source",
                        "config": "agent/agent.yaml", "lock": "agent/host.lock"},
             "credentials_ssm_prefix": "/example/app/",
             "metric_namespace": "Example/Infra",
