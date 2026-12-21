@@ -112,7 +112,7 @@ class UnknownOpenRouterModel(ReconcileError):
 
 
 class _LiteLLMCard(BaseModel):
-    model_config = ConfigDict(extra="allow", strict=True)
+    model_config = ConfigDict(extra="allow", strict=True, allow_inf_nan=False)
 
     input_cost_per_token: Optional[float] = None
     output_cost_per_token: Optional[float] = None
@@ -126,7 +126,7 @@ class _LiteLLMCard(BaseModel):
 
 
 class _OpenRouterPricing(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
 
     prompt: Optional[float] = None
     completion: Optional[float] = None
