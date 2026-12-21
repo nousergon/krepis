@@ -103,6 +103,11 @@ def release() -> Path:
     return Path(sys.prefix).resolve()
 
 
+def base_environment(router: Router) -> dict[str, str]:
+    """litellm and Prisma run the release's own programs by name, so its bin comes first."""
+    return {"HOME": os.path.expanduser("~"), "PATH": ":".join((str(release() / "bin"), *router.path))}
+
+
 def ensure_prisma_client(router: Router, run: Callable[..., subprocess.CompletedProcess[str]]) -> None:
     """Generate litellm's Prisma client if it is ungenerated; refuse if it can't be used."""
     try:
@@ -116,8 +121,8 @@ def ensure_prisma_client(router: Router, run: Callable[..., subprocess.Completed
 
 def _ensure_prisma_client(router: Router, run: Callable[..., subprocess.CompletedProcess[str]]) -> None:
     python = str(release() / "bin" / "python")
-    env = {"HOME": os.path.expanduser("~"), "PATH": ":".join(router.path)}
-    probe = partial(run, check=False, capture_output=True, text=True, env=env, timeout=PRISMA_TIMEOUT_S)
+    probe = partial(run, check=False, capture_output=True, text=True, env=base_environment(router),
+                    timeout=PRISMA_TIMEOUT_S)
     first = probe([python, "-c", "from prisma import Prisma"])
     if first.returncode == 0:
         log("prisma_client", python, "ok")
@@ -157,8 +162,7 @@ def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
     env = {
         EGRESS_PLACEHOLDER_ENV: EGRESS_PLACEHOLDER_DEFAULT,
         **router.environment,
-        "HOME": os.path.expanduser("~"),
-        "PATH": ":".join(router.path),
+        **base_environment(router),
         "AWS_DEFAULT_REGION": router.region,
         **secrets,
     }
@@ -172,7 +176,7 @@ def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
     log("exec_litellm", litellm, "starting", config=str(config))
     try:
         execve(litellm, argv, env)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: a value execve can't pass
         failure = type(exc).__name__
     raise Refused(f"the release's litellm could not be started ({failure})")
 
@@ -231,7 +235,7 @@ def _reconcile(deployment: Deployment, sleep: Callable[[float], None]) -> str:
         return "could_not_run"
     if freshness == 1 and not reconcile_litellm_config.regenerate_config():
         return "generation_failed"
-    stopping = 0
+    stopping, stopped_at = 0, 0
     serving = "starting"
     for waited in range(0, unit.restart_window_s + POLL_S, POLL_S):
         pid = main_pid()
@@ -239,9 +243,9 @@ def _reconcile(deployment: Deployment, sleep: Callable[[float], None]) -> str:
         if serving == "current":
             break
         if serving == "older" and pid != stopping:
-            stopping = pid
+            stopping, stopped_at = pid, waited
             _stop(pid, signal.SIGTERM)
-        elif serving == "older" and waited >= unit.timeout_stop_s:
+        elif serving == "older" and waited - stopped_at >= unit.timeout_stop_s:
             _stop(pid, signal.SIGKILL)  # systemd's own stop timeout doesn't apply to a signal
         sleep(POLL_S)
     return serving

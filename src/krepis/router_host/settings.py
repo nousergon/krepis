@@ -46,7 +46,7 @@ class Listen(StrictModel):
 
 class Router(StrictModel):
     user: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
-    path: tuple[UnitPath, ...] = Field(min_length=1)
+    path: tuple[UnitPath, ...] = Field(min_length=1, description="PATH after the release's own bin.")
     venv: UnitPath = Field(description="The active release's environment, which holds krepis and litellm.")
     config_dir: UnitPath = Field(description="Durable directory for the generated proxy config.")
     region: Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]+$")]

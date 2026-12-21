@@ -211,8 +211,10 @@ def test_prisma_generate_runs_only_for_an_ungenerated_client(tmp_path: Path) -> 
     ran: list[list[str]] = []
     generated = [False]
 
-    def run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    def run(cmd: list[str], *, env: dict[str, str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         ran.append(cmd)
+        # `prisma generate` starts the release's own `prisma-client-py` by name.
+        assert env["PATH"].split(":")[0] == str(Path(sys.prefix).resolve() / "bin")
         if cmd[1:3] == ["-m", "prisma"]:
             generated[0] = True
             return subprocess.CompletedProcess(cmd, 0, "", "")
