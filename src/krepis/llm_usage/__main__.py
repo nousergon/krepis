@@ -17,7 +17,7 @@ from typing import Protocol, cast
 from krepis.agent_slot.metrics import connect_store
 from krepis.agent_slot.secret_files import ssm_secret
 
-from . import billing, daily
+from . import daily, provider_spend
 from .settings import S3Object, Settings
 
 
@@ -40,6 +40,15 @@ def report(check_id: str, label: str, error: str | None, summary: str, cadence_m
                 cadence_minutes=cadence_minutes) is not None
 
 
+def failure(exc: BaseException) -> str:
+    """Class names and SQLSTATE only: driver and HTTP errors can quote a DSN or an Authorization header."""
+    if isinstance(exc, daily.Unmeasured):
+        return str(exc)
+    names = [type(e).__name__ for e in (exc, exc.__cause__) if e is not None]
+    state: object = getattr(exc, "pgcode", None)
+    return "failed: " + " from ".join(names) + (f", SQLSTATE {state}" if state else "")
+
+
 def run_daily(settings: Settings, now: datetime, day: date | None) -> str:
     assert settings.daily is not None
     with closing(connect_store(settings.daily.dsn_parameter, region=settings.region)) as connection:
@@ -47,24 +56,24 @@ def run_daily(settings: Settings, now: datetime, day: date | None) -> str:
                          publisher(settings.daily.export, settings.region), now=now, day=day)
 
 
-def run_billing(settings: Settings, now: datetime) -> str:
-    assert settings.billing is not None
-    return billing.run(ssm_secret(settings.billing.key_parameter, region=settings.region),
-                       publisher(settings.billing.reading, settings.region), now=now)
+def run_provider_spend(settings: Settings, now: datetime) -> str:
+    assert settings.provider_spend is not None
+    return provider_spend.run(ssm_secret(settings.provider_spend.key_parameter, region=settings.region),
+                       publisher(settings.provider_spend.reading, settings.region), now=now)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    _ = parser.add_argument("command", choices=("daily", "billing", "check-config"))
+    _ = parser.add_argument("command", choices=("daily", "provider-spend", "check-config"))
     _ = parser.add_argument("--config", type=Path, required=True)
     _ = parser.add_argument("--day", type=date.fromisoformat, help="rewrite this one closed day")
     args = parser.parse_args(argv)
     command = cast(str, args.command)
     try:
         settings = Settings.load(cast(Path, args.config))
-        section = settings.daily if command == "daily" else settings.billing
+        section = settings.daily if command == "daily" else settings.provider_spend
         if command != "check-config" and section is None:
-            raise ValueError(f"the config has no llm_usage.{command} section")
+            raise ValueError(f"the config has no llm_usage.{command.replace('-', '_')} section")
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if command == "check-config" or section is None:
@@ -74,9 +83,9 @@ def main(argv: list[str] | None = None) -> int:
     error: str | None = None
     try:
         summary = (run_daily(settings, now, cast("date | None", args.day)) if command == "daily"
-                   else run_billing(settings, now))
+                   else run_provider_spend(settings, now))
     except Exception as exc:  # noqa: BLE001 - every failure is reported on the check and in the exit status
-        summary = error = str(exc) if isinstance(exc, daily.Unmeasured) else f"{type(exc).__name__}: {exc}"[:400]
+        summary = error = failure(exc)
     published = report(section.check_id, f"LLM usage: {command}", error, summary, 1440 if command == "daily" else 60)
     print(summary if published else f"{summary}; check record not published", file=sys.stderr if error else sys.stdout)
     return 0 if error is None and published else 2

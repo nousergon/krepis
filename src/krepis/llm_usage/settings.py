@@ -1,4 +1,4 @@
-"""Typed inputs for the usage table and the provider billing reading."""
+"""Typed inputs for the usage table and the provider spend reading."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -42,16 +42,16 @@ class DailySettings(StrictModel):
         return value
 
 
-class BillingSettings(StrictModel):
+class ProviderSpendSettings(StrictModel):
     key_parameter: Name = Field(description="Parameter holding a DeepInfra key with the billing:read scope.")
     reading: S3Object
-    check_id: Name = "llm_usage_billing"
+    check_id: Name = "llm_usage_provider_spend"
 
 
 class Settings(StrictModel):
     region: Name
     daily: DailySettings | None = None
-    billing: BillingSettings | None = None
+    provider_spend: ProviderSpendSettings | None = None
 
     @classmethod
     def load(cls, path: Path) -> Settings:

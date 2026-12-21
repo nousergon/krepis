@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from krepis.llm_usage import __main__ as cli
-from krepis.llm_usage import billing, daily
+from krepis.llm_usage import daily, provider_spend
 from krepis.llm_usage.settings import Settings
 
 DAY = date(2030, 3, 9)  # The 23-hour day: New York clocks change on 2030-03-10.
@@ -26,7 +26,7 @@ llm_usage:
     lookback_days: 1
     categories: {reviews: "^review", drafts: "draft"}
     export: {bucket: example-bucket, key: usage.json}
-  billing: {key_parameter: example-key, reading: {bucket: example-bucket, key: billed.json}}
+  provider_spend: {key_parameter: example-key, reading: {bucket: example-bucket, key: billed.json}}
 """
 
 
@@ -149,7 +149,7 @@ def cli_run(monkeypatch, tmp_path, command, config=CONFIG, *, reply=None, stored
     published, checks = [], []
     monkeypatch.setattr(cli, "publisher", lambda *_: published.append)
     monkeypatch.setattr(cli, "ssm_secret", lambda *_, **__: "example-key")
-    monkeypatch.setattr(billing.run, "__kwdefaults__", {"get": lambda *_: reply})
+    monkeypatch.setattr(provider_spend.run, "__kwdefaults__", {"get": lambda *_: reply})
     monkeypatch.setattr(cli, "report", lambda _id, _label, error, *_: checks.append(error) or stored)
     try:
         code = cli.main([command, "--config", str(path)])
@@ -160,17 +160,17 @@ def cli_run(monkeypatch, tmp_path, command, config=CONFIG, *, reply=None, stored
 
 def test_the_billed_total_is_published_for_the_current_month_only(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "datetime", type("Clock", (), {"now": staticmethod(lambda _zone: NOW)}))
-    code, published, checks = cli_run(monkeypatch, tmp_path, "billing", reply=Reply(BILLED))
+    code, published, checks = cli_run(monkeypatch, tmp_path, "provider-spend", reply=Reply(BILLED))
     assert (code, checks) == (0, [None])
     assert json.loads(published[0]) == {"period": "2030.03", "total_cents": 125, "fetched_at": NOW.isoformat()}
 
 
 @pytest.mark.parametrize(("command", "config", "reply"), [
-    ("billing", CONFIG, Reply({}, 401)),
-    ("billing", CONFIG, Reply({}, 500)),
-    ("billing", CONFIG, Reply([])),
-    ("billing", CONFIG, Reply({"months": [{"period": "2030.02", "total_cost": 900}]})),
-    ("billing", CONFIG, Reply({"months": None})),
+    ("provider-spend", CONFIG, Reply({}, 401)),
+    ("provider-spend", CONFIG, Reply({}, 500)),
+    ("provider-spend", CONFIG, Reply([])),
+    ("provider-spend", CONFIG, Reply({"months": [{"period": "2030.02", "total_cost": 900}]})),
+    ("provider-spend", CONFIG, Reply({"months": None})),
     ("daily", CONFIG, None),  # The database is unreachable.
     ("daily", "", None),
     ("daily", "llm_usage: {region: region-1}", None),
@@ -189,5 +189,20 @@ def test_input_that_was_not_examined_never_exits_zero(monkeypatch, tmp_path, com
 
 def test_a_lost_check_record_fails_the_run(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "datetime", type("Clock", (), {"now": staticmethod(lambda _zone: NOW)}))
-    assert cli_run(monkeypatch, tmp_path, "billing", reply=Reply(BILLED), stored=False)[0] == 2
+    assert cli_run(monkeypatch, tmp_path, "provider-spend", reply=Reply(BILLED), stored=False)[0] == 2
     assert cli_run(monkeypatch, tmp_path, "check-config")[0] == 0
+
+
+def test_an_error_that_quotes_the_key_is_reported_by_class_only(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(provider_spend.run, "__kwdefaults__", {"get": provider_spend.http_get})
+    checks: list[str] = []
+    path = tmp_path / "config.yaml"
+    path.write_text(CONFIG)
+    monkeypatch.setattr(cli, "ssm_secret", lambda *_, **__: "hidden-value\n")  # requests quotes this header in its error.
+    monkeypatch.setattr(cli, "publisher", lambda *_: None)
+    monkeypatch.setattr(cli, "report", lambda _id, _label, error, *_: checks.append(error) or True)
+    with pytest.raises(Exception, match="hidden-value"):
+        provider_spend.http_get("2030.03", "hidden-value\n")
+    assert cli.main(["provider-spend", "--config", str(path)]) == 2
+    assert checks == ["failed: HttpRetryError from InvalidHeader"]
+    assert "hidden-value" not in "".join(capsys.readouterr())
