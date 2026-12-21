@@ -5,25 +5,33 @@ import json
 import runpy
 import sys
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CalledProcessError, CompletedProcess, run
 
 import pytest
 
 from krepis import check_installed_price_card_drift as drift
+from krepis._registry_check_inputs import InputError
+
+
+def _cards(*rows: tuple[str, int]) -> str:
+    return "cards:\n" + "".join(
+        f"  - model_name: {name}\n"
+        f"    effective_from: 2026-01-01\n"
+        f"    input_per_1m: {rate}\n"
+        "    output_per_1m: 0\n"
+        "    cache_read_per_1m: 0\n"
+        "    cache_create_per_1m: 0\n"
+        for name, rate in rows
+    )
 
 
 def test_diff_distinguishes_changed_added_and_removed_records() -> None:
-    assert drift.load_cards("[]") == {}
-    installed = drift.load_cards(
-        "cards: [0, {}, {model_name: removed}, {model_name: model, rate: 11}]"
-    )
-    latest = drift.load_cards(
-        "cards: [{model_name: added}, {model_name: model, rate: 13}]"
-    )
+    installed = drift.load_cards(_cards(("removed", 100), ("model", 110)))
+    latest = drift.load_cards(_cards(("added", 100), ("model", 130)))
     assert drift.diff_cards(installed, latest) == [
-        "MISSING added (from ): in latest release, not installed",
-        "CHANGED model (from ) rate: installed 11 vs latest 13",
-        "EXTRA removed (from ): installed, not in latest release",
+        "MISSING added (from 2026-01-01): in latest release, not installed",
+        "CHANGED model (from 2026-01-01) input_per_1m: installed 110 vs latest 130",
+        "EXTRA removed (from 2026-01-01): installed, not in latest release",
     ]
 
 
@@ -34,9 +42,6 @@ def test_cli_keeps_local_and_release_inputs_and_targets_only_the_requested_track
 ) -> None:
     file = tmp_path / "prices.yaml"
     args = ["--installed", str(file), "--latest", str(file)]
-    assert drift.main(args) == 2
-    assert "unreadable" in capsys.readouterr().err
-
     file.write_text("cards: []")
     monkeypatch.setattr(sys, "argv", ["price-check", *args])
     with pytest.raises(SystemExit, match="0"):
@@ -44,7 +49,7 @@ def test_cli_keeps_local_and_release_inputs_and_targets_only_the_requested_track
     assert "none" in capsys.readouterr().out
 
     monkeypatch.setattr(
-        drift, "read_latest", lambda: ("cards: [{model_name: example, rate: 11}]", "v0")
+        drift, "read_latest", lambda: (_cards(("example", 100)), "v0")
     )
     assert drift.main(args[:2]) == 1
     assert "MISSING example" in capsys.readouterr().out
@@ -66,7 +71,7 @@ def test_cli_keeps_local_and_release_inputs_and_targets_only_the_requested_track
                 "gh",
             ]
         )
-        == 0
+        == 1
     )
     assert pushed[0][0] == "example/tracker"
 
@@ -97,7 +102,7 @@ def test_issue_reporter_deduplicates_and_reports_missing_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(drift.shutil, "which", lambda _name: None)
-    with pytest.raises(SystemExit, match="issue client .* is unavailable"):
+    with pytest.raises(InputError, match="issue client is unavailable"):
         drift.file_issue("gh", "example/tracker", "synthetic")
     monkeypatch.setattr(drift.shutil, "which", lambda _name: "/bin/gh")
     calls: list[list[str]] = []
@@ -112,3 +117,52 @@ def test_issue_reporter_deduplicates_and_reports_missing_cli(
     drift.file_issue("gh", "example/tracker", "synthetic")
     assert calls[-1][2] == "create"
     assert calls[-1][-1] == "synthetic"
+
+
+def test_installed_default_uses_packaged_price_table(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text, _ = drift.read_installed()
+    latest = tmp_path / "prices.yaml"
+    latest.write_text(text)
+    assert drift.main(["--latest", str(latest)]) == 0
+    assert "price-card drift: none" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "error",
+    [InputError("issue list", "invalid JSON"), CalledProcessError(1, ["gh", "issue", "list"])],
+)
+def test_failed_issue_report_keeps_nonzero_status(
+    error: Exception,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installed = tmp_path / "installed.yaml"
+    installed.write_text("cards: []")
+    latest = tmp_path / "latest.yaml"
+    latest.write_text(_cards(("example", 100)))
+
+    def fail(*args: object) -> None:
+        raise error
+
+    monkeypatch.setattr(drift, "file_issue", fail)
+    assert drift.main([
+        "--installed", str(installed), "--latest", str(latest),
+        "--file-issue", "--issue-client", "gh", "--issue-repo", "example/tracker",
+    ]) == 2
+    assert capsys.readouterr().err.startswith("Unmeasurable: ")
+
+
+def test_price_drift_output_matches_the_predecessor_cli_fixture() -> None:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_checks"
+    expected = json.loads((fixtures / "price_predecessor_output.json").read_text())
+    result = run(
+        [sys.executable, "-m", drift.__name__, "--installed", "price_installed.yaml",
+         "--latest", "price_latest.yaml"],
+        cwd=fixtures, capture_output=True, check=False,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (
+        expected["returncode"], expected["stdout"].encode(), expected["stderr"].encode(),
+    )

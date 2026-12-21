@@ -12,7 +12,8 @@ import pytest
 import yaml
 
 from krepis import (
-    check_model_group_membership_drift, reconcile_llm_model_registry,
+    check_installed_price_card_drift, check_model_group_membership_drift,
+    check_tier_capability_contract, litellm_group_canary, reconcile_llm_model_registry,
     validate_llm_callsite_registry, validate_llm_model_registry,
 )
 
@@ -119,7 +120,94 @@ def test_validator_cannot_write_to_an_output_directory(
     )
 
 
-@pytest.mark.parametrize("run", [_membership, _reconciler, _model_validator, _callsite_validator])
+def _price_cards(path: Path) -> int:
+    return check_installed_price_card_drift.main(["--installed", str(path), "--latest", str(path)])
+
+
+def _tier_contract(path: Path) -> int:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_validators"
+    return check_tier_capability_contract.main([
+        "--tiers-file", str(path), "--registry", str(fixtures / "LLM_MODEL_REGISTRY.yaml"),
+    ])
+
+
+def _canary_args(path: Path) -> list[str]:
+    return [
+        "--registry", str(path), "--router-url", "https://example.invalid",
+        "--must-admit-input-tokens", "100",
+    ]
+
+
+def _canary(path: Path) -> int:
+    return litellm_group_canary.main(_canary_args(path))
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "body"),
+    [
+        ("/model/info", b"not JSON"),
+        ("/model/info", b'{"error": "unexpected shape"}'),
+        ("/model/info", b'{"data":[{"model_name":false}]}'),
+        ("/v1/chat/completions", b"not JSON"),
+        ("/v1/chat/completions", b'{"model":false}'),
+        ("/v1/chat/completions", None),
+        ("/v1/messages", b"not JSON"),
+        ("/v1/messages", b"{}"),
+        ("/v1/messages", None),
+    ],
+)
+def test_unmeasurable_canary_http_input(
+    endpoint: str,
+    body: Optional[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "registry.yaml"
+    path.write_text(
+        "schema_version: 1\nmodels: [{id: sample, model: fixture, status: active}]\n"
+        "model_groups: {sample: [sample]}\n"
+    )
+    responses = {
+        "/model/info": b'[{"model_name":"sample"}]',
+        "/v1/chat/completions": b'{"model":"sample"}',
+        "/v1/messages": b'{"type":"message","content":[]}',
+    }
+
+    def fetch(req: request.Request, *, timeout: int) -> BytesIO:
+        route = req.selector
+        response = body if route == endpoint else responses[route]
+        if response is None:
+            raise OSError("fixture connection unavailable")
+        return BytesIO(response)
+
+    monkeypatch.setattr(request, "urlopen", fetch)
+    monkeypatch.setattr(litellm_group_canary, "resolve_api_key", lambda: "fixture")
+    assert _canary(path) == 2
+    diagnostic = capsys.readouterr().err.splitlines()
+    assert len(diagnostic) == 1
+    assert diagnostic[0].startswith(f"Unmeasurable: https://example.invalid{endpoint}: ")
+
+
+@pytest.mark.parametrize("body", [b"{:", b'{"info":{"version":false}}'])
+def test_unmeasurable_release_metadata(
+    body: bytes,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "prices.yaml"
+    path.write_text("cards: []")
+    monkeypatch.setattr(request, "urlopen", lambda *_args, **_kw: BytesIO(body))
+    assert check_installed_price_card_drift.main(["--installed", str(path)]) == 2
+    assert capsys.readouterr().err.startswith("Unmeasurable: https://pypi.org/")
+
+
+@pytest.mark.parametrize(
+    "run",
+    [_membership, _reconciler, _model_validator, _callsite_validator,
+     _price_cards, _tier_contract, _canary],
+)
 @pytest.mark.parametrize(
     "content",
     [

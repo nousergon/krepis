@@ -1,0 +1,5 @@
+{
+  "returncode": 1,
+  "stdout": "Installed krepis file vs latest release file:\n\n- CHANGED sample-model (from 2026-01-01) input_per_1m: installed 100 vs latest 125\n",
+  "stderr": ""
+}

@@ -8,14 +8,21 @@ import sys
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from http.client import HTTPException
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import Annotated, Union, cast
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from typing_extensions import TypedDict
 
 from krepis import model_registry as _mr
+from krepis._registry_check_inputs import (
+    InputError, MembershipRegistryInput, Name, load_input, read_input, read_source,
+)
 
 # Share the established router HTTP and credential handling.
 from krepis.probe_llm_capabilities import _post, _validate_url  # pyright: ignore[reportPrivateUsage]
-from krepis.probe_llm_capabilities import resolve_api_key
+from krepis.probe_llm_capabilities import ProbeError, resolve_api_key
 
 DEFAULT_TIMEOUT = 120
 
@@ -40,7 +47,8 @@ class _ModelEntry(TypedDict, total=False):
 def load_expected_primaries(registry_path: Path) -> dict[str, str]:
     """Return {group: upstream model string of its DECLARED primary}."""
 
-    registry = _mr.load_registry(registry_path)
+    document = load_input(registry_path, MembershipRegistryInput.model_validate)
+    registry = _mr.Registry(registry_path, document.model_dump(exclude_unset=True))
 
     models = cast(Mapping[str, _ModelEntry], registry.models)
     out: dict[str, str] = {}
@@ -64,7 +72,10 @@ def load_expected_primaries(registry_path: Path) -> dict[str, str]:
                 "member is deprecated or unavailable, which is a registry defect "
                 "the R2 validator should have caught."
             )
-        out[group] = models[live[0]].get("model", "")
+        model = models[live[0]].get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise InputError(registry_path, f"primary model {live[0]!r} needs a model name")
+        out[group] = model
     return out
 
 
@@ -106,7 +117,36 @@ class _DeploymentParams(TypedDict, total=False):
 class Deployment(_DeploymentParams):
     """One row of the running router's ``/model/info`` ``data`` list."""
 
-    model_name: str
+    model_name: Name
+
+
+_Deployments = Annotated[list[Deployment], Field(min_length=1)]
+
+
+class _DeploymentResponse(TypedDict):
+    data: _Deployments
+
+
+_DEPLOYMENT_BODY = TypeAdapter(Union[_Deployments, _DeploymentResponse])
+
+
+class _CompletionResponse(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    model: Name
+
+
+class _MessagesResponse(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    type: str = ""
+    content: list[dict[str, object]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_message(self) -> _MessagesResponse:
+        if "content" not in self.model_fields_set and self.type != "message":
+            raise ValueError("expected an Anthropic Messages response")
+        return self
 
 
 class AdmissionFinding(TypedDict):
@@ -130,9 +170,10 @@ def probe_group(
         "healthy": False,
         "detail": "",
     }
+    url = f"{router_url.rstrip('/')}/v1/chat/completions"
     try:
         body = _post(
-            f"{router_url.rstrip('/')}/v1/chat/completions",
+            url,
             {
                 "model": group,
                 "messages": _CANARY_MESSAGES,
@@ -142,15 +183,19 @@ def probe_group(
             timeout,
         )
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:300]
+        detail = read_source(url, lambda: exc.read().decode(errors="replace"))[:300]
         result["detail"] = f"HTTP {exc.code}: {detail}"
         return result
-    except Exception as exc:  # noqa: BLE001 — any transport failure is a fail
-        result["detail"] = f"{type(exc).__name__}: {exc}"
-        return result
+    except InputError:
+        raise
+    except (OSError, ValueError, ProbeError, HTTPException) as exc:
+        raise InputError(url, exc) from exc
 
-    served = body.get("model") or ""
-    served = served if isinstance(served, str) else ""
+    try:
+        served = _CompletionResponse.model_validate(body).model
+    except ValidationError as exc:
+        raise InputError(url, exc) from exc
+
     result["served_model"] = served
 
     if served == group or _same_model(served, expected_primary):
@@ -182,9 +227,10 @@ def probe_group_anthropic(
         "healthy": False,
         "detail": "",
     }
+    url = f"{router_url.rstrip('/')}/v1/messages"
     try:
         body = _post(
-            f"{router_url.rstrip('/')}/v1/messages",
+            url,
             {
                 "model": group,
                 "max_tokens": _ANTHROPIC_PROBE_MAX_TOKENS,
@@ -194,7 +240,7 @@ def probe_group_anthropic(
             timeout,
         )
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:300]
+        detail = read_source(url, lambda: exc.read().decode(errors="replace"))[:300]
         if _is_admission_refusal(detail):
             result["detail"] = (
                 f"HTTP {exc.code}: the router ADMITTED NO DEPLOYMENT — this is "
@@ -204,13 +250,15 @@ def probe_group_anthropic(
         else:
             result["detail"] = f"HTTP {exc.code}: {detail}"
         return result
-    except Exception as exc:  # noqa: BLE001 — any transport failure is a fail
-        result["detail"] = f"{type(exc).__name__}: {exc}"
-        return result
+    except InputError:
+        raise
+    except (OSError, ValueError, ProbeError, HTTPException) as exc:
+        raise InputError(url, exc) from exc
 
-    if body.get("content") is None and body.get("type") != "message":
-        result["detail"] = f"unrecognised Anthropic response shape: {str(body)[:200]}"
-        return result
+    try:
+        _MessagesResponse.model_validate(body)
+    except ValidationError as exc:
+        raise InputError(url, exc) from exc
 
     result["healthy"] = True
     result["detail"] = "answered on the Anthropic Messages endpoint"
@@ -254,20 +302,20 @@ def fetch_deployments(router_url: str, api_key: str, timeout: int) -> list[Deplo
         headers={"Authorization": f"Bearer {api_key}"},
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 — see above
-        body = cast(
-            "dict[str, list[Deployment]] | list[Deployment]",
-            json.loads(resp.read().decode()),
-        )
-    data = body.get("data") if isinstance(body, dict) else body
-    return data if isinstance(data, list) else []
+    def read() -> str:
+        with urllib.request.urlopen(req, timeout=timeout) as response:  # noqa: S310
+            return response.read().decode("utf-8")
+
+    body = read_input(
+        req.full_url, read, lambda value: _DEPLOYMENT_BODY.validate_python(value, strict=True),
+        format="json",
+    )
+    return body["data"] if isinstance(body, dict) else body
 
 
 def _same_model(served: str, expected: str) -> bool:
     """Compare model identifiers across provider-slug formats."""
 
-    if not served or not expected:
-        return False
     return served.rsplit("/", 1)[-1] == expected.rsplit("/", 1)[-1]
 
 
@@ -279,6 +327,8 @@ def run(
         if not expected:
             raise CanaryError("registry declares no model_groups — nothing to probe")
         api_key = resolve_api_key()
+    except InputError:
+        raise
     except (OSError, ValueError, RuntimeError) as exc:
         raise CanaryError(str(exc)) from exc
     results: list[ProbeResult] = []
@@ -297,13 +347,7 @@ def run(
             r["detail"] += f" | /v1/messages FAILED: {anth['detail']}"
         results.append(r)
 
-    try:
-        deployments = fetch_deployments(router_url, api_key, timeout)
-    except Exception as exc:  # noqa: BLE001
-        raise CanaryError(
-            f"could not read /model/info from the running router "
-            f"({type(exc).__name__}: {exc}) — admission limits unverified"
-        ) from exc
+    deployments = fetch_deployments(router_url, api_key, timeout)
 
     params_by_name = {d["model_name"]: d.get("litellm_params") for d in deployments}
     for finding in audit_admission_limits(deployments, must_admit=must_admit):
@@ -345,12 +389,9 @@ def main(argv: list[str] | None = None) -> int:
         dest="as_json",
         help="emit machine-readable results",
     )
-    ap.add_argument(
-        "--warn-only",
-        action="store_true",
-        help="report failures but exit 0 (post-start hook use)",
-    )
     args = ap.parse_args(argv)
+    if cast(int, args.timeout) <= 0:
+        ap.error("--timeout must be positive")
     if cast(int, args.must_admit_input_tokens) <= 0:
         ap.error("--must-admit-input-tokens must be positive")
 
@@ -361,9 +402,10 @@ def main(argv: list[str] | None = None) -> int:
             cast(int, args.timeout),
             cast(int, args.must_admit_input_tokens),
         )
+    except InputError as exc:
+        return exc.report()
     except CanaryError as exc:
-        print(f"CANARY COULD NOT RUN: {exc}", file=sys.stderr)
-        return 2
+        return InputError(args.registry, exc).report()
 
     if args.as_json:
         print(json.dumps(results, indent=2))
@@ -388,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
             f"primary: {names}",
             file=sys.stderr,
         )
-        return 0 if args.warn_only else 1
+        return 1
 
     summary = f"\nAll {len(results)} group(s) served by their declared primary."
     print(summary, file=sys.stderr if args.as_json else sys.stdout)

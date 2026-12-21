@@ -324,6 +324,15 @@ class ToolFeeTable(BaseModel):
 _DEFAULT_PRICING_RESOURCE = "model_pricing.yaml"
 
 
+def validate_price_table(document: object) -> PriceTable:
+    """Validate the cards in a pricing document using the cost contract."""
+    if not isinstance(document, dict) or "cards" not in document:
+        raise PriceTableLoadError("expected top-level mapping with 'cards' key")
+    if not isinstance(document["cards"], list):
+        raise PriceTableLoadError("'cards' must be a list")
+    return PriceTable.model_validate({"cards": document["cards"]})
+
+
 def load_default_pricing() -> PriceTable:
     """Load the :class:`PriceTable` shipped inside this package.
 
@@ -342,19 +351,10 @@ def load_default_pricing() -> PriceTable:
     ).open() as fh:
         raw: Any = yaml.safe_load(fh)
 
-    if not isinstance(raw, dict) or "cards" not in raw:
-        raise PriceTableLoadError(
-            f"Packaged {_DEFAULT_PRICING_RESOURCE}: expected top-level "
-            f"mapping with 'cards' key; got {type(raw).__name__}"
-        )
-    if not isinstance(raw["cards"], list):
-        raise PriceTableLoadError(
-            f"Packaged {_DEFAULT_PRICING_RESOURCE}: 'cards' must be a "
-            f"list; got {type(raw['cards']).__name__}"
-        )
-
-    cards = [PriceCard.model_validate(entry) for entry in raw["cards"]]
-    return PriceTable(cards=cards)
+    try:
+        return validate_price_table(raw)
+    except PriceTableLoadError as exc:
+        raise PriceTableLoadError(f"Packaged {_DEFAULT_PRICING_RESOURCE}: {exc}") from exc
 
 
 def load_default_tool_fees() -> ToolFeeTable:
@@ -463,18 +463,10 @@ def load_pricing(path: Path | str) -> PriceTable:
     with path.open() as fh:
         raw: Any = yaml.safe_load(fh)
 
-    if not isinstance(raw, dict) or "cards" not in raw:
-        raise PriceTableLoadError(
-            f"{path}: expected top-level mapping with 'cards' key; "
-            f"got {type(raw).__name__}"
-        )
-    if not isinstance(raw["cards"], list):
-        raise PriceTableLoadError(
-            f"{path}: 'cards' must be a list; got {type(raw['cards']).__name__}"
-        )
-
-    cards = [PriceCard.model_validate(entry) for entry in raw["cards"]]
-    return PriceTable(cards=cards)
+    try:
+        return validate_price_table(raw)
+    except PriceTableLoadError as exc:
+        raise PriceTableLoadError(f"{path}: {exc}") from exc
 
 
 # ── Cost math ─────────────────────────────────────────────────────────────
