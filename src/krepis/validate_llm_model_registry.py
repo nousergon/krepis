@@ -47,7 +47,9 @@ from pydantic.json_schema import SkipJsonSchema
 from yaml.nodes import MappingNode, ScalarNode
 
 from . import model_registry, thinking
-from ._registry_check_inputs import InputError, RegistryLoader, load_input, read_document, read_source
+from ._registry_check_inputs import (
+    InputError, RegistryLoader, load_input, model_document, read_input, read_source,
+)
 from ._registry_validation_inputs import ModelInputs, read_inputs
 from .cache_minimums import cache_minimum
 from .llm_config import PROVIDER_REGISTRY  # pyright: ignore[reportUnknownVariableType]  # Only its provider keys are used.
@@ -693,7 +695,7 @@ def validate(
     """Validate one registry snapshot and its required consumer inputs."""
     try:
         content = read_source(path, path.read_bytes)
-        raw = read_document(path, content=content)
+        raw = read_input(path, lambda: content.decode("utf-8"), model_document)
         usages = load_input(callsites, _Callsites.model_validate)
         listeners = load_input(ports, _PortRegistry.model_validate)
     except InputError as exc:

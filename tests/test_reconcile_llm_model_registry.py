@@ -436,14 +436,19 @@ def test_price_outside_band_is_drift() -> None:
     assert [d["field"] for d in drifts] == ["cost_per_1m_input"]
 
 
-def test_subscription_metadata_is_not_reconciled_to_api_prices() -> None:
+def test_subscription_metadata_is_not_reconciled_to_api_prices(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     row = {
         "id": "native",
         "execution_transport": "native",
         "status": "active",
         "model": "fixture",
     }
-    assert r.reconcile({"models": [row]}, {}, {}) == ([], [], [], [])
+    r.main([*_offline_cli(tmp_path, row), "--check"])
+    stdout = capsys.readouterr().out
+    assert "No price or context-limit drift" in stdout
+    assert "stay hand-maintained" not in stdout
 
 
 @pytest.mark.parametrize("drift, mode", [(False, ["--check"]), (True, ["--check"]), (True, [])])

@@ -141,9 +141,3 @@ class MembershipRegistryInput(ModelRegistryInput):
 def model_document(value: object) -> dict[str, object]:
     """Validate a mapping while preserving its original values and unset keys."""
     return TypeAdapter(dict[str, object]).validate_python(value, strict=True)
-
-
-def read_document(path: Path, *, content: bytes | None = None) -> dict[str, object]:
-    if content is None:
-        return load_input(path, model_document)
-    return read_input(path, lambda: content.decode("utf-8"), model_document)
