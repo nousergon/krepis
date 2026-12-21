@@ -10,7 +10,7 @@ unlisted difference fails.
 from __future__ import annotations
 
 import json
-import subprocess
+import runpy
 import sys
 from pathlib import Path
 from typing import NamedTuple
@@ -54,23 +54,21 @@ CASES = {
     ),
 }
 
-
 @pytest.mark.parametrize("case", CASES.values(), ids=list(CASES))
-def test_cli_matches_predecessor_output_except_named_deltas(case: Case) -> None:
+def test_cli_matches_predecessor_output_except_named_deltas(
+    case: Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     fixture = _FIXTURES / case.fixture
     expected = json.loads(fixture.read_text(encoding="utf-8"))
     stdout, stderr = expected["stdout"], expected["stderr"]
     for old, new in case.deltas:
         assert old in stdout + stderr, f"delta {old!r} no longer applies"
         stdout, stderr = stdout.replace(old, new), stderr.replace(old, new)
-    result = subprocess.run(
-        [sys.executable, "-m", f"krepis.{case.module}", *case.argv],
-        cwd=fixture.parent,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert (result.returncode, result.stdout, result.stderr) == (
-        expected["returncode"], stdout, stderr,
-    )
+    module = f"krepis.{case.module}"
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    monkeypatch.chdir(fixture.parent)
+    monkeypatch.setattr(sys, "argv", [module, *case.argv])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_module(module, run_name="__main__", alter_sys=True)
+    output = capsys.readouterr()
+    assert (exc.value.code, output.out, output.err) == (expected["returncode"], stdout, stderr)
