@@ -6,9 +6,13 @@ import argparse
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import cast
+from typing import Annotated, Optional, cast
 
-import yaml
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+from krepis._registry_check_inputs import (
+    InputError, MembershipRegistryInput, Name, load_input, model_document,
+)
 from krepis.model_registry import entry_transport
 
 
@@ -29,26 +33,30 @@ def _mapping(value: object) -> Config | None:
     return cast(Config, value)
 
 
-def _load(path: Path) -> Config:
-    if not path.is_file():
-        raise SystemExit(f"missing required file: {path}")
-    with path.open() as fh:
-        loaded: object = yaml.safe_load(fh)
-    return _mapping(loaded) or {}
+class _Tier(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    group: Optional[Name] = None
+    structured_outputs: bool = False
+    tool_choice: bool = False
+    web_search: bool = False
 
 
-def _tiers(doc: Config) -> dict[str, Config]:
-    """`thinktank.llm.tiers`, tolerating the un-nested shape."""
-    tt = _mapping(doc.get("thinktank")) or doc
-    llm = _mapping(tt.get("llm")) or {}
-    tiers = _mapping(llm.get("tiers"))
-    if tiers is None:
-        return {}
-    return {
-        name: tier
-        for name, value in tiers.items()
-        if (tier := _mapping(value)) is not None
-    }
+_TIERS = TypeAdapter(Annotated[dict[Name, _Tier], Field(min_length=1)])
+
+
+def _tiers(value: object) -> dict[str, Config]:
+    doc = model_document(value)
+    if "thinktank" in doc:
+        doc = model_document(doc["thinktank"])
+    if "llm" in doc:
+        return _dump_tiers(model_document(doc["llm"]).get("tiers"))
+    return _dump_tiers(doc)
+
+
+def _dump_tiers(value: object) -> dict[str, Config]:
+    tiers = _TIERS.validate_python(value)
+    return {name: row.model_dump(exclude_unset=True) for name, row in tiers.items()}
 
 
 def _model_declares(model: Config, key: str) -> bool | None:
@@ -149,12 +157,13 @@ def main(argv: list[str] | None = None) -> int:
 
     tiers_path = cast(Path, args.tiers_file)
     registry_path = cast(Path, args.registry)
-    tiers = _tiers(_load(tiers_path))
-    registry = _load(registry_path)
-
-    if not tiers:
-        print(f"ERROR: no tiers found in {tiers_path}", file=sys.stderr)
-        return 1
+    try:
+        tiers = load_input(tiers_path, _tiers)
+        registry = load_input(
+            registry_path, MembershipRegistryInput.model_validate
+        ).model_dump(exclude_unset=True)
+    except InputError as exc:
+        return exc.report()
 
     violations = find_violations(tiers, registry)
     if violations:

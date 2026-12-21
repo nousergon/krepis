@@ -9,8 +9,6 @@ Capability differences are advisory. A populated ``pricing_overrides``
 reason preserves the corresponding declared registry value.
 """
 
-from __future__ import annotations
-
 import argparse
 import sys
 from collections.abc import MutableMapping
@@ -19,9 +17,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Optional, cast
 
-import yaml
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictFloat, StrictInt, StrictStr
 
-from .model_registry import entry_transport
+from ._registry_check_inputs import InputError, ModelRegistryInput, ModelRow, load_input, model_document, read_file
+from .model_registry import LITELLM_PRICE_FIELDS, entry_transport
 from .pricing._reconciler import (
     Catalogue,
     Document,
@@ -34,9 +33,7 @@ from .pricing._reconciler import (
 )
 
 _PRICE_FIELD_MAP = {
-    "cost_per_1m_input": "input_per_1m",
-    "cost_per_1m_output": "output_per_1m",
-    "cost_per_1m_cache_read": "cache_read_per_1m",
+    registry_field: canonical for registry_field, canonical, _ in LITELLM_PRICE_FIELDS
 }
 _PRICE_FIELDS = tuple(_PRICE_FIELD_MAP)
 _LIMIT_FIELDS = (
@@ -48,6 +45,38 @@ _RECONCILED_FIELDS = _PRICE_FIELDS + _LIMIT_FIELDS
 # Registry checks allow for currency conversion fluctuations in upstream feeds.
 _PRICE_REL_TOL = 0.05
 _Finding = dict[str, object]
+
+
+class _CachingCapabilities(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    prompt_caching: Optional[StrictBool] = None
+    automatic_prefix_caching: Optional[StrictBool] = None
+
+
+class _ReconciliationRow(ModelRow):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    route: Optional[StrictStr] = None
+    provider: Optional[StrictStr] = None
+    model: Optional[StrictStr] = None
+    execution_transport: Optional[StrictStr] = None
+    pricing_overrides: Optional[dict[str, StrictStr]] = None
+    capabilities: Optional[_CachingCapabilities] = None
+    cost_per_1m_input: Optional[StrictFloat] = None
+    cost_per_1m_output: Optional[StrictFloat] = None
+    cost_per_1m_cache_read: Optional[StrictFloat] = None
+    max_context_tokens: Optional[StrictInt] = None
+    max_output_tokens: Optional[StrictInt] = None
+
+
+class _ReconciliationInput(ModelRegistryInput):
+    models: list[_ReconciliationRow]  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+def _reconciliation_document(value: object) -> Document:
+    _ReconciliationInput.model_validate(value)
+    return model_document(value)
 
 
 def resolve_upstream(
@@ -190,6 +219,7 @@ def apply_drifts(path: Path, drifts: list[_Finding]) -> int:
     try:
         from ruamel.yaml import YAML
         from ruamel.yaml.comments import CommentedMap
+        from ruamel.yaml.util import load_yaml_guess_indent  # pyright: ignore[reportUnknownVariableType]
     except ImportError as exc:
         raise ReconcileError("--apply requires krepis[registry]") from exc
 
@@ -198,10 +228,17 @@ def apply_drifts(path: Path, drifts: list[_Finding]) -> int:
     codec.width = 4096
 
     path = path.resolve()
-    with path.open(encoding="utf-8") as stream:
-        # ruamel's round-trip containers and load/dump methods are untyped.
-        document = codec.load(stream)  # pyright: ignore[reportUnknownMemberType]
-        registry = cast("dict[str, list[CommentedMap]]", document)
+    # ruamel uses untyped round-trip containers.
+    document, sequence, offset = cast(
+        "tuple[object, int | None, int | None]",
+        load_yaml_guess_indent(read_file(path), yaml=codec),
+    )
+    codec.indent(
+        mapping=sequence - offset if sequence is not None and offset is not None else sequence,
+        sequence=sequence,
+        offset=offset,
+    )
+    registry = cast("dict[str, list[CommentedMap]]", document)
 
     entries: dict[object, CommentedMap] = {}
     duplicate_ids: set[object] = set()
@@ -327,21 +364,13 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     path = cast(Path, args.registry)
     try:
-        registry = cast(Document, yaml.safe_load(path.read_text()))
-    except Exception as exc:
-        print(f"❌ could not load registry {path}: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    try:
+        registry = load_input(path, _reconciliation_document)
         litellm_db = load_litellm_prices(cast(Optional[str], args.offline_litellm))
         openrouter_db = load_openrouter_models(
             cast(Optional[str], args.offline_openrouter)
         )
-    except (ReconcileError, OSError, ValueError) as exc:
-        # Fail loud: a reconciler that silently skips its sources reports
-        # "no drift" for the wrong reason, which is worse than not running.
-        print(f"❌ {exc}", file=sys.stderr)
-        sys.exit(1)
+    except InputError as exc:
+        sys.exit(exc.report())
 
     print(
         f"Sources: litellm={len(litellm_db)} models, "
@@ -366,9 +395,8 @@ def main(argv: Optional[list[str]] = None) -> None:
             return
         try:
             n = apply_drifts(path, drifts)
-        except ReconcileError as exc:
-            print(f"❌ {exc}", file=sys.stderr)
-            sys.exit(1)
+        except (ReconcileError, OSError, ValueError) as exc:
+            sys.exit(InputError(path, exc).report())
         print(f"\n✅ Applied {n} corrected value(s) to {path}.")
         print(
             "   Review the diff before committing — these are provider "

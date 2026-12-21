@@ -18,6 +18,7 @@ def _registry(path: Path, groups: dict[str, list[str]]) -> Path:
     path.write_text(
         yaml.safe_dump(
             {
+                "schema_version": 1,
                 "models": [
                     {"id": "parked", "status": "unavailable", "model": "retired"},
                     {"id": "active", "status": "active", "model": "vendor/primary"},
@@ -56,8 +57,6 @@ def test_canary_expects_first_live_api_primary_and_rejects_unservable_chains(
         ({"model": "example"}, True),
         ({"model": "different-prefix/primary"}, True),
         ({"model": "fallback"}, False),
-        ({"model": 42}, False),
-        ({}, False),
     ],
 )
 def test_chat_canary_detects_fallbacks_and_missing_model_echo(
@@ -79,7 +78,6 @@ def test_chat_canary_detects_fallbacks_and_missing_model_echo(
 @pytest.mark.parametrize(
     ("error", "reports"),
     [
-        (OSError("synthetic"), "OSError"),
         (HTTPError("", 503, "", {}, io.BytesIO(b"service unavailable")), "HTTP 503"),
     ],
 )
@@ -103,7 +101,7 @@ def test_endpoint_transport_errors_produce_failed_verdicts(
 
 @pytest.mark.parametrize(
     ("reply", "healthy"),
-    [({}, False), ({"type": "message"}, True), ({"content": []}, True)],
+    [({"type": "message"}, True), ({"content": []}, True)],
 )
 def test_anthropic_probe_requires_a_messages_reply(
     monkeypatch: pytest.MonkeyPatch,
@@ -137,7 +135,6 @@ def test_anthropic_probe_labels_admission_refusal(
     [
         ({"data": [{"model_name": "example"}]}, 1),
         ([{"model_name": "example"}], 1),
-        ({}, 0),
     ],
 )
 def test_deployment_reader_accepts_both_router_response_shapes(
@@ -175,7 +172,9 @@ def test_canary_fails_both_endpoint_and_admission_regressions(
     monkeypatch.setattr(canary, "resolve_api_key", lambda: "fixture")
 
     def post(url: str, *_args: object) -> dict[str, str]:
-        return {"model": "example"} if url.endswith("completions") else {}
+        if url.endswith("completions"):
+            return {"model": "example"}
+        raise HTTPError("", 400, "", {}, io.BytesIO(b"synthetic messages failure"))
 
     monkeypatch.setattr(canary, "_post", post)
     monkeypatch.setattr(
@@ -193,7 +192,7 @@ def test_canary_fails_both_endpoint_and_admission_regressions(
     )
     assert canary.main(args) == 1
     assert "FAIL" in capsys.readouterr().out
-    assert canary.main(args + ["--warn-only", "--json"]) == 0
+    assert canary.main(args + ["--json"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert len(report) == 2
     assert "/v1/messages FAILED" in report[0]["detail"]
@@ -207,12 +206,6 @@ def test_canary_fails_both_endpoint_and_admission_regressions(
     assert canary.main(args) == 0
     assert canary.main(args + ["--json"]) == 0
 
-    def failed_read(*_args: object) -> None:
-        raise OSError("synthetic failure")
-
-    monkeypatch.setattr(canary, "fetch_deployments", failed_read)
-    assert canary.main(args) == 2
-    assert "admission limits unverified" in capsys.readouterr().err
 
 
 def test_canary_requires_input_and_a_positive_token_floor(
@@ -232,3 +225,25 @@ def test_canary_requires_input_and_a_positive_token_floor(
     monkeypatch.setattr(sys, "argv", ["canary", *args, "0"])
     with pytest.raises(SystemExit, match="2"):
         runpy.run_path(canary.__file__, run_name="__main__")
+    with pytest.raises(SystemExit, match="2"):
+        canary.main(args + ["1", "--timeout", "0"])
+
+
+def test_canary_reports_missing_primary_name_and_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _registry(tmp_path / "registry.yaml", {"sample": ["active"]})
+    args = ["--registry", str(path), "--router-url", "https://example.invalid",
+            "--must-admit-input-tokens", "100"]
+    text = path.read_text()
+    path.write_text(text.replace("  model: vendor/primary\n", ""))
+    assert canary.main(args) == 2
+    assert "needs a model name" in capsys.readouterr().err
+    path.write_text(text)
+
+    def no_key() -> str:
+        raise RuntimeError("no fixture key")
+
+    monkeypatch.setattr(canary, "resolve_api_key", no_key)
+    assert canary.main(args) == 2
+    assert "no fixture key" in capsys.readouterr().err

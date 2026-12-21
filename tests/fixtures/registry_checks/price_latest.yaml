@@ -1,0 +1,7 @@
+cards:
+  - model_name: sample-model
+    effective_from: 2026-01-01
+    input_per_1m: 125
+    output_per_1m: 120
+    cache_read_per_1m: 0
+    cache_create_per_1m: 0

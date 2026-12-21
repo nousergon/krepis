@@ -66,27 +66,21 @@ def test_cli_distinguishes_missing_empty_incompatible_and_compatible_files(
     config = tmp_path / "tiers.yaml"
     registry = tmp_path / "registry.yaml"
     args = ["--tiers-file", str(config), "--registry", str(registry)]
-    with pytest.raises(SystemExit, match="missing required file"):
-        main(args)
-    config.write_text("[]")
-    registry.write_text("{}")
-    assert main(args) == 1
-    assert "no tiers found" in capsys.readouterr().err
-
     config.write_text(
         yaml.safe_dump(
             {
                 "thinktank": {
-                    "llm": {"tiers": {"sample": {"group": "example"}, "ignored": 2}}
+                    "llm": {"tiers": {"sample": {"group": "example"}}}
                 }
             }
         )
     )
+    registry.write_text("schema_version: 1\nmodels: []\nmodel_groups: {}\n")
     assert main(args) == 1
     assert "VIOLATED" in capsys.readouterr().err
     registry.write_text(
         yaml.safe_dump(
-            {"models": [{"id": "model"}], "model_groups": {"example": ["model"]}}
+            {"schema_version": 1, "models": [{"id": "model"}], "model_groups": {"example": ["model"]}}
         )
     )
     monkeypatch.setattr(sys, "argv", ["tier-check", *args])

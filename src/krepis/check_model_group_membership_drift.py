@@ -13,14 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional, cast
 
-import yaml
-
-
-def _load(path: Path) -> Mapping[str, object]:
-    if not path.is_file():
-        raise SystemExit(f"missing required file: {path}")
-    with path.open() as fh:
-        return cast("Mapping[str, object]", yaml.safe_load(fh) or {})
+from ._registry_check_inputs import InputError, MembershipRegistryInput, load_input
 
 
 def find_violations(registry: Mapping[str, object]) -> list[str]:
@@ -120,7 +113,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     registry_path = cast(Path, args.registry)
-    registry = _load(registry_path)
+    try:
+        registry = load_input(
+            registry_path, MembershipRegistryInput.model_validate
+        ).model_dump(exclude_unset=True)
+    except InputError as exc:
+        return exc.report()
 
     violations = find_violations(registry)
     if violations:

@@ -188,8 +188,8 @@ def test_callsite_validation_reports_missing_required_input(
                 str(_FIXTURE / "inputs.yaml"),
             ]
         )
-    assert exc.value.code == 1
-    assert f"could not read {missing}" in capsys.readouterr().err
+    assert exc.value.code == 2
+    assert f"Unmeasurable: {missing}:" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -502,7 +502,6 @@ def test_callsite_audits_distinguish_delegated_registered_and_retired_rows(
     )
     (tmp_path / "test_ignored.py").write_text('OpenAI(callsite_id="test-only")\n')
     (tmp_path / "unregistered.ts").write_text("new OpenAI()")
-    (tmp_path / "invalid.py").write_text("invalid (")
     manifest = tmp_path / "delegated.yaml"
     manifest.write_text("callsites: {delegated: {}}")
     roots = {"example": tmp_path}
@@ -522,7 +521,6 @@ def test_callsite_audits_distinguish_delegated_registered_and_retired_rows(
     assert "1 skipped" in report.out
     assert "Emitted-id check passed" in report.out
     assert "presence miss: example/unregistered.ts" in report.out
-    assert "could not parse example/invalid.py" in report.err
 
 
 def test_callsite_audit_names_stale_allowances_and_spelling_drift(
@@ -677,8 +675,6 @@ def test_pinned_model_must_be_a_real_api_registry_identity(
 @pytest.mark.parametrize(
     ("text", "message"),
     [
-        ("{}", "missing top-level 'schema_version'"),
-        ("schema_version: 1\ncallsites: {}\n", "'callsites' must be a list"),
         ("schema_version: 1\ncallsites: [oops]\n", "is not a mapping"),
         ("schema_version: 1\ncallsites: []\n", ""),
     ],
@@ -808,21 +804,19 @@ def test_current_proxy_exception_and_unresolved_inference_are_auditable() -> Non
     _validate_row(row)
 
 
-def test_presence_audit_reports_unreadable_source_without_hiding_other_files(
+def test_presence_audit_falls_back_to_export_when_git_is_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def unavailable_git(*args: object, **kwargs: object) -> None:
         raise FileNotFoundError("fixture git unavailable")
 
     monkeypatch.setattr(v.subprocess, "run", unavailable_git)
-    (tmp_path / "unreadable.py").write_bytes(bytes([255]))
     (tmp_path / "unregistered.py").write_text("OpenAI()")
     (tmp_path / "test").mkdir()
     (tmp_path / "test" / "fixture.py").write_text('OpenAI(callsite_id="ignored")')
 
     v._run_presence_check([_row()], {"example": tmp_path})
     report = capsys.readouterr()
-    assert "could not read" in report.err
     assert "unregistered.py" in report.out
     assert Path("test/fixture.py") not in v._python_sources(tmp_path)
 

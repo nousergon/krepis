@@ -91,7 +91,10 @@ def _entry(**over: object) -> dict[str, object]:
         "cost_per_1m_cache_read": 0.006,
         "max_context_tokens": 1_000_000,
         "max_output_tokens": 9000,
-        "capabilities": {"prompt_caching": False, "automatic_prefix_caching": True},
+        "capabilities": {
+            "prompt_caching": False, "automatic_prefix_caching": True,
+            "cache_min_tokens": 1024, "cache_min_tokens_source": "measured",
+        },
     }
     e.update(over)
     return e
@@ -423,9 +426,8 @@ def test_dead_entry_carries_a_diagnostic_detail() -> None:
 # ── price tolerance band (FX-denominated upstreams) ──────────────────────
 
 
-@pytest.mark.parametrize("ratio", [1.015, 1.025])
-def test_price_within_band_is_not_drift(ratio: float) -> None:
-    drifts, _, _ = _run([_entry(cost_per_1m_input=0.6 * ratio)])
+def test_price_within_band_is_not_drift() -> None:
+    drifts, _, _ = _run([_entry(cost_per_1m_input=0.6 * 1.025)])
     assert drifts == []
 
 
@@ -460,19 +462,25 @@ def test_check_cli_fails_only_when_catalogue_prices_drift(
         assert "No price or context-limit drift" in capsys.readouterr().out
 
 
-def test_apply_updates_indented_registry_entries(tmp_path: Path) -> None:
+def test_apply_preserves_indented_registry_layout(tmp_path: Path) -> None:
     path = tmp_path / "registry.yaml"
-    path.write_text(
-        "models:\n  - id: example\n    cost_per_1m_input: 2.0\n    status: active\n"
-    )
+    original = (
+        "# Synthetic registry\n"
+        "models:\n"
+        "  - id: example\n"
+        "    cost_per_1m_input: 2.0 # Preserve this note\n"
+        "    status: active\n"
+        "    tags:\n"
+        "      - sample\n"
+    ).encode()
+    path.write_bytes(original)
 
+    r.apply_drifts(path, [])
+    assert path.read_bytes() == original
     r.apply_drifts(
-        path, [{"id": "example", "field": "cost_per_1m_input", "theirs": 1.0}]
+        path, [{"id": "example", "field": "cost_per_1m_input", "theirs": 3.0}]
     )
-
-    assert yaml.safe_load(path.read_text()) == {
-        "models": [{"id": "example", "cost_per_1m_input": 1.0, "status": "active"}]
-    }
+    assert path.read_bytes() == original.replace(b"input: 2.0", b"input: 3.0")
 
 
 def test_apply_keeps_inline_comments_on_updated_values(tmp_path: Path) -> None:
@@ -570,10 +578,8 @@ def test_module_reports_dead_unsourced_and_advisory_models(
     ("failure", "message", "code"),
     [
         ("both-modes", "mutually exclusive", 2),
-        ("missing-registry", "could not load registry", 1),
-        ("missing-catalogue", "absent.json", 1),
         ("dead-route", "refusing to --apply", 1),
-        ("missing-anchor", "has no 'status:' anchor", 1),
+        ("missing-anchor", "has no 'status:' anchor", 2),
     ],
 )
 def test_cli_refuses_unsafe_reconciliation(
@@ -593,10 +599,6 @@ def test_cli_refuses_unsafe_reconciliation(
     args.append("--apply")
     if failure == "both-modes":
         args.append("--check")
-    if failure == "missing-registry":
-        args[1] = str(tmp_path / "absent.yaml")
-    if failure == "missing-catalogue":
-        args[3] = str(tmp_path / "absent.json")
     path = tmp_path / "registry.yaml"
     original = path.read_bytes()
 

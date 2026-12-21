@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import subprocess
 import sys
@@ -11,24 +10,31 @@ import urllib.request
 from pathlib import Path
 from typing import cast
 
-import yaml
+from pydantic import BaseModel, TypeAdapter
+
+from krepis._registry_check_inputs import InputError, Name, load_input, model_document, read_input, read_source
+from krepis.cost import PriceTableLoadError, validate_price_table
 
 ISSUE_TITLE = "krepis price card drift: installed card differs from latest release"
 Card = dict[str, object]
 Key = tuple[str, str]
 
 
-def load_cards(text: str) -> dict[Key, Card]:
-    data: object = yaml.safe_load(text)
-    raw = (
-        cast("dict[str, object]", data).get("cards") if isinstance(data, dict) else None
-    )
-    out: dict[Key, Card] = {}
-    for c in cast("list[object]", raw) if isinstance(raw, list) else []:
-        if isinstance(c, dict) and "model_name" in c:
-            card = cast("Card", c)
-            out[(str(card["model_name"]), str(card.get("effective_from", "")))] = card
-    return out
+def _validate_cards(document: object) -> dict[Key, Card]:
+    try:
+        table = validate_price_table(document)
+    except PriceTableLoadError as exc:
+        raise ValueError(str(exc)) from exc
+    # Keep the source scalar spelling for predecessor-compatible diagnostics.
+    rows = cast("list[Card]", model_document(document)["cards"])
+    return {
+        (card.model_name, str(card.effective_from)): row
+        for card, row in zip(table.cards, rows)
+    }
+
+
+def load_cards(text: str, *, source: str = "model_pricing.yaml") -> dict[Key, Card]:
+    return read_input(source, lambda: text, _validate_cards)
 
 
 def diff_cards(installed: dict[Key, Card], latest: dict[Key, Card]) -> list[str]:
@@ -65,23 +71,27 @@ def read_installed() -> tuple[str, str]:
     return text, md.version("krepis")
 
 
+class _ReleaseInfo(BaseModel):
+    version: Name
+
+
+class _PyPIRelease(BaseModel):
+    info: _ReleaseInfo
+
+
 def read_latest() -> tuple[str, str]:
-    release = cast(
-        "dict[str, dict[str, str]]",
-        json.loads(_fetch("https://pypi.org/pypi/krepis/json")),
-    )
-    version = release["info"]["version"]
+    pypi = "https://pypi.org/pypi/krepis/json"
+    release = read_input(pypi, lambda: _fetch(pypi), _PyPIRelease.model_validate, format="json")
+    version = release.info.version
     url = f"https://raw.githubusercontent.com/nousergon/krepis/v{version}/src/krepis/model_pricing.yaml"
-    return _fetch(url), version
+    return read_source(url, lambda: _fetch(url)), version
 
 
 def file_issue(client: str, repo: str, body: str) -> None:
     """Create the one issue; skip if an open one with this title exists."""
     gh = shutil.which(client)
     if gh is None:
-        raise SystemExit(
-            f"issue client {client!r} is unavailable; cannot file the drift issue"
-        )
+        raise InputError(client, "issue client is unavailable; cannot file the drift issue")
     found = subprocess.run(  # noqa: S603
         [
             gh,
@@ -100,7 +110,11 @@ def file_issue(client: str, repo: str, body: str) -> None:
         text=True,
         check=True,
     )
-    if json.loads(found.stdout or "[]"):
+    issues = read_input(
+        "issue list", lambda: found.stdout, TypeAdapter(list[dict[str, object]]).validate_python,
+        format="json",
+    )
+    if issues:
         print("open drift issue already exists; not filing another")
         return
     subprocess.run(
@@ -126,20 +140,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.file_issue and not (args.issue_repo and args.issue_client):
         ap.error("--file-issue requires --issue-repo and --issue-client")
     try:
-        inst_text, inst_v = (
-            (Path(cast(str, args.installed)).read_text(encoding="utf-8"), "file")
-            if args.installed
-            else read_installed()
-        )
-        lat_text, lat_v = (
-            (Path(cast(str, args.latest)).read_text(encoding="utf-8"), "file")
-            if args.latest
-            else read_latest()
-        )
-    except Exception as exc:  # noqa: BLE001 - any unreadable input is exit 2, never a false "no drift"
-        print(f"price-card drift: inputs unreadable ({exc})", file=sys.stderr)
-        return 2
-    lines = diff_cards(load_cards(inst_text), load_cards(lat_text))
+        if args.installed:
+            inst_cards = load_input(Path(cast(str, args.installed)), _validate_cards)
+            inst_v = "file"
+        else:
+            inst_text, inst_v = read_source("installed model_pricing.yaml", read_installed)
+            inst_cards = load_cards(inst_text, source="installed model_pricing.yaml")
+        if args.latest:
+            lat_cards = load_input(Path(cast(str, args.latest)), _validate_cards)
+            lat_v = "file"
+        else:
+            lat_text, lat_v = read_latest()
+            lat_cards = load_cards(lat_text, source=f"release {lat_v} model_pricing.yaml")
+    except InputError as exc:
+        return exc.report()
+    lines = diff_cards(inst_cards, lat_cards)
     if not lines:
         print(f"price-card drift: none (installed {inst_v}, latest {lat_v})")
         return 0
@@ -148,8 +163,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(body)
     if args.file_issue:
-        file_issue(cast(str, args.issue_client), cast(str, args.issue_repo), body)
-        return 0
+        try:
+            file_issue(cast(str, args.issue_client), cast(str, args.issue_repo), body)
+        except InputError as exc:
+            return exc.report()
+        except (OSError, subprocess.SubprocessError) as exc:
+            return InputError("issue client", exc).report()
     return 1
 
 
