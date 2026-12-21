@@ -1,6 +1,7 @@
 """Typed inputs for the usage table and the provider spend reading."""
 from __future__ import annotations
 
+from contextlib import suppress
 from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
@@ -27,8 +28,12 @@ class DailySettings(StrictModel):
     day_start_hour: Annotated[int, Field(strict=True, ge=0, le=23)] = 0
     recompute_days: PositiveInt = Field(
         default=3, description="Closed days each run recomputes; keep it inside the spend log's retention.")
+    max_gap_hours: PositiveInt = Field(
+        default=12, description="Longest normal time without a call from a source. A source whose newest call is "
+        "older than this at a day's end leaves the day partial; an outage that ended by then is not detected.")
     categories: dict[Name, Name] = Field(
-        default_factory=dict, description="Category to a PostgreSQL pattern on the call site; the first match wins.")
+        default_factory=dict, description="Category to a PostgreSQL pattern on the call site; the first match wins. "
+        "Only a daily run judges the patterns: check-config accepts one PostgreSQL would refuse.")
     export: S3Object
     export_days: PositiveInt = 60
     check_id: Name = "llm_usage_daily"
@@ -36,11 +41,9 @@ class DailySettings(StrictModel):
     @field_validator("timezone")
     @classmethod
     def known_timezone(cls, value: str) -> str:
-        try:
-            _ = ZoneInfo(value)
-        except (KeyError, ValueError, OSError):
-            raise ValueError(f"unknown timezone {value!r}") from None
-        return value
+        with suppress(KeyError, ValueError, OSError):
+            return ZoneInfo(value).key
+        raise ValueError("unknown timezone")
 
 
 class ProviderSpendSettings(StrictModel):

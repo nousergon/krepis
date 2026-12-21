@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Protocol, cast
 
@@ -38,12 +39,12 @@ def run(key: str, publish: Callable[[bytes], None], *, now: datetime, get: Get =
     if response.status_code != 200:
         hint = "; the key lacks billing:read" if response.status_code in (401, 403) else ""
         raise Unmeasured(f"billed spend unknown: HTTP {response.status_code}{hint}")
-    try:
+    cents: object = None
+    with suppress(ValueError, KeyError, TypeError, AttributeError, StopIteration):
         months = cast("dict[str, list[dict[str, object]]]", response.json())["months"]
         cents = next(month["total_cost"] for month in months if month["period"] == period)
-    except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
-        raise Unmeasured(f"billed spend unknown: the response has no total for {period}") from None
     if type(cents) is not int or cents < 0:
-        raise Unmeasured("billed spend unknown: the total is not whole cents")
+        # Raised outside the handler: a parse error keeps the whole body, and would stay attached as context.
+        raise Unmeasured(f"billed spend unknown: the response has no whole-cent total for {period}")
     publish(json.dumps({"period": period, "total_cents": cents, "fetched_at": now.isoformat()}).encode())
     return f"{period}: {cents} cents billed"

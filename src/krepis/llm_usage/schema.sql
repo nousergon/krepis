@@ -1,8 +1,8 @@
 CREATE SCHEMA IF NOT EXISTS {schema};
 CREATE TABLE IF NOT EXISTS {table} (
     day date NOT NULL,
-    source text NOT NULL,             -- router, trace, or ALL for the day's total row
-    category text NOT NULL,
+    source text NOT NULL,             -- router, trace, or ALL for the day's total
+    category text NOT NULL,           -- ALL on a total; sum only the rows below the totals
     model text NOT NULL,
     state text NOT NULL CHECK (state IN ('complete', 'partial')),
     day_start timestamptz NOT NULL,

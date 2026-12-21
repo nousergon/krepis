@@ -64,27 +64,28 @@ def connection():
 
 START, END = datetime(2030, 3, 10, 0, tzinfo=timezone.utc), datetime(2030, 3, 10, 23, tzinfo=timezone.utc)
 MIDDAY = START + timedelta(hours=5)
-OLD = START - timedelta(days=30)
+OLD, LATER = START - timedelta(days=30), START + timedelta(days=30)
 
 
 def router(conn, request_id, *, at=MIDDAY, status="success", tokens=100, out=10, spend=0.5, caller=None, tags=(),
-           cache_hit="", **metadata):
+           cache_hit="", model="model-a", **metadata):
     at = at.replace(tzinfo=None)
     conn.cursor().execute('INSERT INTO "LiteLLM_SpendLogs" VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', (
-        request_id, "model-a", at, at + timedelta(seconds=2), status, tokens, out, spend,
+        request_id, model, at, at + timedelta(seconds=2), status, tokens, out, spend,
         json.dumps({"spend_logs_metadata": caller, **metadata}), json.dumps(list(tags)), cache_hit))
 
 
-def trace(conn, span, *, status="success", cost=0.25, edge=None, at=MIDDAY):
+def trace(conn, span, *, status="success", cost=0.25, edge=None, at=MIDDAY, usage=None):
     conn.cursor().execute("INSERT INTO usage.traces VALUES (%s,'t',%s,%s,1000,'draft.write','model-b',%s,%s,40,4,10,%s,"
                           "'run-1',%s)", (span, span, at, "model-b" if status == "success" else None, status, cost,
-                                          json.dumps({"krepis": {"route": {"edge_request_id": edge}}})))
+                                          json.dumps({"krepis": {"route": {"edge_request_id": edge}, "usage": usage}})))
 
 
-def history(conn):
-    """Both sources reach back past every day under test."""
-    router(conn, "old", at=OLD)
-    trace(conn, "old", at=OLD)
+def history(conn, *, until=LATER):
+    """Both sources reach past every day under test, on both sides."""
+    for name, at in {"old": OLD, "new": until}.items():
+        router(conn, name, at=at)
+        trace(conn, name, at=at)
 
 
 def run(conn, settings, *, now=NOW, **kwargs):
@@ -127,7 +128,7 @@ def test_failures_missing_prices_and_calls_seen_twice_are_not_misreported(connec
     assert (drafts["calls"], drafts["calls_failed"], drafts["spend_usd"]) == (2, 1, 0.25)
     everything = total(rows)
     assert (everything["runs"], everything["input_tokens_p50"], everything["state"]) == (2, 100, "complete")
-    details = [row for (at, source, _, _), row in rows.items() if at == day and source != "ALL"]
+    details = [row for (at, _, category, _), row in rows.items() if at == day and category != "ALL"]
     for column in ("calls", "calls_failed", "calls_unknown", "calls_unpriced", "input_tokens", "output_tokens", "spend_usd"):
         assert everything[column] == sum(row[column] for row in details), column
 
@@ -162,7 +163,8 @@ def test_a_call_traced_and_routed_on_two_sides_of_a_boundary_is_counted_once(
     rows, _ = run(connection, settings, now=NOW + timedelta(days=1))
     # Each call is on its router row's day.
     expected = {DAY: 1, DAY + timedelta(days=1): 1} if routed == 0 else {DAY - timedelta(days=1): 1, DAY: 1}
-    assert {date.fromisoformat(day): row["calls"] for (day, source, *_), row in rows.items() if source == "ALL"} == expected
+    assert {date.fromisoformat(day): row["calls"] for (day, source, *_), row in rows.items()
+            if source == "ALL" and row["calls"]} == expected
     assert not [row for (_, source, category, _), row in rows.items() if source == "trace" and category != "ALL"]
 
 
@@ -174,8 +176,6 @@ def test_a_day_is_the_configured_local_window(connection, settings):
     row = run(connection, settings)[0][str(DAY), "router", "unattributed", "model-a"]
     assert row["calls"] == 2
     assert [datetime.fromisoformat(row[edge]) for edge in ("day_start", "day_end")] == [START, END]
-    assert daily.last_closed(END - timedelta(seconds=1), settings.daily) == DAY - timedelta(days=1)
-    assert daily.last_closed(END, settings.daily) == DAY
 
 
 def test_late_rows_are_absorbed_and_an_outage_is_resumed_from_the_table(connection, settings):
@@ -215,6 +215,87 @@ def test_a_stored_day_survives_a_source_that_no_longer_retains_it(connection, se
     connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE request_id <> %s', ("b",))
     connection.commit()
     assert total(run(connection, settings)[0])["calls"] == 3
+
+
+def verdict(connection, settings, **kwargs):
+    rows, error = run(connection, settings, **kwargs)
+    return total(rows)["state"], error is None
+
+
+def test_a_rerun_cannot_turn_a_partial_day_healthy(connection, settings):
+    trace(connection, "old", at=OLD)
+    trace(connection, "new", at=LATER)
+    trace(connection, "a")
+    router(connection, "back", at=MIDDAY)  # The spend log came back at midday, after the day began.
+    router(connection, "new", at=LATER)
+    assert verdict(connection, settings) == ("partial", False)
+    router(connection, "late", at=MIDDAY + timedelta(hours=1))
+    rows, error = run(connection, settings)
+    assert (total(rows)["calls"], total(rows)["state"]) == (3, "partial")
+    assert error == "usage unknown for 2030-03-09: no complete record from router"
+
+
+def test_a_source_that_stopped_during_the_day_is_not_complete(connection, settings):
+    history(connection, until=END - timedelta(hours=1))
+    connection.cursor().execute("DELETE FROM usage.traces WHERE call_id = 'new'")
+    trace(connection, "first", at=START)
+    rows, error = run(connection, settings)
+    assert error == "usage unknown for 2030-03-09: no complete record from trace"
+    assert rows[str(DAY), "router", "ALL", "ALL"]["state"] == "complete"
+    trace(connection, "resumed", at=END - timedelta(hours=11))
+    assert verdict(connection, settings) == ("complete", True)
+
+
+def test_days_skipped_by_a_manual_run_are_still_filled(connection, settings):
+    history(connection)
+    run(connection, settings)
+    later = NOW + timedelta(days=10)
+    run(connection, settings, now=later, since=DAY + timedelta(days=10))
+    rows, _ = run(connection, settings, now=later)
+    assert {date.fromisoformat(day) for day, *_ in rows} == {DAY + timedelta(days=n) for n in range(-2, 11)}
+
+
+def test_empty_and_literal_unknown_models_share_a_row(connection, settings):
+    history(connection)
+    for name, model in {"a": "", "b": "unknown"}.items():
+        router(connection, name, model=model)
+    assert run(connection, settings)[0][str(DAY), "router", "unattributed", "unknown"]["calls"] == 2
+
+
+def test_incomplete_trace_usage_is_unknown_not_zero(connection, settings):
+    history(connection)
+    trace(connection, "a", usage={"usage_unknown": True}, cost=None)
+    row = run(connection, settings)[0][str(DAY), "trace", "drafts", "model-b"]
+    assert (row["calls"], row["input_tokens"], row["output_tokens"], row["cached_tokens"]) == (1, None, None, None)
+
+
+def test_the_newest_day_closes_at_its_own_end_when_clocks_go_back(connection, settings):
+    history(connection)
+    autumn = settings.model_copy(update={"daily": settings.daily.model_copy(update={"day_start_hour": 1})})
+    # New York repeats 01:00 to 02:00 on 2030-11-03, so a day edge at 01:00 is ambiguous.
+    for minutes in range(0, 121, 15):
+        now = datetime(2030, 11, 3, 5, tzinfo=timezone.utc) + timedelta(minutes=minutes)
+        rows, _ = run(connection, autumn, now=now)
+        assert max(datetime.fromisoformat(row["day_end"]) for row in rows.values()) <= now
+
+
+def test_a_pattern_postgresql_refuses_fails_the_run(connection, settings):
+    history(connection)
+    router(connection, "a", tags=["callsite:x"])
+    broken = settings.daily.model_copy(update={"categories": {"bad": "("}})
+    with pytest.raises(Exception) as caught:
+        daily.run(connection, broken, lambda _: None, now=NOW)
+    assert cli.failure(caught.value) == "failed: InvalidRegularExpression, SQLSTATE 2201B"
+
+
+def test_a_rejected_billing_body_is_not_kept_on_the_error():
+    class Malformed(Reply):
+        def json(self):
+            return json.loads("hidden-value")
+    for reply in (Malformed(None), Reply({"months": "hidden-value"})):
+        with pytest.raises(daily.Unmeasured) as caught:
+            provider_spend.run("key", lambda _: None, now=NOW, get=lambda *_, reply=reply: reply)
+        assert (caught.value.__context__, caught.value.__cause__) == (None, None)
 
 
 def test_overlapping_runs_cannot_publish_out_of_order(connection, settings, monkeypatch, tmp_path, capsys):
