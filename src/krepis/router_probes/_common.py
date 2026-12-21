@@ -16,8 +16,10 @@ from .settings import RouterProbeSettings
 
 #: Measured everything it was given; nothing to report.
 EXIT_OK = 0
-#: Measured everything it was given; something needs attention.
-EXIT_FINDING = 1
+#: Measured everything it was given; something needs attention. Not 1: that is
+#: Python's own exit for an uncaught exception, and a unit that accepts a
+#: finding (``SuccessExitStatus=3``) must still fail on a crash.
+EXIT_FINDING = 3
 #: Could not measure all of its input: empty, malformed or partly unexaminable.
 EXIT_UNMEASURABLE = 2
 

@@ -13,7 +13,7 @@ Three command-line components, each run by the operator's scheduler with one
   metadata to a runtime-neutral artifact and grades the day's real traffic.
 
 Every CLI exits 0 when the run measured everything it was given and found
-nothing, 1 when it measured everything and has a finding, and 2 when it could
+nothing, 3 when it measured everything and has a finding, and 2 when it could
 not measure all of its input. No host, bucket, parameter or account appears
 here: those are fields of the settings file.
 """

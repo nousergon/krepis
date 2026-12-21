@@ -24,7 +24,7 @@ span. A group with no servable member is ``error``; anything else wrong is
 envelope, and an alert only when a human must act today (money ran out, or a
 group can serve nothing).
 
-Exit: 0 every owed entry measured and nothing wrong; 1 every owed entry
+Exit: 0 every owed entry measured and nothing wrong; 3 every owed entry
 measured and a finding; 2 the population could not be established (empty
 offer and registry, unreadable registry or model list) or an owed entry was
 not measured.

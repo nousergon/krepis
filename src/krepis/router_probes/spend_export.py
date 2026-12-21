@@ -14,7 +14,7 @@ share, share served by the group's primary route) and flags calls priced
 $0 against a non-zero registry price card, using the registry the settings
 file names.
 
-Exit: 0 every table exported and nothing to report; 1 every table exported
+Exit: 0 every table exported and nothing to report; 3 every table exported
 and a finding (an empty table, a zero-priced route, a group failing or on its
 fallback); 2 the export could not read all of its input (database, a table, a
 mapped column, or the registry).

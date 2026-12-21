@@ -20,7 +20,7 @@ its own host user, so each lane runs as a separate step under that user:
              accounts for every active registry target, writes one row per
              model to ``praxis.router_model_probe`` and publishes the check.
 
-Exit: 0 all owed targets measured and ok; 1 all measured with a finding; 2 a
+Exit: 0 all owed targets measured and ok; 3 all measured with a finding; 2 a
 configured lane or owed model was not measured this cycle, or the step's
 input was missing or malformed.
 """

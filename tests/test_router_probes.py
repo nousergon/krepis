@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -17,7 +19,7 @@ from krepis import model_probe as mp
 from krepis.router_probes import funded_depth as fd
 from krepis.router_probes import model_probe_host as host
 from krepis.router_probes import spend_export as se
-from krepis.router_probes._common import HostIO
+from krepis.router_probes._common import EXIT_FINDING, HostIO
 from krepis.router_probes.settings import RouterProbeSettings
 
 NOW = datetime(2026, 12, 21, 11, 30, tzinfo=timezone.utc)
@@ -118,7 +120,7 @@ def _fd_case(registry, offered, verdicts=None):
 
 def _publish_case(registry, **over):
     def run(tmp_path):
-        ok = lambda mid, entry, exec_context: mp.ProbeResult(mid, "api", "api", "ok", calls=[{"status": "ok"}])  # noqa: E731
+        ok = lambda mid, entry, exec_context: mp.ProbeResult(mid, "api", "api", "ok", calls=[{"status": "ok"}])
         return host.main(["--config", str(_settings(tmp_path, registry, **over)), "publish"],
                          io=Recorder().io(), api=ok)
     return run
@@ -214,7 +216,7 @@ def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
     record, code = fd.run(settings, rec.io(), _router(["alpha", "beta", "low", "low-alpha", "chaos"],
                                                       {"beta": "unfunded", "chaos": "not_served"}),
                           dry_run=False, now=NOW)
-    assert code == 1 and record["status"] == "attention"
+    assert code == EXIT_FINDING and record["status"] == "attention"
     probed = sorted(e["model"] for e in record["entries"])
     assert probed == ["alpha", "beta"]  # aliases, deployment names, native_egress and other contexts are not owed
     assert {s["model"] for s in record["skipped"]} == {"low", "low-alpha", "credit"}
@@ -230,7 +232,7 @@ def test_group_with_no_servable_member_is_critical(tmp_path):
     settings = RouterProbeSettings.load(_settings(tmp_path))
     record, code = fd.run(settings, rec.io(), _router(["alpha", "beta"], {"alpha": "unauthorized", "beta": "unfunded"}),
                           dry_run=False, now=NOW)
-    assert (record["status"], code) == ("error", 1)
+    assert (record["status"], code) == ("error", EXIT_FINDING)
     assert rec.alerts[0][1]["severity"] == "CRITICAL" and "funding fixes only" in rec.alerts[0][0]
 
 
@@ -240,7 +242,7 @@ def test_store_failure_is_surfaced_not_swallowed(tmp_path):
     rec = Recorder(connect=down)
     settings = RouterProbeSettings.load(_settings(tmp_path, {**REGISTRY, "model_groups": {"g": ["alpha", "beta"]}}))
     record, code = fd.run(settings, rec.io(), _router(["alpha", "beta"], {}), dry_run=False, now=NOW)
-    assert record["status"] == "attention" and code == 1
+    assert record["status"] == "attention" and code == EXIT_FINDING
     assert any(f["key"] == "postgres:ec2" for f in rec.checks[0]["findings"])
 
 
@@ -292,10 +294,10 @@ def test_registry_target_with_no_lane_here_is_reported_not_hidden(tmp_path):
     rec = Recorder()
     settings = RouterProbeSettings.load(_settings(tmp_path, registry))
     from krepis import model_registry
-    ok = lambda mid, entry, exec_context: mp.ProbeResult(mid, "api", "api", "ok", calls=[{"status": "ok"}])  # noqa: E731
+    ok = lambda mid, entry, exec_context: mp.ProbeResult(mid, "api", "api", "ok", calls=[{"status": "ok"}])
     record, code = host.publish(settings, rec.io(), registry=model_registry.load_registry(settings.registry_path),
                                 api=ok, now=NOW)
-    assert code == 1
+    assert code == EXIT_FINDING
     other = next(r for r in record["results"] if r["id"] == "other-sub")
     assert other["reason"] == "agent_lane_unavailable"
     assert "INSERT INTO praxis.router_model_probe" in rec.sql[-1][0]
@@ -311,7 +313,7 @@ def test_export_never_carries_a_credential_and_flags_invisible_spend(tmp_path):
     tables = {se.SPEND_TABLE: spend, se.TOKEN_TABLE: {**TOKEN_ROW, "key_alias": "probe"}}
     rec = Recorder(connect=lambda: SimpleNamespace(cursor=lambda: Cur(tables), close=lambda: None))
     record, code = se.run(RouterProbeSettings.load(_settings(tmp_path)), rec.io(), dry_run=False, now=NOW)
-    assert code == 1 and [f["key"] for f in record["findings"]] == ["zero_priced:openai/m-alpha"]
+    assert code == EXIT_FINDING and [f["key"] for f in record["findings"]] == ["zero_priced:openai/m-alpha"]
     import gzip
     payload = json.loads(gzip.decompress(next(iter(rec.objects.values()))))
     row = payload["spend_records"][0]
@@ -335,3 +337,10 @@ def test_settings_are_the_one_home_of_router_env(tmp_path):
     assert os.environ["KREPIS_LITELLM_PROXY_URL"] == "https://example.net:8443"
     with pytest.raises(ValueError):
         RouterProbeSettings.model_validate({**settings.model_dump(), "exec_context": "mars"})
+
+
+def test_a_crash_never_exits_with_the_finding_code(tmp_path):
+    """Units accept the finding code, so an uncaught error must not produce it."""
+    script = tmp_path / "crash.py"
+    script.write_text("raise RuntimeError('record not written')")
+    assert subprocess.run([sys.executable, str(script)], capture_output=True, check=False).returncode != EXIT_FINDING
