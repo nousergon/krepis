@@ -1,94 +1,96 @@
-"""Each ported CLI reproduces its predecessor's captured output, except named deltas.
+"""Each check flags what its predecessor script flagged, except named deltas.
 
-A fixture is the predecessor's own output on the synthetic inputs beside it,
-captured by running the original script; only private citations are removed,
-and ``raw_sha256`` hashes the unredacted capture. A delta is an intended
-behaviour change: the test applies it to the predecessor's output, so an
-unlisted difference fails.
+A fixture is the predecessor's own captured output on the shared documents
+after the changes it lists, with private citations removed and each line cut to
+100 characters. The policy it hard-coded was first set to the fixture's. Wording may
+differ, so what is compared is the exit status and, per finding, the first
+registry name and field it names.
 """
 
 from __future__ import annotations
 
 import json
-import runpy
-import sys
+import re
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple, Optional
 
 import pytest
+import yaml
 
-_FIXTURES = Path(__file__).parent / "fixtures"
+from tests.test_registry_checks import CLIS, FIXTURES, documents, run
 
 
 class Case(NamedTuple):
-    fixture: str
     module: str
-    argv: tuple[str, ...]
-    deltas: tuple[tuple[str, str], ...] = ()
+    #: The new exit status where it differs on purpose, and why.
+    status: Optional[int] = None
+    why: str = ""
+    #: Subjects flagged now and not before.
+    added: tuple[str, ...] = ()
+    #: Files of the ``app`` checkout to remove (None) or write.
+    sources: dict[str, Optional[str]] = {}
 
-
-_REGISTRY_PATH = ("private-docs/LLM_MODEL_REGISTRY.yaml", "registry.yaml")
 
 CASES = {
-    # The registry path is the caller's --registry argument.
-    "membership": Case(
-        "registry_cli/membership.json",
-        "check_model_group_membership_drift",
-        ("--registry", "registry.yaml"),
-        (_REGISTRY_PATH,),
-    ),
-    # Report-only: write mode and its --check/--apply flags are gone.
-    "reconcile": Case(
-        "registry_cli/reconcile.json",
-        "reconcile_llm_model_registry",
-        (
-            "--registry", "registry.yaml",
-            "--offline-litellm", "litellm.json",
-            "--offline-openrouter", "openrouter.json",
-        ),
-        ((
-            "\n   Fix with:  python3 scripts/reconcile_llm_model_registry.py --apply\n"
-            "   Or pin a value with",
-            "\n   Correct the registry value, or pin it with",
-        ),),
-    ),
+    "reconcile_clean": Case("reconcile_llm_model_registry"),
+    "reconcile_drift": Case("reconcile_llm_model_registry"),
+    "reconcile_unsourced": Case(
+        "reconcile_llm_model_registry", 2, "a row in no catalogue was compared with nothing", ("delta",)),
+    "reconcile_renamed_upstream": Case(
+        "reconcile_llm_model_registry", 2, "a card without the fields was compared with nothing", ("delta",)),
+    "membership_clean": Case("reconcile_llm_model_registry"),
+    "membership_drift": Case(
+        "reconcile_llm_model_registry", 2, "membership is part of the registry's schema"),
+    "model_ok": Case("validate_llm_model_registry"),
+    "model_invalid": Case("validate_llm_model_registry"),
+    "model_unservable": Case("validate_llm_model_registry", added=("high",)),
+    "callsite_ok": Case("validate_llm_callsite_registry"),
+    "callsite_invalid": Case("validate_llm_callsite_registry"),
+    "callsite_file_missing": Case("validate_llm_callsite_registry", sources={"src/carved.py": None}),
+    "callsite_stray_id": Case(
+        "validate_llm_callsite_registry", sources={"src/extra.py": "call(callsite_id='stray')\n"}),
 }
 
-_MODEL = ("--callsites", "LLM_CALLSITE_REGISTRY.yaml", "--ports", "ports.yaml", "--inputs", "inputs.yaml")
-_CALLSITE = (
-    "--model-registry", "LLM_MODEL_REGISTRY.yaml",
-    "--necessity-baseline", "baseline.yaml", "--inputs", "inputs.yaml",
-)
-# Consumer files that the predecessor read from fixed paths are caller inputs.
-for _name, _registry in (("ok", "LLM_MODEL_REGISTRY.yaml"), ("invalid", "LLM_MODEL_REGISTRY.invalid.yaml")):
-    CASES[f"model-{_name}"] = Case(
-        f"registry_validators/predecessor_model_{_name}.json",
-        "validate_llm_model_registry",
-        ("--registry", _registry, *_MODEL),
-    )
-for _name, _registry in (("ok", "LLM_CALLSITE_REGISTRY.yaml"), ("invalid", "LLM_CALLSITE_REGISTRY.invalid.yaml")):
-    CASES[f"callsite-{_name}"] = Case(
-        f"registry_validators/predecessor_callsite_{_name}.json",
-        "validate_llm_callsite_registry",
-        ("--registry", _registry, *_CALLSITE),
-    )
+_NAMES = re.compile(r"\b(alpha|beta|gamma|delta|old|high|ultra|writer|carved|planned|app)\b")
 
 
-@pytest.mark.parametrize("case", CASES.values(), ids=list(CASES))
-def test_cli_matches_predecessor_output_except_named_deltas(
-    case: Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def _subjects(text: str) -> set[str]:
+    """The registry row or group each reported problem is about."""
+    found: set[str] = set()
+    for line in text.replace("; ", "\n").splitlines():
+        names = _NAMES.findall(line)
+        if names and re.match(r"\s*([-·]|FINDING|UNEXAMINED|UNMEASURED|model |group |❌|planned: )", line):
+            found.add(names[0])
+    return found
+
+
+def test_every_capture_has_a_case() -> None:
+    assert {path.stem for path in (FIXTURES / "predecessor").iterdir()} == set(CASES)
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_check_flags_what_its_predecessor_flagged(
+    name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fixture = _FIXTURES / case.fixture
-    expected = json.loads(fixture.read_text(encoding="utf-8"))
-    stdout, stderr = expected["stdout"], expected["stderr"]
-    for old, new in case.deltas:
-        assert old in stdout + stderr, f"delta {old!r} no longer applies"
-        stdout, stderr = stdout.replace(old, new), stderr.replace(old, new)
-    module = f"krepis.{case.module}"
-    monkeypatch.delitem(sys.modules, module, raising=False)
-    monkeypatch.chdir(fixture.parent)
-    monkeypatch.setattr(sys, "argv", [module, *case.argv])
-    with pytest.raises(SystemExit) as exc:
-        runpy.run_module(module, run_name="__main__", alter_sys=True)
-    output = capsys.readouterr()
-    assert (exc.value.code, output.out, output.err) == (expected["returncode"], stdout, stderr)
+    case = CASES[name]
+    capture = json.loads((FIXTURES / "predecessor" / f"{name}.json").read_text(encoding="utf-8"))
+    cli = next(cli for cli in CLIS if cli.module == case.module)
+    docs = documents(cli)
+    by_file = {fixture: docs[option] for option, (fixture, _) in cli.inputs.items()}
+    for fixture, path, *value in capture["changes"]:
+        node: Any = by_file[fixture]
+        for key in path[:-1]:
+            node = node[key]
+        if value:
+            # JSON has no date: read the value as the registry's YAML would.
+            node[path[-1]] = yaml.safe_load(value[0]) if isinstance(value[0], str) else value[0]
+        else:
+            del node[path[-1]]
+    trees = {repo: {**files, **case.sources} for repo, files in cli.trees.items()}
+    kept = {repo: {name: text for name, text in files.items() if text is not None} for repo, files in trees.items()}
+    status = run(cli._replace(trees=kept), docs, tmp_path)
+    now = capsys.readouterr()
+    assert status == (capture["returncode"] if case.status is None else case.status), now.out + now.err
+    before = _subjects(capture["stdout"] + "\n" + capture["stderr"]) if capture["returncode"] else set()
+    after = _subjects(now.out + now.err.replace("NOTE", "")) if status else set()
+    assert after == before | set(case.added)

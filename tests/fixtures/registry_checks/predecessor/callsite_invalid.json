@@ -1,0 +1,23 @@
+{
+  "predecessor": "validate_llm_callsite_registry.py",
+  "argv": [
+    "--drift",
+    "--sibling-repo",
+    "app=app"
+  ],
+  "changes": [
+    [
+      "callsite_registry.yaml",
+      [
+        "callsites",
+        2,
+        "dlp_coverage",
+        "execution_host"
+      ],
+      "lambda"
+    ]
+  ],
+  "returncode": 1,
+  "stdout": "",
+  "stderr": "❌ LLM_CALLSITE_REGISTRY.yaml validation failure:\n   planned: dlp_coverage.mechanism is 'egress_proxy' but execution_host is 'lambda', which cannot re..."
+}

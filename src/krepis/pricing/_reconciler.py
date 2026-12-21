@@ -49,15 +49,14 @@ Each consumer maps these to its own schema (registry: ``cost_per_1m_input``,
 
 from __future__ import annotations
 
-import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Optional, SupportsFloat, SupportsIndex, Union, cast
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
-from krepis._registry_check_inputs import InputError, Name, load_input, read_input
-from krepis.model_registry import LITELLM_CACHE_READ_PRICE_FIELDS, LITELLM_PRICE_FIELDS
+from krepis._registry_check import InputError, fetch_text, load, parse
+from krepis.model_registry import LITELLM_CACHE_READ_PRICE_FIELDS, LITELLM_PRICE_FIELDS, Name
 
 Document = Mapping[str, object]
 Catalogue = Mapping[str, Document]
@@ -68,7 +67,6 @@ _LITELLM_URL = (
     "model_prices_and_context_window.json"
 )
 _OPENROUTER_URL = "https://openrouter.ai/api/v1/models"
-_HTTP_TIMEOUT = 30
 
 # Tolerance for comparison, by field class.
 _REL_TOL = 1e-9                # exact comparison (limits)
@@ -91,7 +89,9 @@ LITELLM_PREFIXES = {
     "deepseek": ("deepseek/", ""),
     "xai": ("xai/", ""),
     "moonshot": ("moonshot/", ""),
-    "zhipu": ("zhipu/", ""),
+    # LiteLLM lists Zhipu under the vendor's international brand.
+    "zhipu": ("zai/", ""),
+    "deepinfra": ("deepinfra/", ""),
     "anthropic": ("anthropic/", ""),
     "gemini": ("gemini/", ""),
 }
@@ -191,41 +191,32 @@ def _card(catalogue: str, key: str, card: Document, schema: type[BaseModel]) -> 
     try:
         return schema.model_validate(card).model_dump(exclude_unset=True)
     except ValidationError as exc:
-        raise InputError(f"{catalogue} card {key!r}", exc) from exc
-
-
-def _fetch_text(url: str) -> str:
-    if not url.startswith("https://"):
-        raise ValueError("only HTTPS sources are permitted")
-    with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT) as response:  # noqa: S310
-        if response.status != 200:
-            raise OSError(f"HTTP {response.status}")
-        return response.read().decode("utf-8")
+        fields = sorted({str(error["loc"][0]) if error["loc"] else "prices" for error in exc.errors()})
+        raise InputError(f"{catalogue} card {key!r}", f"malformed {', '.join(fields)}") from exc
 
 
 def load_litellm_prices(offline: Optional[str] = None) -> Catalogue:
     """Return the validated LiteLLM price database keyed by model name."""
+    schema = _LITELLM_CATALOGUE.validate_python
     if offline:
-        return load_input(Path(offline), _LITELLM_CATALOGUE.validate_python, format="json")
-    return read_input(
-        _LITELLM_URL, lambda: _fetch_text(_LITELLM_URL),
-        _LITELLM_CATALOGUE.validate_python, format="json",
-    )
+        return load(Path(offline), schema, format="json")
+    return parse(_LITELLM_URL, fetch_text(_LITELLM_URL), schema, format="json")
 
 
 def load_openrouter_models(offline: Optional[str] = None) -> Catalogue:
     """Return the validated OpenRouter model catalogue keyed by slug."""
+    schema = _OpenRouterCatalogue.model_validate
     if offline:
-        catalogue = load_input(Path(offline), _OpenRouterCatalogue.model_validate, format="json")
+        catalogue = load(Path(offline), schema, format="json")
     else:
-        catalogue = read_input(
-            _OPENROUTER_URL, lambda: _fetch_text(_OPENROUTER_URL),
-            _OpenRouterCatalogue.model_validate, format="json",
-        )
-    return {
+        catalogue = parse(_OPENROUTER_URL, fetch_text(_OPENROUTER_URL), schema, format="json")
+    models = {
         model.id: cast(Document, model.model_dump(exclude_unset=True))
         for model in catalogue.data
     }
+    if len(models) != len(catalogue.data):
+        raise InputError(offline or _OPENROUTER_URL, "a model id is listed twice")
+    return models
 
 
 # ── normalisation helpers ───────────────────────────────────────────────────

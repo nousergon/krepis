@@ -1,0 +1,60 @@
+{
+  "predecessor": "check_model_group_membership_drift.py",
+  "argv": [
+    "--repo-root",
+    ".."
+  ],
+  "changes": [
+    [
+      "model_registry.yaml",
+      [
+        "models",
+        0,
+        "group"
+      ],
+      "ultra"
+    ],
+    [
+      "model_registry.yaml",
+      [
+        "models",
+        1,
+        "group"
+      ],
+      "ghost"
+    ],
+    [
+      "model_registry.yaml",
+      [
+        "models",
+        4,
+        "group"
+      ],
+      "high"
+    ],
+    [
+      "model_registry.yaml",
+      [
+        "models",
+        4,
+        "group_role"
+      ],
+      "fallback"
+    ],
+    [
+      "model_registry.yaml",
+      [
+        "model_groups",
+        "ultra"
+      ],
+      [
+        "gamma",
+        "delta",
+        "old"
+      ]
+    ]
+  ],
+  "returncode": 1,
+  "stdout": "",
+  "stderr": "Model/group membership contract VIOLATED (5 finding(s)) in ../LLM_MODEL_REGISTRY.yaml:\n  - model 'alpha' (status='active') declares group='ultra' but is absent from model_groups['ultra']=...\n  - model 'beta' declares group='ghost', which does not exist in model_groups at all (known: ['high'...\n  - model 'old' carries excluded_from_group_reason AND group='high'. A row that is deliberately out...\n  - model 'old' carries excluded_from_group_reason AND group_role='fallback'. A row that is delibera...\n  - model 'old' carries excluded_from_group_reason ('Superseded.') yet appears in model_groups['ultr..."
+}

@@ -51,15 +51,24 @@ so it is a parameter rather than a branch: an in-process router needs the key's
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterable
 from datetime import date, datetime
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
-from typing import Annotated, Any, Dict, Iterator, List, Literal, Optional, Tuple, cast
+from typing import (
+    Annotated, Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast, get_args,
+)
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AfterValidator, BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator,
+)
+
+from krepis import thinking as _thinking
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +80,13 @@ RegistryMapping = Dict[str, Any]
 # from YAML, and a ``Dict[str, Any]`` parameter turns each call into a new
 # reportUnknownArgumentType error in their CI (krepis#309 lesson).
 RegistryEntryArg = Any  # pyright: ignore[reportExplicitAny]
+
+#: Every value a row's ``status`` may take, in any section of the registry.
+Status = Literal["active", "deprecated", "unavailable", "pending"]
+#: How a request reaches the model. Decides the wire format and the credential.
+Route = Literal["egress_proxy", "openrouter", "direct"]
+#: Where a caller runs (``krepis.router.EXEC_CONTEXTS`` is this list).
+ExecContext = Literal["laptop", "ec2", "lambda", "ci"]
 
 #: Statuses excluded from every generated surface.
 #:
@@ -88,7 +104,7 @@ RegistryEntryArg = Any  # pyright: ignore[reportExplicitAny]
 #: Model-router-policy R4 makes this the derivation layer's job specifically:
 #: deprecated rows MAY remain in the registry as documentation, and it is
 #: derivation that must filter them out.
-EXCLUDED_STATUSES = frozenset({"deprecated", "unavailable", "pending"})
+EXCLUDED_STATUSES: "frozenset[str]" = frozenset(get_args(Status)) - {"active"}
 
 #: Placeholder credential for any route whose real key lives in the egress
 #: proxy (model-router-policy R25 key isolation: the router process holds a
@@ -524,6 +540,229 @@ def load_registry(path: Optional[Path] = None) -> Registry:
     return Registry(resolved, cast("RegistryMapping", doc))
 
 
+# ── The registry's schema ────────────────────────────────────────────────
+#
+# Every field the registry may carry, declared once. The registry checks parse
+# the whole file through :class:`ModelRegistryDocument`, so a misspelled,
+# renamed or unknown field stops them. :func:`load_registry` stays tolerant on
+# purpose: a consumer pinned to an older krepis must keep routing when a newer
+# registry adds a field. The checks gate the file before it is published.
+
+
+class Strict(BaseModel):
+    """No unknown field, no coercion, no input value in an error."""
+
+    model_config = ConfigDict(
+        extra="forbid", strict=True, allow_inf_nan=False, hide_input_in_errors=True
+    )
+
+
+def _url(value: str) -> str:
+    try:
+        parts = urlsplit(value)
+        valid = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+    except ValueError:  # its text quotes the URL
+        valid = False
+    if not valid:
+        raise ValueError("expected an absolute http or https URL")
+    return value
+
+
+#: One line with no surrounding blanks: an id, a name or a hostname.
+Name = Annotated[str, Field(max_length=512, pattern=r"^\S(.*\S)?$")]
+#: Any text that is not blank.
+Text = Annotated[str, Field(pattern=r"\S")]
+Url = Annotated[str, AfterValidator(_url)]
+#: The integer 1; ``true`` and ``1.0`` are refused.
+SchemaVersion = Annotated[int, Field(ge=1, le=1)]
+_Count = Annotated[int, Field(gt=0)]
+_Price = Annotated[float, Field(ge=0)]
+_Members = Annotated[List[Name], Field(min_length=1)]
+#: The provider facts a row declares that an upstream catalogue also publishes.
+UpstreamField = Literal[
+    "cost_per_1m_input", "cost_per_1m_output", "cost_per_1m_cache_read",
+    "max_context_tokens", "max_output_tokens",
+]
+
+
+class Capabilities(Strict):
+    """What the route accepts. Adapters branch on these and nothing else."""
+
+    web_search: bool
+    tool_choice: bool
+    prompt_caching: bool
+    automatic_prefix_caching: bool
+    batches: bool
+    streaming: Optional[bool] = None
+    cache_min_tokens: Optional[_Count] = None
+    cache_min_tokens_source: Optional[Literal["measured", "published", "unmeasured"]] = None
+    cache_ttl_seconds: Optional[_Count] = None
+
+
+class Reasoning(Strict):
+    exclude: Optional[bool] = None
+    effort: Optional[Name] = None
+
+
+class ThinkingSwitch(Strict):
+    type: Name
+
+
+class RequestParams(Strict):
+    max_tokens: _Count
+    structured_outputs: Optional[bool] = None
+    reasoning: Optional[Reasoning] = None
+    thinking: Optional[ThinkingSwitch] = None
+    cache_control: Optional[bool] = None
+
+
+class Endpoints(Strict):
+    """Base URL per wire format."""
+
+    openai: Optional[Url] = None
+    anthropic: Optional[Url] = None
+
+    @model_validator(mode="after")
+    def _one_wire(self) -> "Endpoints":
+        if self.openai is None and self.anthropic is None:
+            raise ValueError("declare the base URL of at least one wire")
+        return self
+
+
+class ThinkingLevels(Strict):
+    wire: Literal["openai", "anthropic"]
+    default: Name
+    levels: List[Name]
+    params: Dict[Name, Dict[str, JsonValue]]
+    source: Url
+
+    @model_validator(mode="after")
+    def _levels_are_closed(self) -> "ThinkingLevels":
+        _thinking.parse(self.model_dump())
+        return self
+
+
+class ModelRow(Strict):
+    """One API deployment."""
+
+    id: Name
+    name: Name
+    provider: Name
+    route: Route
+    model: Name
+    status: Status
+    reachable_from: List[ExecContext] = Field(min_length=1)
+    endpoints: Endpoints
+    params: RequestParams
+    capabilities: Capabilities
+    execution_transport: Optional[Literal["api"]] = None
+    native_egress: Optional[bool] = None
+    chaos_probe: Optional[bool] = None
+    api_key_env: Optional[Name] = None
+    api_base: Optional[Url] = None
+    upstream_host: Optional[Name] = None
+    openrouter_provider_pinning: Optional[Dict[str, JsonValue]] = None
+    rpm: Optional[_Count] = None
+    tpm: Optional[_Count] = None
+    cost_per_1m_input: Optional[_Price] = None
+    cost_per_1m_output: Optional[_Price] = None
+    cost_per_1m_cache_read: Optional[_Price] = None
+    max_context_tokens: Optional[_Count] = None
+    max_output_tokens: Optional[_Count] = None
+    #: Field -> why ours deliberately differs from, or is missing in, upstream.
+    pricing_overrides: Dict[UpstreamField, Text] = Field(default_factory=dict)
+    thinking: Optional[Union[Literal["unknown"], ThinkingLevels]] = None
+    group: Optional[Name] = None
+    group_role: Optional[Literal["primary", "fallback"]] = None
+    excluded_from_group: Optional[Name] = None
+    excluded_from_group_reason: Optional[Text] = None
+    notes: Optional[Text] = None
+
+
+class GroupVisibility(Strict):
+    public: Name
+    private: Name
+
+
+class DisjointnessExemption(Strict):
+    """A dated exception for one exact provider and model pair."""
+
+    groups: List[Name] = Field(min_length=2, max_length=2)
+    provider: Name
+    model: Name
+    ruled_by: Name
+    ruled: date
+    expires: date
+    reason: Text
+
+    @model_validator(mode="after")
+    def _dates_are_ordered(self) -> "DisjointnessExemption":
+        if self.expires < self.ruled:
+            raise ValueError("expires precedes ruled")
+        return self
+
+
+class BalanceApi(Strict):
+    available: bool
+    reason: Optional[Text] = None
+    endpoint: Optional[Url] = None
+    method: Optional[Literal["GET", "POST"]] = None
+    auth: Optional[Name] = None
+    headroom_field: Optional[Name] = None
+    notes: Optional[Text] = None
+
+
+class ProviderBilling(Strict):
+    billing_model: Name
+    balance_api: BalanceApi
+    ssm_key: Name
+    dashboard: Url
+    manual_check_required: Optional[bool] = None
+    typical_weekly_usd: Optional[_Price] = None
+    headroom_floor_multiple: Optional[_Price] = None
+    headroom_floor_usd_fallback: Optional[_Price] = None
+
+
+class NativeMetadata(Strict):
+    """The released wire contract, ``native_entry_schema.json``."""
+
+    schema_version: SchemaVersion
+    adapter_id: Name
+    processors: _Members
+    execution_class: Name
+    billing: Name
+    qualification_ref: Name
+    deployment_ref: Name
+    served_models: _Members
+
+    @model_validator(mode="after")
+    def _lists_are_sets(self) -> "NativeMetadata":
+        if _repeated(self.processors) or _repeated(self.served_models):
+            raise ValueError("processors and served_models must not repeat a value")
+        return self
+
+
+class NativeRow(Strict):
+    """A subscription execution target: no API price, credential or endpoint."""
+
+    id: Name
+    name: Name
+    provider: Name
+    model: Name
+    status: Status
+    execution_transport: Literal["native"]
+    native: NativeMetadata
+    router_qualified: Optional[bool] = None
+
+
+class NativeRegistryDocument(Strict):
+    """A namespace apart from the API readers' rows and groups."""
+
+    schema_version: SchemaVersion
+    models: List[NativeRow] = Field(min_length=1)
+    model_groups: Dict[Name, _Members] = Field(min_length=1)
+
+
 # ── Agent CLIs (top-level ``agent_registry``) ────────────────────────────
 #
 # An agent row names a command-line agent run on a subscription (for example
@@ -534,76 +773,40 @@ def load_registry(path: Optional[Path] = None) -> Registry:
 # snapshot ever sees it. Parsed only on request: a malformed agent section
 # fails agent resolution, never an API resolve.
 
-class AgentRunsVia(BaseModel):
-    """How to run the CLI non-interactively. A command, never a credential."""
+#: Agent row fields copied into a resolve answer (all but id, kind, status, runs_via).
+AGENT_ANSWER_FIELDS = ("name", "family", "provider", "billing", "credential_type")
 
-    model_config = ConfigDict(extra="forbid", strict=True)
-    argv: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r"\S")]] = (
-        Field(min_length=1)
-    )
+
+class AgentRunsVia(Strict):
+    """How to run the CLI non-interactively. A command, never a credential.
+
+    ``stdin`` writes the prompt to the CLI's standard input. ``arg`` appends it
+    as the final argv item, for a CLI whose headless mode takes it only there:
+    it is then visible in the host's process list and bounded by the OS
+    argument-length limit, so prefer ``stdin`` wherever the CLI supports it.
+    """
+
+    argv: List[Text] = Field(min_length=1)
     prompt: Literal["stdin", "arg"]
 
 
-class AgentEntry(BaseModel):
-    """An agent CLI run on a subscription.
-
-    ``credential_type`` names the KIND of sign-in the CLI uses. The row never
-    carries a credential value, an SSM name or a path to a credential file.
-    """
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    id: str = Field(min_length=1, max_length=512, pattern=r"^[a-z0-9][a-z0-9.-]*$")
-    name: str = Field(min_length=1, max_length=512, pattern=r"\S")
+class AgentEntry(Strict):
+    id: Name
+    name: Name
     kind: Literal["agent"]
-    family: Literal["openai", "anthropic", "xai"]
-    provider: Literal["openai", "anthropic", "cursor"]
-    status: Literal["active", "deprecated", "unavailable", "pending"]
-    billing: Literal["subscription"]
-    credential_type: Literal[
-        "chatgpt_subscription_login",
-        "claude_subscription_login",
-        "cursor_subscription_login",
-    ]
+    family: Name
+    provider: Name
+    status: Status
+    billing: Name
+    credential_type: Name
     runs_via: AgentRunsVia
 
 
-class AgentRegistryDocument(BaseModel):
-    """Agent CLIs by id, and agent groups. Outside every API and native index."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    schema_version: Literal[1]
-
-    @field_validator("schema_version", mode="before")
-    @classmethod
-    def strict_schema_version(cls, value: object) -> object:
-        if type(value) is not int:
-            raise ValueError("schema_version 1 must be an integer")
-        return value
-
-    agents: list[AgentEntry] = Field(min_length=1)
-    agent_groups: dict[str, list[str]] = Field(min_length=1)
-    plans: dict[str, str] = Field(default_factory=dict)
-
-
-#: Fields every agent row must carry, and nothing else.
-AGENT_FIELDS = frozenset(AgentEntry.model_fields)
-#: Agent row fields copied into a resolve answer (all but id, kind, status, runs_via).
-AGENT_ANSWER_FIELDS = ("name", "family", "provider", "billing", "credential_type")
-#: Fields of an agent row's ``runs_via`` mapping (how to run the CLI).
-AGENT_RUNS_VIA_FIELDS = frozenset(AgentRunsVia.model_fields)
-#: How an agent CLI receives its prompt: ``stdin`` writes it to the CLI's
-#: standard input; ``arg`` appends it as the final argv item, after every
-#: ``runs_via.argv`` entry, for a CLI whose headless mode takes the prompt
-#: only as an argument. An ``arg`` prompt is visible in the host's process
-#: list and bounded by the OS argument-length limit, so prefer ``stdin``
-#: wherever the CLI supports it.
-AGENT_PROMPT_CHANNELS = frozenset({"stdin", "arg"})
-
-
-def _identity(value: object, what: str) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > 512:
-        raise ValueError(f"agent registry: {what} must be a nonblank string")
-    return value
+class AgentRegistryDocument(Strict):
+    schema_version: SchemaVersion
+    agents: List[AgentEntry] = Field(min_length=1)
+    agent_groups: Dict[Name, Annotated[List[Name], Field(min_length=1)]]
+    plans: Dict[Name, Name] = Field(default_factory=dict)
 
 
 class AgentRegistry:
@@ -611,36 +814,26 @@ class AgentRegistry:
 
     def __init__(self, section: object, api: Registry) -> None:
         body = AgentRegistryDocument.model_validate(section)
-        self.agents: Dict[str, RegistryMapping] = {}
-        for row in body.agents:
-            entry = row.model_dump()
-            if entry["id"] in self.agents:
-                raise ValueError(f"agent registry: duplicate agent id {entry['id']!r}")
-            self.agents[entry["id"]] = entry
-        self.groups: Dict[str, List[str]] = {}
-        for group, members in body.agent_groups.items():
-            name = _identity(group, "agent group name")
-            if not members:
-                raise ValueError(f"agent registry: group {name!r} needs a nonempty member list")
-            ids = [_identity(m, f"member of {name!r}") for m in members]
-            if len(set(ids)) != len(ids) or not set(ids) <= set(self.agents):
-                raise ValueError(f"agent registry: group {name!r} needs unique known agent ids")
-            self.groups[name] = ids
+        self.agents: Dict[str, RegistryMapping] = {row.id: row.model_dump() for row in body.agents}
+        self.groups: Dict[str, List[str]] = dict(body.agent_groups)
+        #: Plan name (what is paid for) -> the agent or API name that serves it.
+        self.plans: Dict[str, str] = dict(body.plans)
+        for mid in _repeated(row.id for row in body.agents):
+            raise ValueError(f"agent registry: duplicate agent id {mid!r}")
+        for group, ids in self.groups.items():
+            if _repeated(ids) or not set(ids) <= set(self.agents):
+                raise ValueError(f"agent registry: group {group!r} needs unique known agent ids")
         api_names = set(api.models) | set(api.groups)
-        clash = sorted(api_names & (set(self.agents) | set(self.groups)))
-        if clash:
-            raise ValueError(f"agent registry: names also used by API models or groups: {clash}")
-        # Plan name (what is paid for) -> the agent or API name that serves it.
-        names = api_names | set(self.agents) | set(self.groups)
-        self.plans: Dict[str, str] = {}
-        for plan, target in body.plans.items():
-            plan_name = _identity(plan, "plan name")
-            target_name = _identity(target, f"target of plan {plan_name!r}")
-            if target_name not in names:
-                raise ValueError(f"agent registry: plan {plan_name!r} names unknown target {target_name!r}")
-            if plan_name != target_name and plan_name in names:
-                raise ValueError(f"agent registry: plan name {plan_name!r} is already another registry name")
-            self.plans[plan_name] = target_name
+        own_names = set(self.agents) | set(self.groups)
+        if api_names & own_names:
+            raise ValueError(
+                f"agent registry: names also used by API models or groups: {sorted(api_names & own_names)}")
+        names = api_names | own_names
+        for plan, target in self.plans.items():
+            if target not in names:
+                raise ValueError(f"agent registry: plan {plan!r} names unknown target {target!r}")
+            if plan != target and plan in names:
+                raise ValueError(f"agent registry: plan name {plan!r} is already another registry name")
 
 
 def load_agents(registry: Registry) -> AgentRegistry:
@@ -648,6 +841,99 @@ def load_agents(registry: Registry) -> AgentRegistry:
     if "agent_registry" not in registry.doc:
         raise ValueError(f"registry at {registry.path} declares no agent_registry")
     return AgentRegistry(registry.doc["agent_registry"], registry)
+
+
+class ModelRegistryDocument(Strict):
+    """The whole registry file, with every cross-reference resolved."""
+
+    schema_version: SchemaVersion
+    models: List[ModelRow] = Field(min_length=1)
+    model_groups: Dict[Name, _Members] = Field(min_length=1)
+    group_visibility: Dict[Name, GroupVisibility] = Field(default_factory=dict)
+    group_disjointness_exemptions: List[DisjointnessExemption] = Field(default_factory=list)
+    provider_billing: Dict[Name, ProviderBilling] = Field(default_factory=dict)
+    native_registry: Optional[NativeRegistryDocument] = None
+    agent_registry: Optional[AgentRegistryDocument] = None
+
+    @field_validator("native_registry", "agent_registry", mode="before")
+    @classmethod
+    def _present_means_declared(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("must be a mapping when present")
+        return value
+
+    @model_validator(mode="after")
+    def _references_resolve(self) -> "ModelRegistryDocument":
+        problems = _membership_problems(self.models, self.model_groups)
+        ids = {row.id for row in self.models}
+        for group, visibility in self.group_visibility.items():
+            if group not in self.model_groups or not {visibility.public, visibility.private} <= ids:
+                problems.append(f"group_visibility {group!r} names an unknown group or model")
+        for exemption in self.group_disjointness_exemptions:
+            if not set(exemption.groups) <= set(self.model_groups):
+                problems.append(f"a disjointness exemption names an unknown group: {exemption.groups}")
+        unknown = sorted(set(self.provider_billing) - {row.provider for row in self.models})
+        if unknown:
+            problems.append(f"provider_billing names providers no model row has: {unknown}")
+        names = ids | set(self.model_groups)
+        groups = dict(self.model_groups)
+        if self.native_registry is not None:
+            native_ids = [row.id for row in self.native_registry.models]
+            native = set(native_ids) | set(self.native_registry.model_groups)
+            problems += [f"native id {mid!r} is declared twice" for mid in _repeated(native_ids)]
+            if names & native:
+                problems.append(f"API and native names overlap: {sorted(names & native)}")
+            for group, members in self.native_registry.model_groups.items():
+                if _repeated(members) or not set(members) <= set(native_ids):
+                    problems.append(f"native group {group!r} needs unique members from its own rows")
+            names |= native
+            groups.update(self.native_registry.model_groups)
+        if self.agent_registry is not None:
+            taken = Registry(Path(), {
+                "models": [{"id": name} for name in names - set(groups)], "model_groups": groups,
+            })
+            _ = AgentRegistry(self.agent_registry, taken)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+
+def _repeated(values: Iterable[str]) -> List[str]:
+    return [value for value, count in Counter(values).items() if count > 1]
+
+
+def _membership_problems(rows: List[ModelRow], groups: Dict[str, List[str]]) -> List[str]:
+    """Row declarations and member lists must agree in both directions.
+
+    A row may serve several groups, so ``group`` names its home group: the home
+    group lists the row, and every listed row has a home. A row left out on
+    purpose names the group and the reason instead, and is in no list.
+    """
+    by_id = {row.id: row for row in rows}
+    listed = {mid for members in groups.values() for mid in members}
+    problems = [f"model id {mid!r} is declared twice" for mid in _repeated(row.id for row in rows)]
+    for group, members in groups.items():
+        problems += [f"group {group!r} lists {mid!r} twice" for mid in _repeated(members)]
+        problems += [
+            f"group {group!r} lists unknown model {mid!r}" if mid not in by_id
+            else f"group {group!r} lists {mid!r}, which declares no home group"
+            for mid in members if mid not in by_id or by_id[mid].group is None
+        ]
+    for row in rows:
+        if row.group is not None and row.id not in groups.get(row.group, []):
+            problems.append(f"model {row.id!r} declares group {row.group!r}, which does not list it")
+        if (row.group is None) != (row.group_role is None):
+            problems.append(f"model {row.id!r} needs both group and group_role, or neither")
+        if (row.excluded_from_group is None) != (row.excluded_from_group_reason is None):
+            problems.append(
+                f"model {row.id!r} needs both excluded_from_group and its reason, or neither")
+        if row.excluded_from_group is not None:
+            if row.excluded_from_group not in groups:
+                problems.append(
+                    f"model {row.id!r} is excluded from unknown group {row.excluded_from_group!r}")
+            if row.group is not None or row.id in listed:
+                problems.append(f"model {row.id!r} is excluded from its group and also a member")
+    return problems
 
 
 # ── Per-entry derived facts ──────────────────────────────────────────────

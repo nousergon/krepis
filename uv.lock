@@ -1458,7 +1458,7 @@ wheels = [
 
 [[package]]
 name = "krepis"
-version = "0.59.169"
+version = "0.59.168"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
@@ -1489,9 +1489,6 @@ flow-doctor = [
 openai = [
     { name = "openai" },
 ]
-registry = [
-    { name = "jsonschema" },
-]
 router-tools = [
     { name = "nousergon-lib" },
     { name = "psutil" },
@@ -1508,7 +1505,6 @@ requires-dist = [
     { name = "exchange-calendars", marker = "python_full_version >= '3.10' and extra == 'dev'", specifier = ">=4.0" },
     { name = "flow-doctor", marker = "extra == 'flow-doctor'", specifier = ">=0.16.0" },
     { name = "jsonschema", marker = "extra == 'dev'", specifier = ">=4.0" },
-    { name = "jsonschema", marker = "extra == 'registry'", specifier = ">=4.0" },
     { name = "litellm", marker = "python_full_version >= '3.11' and extra == 'dev'", specifier = ">=1.0,<1.109" },
     { name = "litellm", marker = "python_full_version < '3.11' and extra == 'dev'", specifier = ">=1.0,<1.97" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
@@ -1524,7 +1520,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "requests", specifier = ">=2.31" },
 ]
-provides-extras = ["registry", "flow-doctor", "anthropic", "openai", "webpush", "router-tools", "agent-slot-host", "dev"]
+provides-extras = ["flow-doctor", "anthropic", "openai", "webpush", "router-tools", "agent-slot-host", "dev"]
 
 [[package]]
 name = "litellm"

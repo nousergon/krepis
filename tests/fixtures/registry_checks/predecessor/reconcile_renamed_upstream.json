@@ -1,0 +1,26 @@
+{
+  "predecessor": "reconcile_llm_model_registry.py",
+  "argv": [
+    "--registry",
+    "LLM_MODEL_REGISTRY.yaml",
+    "--check",
+    "--offline-litellm",
+    "litellm.json",
+    "--offline-openrouter",
+    "openrouter.json"
+  ],
+  "changes": [
+    [
+      "litellm.json",
+      [
+        "delta-model"
+      ],
+      {
+        "input_cost_per_token_v2": 1e-06
+      }
+    ]
+  ],
+  "returncode": 0,
+  "stdout": "Sources: litellm=2 models, openrouter=1 models\n\n✅ No price or context-limit drift vs upstream.",
+  "stderr": ""
+}
