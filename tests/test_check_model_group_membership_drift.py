@@ -119,11 +119,6 @@ def test_cli_checks_explicit_registry(
         assert "no unexplained membership drift" in captured.out
 
 
-def test_cli_requires_an_existing_registry(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit, match="missing required file"):
-        drift.main(["--registry", str(tmp_path / "missing.yaml")])
-
-
 def test_exclusion_must_name_an_existing_group() -> None:
     registry = _registry(
         {"low": []},

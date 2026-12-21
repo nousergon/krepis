@@ -30,11 +30,13 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import Literal, NoReturn, cast
 
 import yaml
+from pydantic import BaseModel, ConfigDict
 
-from ._registry_validation_inputs import CallsiteInputs, read_document, read_inputs
+from ._registry_check_inputs import InputError, load_input, read_document, read_file
+from ._registry_validation_inputs import CallsiteInputs, read_inputs
 from .llm_trace import CAPTURE_FULL, CAPTURE_HASH_ONLY
 from .model_registry import Registry, entry_transport
 
@@ -919,17 +921,19 @@ def load_necessity_baseline(path: Path, registry: Path) -> frozenset[str]:
     return frozenset(ids)
 
 
+class _CallsiteDocument(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    schema_version: Literal[1]
+    callsites: list[object]
+
+
 def _load_callsites(
     path: Path, models: _ModelIndex, policy: CallsiteInputs
 ) -> list[_Callsite]:
-    doc = read_document(path)
-    if "schema_version" not in doc:
-        _fail("missing top-level 'schema_version'")
-    rows = doc.get("callsites")
-    if not isinstance(rows, list):
-        _fail("'callsites' must be a list")
+    rows = load_input(path, _CallsiteDocument.model_validate).callsites
     seen: set[str] = set()
-    for index, entry in enumerate(cast("list[object]", rows)):
+    for index, entry in enumerate(rows):
         _validate_entry(entry, index, seen, models, policy)
     return cast("list[_Callsite]", rows)
 
@@ -1131,14 +1135,11 @@ def _run_emitted_id_check(
         allowances = grandfathered.get(repo, {})
         emitted: set[str] = set()
         for rel in _python_sources(root):
+            source = root / rel
             try:
-                pairs = emitted_callsite_ids((root / rel).read_text(encoding="utf-8"))
-            except (SyntaxError, UnicodeDecodeError, OSError) as exc:
-                print(
-                    f"  ⚠  emitted-id: could not parse {repo}/{rel}: {exc}",
-                    file=sys.stderr,
-                )
-                continue
+                pairs = emitted_callsite_ids(read_file(source))
+            except SyntaxError as exc:
+                raise InputError(source, exc) from exc
             for cid, line in pairs:
                 emitted.add(cid)
                 if (
@@ -1227,11 +1228,7 @@ def _run_presence_check(
         all_patterns.extend(TS_PATTERNS)
         for candidate in candidates:
             fp = root / candidate
-            try:
-                text = fp.read_text(encoding="utf-8")
-            except (OSError, UnicodeError) as exc:
-                print(f"  ⚠  could not read {fp}: {exc}", file=sys.stderr)
-                continue
+            text = read_file(fp)
             rel = str(candidate)
             ext = fp.suffix
             for pattern in all_patterns:
@@ -1305,7 +1302,7 @@ def main(argv: list[str] | None = None) -> None:
             )
         for repo, root in roots.items():
             if not root.is_dir():
-                _fail(f"repository_roots.{repo}: {root} is not a directory")
+                raise InputError(root, f"repository_roots.{repo} is not a directory")
         for repo, manifest in delegated.items():
             if repo not in roots or not manifest.is_file():
                 _fail(
@@ -1322,8 +1319,10 @@ def main(argv: list[str] | None = None) -> None:
         if args.presence:
             print("Running presence check...")
             _run_presence_check(callsites, roots)
+    except InputError as exc:
+        raise SystemExit(exc.report()) from None
     except (OSError, ValueError) as exc:
-        _fail(str(exc))
+        raise SystemExit(InputError(baseline_path, exc).report()) from None
 
 
 if __name__ == "__main__":

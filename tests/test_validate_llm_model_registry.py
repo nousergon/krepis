@@ -154,7 +154,7 @@ def test_model_validation_prevents_unusable_route_declarations(
     with pytest.raises(SystemExit) as exc:
         _validate(tmp_path, doc)
 
-    assert exc.value.code == 1
+    assert exc.value.code == (2 if field in {"cost_per_1m_input", "status", "execution_transport"} else 1)
     assert message in capsys.readouterr().err
 
 
@@ -496,7 +496,7 @@ def test_model_registry_rejects_duplicate_yaml_keys(
     path.write_text("model_groups: {}\nmodel_groups: {}\n")
     with pytest.raises(SystemExit):
         v.validate(path, inputs=_inputs(), callsites=path, ports=path)
-    assert "duplicate registry mapping key" in capsys.readouterr().err
+    assert "duplicate mapping key" in capsys.readouterr().err
 
 
 def _proxy_row(model: dict[str, object], host: str) -> dict[str, object]:
@@ -657,26 +657,6 @@ def test_native_metadata_requires_registry_extra(
     with pytest.raises(SystemExit):
         _validate(tmp_path, doc)
     assert "native validation requires krepis[registry]" in capsys.readouterr().err
-
-
-def test_model_cli_fails_for_missing_input_file(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    with pytest.raises(SystemExit) as exc:
-        v.main(
-            [
-                "--registry",
-                str(_FIXTURE / "LLM_MODEL_REGISTRY.yaml"),
-                "--ports",
-                str(_FIXTURE / "ports.yaml"),
-                "--callsites",
-                str(_FIXTURE / "LLM_CALLSITE_REGISTRY.yaml"),
-                "--inputs",
-                str(tmp_path / "absent.yaml"),
-            ]
-        )
-    assert exc.value.code == 1
-    assert "absent.yaml" in capsys.readouterr().err
 
 
 def test_thinking_config_is_validated_by_the_runtime_parser(

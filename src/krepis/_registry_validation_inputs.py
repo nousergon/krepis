@@ -2,49 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable
 from pathlib import Path
-from typing import Annotated, Literal, TypeVar, cast
+from typing import Literal, TypeVar
 
-import yaml
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    PositiveInt,
-    StringConstraints,
-    field_validator,
-)
-from yaml.nodes import MappingNode
+from pydantic import BaseModel, ConfigDict, PositiveInt, field_validator
 
-Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-
-
-class RegistryLoader(yaml.SafeLoader):
-    """Reject duplicate keys before a validation rule can miss an overwritten value."""
-
-    def construct_mapping(
-        self, node: MappingNode, deep: bool = False
-    ) -> dict[Hashable, object]:
-        mapping = cast("dict[Hashable, object]", super().construct_mapping(node, deep))
-        if len(mapping) != len(node.value):
-            raise ValueError(f"duplicate registry mapping key near {node.start_mark}")
-        return mapping
-
-
-def read_document(path: Path, *, content: bytes | None = None) -> dict[str, object]:
-    """Read a required UTF-8 mapping, with the source in any error."""
-    try:
-        text = (
-            path.read_text(encoding="utf-8")
-            if content is None
-            else content.decode("utf-8")
-        )
-        value: object = yaml.load(text, Loader=RegistryLoader)
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        raise ValueError(f"could not read {path}: {exc}") from exc
-    if not isinstance(value, dict):
-        raise ValueError(f"{path}: top level must be a mapping")
-    return cast("dict[str, object]", value)
+from ._registry_check_inputs import Name, load_input
 
 
 class ModelInputs(BaseModel):
@@ -95,8 +58,8 @@ def read_inputs(
     path: Path, section: Literal["model", "callsite"], schema: type[_Input]
 ) -> _Input:
     """Parse the applicable section of the versioned consumer input file."""
-    try:
-        inputs = _InputFile.model_validate(read_document(path))
+    def validate(value: object) -> _Input:
+        inputs = _InputFile.model_validate(value)
         return schema.model_validate(getattr(inputs, section))
-    except ValueError as exc:
-        raise ValueError(f"{path}: invalid {section} validator inputs: {exc}") from exc
+
+    return load_input(path, validate)

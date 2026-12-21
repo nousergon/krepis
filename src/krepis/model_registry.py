@@ -57,7 +57,9 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple, cast
+from typing import Annotated, Any, Dict, Iterator, List, Literal, Optional, Tuple, cast
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -532,15 +534,63 @@ def load_registry(path: Optional[Path] = None) -> Registry:
 # snapshot ever sees it. Parsed only on request: a malformed agent section
 # fails agent resolution, never an API resolve.
 
+class AgentRunsVia(BaseModel):
+    """How to run the CLI non-interactively. A command, never a credential."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    argv: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r"\S")]] = (
+        Field(min_length=1)
+    )
+    prompt: Literal["stdin", "arg"]
+
+
+class AgentEntry(BaseModel):
+    """An agent CLI run on a subscription.
+
+    ``credential_type`` names the KIND of sign-in the CLI uses. The row never
+    carries a credential value, an SSM name or a path to a credential file.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: str = Field(min_length=1, max_length=512, pattern=r"^[a-z0-9][a-z0-9.-]*$")
+    name: str = Field(min_length=1, max_length=512, pattern=r"\S")
+    kind: Literal["agent"]
+    family: Literal["openai", "anthropic", "xai"]
+    provider: Literal["openai", "anthropic", "cursor"]
+    status: Literal["active", "deprecated", "unavailable", "pending"]
+    billing: Literal["subscription"]
+    credential_type: Literal[
+        "chatgpt_subscription_login",
+        "claude_subscription_login",
+        "cursor_subscription_login",
+    ]
+    runs_via: AgentRunsVia
+
+
+class AgentRegistryDocument(BaseModel):
+    """Agent CLIs by id, and agent groups. Outside every API and native index."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schema_version: Literal[1]
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def strict_schema_version(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("schema_version 1 must be an integer")
+        return value
+
+    agents: list[AgentEntry] = Field(min_length=1)
+    agent_groups: dict[str, list[str]] = Field(min_length=1)
+    plans: dict[str, str] = Field(default_factory=dict)
+
+
 #: Fields every agent row must carry, and nothing else.
-AGENT_FIELDS = frozenset({
-    "id", "name", "kind", "family", "provider", "status", "billing",
-    "credential_type", "runs_via",
-})
+AGENT_FIELDS = frozenset(AgentEntry.model_fields)
 #: Agent row fields copied into a resolve answer (all but id, kind, status, runs_via).
 AGENT_ANSWER_FIELDS = ("name", "family", "provider", "billing", "credential_type")
 #: Fields of an agent row's ``runs_via`` mapping (how to run the CLI).
-AGENT_RUNS_VIA_FIELDS = frozenset({"argv", "prompt"})
+AGENT_RUNS_VIA_FIELDS = frozenset(AgentRunsVia.model_fields)
 #: How an agent CLI receives its prompt: ``stdin`` writes it to the CLI's
 #: standard input; ``arg`` appends it as the final argv item, after every
 #: ``runs_via.argv`` entry, for a CLI whose headless mode takes the prompt
@@ -560,27 +610,19 @@ class AgentRegistry:
     """Agent rows by id and agent groups (declared order), validated on load."""
 
     def __init__(self, section: object, api: Registry) -> None:
-        if not isinstance(section, dict):
-            raise ValueError("agent registry: agent_registry must be a mapping")
-        body = cast(Dict[str, object], section)
-        if (set(body) - {"plans"} != {"schema_version", "agents", "agent_groups"}
-                or type(body["schema_version"]) is not int or body["schema_version"] != 1):
-            raise ValueError("agent registry: schema_version 1 with agents and agent_groups required")
-        rows, groups = body["agents"], body["agent_groups"]
-        if not isinstance(rows, list) or not rows or not isinstance(groups, dict):
-            raise ValueError("agent registry: nonempty agents list and agent_groups mapping required")
+        body = AgentRegistryDocument.model_validate(section)
         self.agents: Dict[str, RegistryMapping] = {}
-        for row in cast(List[object], rows):
-            entry = self._row(row)
+        for row in body.agents:
+            entry = row.model_dump()
             if entry["id"] in self.agents:
                 raise ValueError(f"agent registry: duplicate agent id {entry['id']!r}")
             self.agents[entry["id"]] = entry
         self.groups: Dict[str, List[str]] = {}
-        for group, members in cast(Dict[object, object], groups).items():
+        for group, members in body.agent_groups.items():
             name = _identity(group, "agent group name")
-            if not isinstance(members, list) or not members:
+            if not members:
                 raise ValueError(f"agent registry: group {name!r} needs a nonempty member list")
-            ids = [_identity(m, f"member of {name!r}") for m in cast(List[object], members)]
+            ids = [_identity(m, f"member of {name!r}") for m in members]
             if len(set(ids)) != len(ids) or not set(ids) <= set(self.agents):
                 raise ValueError(f"agent registry: group {name!r} needs unique known agent ids")
             self.groups[name] = ids
@@ -589,12 +631,9 @@ class AgentRegistry:
         if clash:
             raise ValueError(f"agent registry: names also used by API models or groups: {clash}")
         # Plan name (what is paid for) -> the agent or API name that serves it.
-        raw_plans = body.get("plans", {})
-        if not isinstance(raw_plans, dict):
-            raise ValueError("agent registry: plans must be a mapping")
         names = api_names | set(self.agents) | set(self.groups)
         self.plans: Dict[str, str] = {}
-        for plan, target in cast(Dict[object, object], raw_plans).items():
+        for plan, target in body.plans.items():
             plan_name = _identity(plan, "plan name")
             target_name = _identity(target, f"target of plan {plan_name!r}")
             if target_name not in names:
@@ -602,34 +641,6 @@ class AgentRegistry:
             if plan_name != target_name and plan_name in names:
                 raise ValueError(f"agent registry: plan name {plan_name!r} is already another registry name")
             self.plans[plan_name] = target_name
-
-    @staticmethod
-    def _row(row: object) -> RegistryMapping:
-        if not isinstance(row, dict):
-            raise ValueError("agent registry: each agent must be a mapping")
-        entry = cast(RegistryMapping, row)
-        if frozenset(entry) != AGENT_FIELDS:
-            raise ValueError(f"agent registry: agent fields must be exactly {sorted(AGENT_FIELDS)}")
-        for key in sorted(AGENT_FIELDS - {"runs_via"}):
-            _identity(entry[key], f"agent {key}")
-        if entry["kind"] != "agent":
-            raise ValueError("agent registry: kind must be 'agent'")
-        raw_runs_via: object = entry["runs_via"]
-        if not isinstance(raw_runs_via, dict):
-            raise ValueError("agent registry: runs_via needs exactly argv and prompt")
-        runs_via = cast(Dict[str, object], raw_runs_via)
-        if frozenset(runs_via) != AGENT_RUNS_VIA_FIELDS:
-            raise ValueError("agent registry: runs_via needs exactly argv and prompt")
-        argv = runs_via["argv"]
-        if not isinstance(argv, list) or not argv:
-            raise ValueError("agent registry: runs_via.argv must be a nonempty list")
-        for arg in cast(List[object], argv):
-            _identity(arg, "runs_via.argv item")
-        if runs_via["prompt"] not in AGENT_PROMPT_CHANNELS:
-            raise ValueError(
-                f"agent registry: runs_via.prompt must be one of {sorted(AGENT_PROMPT_CHANNELS)}"
-            )
-        return entry
 
 
 def load_agents(registry: Registry) -> AgentRegistry:
