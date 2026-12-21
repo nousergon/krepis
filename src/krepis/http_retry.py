@@ -74,11 +74,13 @@ def scrub_api_keys(msg: object) -> str:
 
 class HttpRetryError(RuntimeError):
     """Raised when all attempts are exhausted on a transient NETWORK error
-    (``requests.Timeout`` / ``requests.ConnectionError``) or a non-transient
-    ``RequestException``.
+    (``requests.Timeout`` / ``requests.ConnectionError``) or an error in the
+    request itself.
 
-    The message is api-key-scrubbed. The originating exception is preserved
-    as ``__cause__`` (and on ``.last_exc``); ``.label`` / ``.attempts`` carry
+    The message is api-key-scrubbed. A network error is preserved as
+    ``__cause__`` (and on ``.last_exc``). A request error can quote a header
+    value, so only its class name is kept: ``.last_exc`` is a stand-in
+    ``RequestException`` and nothing is chained. ``.label`` / ``.attempts`` carry
     context for callers that want to re-wrap (e.g. preflight's
     ``RuntimeError(... unreachable ...)``).
     """
@@ -156,8 +158,10 @@ def request_with_retry(
         **returned** — the caller decides whether to ``raise_for_status`` or
         special-case it (e.g. a 403, which is NOT in the transient set, is
         returned immediately for the caller to convert); and
-      * an exhausted NETWORK error (or a non-transient ``RequestException``
-        such as a bad URL) raises :class:`HttpRetryError` (scrubbed).
+      * an exhausted NETWORK error raises :class:`HttpRetryError` (scrubbed);
+        and
+      * a request that cannot succeed (bad URL, too many redirects, invalid
+        header) raises :class:`HttpRetryError` naming only the error's class.
 
     ``scrub`` is applied to every error string logged or raised. ``session``
     lets a caller reuse a session (e.g. one carrying auth query params).
@@ -171,6 +175,7 @@ def request_with_retry(
     resp: "requests.Response | None" = None
     for attempt in range(max_attempts):
         last = attempt == max_attempts - 1
+        rejected = ""
         try:
             resp = requester(method, url, params=params or {}, timeout=timeout)
         except (requests.Timeout, requests.ConnectionError) as exc:
@@ -183,11 +188,17 @@ def request_with_retry(
             )
             sleep(delay)
             continue
-        except requests.RequestException as exc:
-            # Non-transient (bad URL / too many redirects / invalid schema) —
+        except (requests.RequestException, ValueError) as exc:
+            # Non-transient (bad URL / too many redirects / invalid header) —
             # retrying a deterministic error is pointless; fail loud now.
-            raise HttpRetryError(label, attempt + 1, exc) from exc
+            # ValueError: http.client and header encoding raise it unwrapped.
+            rejected = type(exc).__name__
+        if rejected:
+            # Raised outside the handler so not even __context__ holds the
+            # original, whose text can quote an Authorization header.
+            raise HttpRetryError(label, attempt + 1, requests.RequestException(rejected))
 
+        assert resp is not None
         if resp.status_code in transient and not last:
             retry_after = resp.headers.get("Retry-After") if honor_retry_after else None
             delay = backoff_delay(

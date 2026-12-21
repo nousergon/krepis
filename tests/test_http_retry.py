@@ -3,7 +3,9 @@ external-API retry primitive (L4499)."""
 
 from __future__ import annotations
 
+import http.server
 import random
+import traceback
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -170,6 +172,31 @@ def test_non_transient_request_exception_raises_immediately():
     with pytest.raises(HttpRetryError):
         request_with_retry("https://x", session=s, max_attempts=3, sleep=_NOSLEEP)
     assert s.request.call_count == 1  # no retry on a deterministic error
+
+
+@pytest.mark.parametrize("value", [
+    "Bearer LEAKED\n",  # http.client ValueError on older requests, InvalidHeader on newer
+    b"Bearer LEAKED\n",
+    "Bearer LEAKED\r\nX: y",
+    " Bearer LEAKED",
+    "Bearer LEAKED\u2019",  # UnicodeEncodeError: only its repr and .object hold the value
+    ["LEAKED"],
+])
+def test_invalid_header_value_never_leaves_in_the_error(value):
+    # An unusable credential must not reach logs through the message, the
+    # traceback, or an exception still attached to the error.
+    with http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler) as server:
+        with requests.Session() as s:  # accepts the connection; the headers are never sent
+            s.trust_env = False
+            s.headers["Authorization"] = value
+            with pytest.raises(HttpRetryError, match="Invalid|ValueError|UnicodeEncodeError") as ei:
+                request_with_retry(
+                    f"http://127.0.0.1:{server.server_port}/", session=s, sleep=_NOSLEEP,
+                )
+    err = ei.value
+    attached = (err, err.last_exc, err.__cause__, err.__context__)
+    text = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+    assert "LEAKED" not in text + "".join(map(repr, attached))
 
 
 def test_max_attempts_must_be_positive():
