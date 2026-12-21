@@ -1,0 +1,5 @@
+{
+  "exit_code": 0,
+  "stdout": "LLM_MODEL_REGISTRY.yaml OK \u2014 2 models, 1 groups; structural validation only.\n",
+  "stderr": "NOTE: group 'standard' servable-entry count = 2 ['first', 'second']; forced-tool-call-capable = 2 ['first', 'second']\nNOTE: group 'standard' tool_choice-capable chain depth = 2 ['first', 'second']; providers = 2 ['anthropic', 'openai']\nNOTE: group 'standard' streaming-capable chain depth = 2 ['first', 'second']; providers = 2 ['anthropic', 'openai']  [a consumer declares this requirement]\nNOTE: group 'standard' batches-capable chain depth = 2 ['first', 'second']; providers = 2 ['anthropic', 'openai']\n"
+}

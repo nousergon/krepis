@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import runpy
+import sys
 from pathlib import Path
 
 import pytest
@@ -134,3 +136,21 @@ def test_exclusion_must_name_an_existing_group() -> None:
         ],
     )
     assert "does not exist in model_groups" in drift.find_violations(registry)[0]
+
+
+def test_module_exits_nonzero_for_membership_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "registry.yaml"
+    path.write_text(
+        yaml.safe_dump(_registry({"low": []}, [{"id": "dropped", "group": "low"}]))
+    )
+    name = drift.__name__
+    monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "argv", [name, "--registry", str(path)])
+
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_module(name, run_name="__main__")
+
+    assert exc.value.code == 1
+    assert "'dropped'" in capsys.readouterr().err

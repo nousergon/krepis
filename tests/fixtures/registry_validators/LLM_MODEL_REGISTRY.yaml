@@ -1,0 +1,54 @@
+schema_version: 1
+models:
+- id: first
+  name: First
+  provider: openai
+  route: direct
+  model: fixture-first
+  status: active
+  reachable_from:
+  - ci
+  - lambda
+  - ec2
+  - laptop
+  endpoints:
+    openai: https://example.com/api
+  capabilities:
+    cache_min_tokens: null
+    cache_ttl_seconds: null
+    tool_choice: true
+    streaming: true
+    batches: true
+  cost_per_1m_input: 41.25
+  cost_per_1m_output: 89.25
+  max_context_tokens: 12000
+  max_output_tokens: 1001
+  thinking: unknown
+- id: second
+  name: Second
+  provider: anthropic
+  route: direct
+  model: fixture-second
+  status: active
+  reachable_from:
+  - ci
+  - lambda
+  - ec2
+  - laptop
+  endpoints:
+    openai: https://example.com/api
+  capabilities:
+    cache_min_tokens: null
+    cache_ttl_seconds: null
+    tool_choice: true
+    streaming: true
+    batches: true
+  cost_per_1m_input: 41.25
+  cost_per_1m_output: 89.25
+  max_context_tokens: 12000
+  max_output_tokens: 1001
+  thinking: unknown
+model_groups:
+  standard:
+  - first
+  - second
