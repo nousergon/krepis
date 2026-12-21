@@ -1,0 +1,61 @@
+"""Typed inputs for the usage table and the provider billing reading."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+from zoneinfo import ZoneInfo
+
+import yaml
+from pydantic import Field, PositiveInt, StringConstraints, field_validator
+
+from krepis.agent_slot.settings import StrictModel
+
+Relation = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$")]
+Name = Annotated[str, StringConstraints(min_length=1)]
+
+
+class S3Object(StrictModel):
+    bucket: Name
+    key: Name
+
+
+class DailySettings(StrictModel):
+    dsn_parameter: Name
+    table: Relation = Field(description="Table this package creates and owns.")
+    trace_table: Relation = Field(description="Existing table of llm_trace.v1 rows.")
+    timezone: Name
+    day_start_hour: Annotated[int, Field(strict=True, ge=0, le=23)] = 0
+    lookback_days: PositiveInt = Field(default=7, description="Closed days a run fills when not yet complete.")
+    categories: dict[Name, Name] = Field(
+        default_factory=dict, description="Category to a PostgreSQL pattern on the call site; the first match wins.")
+    export: S3Object
+    export_days: PositiveInt = 60
+    check_id: Name = "llm_usage_daily"
+
+    @field_validator("timezone")
+    @classmethod
+    def known_timezone(cls, value: str) -> str:
+        try:
+            _ = ZoneInfo(value)
+        except (KeyError, ValueError, OSError):
+            raise ValueError(f"unknown timezone {value!r}") from None
+        return value
+
+
+class BillingSettings(StrictModel):
+    key_parameter: Name = Field(description="Parameter holding a DeepInfra key with the billing:read scope.")
+    reading: S3Object
+    check_id: Name = "llm_usage_billing"
+
+
+class Settings(StrictModel):
+    region: Name
+    daily: DailySettings | None = None
+    billing: BillingSettings | None = None
+
+    @classmethod
+    def load(cls, path: Path) -> Settings:
+        document: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(document, dict) or "llm_usage" not in document:
+            raise ValueError("the config has no llm_usage section")
+        return cls.model_validate(document["llm_usage"])

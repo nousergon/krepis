@@ -1,0 +1,49 @@
+"""Read DeepInfra's own billed total for the month. A router or trace estimate cannot see other callers of the key."""
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Protocol, cast
+
+import requests
+
+from krepis.http_retry import request_with_retry
+
+from .daily import Unmeasured
+
+USAGE_URL = "https://api.deepinfra.com/payment/usage"
+
+
+class Response(Protocol):
+    status_code: int
+
+    def json(self) -> object: ...
+
+
+Get = Callable[[str, str], Response]
+
+
+def http_get(period: str, key: str) -> Response:
+    with requests.Session() as session:
+        session.headers["Authorization"] = f"Bearer {key}"
+        return cast(Response, request_with_retry(USAGE_URL, params={"from": period}, session=session,
+                                                 timeout=30, label="DeepInfra billing"))
+
+
+def run(key: str, publish: Callable[[bytes], None], *, now: datetime, get: Get = http_get) -> str:
+    """Publish {period, total_cents, fetched_at}. On any failure the last reading stays and ages out at its reader."""
+    period = now.astimezone(timezone.utc).strftime("%Y.%m")
+    response = get(period, key)
+    if response.status_code != 200:
+        hint = "; the key lacks billing:read" if response.status_code in (401, 403) else ""
+        raise Unmeasured(f"billed spend unknown: HTTP {response.status_code}{hint}")
+    try:
+        months = cast("dict[str, list[dict[str, object]]]", response.json())["months"]
+        cents = next(month["total_cost"] for month in months if month["period"] == period)
+    except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
+        raise Unmeasured(f"billed spend unknown: the response has no total for {period}") from None
+    if type(cents) is not int or cents < 0:
+        raise Unmeasured("billed spend unknown: the total is not whole cents")
+    publish(json.dumps({"period": period, "total_cents": cents, "fetched_at": now.isoformat()}).encode())
+    return f"{period}: {cents} cents billed"
