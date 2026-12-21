@@ -194,8 +194,8 @@ def _mask(text):
     # Nothing listens on port 1: the connection error quotes the full URL.
     ({}, {"url": "http://127.0.0.1:1/?api_key=LEAKED"}, requests.ConnectionError),
     ({}, {"url": "http://127.0.0.1:1/", "params": {"apiKey": "LEAKED"}}, requests.ConnectionError),
-    ({}, {"url": "http://127.0.0.1:1/?token=LEAKED", "scrub": _mask}, requests.ConnectionError),
-    ({}, {"url": "http://127.0.0.1:1/", "label": "LEAKED", "scrub": _mask}, requests.ConnectionError),
+    ({}, {"url": "http://127.0.0.1:1/?token=LEAKED"}, requests.ConnectionError),
+    ({}, {"url": "http://127.0.0.1:1/LEAKED", "scrub": _mask}, requests.ConnectionError),
 ])
 def test_credential_never_leaves_in_an_error_or_log(headers, kwargs, kind, caplog):
     # A credential must not escape through the message, the traceback, the
@@ -215,9 +215,10 @@ def test_credential_never_leaves_in_an_error_or_log(headers, kwargs, kind, caplo
     assert "LEAKED" not in text + repr(err) + repr(err.last_exc) + err.label + caplog.text
 
 
-def test_http_status_warning_scrubs_an_unlabelled_url(caplog):
-    request_with_retry("https://x?api_key=LEAKED", session=_session(_resp(503), _resp(200)), sleep=_NOSLEEP)
-    assert "api_key=***" in caplog.text and "LEAKED" not in caplog.text
+def test_http_status_warning_names_only_the_host_of_an_unlabelled_url(caplog):
+    url = "https://user:LEAKED@x/LEAKED?token=LEAKED"
+    request_with_retry(url, session=_session(_resp(503), _resp(200)), sleep=_NOSLEEP)
+    assert "https://x HTTP 503" in caplog.text and "LEAKED" not in caplog.text
 
 
 def test_max_attempts_must_be_positive():

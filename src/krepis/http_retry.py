@@ -43,6 +43,7 @@ import random as _random
 import re
 import time as _time
 from typing import Callable, Iterable, Mapping, TypeVar, cast
+from urllib.parse import urlsplit
 
 import requests
 
@@ -80,7 +81,7 @@ class HttpRetryError(RuntimeError):
     The message is api-key-scrubbed. The original error can quote a query key
     or a header value, so it is never attached: ``__cause__`` is empty and
     ``.last_exc`` is a stand-in. A network error's stand-in has the same
-    ``requests`` class and the scrubbed text; any other error's is a
+    ``requests`` class and its text without URL queries; any other error's is a
     ``RequestException`` naming only its class. ``.label`` / ``.attempts`` carry
     context for callers that want to re-wrap (e.g. preflight's
     ``RuntimeError(... unreachable ...)``).
@@ -104,8 +105,17 @@ def _stand_in(exc: Exception, scrub: Callable[[object], str]) -> requests.Reques
     """A copy of ``exc`` that is safe to raise, log or attach."""
     for cls in type(exc).__mro__:
         if issubclass(cls, _NETWORK_ERRORS) and cls.__module__ == requests.exceptions.__name__:
-            return cls(scrub(str(exc)))
+            return cls(scrub(re.sub(r"\?\S+", "?***", str(exc))))
     return requests.RequestException(type(exc).__name__)
+
+
+def _origin(url: str) -> str:
+    """Scheme and host only: user info, path and query can each hold a credential."""
+    try:
+        parts = urlsplit(url)
+        return f"{parts.scheme}://{parts.hostname}"
+    except ValueError:
+        return "request"
 
 
 def backoff_delay(
@@ -175,14 +185,15 @@ def request_with_retry(
       * a request that cannot succeed (bad URL, too many redirects, invalid
         header) raises :class:`HttpRetryError` naming only the error's class.
 
-    ``scrub`` is applied to every error string logged or raised. ``session``
+    ``scrub`` is applied to every error string raised. Warnings hold only
+    ``label`` as given or, without one, the URL's scheme and host. ``session``
     lets a caller reuse a session (e.g. one carrying auth query params).
     ``sleep`` is injectable for tests. ``max_attempts`` must be >= 1.
     """
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
     log = logger or _DEFAULT_LOGGER
-    tag = scrub(label or url)
+    tag = label or _origin(url)
     transient = frozenset(transient_status)
     requester = (session or requests).request
     resp: "requests.Response | None" = None
