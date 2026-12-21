@@ -8,8 +8,6 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Callable, cast
 
-from pydantic import TypeAdapter
-
 from . import live, metrics, slot
 from .settings import Settings
 from .swap import (
@@ -91,10 +89,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path)
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
-    details = agents.get(args.agent)
-    if not isinstance(details, dict):
+    deployment = agents.get(args.agent)
+    if deployment is None:
         parser.error("agent has no live deployment")
-    deployment = TypeAdapter(live.LiveSettings).validate_python(details)
     repo = args.repo or Path(settings.repo)
     queue = partial(metrics.queue_metrics, outbox=Path(settings.state_root) / "metrics-outbox")
     root = Path(deployment.root)
