@@ -77,10 +77,11 @@ class HttpRetryError(RuntimeError):
     (``requests.Timeout`` / ``requests.ConnectionError``) or an error in the
     request itself.
 
-    The message is api-key-scrubbed. A network error is preserved as
-    ``__cause__`` (and on ``.last_exc``). A request error can quote a header
-    value, so only its class name is kept: ``.last_exc`` is a stand-in
-    ``RequestException`` and nothing is chained. ``.label`` / ``.attempts`` carry
+    The message is api-key-scrubbed. The original error can quote a query key
+    or a header value, so it is never attached: ``__cause__`` is empty and
+    ``.last_exc`` is a stand-in. A network error's stand-in has the same
+    ``requests`` class and the scrubbed text; any other error's is a
+    ``RequestException`` naming only its class. ``.label`` / ``.attempts`` carry
     context for callers that want to re-wrap (e.g. preflight's
     ``RuntimeError(... unreachable ...)``).
     """
@@ -94,6 +95,17 @@ class HttpRetryError(RuntimeError):
                 f"{label or 'request'} failed after {attempts} attempt(s): {last_exc}"
             )
         )
+
+
+_NETWORK_ERRORS = (requests.Timeout, requests.ConnectionError)
+
+
+def _stand_in(exc: Exception, scrub: Callable[[object], str]) -> requests.RequestException:
+    """A copy of ``exc`` that is safe to raise, log or attach."""
+    for cls in type(exc).__mro__:
+        if issubclass(cls, _NETWORK_ERRORS) and cls.__module__ == requests.exceptions.__name__:
+            return cls(scrub(str(exc)))
+    return requests.RequestException(type(exc).__name__)
 
 
 def backoff_delay(
@@ -170,33 +182,32 @@ def request_with_retry(
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
     log = logger or _DEFAULT_LOGGER
+    tag = scrub(label or url)
     transient = frozenset(transient_status)
     requester = (session or requests).request
     resp: "requests.Response | None" = None
     for attempt in range(max_attempts):
         last = attempt == max_attempts - 1
-        rejected = ""
+        failure: "requests.RequestException | None" = None
         try:
             resp = requester(method, url, params=params or {}, timeout=timeout)
-        except (requests.Timeout, requests.ConnectionError) as exc:
-            if not retry_network or last:
-                raise HttpRetryError(label, attempt + 1, exc) from exc
+        except (requests.RequestException, ValueError) as exc:
+            # ValueError: http.client and header encoding raise it unwrapped.
+            failure = _stand_in(exc, scrub)
+        # Handled outside the except block so that not even __context__ holds
+        # the original error.
+        if failure is not None:
+            # Anything but a network error (bad URL, invalid header) is
+            # deterministic: retrying is pointless, so fail loud now.
+            if last or not retry_network or not isinstance(failure, _NETWORK_ERRORS):
+                raise HttpRetryError(scrub(label), attempt + 1, failure)
             delay = backoff_delay(attempt, base=backoff_base, cap=backoff_cap)
             log.warning(
                 "%s transient %s — backing off %.1fs (attempt %d/%d)",
-                label or url, type(exc).__name__, delay, attempt + 1, max_attempts,
+                tag, type(failure).__name__, delay, attempt + 1, max_attempts,
             )
             sleep(delay)
             continue
-        except (requests.RequestException, ValueError) as exc:
-            # Non-transient (bad URL / too many redirects / invalid header) —
-            # retrying a deterministic error is pointless; fail loud now.
-            # ValueError: http.client and header encoding raise it unwrapped.
-            rejected = type(exc).__name__
-        if rejected:
-            # Raised outside the handler so not even __context__ holds the
-            # original, whose text can quote an Authorization header.
-            raise HttpRetryError(label, attempt + 1, requests.RequestException(rejected))
 
         assert resp is not None
         if resp.status_code in transient and not last:
@@ -206,7 +217,7 @@ def request_with_retry(
             )
             log.warning(
                 "%s HTTP %d — backing off %.1fs (attempt %d/%d)",
-                label or url, resp.status_code, delay, attempt + 1, max_attempts,
+                tag, resp.status_code, delay, attempt + 1, max_attempts,
             )
             sleep(delay)
             continue
