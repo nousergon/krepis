@@ -1,0 +1,5 @@
+# Synthetic registry for comparison with the predecessor CLI output.
+schema_version: 1
+callsites:
+  - {id: live-call, repo: sample, status: active, function: send_new_event}
+  - {id: gone-call, repo: sample, status: retired, function: run_task -> send_gone_event}

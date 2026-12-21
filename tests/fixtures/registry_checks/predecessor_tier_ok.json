@@ -1,0 +1,13 @@
+{
+  "predecessor": "alpha-engine-config@dc8ef453c97b:scripts/check_tier_capability_contract.py",
+  "argv": [
+    "--repo-root",
+    ".",
+    "--tiers-file",
+    "tiers_ok.yaml"
+  ],
+  "raw_sha256": "24616d95b0e9d8925075566c3dcb16c046cba652968e37a20f5c684737bca6ab",
+  "returncode": 0,
+  "stdout": "OK: 2 tier(s) checked against private-docs/LLM_MODEL_REGISTRY.yaml, no capability contradictions\n",
+  "stderr": ""
+}

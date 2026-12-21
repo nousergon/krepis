@@ -1,0 +1,5 @@
+# Synthetic registry for comparison with the predecessor CLI output.
+schema_version: 1
+callsites: []
+_custodial_exceptions:
+  - {repo: sample, path: moved.py, classification: exception}

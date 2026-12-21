@@ -1,4 +1,11 @@
-"""Check upstream provider balances and report account headroom."""
+"""Check upstream provider balances and report account headroom.
+
+Each ``provider_billing`` entry whose ``balance_api.available`` is true is one
+item. An entry that declares ``available: false`` with a ``reason`` is out of
+scope: it is reported as unknown and published, never measured. A provider
+whose balance could not be read is unexamined, so the run is unmeasurable;
+one below its headroom floor, or exhausted, is a finding.
+"""
 
 from __future__ import annotations
 
@@ -19,7 +26,9 @@ import boto3  # pyright: ignore[reportMissingTypeStubs]  # dynamic boto3 client
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
-from krepis._registry_check_inputs import InputError, Name, load_input, model_document, read_input
+from krepis._registry_check_inputs import (
+    CheckResult, InputError, Name, load_input, model_document, read_input, run_check,
+)
 from krepis.publish_llm_model_registry_check import Finding
 
 CHECK_ID = "provider_balance"
@@ -68,7 +77,7 @@ class ProviderResult:
 
 
 class _BalanceInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="allow", strict=True)
 
     available: bool
     endpoint: Optional[Name] = None
@@ -326,15 +335,6 @@ def evaluate(results: list[ProviderResult]) -> tuple[str, str, list[Finding]]:
     )
 
 
-def gate_exit_code(results: list[ProviderResult]) -> int:
-    statuses = {result.status for result in results}
-    if STATUS_ERROR in statuses:
-        return 2
-    if statuses & {STATUS_LOW, STATUS_EXHAUSTED}:
-        return 1
-    return 0
-
-
 def _load_publisher(spec: str) -> _Publisher:
     module, separator, function = spec.partition(":")
     if not (module and separator and function):
@@ -343,6 +343,69 @@ def _load_publisher(spec: str) -> _Publisher:
     if not callable(publisher):
         raise ValueError("--publisher must identify a callable")
     return cast(_Publisher, publisher)
+
+
+def _write_json(path: Path, status: str, summary: str, findings: list[Finding]) -> None:
+    try:
+        path.write_text(
+            json.dumps({"status": status, "summary": summary, "findings": findings}, indent=2),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        raise InputError(path, exc) from exc
+
+
+def _report(status: str, summary: str, findings: list[Finding]) -> None:
+    print(f"PROVIDER_BALANCE status={status} {summary}")
+    for f in findings:
+        print(f"  {f['key']}: {f['detail']}")
+
+
+def check(
+    registry: Path,
+    region: str,
+    *,
+    wanted: Optional[set[str]] = None,
+    publisher: Optional[_Publisher] = None,
+    dry_run: bool = False,
+    json_path: Optional[Path] = None,
+) -> CheckResult:
+    providers = load_provider_billing(registry)
+    if wanted:
+        unknown_ids = wanted - {p.provider_id for p in providers}
+        if unknown_ids:
+            raise InputError(registry, f"unknown provider id(s) {sorted(unknown_ids)}")
+        providers = [p for p in providers if p.provider_id in wanted]
+
+    results: list[ProviderResult] = []
+    for p in providers:
+        headroom, error = (None, None) if not p.api_available else fetch_headroom(p, region)
+        results.append(classify(p, headroom, error))
+    status, summary, findings = evaluate(results)
+
+    if publisher is not None:
+        try:
+            publisher(
+                check_id=CHECK_ID, label=LABEL, status=status, summary=summary,
+                cadence_minutes=CADENCE_MINUTES, findings=findings, dry_run=dry_run,
+            )
+        except Exception as exc:  # noqa: BLE001 — external publishers can raise SDK errors
+            raise InputError("--publisher", type(exc).__name__) from exc
+    if json_path is not None:
+        _write_json(json_path, status, summary, findings)
+
+    measured = [r for r in results if r.provider.api_available]
+    return CheckResult(
+        source=registry,
+        item="providers with a balance API",
+        given=len(measured),
+        examined=sum(r.status != STATUS_ERROR for r in measured),
+        findings=sum(r.status in (STATUS_LOW, STATUS_EXHAUSTED) for r in measured),
+        report=lambda: _report(status, summary, findings),
+        unexamined=tuple(
+            f"{r.provider.provider_id} ({r.detail})" for r in measured if r.status == STATUS_ERROR
+        ),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -369,75 +432,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--json", help="also write the summary dict here")
     args = ap.parse_args(argv)
-
+    if args.publisher is None and not args.dry_run:
+        ap.error("provide --publisher or --dry-run")
     try:
-        publisher = (
-            _load_publisher(cast(str, args.publisher)) if args.publisher else None
-        )
-        if publisher is None and not args.dry_run:
-            raise ValueError("provide --publisher or --dry-run")
-        providers = load_provider_billing(cast(Path, args.registry))
-    except InputError as exc:
-        return exc.report()
-    except (OSError, ValueError, ImportError, AttributeError) as exc:
-        return InputError(args.publisher or "--publisher", exc).report()
-
-    if args.providers:
-        wanted = set(cast("list[str]", args.providers))
-        unknown_ids = wanted - {p.provider_id for p in providers}
-        if unknown_ids:
-            return InputError(args.registry, f"unknown provider id(s) {sorted(unknown_ids)}").report()
-        providers = [p for p in providers if p.provider_id in wanted]
-
-    results: list[ProviderResult] = []
-    for p in providers:
-        headroom, error = (
-            (None, None)
-            if not p.api_available
-            else fetch_headroom(p, cast(str, args.ssm_region))
-        )
-        results.append(classify(p, headroom, error))
-
-    status, summary, findings = evaluate(results)
-
-    if publisher is not None:
-        try:
-            publisher(
-                check_id=CHECK_ID,
-                label=LABEL,
-                status=status,
-                summary=summary,
-                cadence_minutes=CADENCE_MINUTES,
-                findings=findings,
-                dry_run=bool(args.dry_run),
-            )
-        except Exception as exc:  # noqa: BLE001 — external publishers can raise SDK errors
-            return InputError(args.publisher, type(exc).__name__).report()
-
-    print(f"PROVIDER_BALANCE status={status} {summary}")
-    for f in findings:
-        print(f"  {f['key']}: {f['detail']}")
-
-    if args.json:
-        output = Path(cast(str, args.json))
-        try:
-            output.write_text(
-                json.dumps(
-                    {"status": status, "summary": summary, "findings": findings}, indent=2
-                ),
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            return InputError(output, exc).report()
-
-    exit_code = gate_exit_code(results)
-    if exit_code == 2:
-        failures = "; ".join(
-            f"{result.provider.provider_id}: {result.detail}"
-            for result in results if result.status == STATUS_ERROR
-        )
-        return InputError(args.registry, failures).report()
-    return exit_code
+        publisher = _load_publisher(cast(str, args.publisher)) if args.publisher else None
+    except (ValueError, ImportError, AttributeError) as exc:
+        return InputError(args.publisher, exc).report()
+    return run_check(lambda: check(
+        cast(Path, args.registry),
+        cast(str, args.ssm_region),
+        wanted=set(cast("list[str]", args.providers)) if args.providers else None,
+        publisher=publisher,
+        dry_run=bool(args.dry_run),
+        json_path=Path(cast(str, args.json)) if args.json else None,
+    ))
 
 
 if __name__ == "__main__":

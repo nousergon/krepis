@@ -1,5 +1,0 @@
-provider_billing:
-  sample:
-    balance_api:
-      available: false
-      reason: Synthetic manual provider

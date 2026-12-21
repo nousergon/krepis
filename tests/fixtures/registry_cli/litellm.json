@@ -1,1 +1,5 @@
-{"synthetic": {"input_cost_per_token": 0.00000123}}
+{
+  "sample_spec": {"max_input_tokens": "documentation entry, never a model"},
+  "synthetic": {"input_cost_per_token": 0.00000123},
+  "malformed": {"max_input_tokens": "not a number"}
+}

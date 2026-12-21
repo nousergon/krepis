@@ -1,0 +1,13 @@
+{
+  "predecessor": "alpha-engine-config@dc8ef453c97b:scripts/check_llm_custody_conformance.py",
+  "argv": [
+    "--registry",
+    "callsites.yaml",
+    "--repo-dir",
+    "sample=source"
+  ],
+  "raw_sha256": "d5bdca2f73d4ca6056e2ce14ee5822d527c31b96ef2f0b95a4c1b4c23ea1d759",
+  "returncode": 1,
+  "stdout": "  Scanning sample (source) ... 1 VIOLATION(S)\n\n--- VIOLATIONS ---\nRepository                     File                                                         Keys\n--------------------------------------------------------------------------------------------------------------\nsample                         worker.py                                                    ANTHROPIC_API_KEY\n--------------------------------------------------------------------------------------------------------------\n  L8: client = anthropic.Anthropic(api_key=os.getenv(\"ANTHROPIC_API_KEY\"))\n\nFAIL: 1 unauthorized LLM provider-key holder(s) found.\n",
+  "stderr": ""
+}

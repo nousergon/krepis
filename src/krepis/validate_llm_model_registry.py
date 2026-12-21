@@ -48,7 +48,8 @@ from yaml.nodes import MappingNode, ScalarNode
 
 from . import model_registry, thinking
 from ._registry_check_inputs import (
-    InputError, RegistryLoader, load_input, model_document, read_input, read_source,
+    CheckResult, Findings, InputError, RegistryLoader, load_input, model_document, read_input,
+    read_source, run_check,
 )
 from ._registry_validation_inputs import ModelInputs, read_inputs
 from .cache_minimums import cache_minimum
@@ -386,7 +387,7 @@ def _fail(errors: list[str]) -> NoReturn:
     print("LLM_MODEL_REGISTRY.yaml validation FAILED:", file=sys.stderr)
     for error in errors:
         print(f"   - {error}", file=sys.stderr)
-    raise SystemExit(1)
+    raise Findings
 
 
 def _check_cache_minimums(entries: list[ModelEntry], errors: list[str]) -> None:
@@ -693,20 +694,17 @@ def validate(
     api_output: Path | None = None,
 ) -> Registry:
     """Validate one registry snapshot and its required consumer inputs."""
-    try:
-        content = read_source(path, path.read_bytes)
-        raw = read_input(path, lambda: content.decode("utf-8"), model_document)
-        usages = load_input(callsites, _Callsites.model_validate)
-        listeners = load_input(ports, _PortRegistry.model_validate)
-    except InputError as exc:
-        raise SystemExit(exc.report()) from None
+    content = read_source(path, path.read_bytes)
+    raw = read_input(path, lambda: content.decode("utf-8"), model_document)
+    usages = load_input(callsites, _Callsites.model_validate)
+    listeners = load_input(ports, _PortRegistry.model_validate)
 
     try:
         canonical = CanonicalRegistry.model_validate(raw)
         complete_registry = canonical.combined()
         canonical.check_agents(complete_registry)
     except ValueError as exc:
-        raise SystemExit(InputError(path, exc).report()) from None
+        raise InputError(path, exc) from exc
 
     errors: list[str] = []
     seen: set[str] = set()
@@ -1033,7 +1031,7 @@ def validate(
                     f"NOTE: group {group!r} has no directly-reachable entry "
                     f"from {ctx!r} — proxy-only by design. The LiteLLM proxy "
                     f"is the single path there, so its unavailability is an "
-                    f"single point of failure.",
+                    f"OUTAGE, not a degraded mode.",
                     file=sys.stderr,
                 )
             elif len(ctx_providers) == 1:
@@ -1160,12 +1158,8 @@ def validate(
         _fail(errors)
 
     if api_output is not None:
-        api_output.write_bytes(_project_api_registry(content, raw))
-
-    print(
-        f"LLM_MODEL_REGISTRY.yaml OK — {len(complete_registry.models)} models, "
-        f"{len(complete_registry.model_groups)} groups; structural validation only."
-    )
+        projection = _project_api_registry(content, raw)
+        read_source(api_output, lambda: api_output.write_bytes(projection))
     return complete_registry
 
 
@@ -1194,7 +1188,28 @@ def _project_api_registry(content: bytes, doc: dict[str, object]) -> bytes:
     return yaml.safe_dump(expected, sort_keys=False, allow_unicode=True).encode("utf-8")
 
 
-def main(argv: list[str] | None = None) -> None:
+def check(
+    path: Path, *, inputs: Path, callsites: Path, ports: Path, api_output: Path | None
+) -> CheckResult:
+    """Validate every model row and the registry's cross-row invariants."""
+    registry = validate(
+        path,
+        inputs=read_inputs(inputs, "model", ModelInputs),
+        callsites=callsites,
+        ports=ports,
+        api_output=api_output,
+    )
+
+    def report() -> None:
+        print(
+            f"LLM_MODEL_REGISTRY.yaml OK — {len(registry.models)} models, "
+            f"{len(registry.model_groups)} groups; structural validation only."
+        )
+
+    return CheckResult(path, "model rows", len(registry.models), len(registry.models), 0, report)
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate a model registry.")
     parser.add_argument("--registry", type=Path)
     parser.add_argument("--callsites", type=Path)
@@ -1206,25 +1221,20 @@ def main(argv: list[str] | None = None) -> None:
     if args.json_schema:
         json.dump(CanonicalRegistry.model_json_schema(), sys.stdout, indent=2)
         print()
-        return
+        return 0
     for option in ("registry", "callsites", "ports", "inputs"):
         if getattr(args, option) is None:
             parser.error(f"--{option} is required for validation")
-    path = cast(Path, args.registry)
-    try:
-        inputs = read_inputs(cast(Path, args.inputs), "model", ModelInputs)
-        validate(
-            path,
-            inputs=inputs,
+    return run_check(
+        lambda: check(
+            cast(Path, args.registry),
+            inputs=cast(Path, args.inputs),
             callsites=cast(Path, args.callsites),
             ports=cast(Path, args.ports),
             api_output=cast("Path | None", args.api_output),
         )
-    except InputError as exc:
-        raise SystemExit(exc.report()) from None
-    except OSError as exc:
-        raise SystemExit(InputError(args.api_output, exc).report()) from None
+    )
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

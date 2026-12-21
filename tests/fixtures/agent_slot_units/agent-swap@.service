@@ -1,0 +1,22 @@
+[Unit]
+Description=Promote agent %i only to its slot-passed image and recover failed health
+After=network-online.target agent-slot@%i.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -m krepis.agent_slot.promote run --agent %i --config /etc/example/agent.yaml
+ExecStopPost=/usr/bin/python3 -I -m krepis.agent_slot.promote recover --agent %i --config /etc/example/agent.yaml
+Environment=HOME=/srv/example/home
+Environment=PATH=/usr/bin:/bin
+StateDirectory=example-agent/assistant
+StateDirectoryMode=0700
+MemoryMax=1G
+TasksMax=256
+TimeoutStartSec=35min
+TimeoutStopSec=3min
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+StandardOutput=journal
+StandardError=journal

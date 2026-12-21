@@ -1,0 +1,10 @@
+{
+  "predecessor": "alpha-engine-config@dc8ef453c97b:scripts/check_provider_balance.py",
+  "argv": [
+    "--dry-run"
+  ],
+  "raw_sha256": "37defcf79398883c0fce73c80802f4d6defc6da84e0b68c06a20684ab7e9e851",
+  "returncode": 1,
+  "stdout": "PROVIDER_BALANCE status=attention 1 below headroom floor: beta; 1 declared unknown (no balance API): manual\n  alpha: [ok] headroom $50.00 >= floor $20.00\n  beta: [low] headroom $80.00 < floor $100.00\n  manual: [unknown] Synthetic manual provider\n",
+  "stderr": ""
+}

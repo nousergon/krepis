@@ -1,0 +1,13 @@
+{
+  "predecessor": "alpha-engine-config@dc8ef453c97b:scripts/check_retired_callsites.py",
+  "argv": [
+    "--registry",
+    "retired_clean.yaml",
+    "--repo-root",
+    "sample=source"
+  ],
+  "raw_sha256": "4df2af476b6de738827d2918264b50610734d27b3842fbd3d132b8a465895b89",
+  "returncode": 0,
+  "stdout": "retired rows: 1 | repos named: 1\n  ✓ sample: clean (2 retired symbol(s) checked)\n\nAll retired call sites are unreferenced.\n",
+  "stderr": ""
+}

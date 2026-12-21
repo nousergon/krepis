@@ -61,8 +61,9 @@ def test_custody_reports_unregistered_clients_without_echoing_credential_lines(
     ]
     assert custody.main(args) == 1
     captured = capsys.readouterr()
-    assert "sample/worker.py: SAMPLE_VENDOR_KEY" in captured.out
+    assert "worker.py" in captured.out
     assert "1 unauthorized" in captured.out
+    assert captured.out.count("SAMPLE_VENDOR_KEY") == 1  # the table row
     assert "private source example" not in captured.out
     assert custody.main(args + ["--validate-registry"]) == 0
 
@@ -70,6 +71,7 @@ def test_custody_reports_unregistered_clients_without_echoing_credential_lines(
 def test_custody_cli_rejects_missing_repos_instead_of_printing_pass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     path = tmp_path / "callsites.yaml"
     args = [
@@ -79,10 +81,11 @@ def test_custody_cli_rejects_missing_repos_instead_of_printing_pass(
         "SAMPLE_VENDOR_KEY",
         "--repo-dir",
     ]
-    for spec in ("sample", f"sample={tmp_path / 'absent'}"):
-        with pytest.raises(SystemExit, match="2"):
-            custody.main(args + [spec])
+    with pytest.raises(SystemExit, match="2"):
+        custody.main(args + ["sample"])
     path.write_text("callsites: []")
+    assert custody.main(args + [f"sample={tmp_path / 'absent'}"]) == 2
+    assert "not examined: sample=" in capsys.readouterr().err
     monkeypatch.setattr(sys, "argv", ["custody", *args, f"sample={tmp_path}"])
     with pytest.raises(SystemExit, match="0"):
         runpy.run_path(custody.__file__, run_name="__main__")

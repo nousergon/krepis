@@ -1,4 +1,11 @@
-"""Find source and test references to retired callsites declared by the caller."""
+"""Find source and test references to retired call sites declared by the caller.
+
+Every ``status: retired`` row is one item. A row is examined when its
+``function`` names at least one symbol (after ``--shared-symbol`` names are
+removed) and its repository has a ``--repo-root``; otherwise it is unexamined
+and the run is unmeasurable. A reference on a line carrying, or following a
+line carrying, ``retired-callsite-guard`` is a declared retirement guard.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +17,9 @@ from typing import Optional, cast
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from krepis._registry_check_inputs import InputError, Name, load_input, read_file, walk_files
+from krepis._registry_check_inputs import (
+    CheckResult, Name, load_input, read_file, run_check, walk_files,
+)
 
 _SKIP_DIRS = {
     ".git",
@@ -79,12 +88,69 @@ class _RetirementRegistry(BaseModel):
     callsites: list[_CallsiteRow]
 
 
+def _report(
+    retired: int, by_repo: dict[str, dict[str, str]], measured: dict[str, list[str]]
+) -> None:
+    print(f"retired rows: {retired} | repos named: {len(by_repo)}")
+    for repo, findings in measured.items():
+        if findings:
+            print(f"  ✗ {repo}: {len(findings)} reference(s) to retired call sites:")
+            for finding in findings[:40]:
+                print(f"      {finding}")
+            if len(findings) > 40:
+                print(f"      … and {len(findings) - 40} more")
+        else:
+            print(f"  ✓ {repo}: clean ({len(by_repo[repo])} retired symbol(s) checked)")
+    if any(measured.values()):
+        print(
+            "\nA retired call site must have NO reference left in its repo — source "
+            "or tests.\n"
+            "Either finish the retirement (delete the code and its tests), or, if "
+            "the reference is a test that GUARDS the retirement, mark that line "
+            f"`{_GUARD_MARKER}: <row-id>`.\n"
+            "Do not re-flip the row to `active` to quiet this: a test caller is "
+            "not liveness."
+        )
+        return
+    print("\nAll retired call sites are unreferenced.")
+
+
+def check(path: Path, roots: Mapping[str, Path], shared: frozenset[str]) -> CheckResult:
+    registry = load_input(path, _RetirementRegistry.model_validate)
+    retired = [row for row in registry.callsites if row.status == "retired"]
+    by_repo: dict[str, dict[str, str]] = {}
+    unexamined: list[str] = []
+    for row in retired:
+        repo, row_id = cast(str, row.repo), cast(str, row.id)
+        symbols = symbols_for(row.model_dump(), shared)
+        root = roots.get(repo)
+        if not symbols or root is None or not root.is_dir():
+            unexamined.append(row_id)
+            continue
+        for symbol in symbols:
+            by_repo.setdefault(repo, {})[symbol] = row_id
+    measured = (
+        {} if unexamined
+        else {repo: scan_repo(roots[repo], symbols) for repo, symbols in sorted(by_repo.items())}
+    )
+    return CheckResult(
+        source=path,
+        item="retired call sites",
+        given=len(retired),
+        examined=len(retired) - len(unexamined),
+        findings=sum(len(findings) for findings in measured.values()),
+        report=lambda: _report(len(retired), by_repo, measured),
+        unexamined=tuple(unexamined),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registry", required=True, type=Path)
     parser.add_argument("--repo-root", action="append", default=[], metavar="REPO=PATH")
     parser.add_argument(
-        "--shared-symbol", action="append", default=[], metavar="SYMBOL"
+        "--shared-symbol", action="append", default=[], metavar="SYMBOL",
+        help="a shared helper name that identifies no single call site",
     )
     args = parser.parse_args(argv)
     roots: dict[str, Path] = {}
@@ -93,45 +159,8 @@ def main(argv: list[str] | None = None) -> int:
         if not (name and separator and path):
             parser.error("--repo-root requires REPO=PATH")
         roots[name] = Path(path)
-
-    path = cast(Path, args.registry)
-    try:
-        registry = load_input(path, _RetirementRegistry.model_validate)
-        retired = [row for row in registry.callsites if row.status == "retired"]
-        shared = frozenset(cast("list[str]", args.shared_symbol))
-        by_repo: dict[str, dict[str, str]] = {}
-        for row in retired:
-            for symbol in symbols_for(row.model_dump(), shared):
-                by_repo.setdefault(cast(str, row.repo), {})[symbol] = cast(str, row.id)
-
-        measured: list[tuple[str, dict[str, str], list[str]]] = []
-        for repo, symbols in sorted(by_repo.items()):
-            root = roots.get(repo)
-            if root is None or not root.is_dir():
-                raise InputError(root or repo, "no readable --repo-root for retired callsites")
-            measured.append((repo, symbols, scan_repo(root, symbols)))
-    except InputError as exc:
-        return exc.report()
-
-    print(f"retired rows: {len(retired)} | repos named: {len(by_repo)}")
-    failed = False
-    for repo, symbols, findings in measured:
-        if findings:
-            failed = True
-            print(f"  ✗ {repo}: {len(findings)} reference(s) to retired callsites:")
-            for finding in findings[:40]:
-                print(f"      {finding}")
-            if len(findings) > 40:
-                print(f"      … and {len(findings) - 40} more")
-        else:
-            print(f"  ✓ {repo}: clean ({len(symbols)} retired symbol(s) checked)")
-    if failed:
-        print(
-            f"Delete retired references or mark retirement tests with `{_GUARD_MARKER}: <row-id>`."
-        )
-        return 1
-    print("All retired callsites are unreferenced.")
-    return 0
+    shared = frozenset(cast("list[str]", args.shared_symbol))
+    return run_check(lambda: check(cast(Path, args.registry), roots, shared))
 
 
 if __name__ == "__main__":

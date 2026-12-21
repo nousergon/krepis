@@ -1,0 +1,24 @@
+# Synthetic registry for comparison with the predecessor CLI output.
+provider_billing:
+  alpha:
+    billing_model: prepaid
+    ssm_key: /example/alpha
+    typical_weekly_usd: 10
+    headroom_floor_multiple: 2
+    balance_api:
+      available: true
+      endpoint: https://balance.example/alpha
+      headroom_field: data.credits
+  beta:
+    billing_model: prepaid
+    ssm_key: /example/beta
+    headroom_floor_usd_fallback: 100
+    balance_api:
+      available: true
+      endpoint: https://balance.example/beta
+      headroom_field: total - used
+  manual:
+    balance_api:
+      available: false
+      reason: Synthetic manual provider
+      notes: Checked on the vendor dashboard

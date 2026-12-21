@@ -5,7 +5,7 @@ import json
 import runpy
 import sys
 from pathlib import Path
-from subprocess import CalledProcessError, CompletedProcess, run
+from subprocess import CalledProcessError, CompletedProcess
 
 import pytest
 
@@ -42,17 +42,17 @@ def test_cli_keeps_local_and_release_inputs_and_targets_only_the_requested_track
 ) -> None:
     file = tmp_path / "prices.yaml"
     args = ["--installed", str(file), "--latest", str(file)]
-    file.write_text("cards: []")
+    file.write_text(_cards(("example", 100)))
     monkeypatch.setattr(sys, "argv", ["price-check", *args])
     with pytest.raises(SystemExit, match="0"):
         runpy.run_path(drift.__file__, run_name="__main__")
     assert "none" in capsys.readouterr().out
 
     monkeypatch.setattr(
-        drift, "read_latest", lambda: (_cards(("example", 100)), "v0")
+        drift, "read_latest", lambda: (_cards(("other", 100)), "v0")
     )
     assert drift.main(args[:2]) == 1
-    assert "MISSING example" in capsys.readouterr().out
+    assert "MISSING other" in capsys.readouterr().out
 
     pushed: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -130,42 +130,32 @@ def test_installed_default_uses_packaged_price_table(
 
 
 @pytest.mark.parametrize(
-    "error",
-    [InputError("issue list", "invalid JSON"), CalledProcessError(1, ["gh", "issue", "list"])],
+    "result",
+    [CompletedProcess([], 0, stdout="not JSON"), CalledProcessError(1, ["gh", "issue", "list"])],
 )
-def test_failed_issue_report_keeps_nonzero_status(
-    error: Exception,
+def test_drift_whose_issue_cannot_be_filed_is_unmeasurable(
+    result: object,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     installed = tmp_path / "installed.yaml"
-    installed.write_text("cards: []")
+    installed.write_text(_cards(("other", 100)))
     latest = tmp_path / "latest.yaml"
     latest.write_text(_cards(("example", 100)))
 
-    def fail(*args: object) -> None:
-        raise error
+    def gh(*_args: object, **_options: object) -> object:
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-    monkeypatch.setattr(drift, "file_issue", fail)
+    monkeypatch.setattr(drift.shutil, "which", lambda _name: "/bin/gh")
+    monkeypatch.setattr(drift.subprocess, "run", gh)
     assert drift.main([
         "--installed", str(installed), "--latest", str(latest),
         "--file-issue", "--issue-client", "gh", "--issue-repo", "example/tracker",
     ]) == 2
     assert capsys.readouterr().err.startswith("Unmeasurable: ")
-
-
-def test_price_drift_output_matches_the_predecessor_cli_fixture() -> None:
-    fixtures = Path(__file__).parent / "fixtures" / "registry_checks"
-    expected = json.loads((fixtures / "price_predecessor_output.json").read_text())
-    result = run(
-        [sys.executable, "-m", drift.__name__, "--installed", "price_installed.yaml",
-         "--latest", "price_latest.yaml"],
-        cwd=fixtures, capture_output=True, check=False,
-    )
-    assert (result.returncode, result.stdout, result.stderr) == (
-        expected["returncode"], expected["stdout"].encode(), expected["stderr"].encode(),
-    )
 
 
 def test_price_card_rejects_boolean_rates(

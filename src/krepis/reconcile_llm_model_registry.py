@@ -6,25 +6,22 @@ failure because it is absent from the provider catalogue. A missing LiteLLM
 price card leaves the model unsourced.
 
 Capability differences are advisory. A populated ``pricing_overrides``
-reason preserves the corresponding declared registry value.
+reason preserves the corresponding declared registry value. The CLI reports
+only; it never rewrites the registry. Exit status follows
+:mod:`krepis._registry_check_inputs`.
 """
 
 import argparse
-import sys
-from collections.abc import MutableMapping
-from decimal import Decimal
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import Optional, cast
+from typing import NamedTuple, Optional, cast
 
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictFloat, StrictInt, StrictStr, model_validator
 
-from ._registry_check_inputs import InputError, ModelRegistryInput, ModelRow, Name, load_input, model_document, read_file
+from ._registry_check_inputs import CheckResult, ModelRegistryInput, ModelRow, Name, load_input, model_document, run_check
 from .model_registry import LITELLM_PRICE_FIELDS, entry_transport
 from .pricing._reconciler import (
     Catalogue,
     Document,
-    ReconcileError,
     UnknownOpenRouterModel,
     load_litellm_prices,
     load_openrouter_models,
@@ -72,8 +69,7 @@ class _ReconciliationRow(ModelRow):
 
     @model_validator(mode="after")
     def require_upstream_identity(self) -> "_ReconciliationRow":
-        transport = entry_transport(self.model_dump(exclude_unset=True))
-        if transport == "api" and self.status != "deprecated":
+        if in_scope(self.model_dump(exclude_unset=True)):
             if not (self.provider and self.model):
                 raise ValueError("API rows require provider and model")
             if self.route not in {"direct", "egress_proxy", "openrouter"}:
@@ -128,12 +124,25 @@ def resolve_upstream(
 # ── reconciliation ───────────────────────────────────────────────────────
 
 
+class Reconciliation(NamedTuple):
+    drifts: list[_Finding]
+    unsourced: list[_Finding]
+    advisories: list[_Finding]
+    dead: list[_Finding]
+    compared: list[object]
+
+
+def in_scope(entry: Document) -> bool:
+    """API rows that a group can reach carry an upstream price card."""
+    return entry_transport(entry) == "api" and entry.get("status") != "deprecated"
+
+
 def reconcile(
     registry: Document, litellm_db: Catalogue, openrouter_db: Catalogue
-) -> tuple[list[_Finding], list[_Finding], list[_Finding], list[_Finding]]:
-    """Compare every model entry against upstream.
+) -> Reconciliation:
+    """Compare every in-scope model entry against upstream.
 
-    Returns ``(drifts, unsourced, advisories, dead)``.
+    Returns ``(drifts, unsourced, advisories, dead, compared)``.
 
     * ``drifts`` — a reconciled field disagrees with upstream and carries no
       justified override. Each is a defect.
@@ -142,18 +151,21 @@ def reconcile(
       auto-applied (see module docstring).
     * ``dead`` — an ``openrouter``-route slug absent from OpenRouter's
       catalogue. Always a defect: the entry cannot be served.
+    * ``compared`` — ids of entries compared field by field with upstream.
+
+    Every in-scope entry lands in exactly one of ``dead``, ``unsourced`` and
+    ``compared``.
     """
     drifts: list[_Finding] = []
     unsourced: list[_Finding] = []
     advisories: list[_Finding] = []
     dead: list[_Finding] = []
+    compared: list[object] = []
 
     for entry in cast("list[Document]", registry.get("models", [])):
-        if entry_transport(entry) != "api":
-            continue  # Subscription execution has no API price card.
+        if not in_scope(entry):
+            continue
         mid = entry.get("id", "<no id>")
-        if entry.get("status") == "deprecated":
-            continue  # not reachable from any group; not worth pricing
 
         try:
             source, key, upstream = resolve_upstream(entry, litellm_db, openrouter_db)
@@ -172,6 +184,7 @@ def reconcile(
             )
             continue
 
+        compared.append(mid)
         overrides = cast(Document, entry.get("pricing_overrides") or {})
 
         for field in _RECONCILED_FIELDS:
@@ -222,76 +235,7 @@ def reconcile(
                     }
                 )
 
-    return drifts, unsourced, advisories, dead
-
-
-def apply_drifts(path: Path, drifts: list[_Finding]) -> int:
-    """Update registry scalars while retaining the YAML document's comments."""
-    try:
-        from ruamel.yaml import YAML
-        from ruamel.yaml.comments import CommentedMap
-        from ruamel.yaml.util import load_yaml_guess_indent  # pyright: ignore[reportUnknownVariableType]
-    except ImportError as exc:
-        raise ReconcileError("--apply requires krepis[registry]") from exc
-
-    codec = YAML(typ="rt")
-    codec.preserve_quotes = True
-    codec.width = 4096
-
-    path = path.resolve()
-    # ruamel uses untyped round-trip containers.
-    document, sequence, offset = cast(
-        "tuple[object, int | None, int | None]",
-        load_yaml_guess_indent(read_file(path), yaml=codec),
-    )
-    codec.indent(
-        mapping=sequence - offset if sequence is not None and offset is not None else sequence,
-        sequence=sequence,
-        offset=offset,
-    )
-    registry = cast("dict[str, list[CommentedMap]]", document)
-
-    entries: dict[object, CommentedMap] = {}
-    duplicate_ids: set[object] = set()
-    for entry in registry.get("models", []):
-        entry_id = cast("MutableMapping[str, object]", entry).get("id")
-        if entry_id in entries:
-            duplicate_ids.add(entry_id)
-        entries[entry_id] = entry
-
-    for drift in drifts:
-        entry_id, field = drift["id"], cast(str, drift["field"])
-        if entry_id not in entries or entry_id in duplicate_ids:
-            raise ReconcileError(f"--apply: could not locate a unique entry for {entry_id!r}")
-        entry = entries[entry_id]
-        upstream = cast("int | float", drift["theirs"])
-        if field in _LIMIT_FIELDS:
-            value: object = int(upstream)
-        else:
-            # Retain full precision while displaying small prices in decimal form.
-            decimal = format(Decimal(str(float(upstream))), "f")
-            value = codec.load(decimal if "." in decimal else decimal + ".0")  # pyright: ignore[reportUnknownMemberType]
-        if field in entry:
-            entry[field] = value
-        elif "status" in entry:
-            keys = list(cast("MutableMapping[str, object]", entry))
-            entry.insert(keys.index("status"), field, value)  # pyright: ignore[reportUnknownMemberType]
-        else:
-            raise ReconcileError(f"--apply: entry {entry_id!r} has no 'status:' anchor")
-
-    mode = path.stat().st_mode
-    with NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, delete=False
-    ) as temporary:
-        temp_path = Path(temporary.name)
-        try:
-            codec.dump(registry, temporary)  # pyright: ignore[reportUnknownMemberType]
-            temporary.close()
-            temp_path.chmod(mode)
-            temp_path.replace(path)
-        finally:
-            temp_path.unlink(missing_ok=True)
-    return len(drifts)
+    return Reconciliation(drifts, unsourced, advisories, dead, compared)
 
 
 def _report(
@@ -340,10 +284,9 @@ def _report(
                 f"ours={d['ours']} upstream={d['theirs']}  "
                 f"[{d['source']}:{d['key']}]{note}"
             )
-        print("\n   Fix with:  python3 scripts/reconcile_llm_model_registry.py --apply")
         print(
-            "   Or pin a value with a `pricing_overrides:` reason if ours is "
-            "deliberately different."
+            "\n   Correct the registry value, or pin it with a "
+            "`pricing_overrides:` reason if ours is deliberately different."
         )
     else:
         print("\n✅ No price or context-limit drift vs upstream.")
@@ -352,73 +295,53 @@ def _report(
 # ── CLI ──────────────────────────────────────────────────────────────────
 
 
-def main(argv: Optional[list[str]] = None) -> None:
+def check(
+    path: Path, offline_litellm: Optional[str], offline_openrouter: Optional[str]
+) -> CheckResult:
+    """Reconcile every in-scope registry row with its upstream catalogue."""
+    registry = load_input(path, _reconciliation_document)
+    litellm_db = load_litellm_prices(offline_litellm)
+    openrouter_db = load_openrouter_models(offline_openrouter)
+    result = reconcile(registry, litellm_db, openrouter_db)
+    given = sum(1 for entry in cast("list[Document]", registry["models"]) if in_scope(entry))
+
+    def report() -> None:
+        print(
+            f"Sources: litellm={len(litellm_db)} models, "
+            f"openrouter={len(openrouter_db)} models"
+        )
+        _report(result.drifts, result.unsourced, result.advisories, result.dead)
+
+    return CheckResult(
+        path,
+        "API model rows",
+        given,
+        len(result.dead) + len(result.unsourced) + len(result.compared),
+        len(result.drifts) + len(result.dead),
+        report=report,
+    )
+
+
+def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Reconcile a model registry with upstream metadata."
+        description="Report model registry drift from upstream metadata."
     )
     ap.add_argument(
         "--registry", required=True, type=Path, help="model registry YAML path"
-    )
-    ap.add_argument("--check", action="store_true", help="report drift without writing (default)")
-    ap.add_argument(
-        "--apply", action="store_true", help="rewrite drifted values in place"
     )
     ap.add_argument("--offline-litellm", help="path to a cached litellm price JSON")
     ap.add_argument(
         "--offline-openrouter", help="path to a cached OpenRouter /models JSON"
     )
     args = ap.parse_args(argv)
-
-    if args.check and args.apply:
-        print("--check and --apply are mutually exclusive", file=sys.stderr)
-        sys.exit(2)
-
-    path = cast(Path, args.registry)
-    try:
-        registry = load_input(path, _reconciliation_document)
-        litellm_db = load_litellm_prices(cast(Optional[str], args.offline_litellm))
-        openrouter_db = load_openrouter_models(
-            cast(Optional[str], args.offline_openrouter)
+    return run_check(
+        lambda: check(
+            cast(Path, args.registry),
+            cast(Optional[str], args.offline_litellm),
+            cast(Optional[str], args.offline_openrouter),
         )
-    except InputError as exc:
-        sys.exit(exc.report())
-
-    print(
-        f"Sources: litellm={len(litellm_db)} models, "
-        f"openrouter={len(openrouter_db)} models"
     )
-
-    drifts, unsourced, advisories, dead = reconcile(registry, litellm_db, openrouter_db)
-
-    if args.apply:
-        if dead:
-            print(
-                f"\n\u274c refusing to --apply: {len(dead)} dead entr(ies) "
-                "must be fixed first (a corrected price on an unservable "
-                "slug is a green check on a broken chain).",
-                file=sys.stderr,
-            )
-            for d in dead:
-                print(f"   \u00b7 {d['id']}: {d['detail']}", file=sys.stderr)
-            sys.exit(1)
-        if not drifts:
-            print("\n✅ Nothing to apply — no drift.")
-            return
-        try:
-            n = apply_drifts(path, drifts)
-        except (ReconcileError, OSError, ValueError) as exc:
-            sys.exit(InputError(path, exc).report())
-        print(f"\n✅ Applied {n} corrected value(s) to {path}.")
-        print(
-            "   Review the diff before committing — these are provider "
-            "facts, but the diff is your last check on the lookup."
-        )
-        return
-
-    _report(drifts, unsourced, advisories, dead)
-    if drifts or dead:
-        sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

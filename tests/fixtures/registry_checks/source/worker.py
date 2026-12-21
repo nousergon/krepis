@@ -1,6 +1,9 @@
 """Synthetic source text for registry audit parity fixtures."""
 
-# Fictional key name and retired function used for source scanning.
+import os
 
-CUSTODY_WITNESS = 'anthropic.Anthropic(api_key=os.getenv("SAMPLE_PROVIDER_KEY"))'
-RETIREMENT_WITNESS = "send_old_event()"
+import anthropic
+from legacy import send_old_event
+
+client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+send_old_event(client)

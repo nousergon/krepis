@@ -50,11 +50,22 @@ def test_retired_cli_names_unchecked_repos_and_supports_explicit_exclusions(
         },
     ]
     path.write_text(yaml.safe_dump({"callsites": rows}))
-    assert retired.main(args) == 2
-    assert retired.main(args + ["--repo-root", f"example={tmp_path / 'absent'}"]) == 2
-    assert "no readable --repo-root" in capsys.readouterr().err
+    for extra in ([], ["--repo-root", f"example={tmp_path / 'absent'}"]):
+        assert retired.main(args + extra) == 2
+        assert "not examined: example" in capsys.readouterr().err
     with pytest.raises(SystemExit, match="2"):
         retired.main(args + ["--repo-root", "example"])
+    # A retired row whose function names only shared helpers identifies nothing.
+    shared = ["--repo-root", f"example={root}"] + [
+        arg for name in ("send_retired_event", "shared_function", "a_b")
+        for arg in ("--shared-symbol", name)
+    ]
+    assert retired.main(args + shared) == 2
+    assert "not examined: example" in capsys.readouterr().err
+    path.write_text(yaml.safe_dump({"callsites": rows[:1]}))
+    assert retired.main(args) == 2
+    assert "no retired call sites to check" in capsys.readouterr().err
+    path.write_text(yaml.safe_dump({"callsites": rows}))
 
     root_args = args + [
         "--repo-root",
