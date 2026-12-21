@@ -7,8 +7,8 @@ Prisma client exists when a key store is configured, then execs litellm with a
 clean environment, leaving a record of what litellm was started with.
 ``reconcile`` regenerates the config when those files would generate a different
 one, and succeeds only once the process systemd supervises is the one started
-with the installed config, settings, release and litellm, and owns the port. It
-stops an older one once; the unit's ``Restart=always`` starts the installed one.
+with the installed config, settings and release, and owns the port. It stops an
+older one; the unit's ``Restart=always`` starts the installed one.
 
 Each key step writes one JSON line to stderr: ``step``, ``target``,
 ``outcome`` and ``run_id`` (systemd's ``INVOCATION_ID``). Values are never logged.
@@ -27,7 +27,7 @@ import uuid
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
-from typing import Callable, NoReturn
+from typing import Callable, NoReturn, cast
 
 from krepis import reconcile_litellm_config
 from krepis.agent_slot.secret_files import ssm_secret
@@ -97,14 +97,10 @@ def generate_config(router: Router) -> Path:
     return target
 
 
-def litellm_python(litellm_bin: str) -> str | None:
-    """litellm's own interpreter, from its console script's shebang."""
-    try:
-        first = Path(litellm_bin).read_text(encoding="utf-8").splitlines()[0]
-    except (OSError, IndexError, UnicodeDecodeError):
-        return None
-    parts = first[2:].split() if first.startswith("#!") else []
-    return parts[0] if parts and Path(parts[0]).name.startswith("python") else None
+def release() -> Path:
+    """The environment this process runs from. It holds litellm too, is built once per
+    release and is never upgraded in place, so its path identifies everything in it."""
+    return Path(sys.prefix).resolve()
 
 
 def ensure_prisma_client(router: Router, run: Callable[..., subprocess.CompletedProcess[str]]) -> None:
@@ -114,24 +110,21 @@ def ensure_prisma_client(router: Router, run: Callable[..., subprocess.Completed
         return
     except (OSError, subprocess.SubprocessError) as exc:
         failure = type(exc).__name__
-    log("prisma_client", router.litellm_bin, "failed", reason=failure)
+    log("prisma_client", str(release()), "failed", reason=failure)
     raise Refused("the Prisma client could not be examined")
 
 
 def _ensure_prisma_client(router: Router, run: Callable[..., subprocess.CompletedProcess[str]]) -> None:
-    python = litellm_python(router.litellm_bin)
+    python = str(release() / "bin" / "python")
     env = {"HOME": os.path.expanduser("~"), "PATH": ":".join(router.path)}
     probe = partial(run, check=False, capture_output=True, text=True, env=env, timeout=PRISMA_TIMEOUT_S)
-    if python is None or not os.access(python, os.X_OK):
-        log("prisma_client", router.litellm_bin, "failed", reason="interpreter unresolved")
-        raise Refused("litellm's interpreter could not be read from its launcher")
     first = probe([python, "-c", "from prisma import Prisma"])
     if first.returncode == 0:
         log("prisma_client", python, "ok")
         return
     if NOT_GENERATED not in first.stderr:
         log("prisma_client", python, "failed", reason="import")
-        raise Refused("litellm's environment cannot import prisma, which the key store needs")
+        raise Refused("the release cannot import prisma, which the key store needs")
     schema = probe([python, "-c", ("import importlib.util, os; s = importlib.util.find_spec('litellm');"
                     " print(os.path.join(list(s.submodule_search_locations)[0], 'proxy', 'schema.prisma'))")])
     schema_path = schema.stdout.strip()
@@ -146,14 +139,11 @@ def _ensure_prisma_client(router: Router, run: Callable[..., subprocess.Complete
 
 
 def installed(router: Router) -> dict[str, str]:
-    """The generated config, settings, release environment and litellm a start would use now.
-
-    A release's environment is built once and never upgraded in place, so its path identifies it."""
+    """The generated config, settings and release a start would use now."""
     config = Path(router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
     return {"config": hashlib.sha256(config.read_bytes()).hexdigest(),
             "settings": hashlib.sha256(router.model_dump_json().encode()).hexdigest(),
-            "environment": str(Path(sys.prefix).resolve()),
-            "litellm": str(Path(router.litellm_bin).resolve())}
+            "release": str(release())}
 
 
 def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
@@ -172,12 +162,19 @@ def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
         "AWS_DEFAULT_REGION": router.region,
         **secrets,
     }
-    argv = [router.litellm_bin, "--config", str(config), "--port", str(router.listen.port),
+    litellm = str(release() / "bin" / "litellm")
+    argv = [litellm, "--config", str(config), "--port", str(router.listen.port),
             "--host", str(router.listen.host)]
-    _ = (Path(router.config_dir) / STARTED_WITH).write_text(
-        json.dumps({**installed(router), "pid": os.getpid()}), encoding="utf-8")  # exec keeps the pid
-    log("exec_litellm", router.litellm_bin, "starting", config=str(config))
-    execve(router.litellm_bin, argv, env)
+    record = Path(router.config_dir) / STARTED_WITH
+    staged = record.with_suffix(".new")
+    _ = staged.write_text(json.dumps({**installed(router), "pid": os.getpid()}), encoding="utf-8")
+    _ = staged.replace(record)  # exec keeps the pid
+    log("exec_litellm", litellm, "starting", config=str(config))
+    try:
+        execve(litellm, argv, env)
+    except OSError as exc:
+        failure = type(exc).__name__
+    raise Refused(f"the release's litellm could not be started ({failure})")
 
 
 def main_pid() -> int:
@@ -201,20 +198,32 @@ def owns_port(pid: int, port: int) -> bool:
 
 
 def _serving(router: Router, pid: int) -> str:
-    """What the supervised process is: ``current``, ``older``, ``not_listening`` or ``not_running``."""
+    """What the supervised process is: ``current``, ``older``, ``not_listening``, ``not_running``,
+    or ``starting`` while its record isn't there yet; an unrecorded process is never stopped."""
     if pid == 0:
         return "not_running"
     try:
-        started: object = json.loads((Path(router.config_dir) / STARTED_WITH).read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        return "older"  # started by something that leaves no record
+        started = cast("dict[str, object]", json.loads((Path(router.config_dir) / STARTED_WITH).read_bytes()))
+    except FileNotFoundError:
+        return "starting"
+    if started["pid"] != pid:
+        return "starting"
     if started != {**installed(router), "pid": pid}:
         return "older"
     return "current" if owns_port(pid, router.listen.port) else "not_listening"
 
 
+def _stop(pid: int, number: signal.Signals) -> None:
+    """Signal the older process, which runs as this user; Restart=always starts what is installed."""
+    log("stop", PROXY_UNIT, "requested", pid=pid, signal=number.name)
+    with suppress(ProcessLookupError):
+        os.kill(pid, number)
+
+
 def _reconcile(deployment: Deployment, sleep: Callable[[float], None]) -> str:
-    router = deployment.router
+    router, unit = deployment.router, deployment.systemd
+    for name in (router.inputs.registry, router.inputs.provider_rpm, router.inputs.proxy_settings):
+        _ = Path(name).read_bytes()  # an unreadable input is unknown, whatever else is there
     os.environ.update(router.input_environment())
     config = Path(router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
     freshness = reconcile_litellm_config.run_provenance_check(config) if config.is_file() else 1
@@ -222,17 +231,19 @@ def _reconcile(deployment: Deployment, sleep: Callable[[float], None]) -> str:
         return "could_not_run"
     if freshness == 1 and not reconcile_litellm_config.regenerate_config():
         return "generation_failed"
-    pid = main_pid()
-    serving = _serving(router, pid)
-    if serving == "older":
-        log("restart", PROXY_UNIT, "requested", pid=pid)
-        with suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGTERM)  # the unit's own user; Restart=always starts what is installed
-    for _ in range(deployment.systemd.restart_window_s // POLL_S):
+    stopping = 0
+    serving = "starting"
+    for waited in range(0, unit.restart_window_s + POLL_S, POLL_S):
+        pid = main_pid()
+        serving = _serving(router, pid)
         if serving == "current":
             break
+        if serving == "older" and pid != stopping:
+            stopping = pid
+            _stop(pid, signal.SIGTERM)
+        elif serving == "older" and waited >= unit.timeout_stop_s:
+            _stop(pid, signal.SIGKILL)  # systemd's own stop timeout doesn't apply to a signal
         sleep(POLL_S)
-        serving = _serving(router, main_pid())
     return serving
 
 
@@ -241,7 +252,7 @@ def reconcile(deployment: Deployment, *, sleep: Callable[[float], None] = time.s
     reason = None
     try:
         outcome = _reconcile(deployment, sleep)
-    except (ImportError, OSError, ProvenanceError, ValueError, subprocess.SubprocessError) as exc:
+    except (ImportError, OSError, KeyError, TypeError, ProvenanceError, ValueError, subprocess.SubprocessError) as exc:
         outcome, reason = "could_not_run", type(exc).__name__
     code = {"current": 0, "could_not_run": 2}.get(outcome, 1)
     log("reconcile", PROXY_UNIT, outcome, exit=code, reason=reason)

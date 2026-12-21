@@ -19,7 +19,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             serve(deployment.router)
         except Refused as error:
-            log("serve", deployment.router.litellm_bin, "refused", reason=str(error))
+            log("serve", deployment.router.venv, "refused", reason=str(error))
             return 1
     return 0
 

@@ -40,7 +40,6 @@ def document(root: Path = Path("/srv/example")) -> dict[str, object]:
             "user": "router",
             "path": ["/usr/local/bin", "/usr/bin", "/bin"],
             "venv": "/srv/example/venv",
-            "litellm_bin": str(root / "bin" / "litellm"),
             "config_dir": str(root / "litellm"),
             "region": "example-region-1",
             "listen": {"host": "127.0.0.1", "port": 4000},
@@ -95,6 +94,7 @@ def _set(section: str, **values: object) -> dict[str, object]:
     yaml.safe_dump(_set("router.secrets", database_url="postgresql://u:LEAKED@host/db")),
     "router: {secrets: {master_key: LEAKED: x",
     "router: !!int LEAKED",
+    "router: !!timestamp LEAKED",
     yaml.safe_dump(_set("systemd", reconcile_dead_man_minutes=10)),
     yaml.safe_dump(_set("router", user="router\nExecStartPre=+/bin/true")),
     yaml.safe_dump(_set("router", user="")),
@@ -103,7 +103,7 @@ def _set(section: str, **values: object) -> dict[str, object]:
     yaml.safe_dump(_set("systemd.restart_metric", namespace="X\nUser=root")),
     yaml.safe_dump(_set("systemd.restart_metric", dimensions={"Host": "a b"})),
     yaml.safe_dump(_set("systemd.restart_metric", dimensions={"Result": "ok"})),
-], ids=["shadowed-secret", "literal-dsn", "broken-yaml", "wrong-tag", "dead-man-too-short", "user-directive", "empty-user", "region-directive",
+], ids=["shadowed-secret", "literal-dsn", "broken-yaml", "wrong-int-tag", "wrong-timestamp-tag", "dead-man-too-short", "user-directive", "empty-user", "region-directive",
         "metric-specifier", "namespace-directive", "dimension-space", "dimension-collision"])
 def test_config_check_refuses_a_bad_value_and_never_prints_a_value(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str,
@@ -196,18 +196,18 @@ def test_serve_degrades_only_to_the_last_stamped_config_when_generation_fails(
     assert calls[0][1][2] == str(last)
 
 
+def test_serve_refuses_when_the_release_has_no_litellm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_generation(monkeypatch, tmp_path, ok=True)
+    monkeypatch.setattr(host.sys, "prefix", str(tmp_path))
+    with pytest.raises(host.Refused, match="could not be started") as refused:
+        host.serve(router(tmp_path).router, fetch=lambda _name: MASTER_KEY)
+    assert refused.value.__context__ is None
+
+
 def test_prisma_generate_runs_only_for_an_ungenerated_client(tmp_path: Path) -> None:
-    python = tmp_path / "python3"
-    python.write_text("")
-    python.chmod(0o755)
-    litellm = tmp_path / "litellm"
-    litellm.write_text(f"#!{python}\n")
     schema = tmp_path / "schema.prisma"
     schema.write_text("")
     deployment = router(tmp_path)
-    deployment = deployment.model_copy(
-        update={"router": deployment.router.model_copy(update={"litellm_bin": str(litellm)})}
-    )
     ran: list[list[str]] = []
     generated = [False]
 
@@ -223,41 +223,26 @@ def test_prisma_generate_runs_only_for_an_ungenerated_client(tmp_path: Path) -> 
         return subprocess.CompletedProcess(cmd, 1, "", "RuntimeError: The Client hasn't been generated yet")
 
     host.ensure_prisma_client(deployment.router, run)
-    assert [str(python), "-m", "prisma", "generate", "--schema", str(schema)] in ran
+    assert ["-m", "prisma", "generate", "--schema", str(schema)] in [cmd[1:] for cmd in ran]
     ran.clear()
     host.ensure_prisma_client(deployment.router, run)
     assert len(ran) == 1  # a generated client costs one import probe
 
 
-@pytest.mark.parametrize("launcher, imports", [("#!/bin/sh\n", ""), ("#!{python}\n", "ModuleNotFoundError: prisma")])
-def test_serve_refuses_a_key_store_that_litellm_could_not_open(tmp_path: Path, launcher: str, imports: str) -> None:
-    python = tmp_path / "python3"
-    python.write_text("")
-    python.chmod(0o755)
-    deployment = router(tmp_path)
-    litellm = Path(deployment.router.litellm_bin)
-    litellm.parent.mkdir()
-    litellm.write_text(launcher.format(python=python))
-
-    def run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, 1, "", imports)
-
-    with pytest.raises(host.Refused):
-        host.ensure_prisma_client(deployment.router, run)
+def _cannot_import(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(cmd, 1, "", "ModuleNotFoundError: prisma")
 
 
-def test_serve_refuses_when_a_prisma_step_hangs(tmp_path: Path) -> None:
-    """Under Type=simple systemd counts serve as started, so nothing else would end a hung step."""
-    deployment = router(tmp_path)
-    litellm = Path(deployment.router.litellm_bin)
-    litellm.parent.mkdir()
-    litellm.write_text(f"#!{sys.executable}\n")
+def _hangs(cmd: list[str], *, timeout: float, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    raise subprocess.TimeoutExpired(cmd, timeout)  # Type=simple counts serve as started; only serve can end this
 
-    def run(cmd: list[str], *, timeout: float, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        raise subprocess.TimeoutExpired(cmd, timeout)
 
+@pytest.mark.parametrize("run", [_cannot_import, _hangs])
+def test_serve_refuses_a_key_store_that_litellm_could_not_open(
+    tmp_path: Path, run: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
     with pytest.raises(host.Refused) as refused:
-        host.ensure_prisma_client(deployment.router, run)
+        host.ensure_prisma_client(router(tmp_path).router, run)
     assert refused.value.__context__ is None
 
 
@@ -270,8 +255,13 @@ class Host:
         self.listens = True
         self.freshness = 0
         self.stopped: list[int] = []
+        self.killed: list[int] = []
         self.on_stop: Callable[[], None] = lambda: None
         stub_generation(monkeypatch, root, ok=True)
+        for name in ("models.yaml", "provider-rpm.json", "proxy-settings.json"):
+            source = root / "release" / name
+            source.parent.mkdir(exist_ok=True)
+            source.write_text("{}")
 
         def freshness(_path: Path) -> int:
             return self.freshness
@@ -280,8 +270,7 @@ class Host:
             return self.listens and (pid, port) == (self.pid, self.deployment.router.listen.port)
 
         def kill(pid: int, number: int) -> None:
-            assert number == signal.SIGTERM
-            self.stopped.append(pid)
+            (self.killed if number == signal.SIGKILL else self.stopped).append(pid)
             self.on_stop()
 
         monkeypatch.setattr(host, "main_pid", lambda: self.pid)
@@ -302,12 +291,6 @@ def _new_release(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
     monkeypatch.setattr(host.sys, "prefix", "/srv/example/next")
 
 
-def _new_litellm(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
-    litellm = Path(box.deployment.router.litellm_bin)
-    litellm.parent.mkdir()
-    litellm.symlink_to("/srv/example/next/litellm")
-
-
 def _new_config(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
     config = Path(box.deployment.router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
     config.write_text("model_list: [changed]\n")
@@ -319,27 +302,38 @@ def _new_port(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
     box.deployment = box.deployment.model_copy(update={"router": moved})
 
 
-def _no_record(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
-    (Path(box.deployment.router.config_dir) / host.STARTED_WITH).unlink()
-
-
-def _other_process(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
-    box.pid += 1  # the record was written by a serve that is no longer the unit's process
-
-
-@pytest.mark.parametrize("drift", [
-    _new_release, _new_litellm, _new_config, _new_port, _no_record, _other_process])
-def test_reconcile_stops_only_the_supervised_process_and_succeeds_only_on_the_installed_one(
+@pytest.mark.parametrize("drift", [_new_release, _new_config, _new_port])
+def test_reconcile_stops_an_older_process_and_succeeds_only_on_the_installed_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: Callable[[pytest.MonkeyPatch, Host], None],
 ) -> None:
     box = Host(monkeypatch, tmp_path)
     box.start()
     assert (box.reconcile(), box.stopped) == (0, [])
     drift(monkeypatch, box)
-    old = box.pid
-    assert (box.reconcile(), box.stopped) == (1, [old])  # asked to stop, still the old process
+    assert (box.reconcile(), box.stopped) == (1, [box.pid])  # it never ends, not even when killed
+    assert set(box.killed) == {box.pid}
     box.on_stop = box.start
-    assert (box.reconcile(), box.stopped) == (0, [old, old])
+    box.killed.clear()
+    assert (box.reconcile(), box.stopped, box.killed) == (0, [box.pid, box.pid], [])
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_reconcile_waits_for_a_starting_process_and_never_stops_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: bool,
+) -> None:
+    """The timer starts a stopped proxy and reconciles at once, before serve has written its record."""
+    box = Host(monkeypatch, tmp_path)
+    if recorded:
+        box.start()
+        box.pid += 1  # the record is the previous process's
+    assert (box.reconcile(), box.stopped) == (1, [])
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        box.start()
+
+    assert (host.reconcile(box.deployment, sleep=sleep), box.stopped, len(waits)) == (0, [], 1)
 
 
 def test_reconcile_restores_a_deleted_config_without_a_restart(
@@ -420,7 +414,6 @@ def test_reconcile_applies_a_new_release_without_a_git_repository(
     box.start()
     monkeypatch.setattr(reconcile_litellm_config, "regenerate_config", regenerate)
     registry = Path(box.deployment.router.inputs.registry)
-    registry.parent.mkdir()
     registry.write_text("models: []\n")
     box.freshness = 1
     generated: list[list[str]] = []
@@ -435,11 +428,13 @@ def test_reconcile_applies_a_new_release_without_a_git_repository(
     assert generated[0][-1] == "--working-tree"  # the installed file; there is no commit to read
 
 
+@pytest.mark.parametrize("config_exists", [True, False])
 def test_reconcile_reports_unknown_when_an_input_is_missing(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_exists: bool,
 ) -> None:
-    config = tmp_path / "litellm" / reconcile_litellm_config.CONFIG_FILENAME
-    config.parent.mkdir(parents=True)
-    config.write_text("model_list: []\n")
-    assert host.reconcile(router(tmp_path)) == 2
+    box = Host(monkeypatch, tmp_path)
+    if config_exists:
+        box.start()
+    Path(box.deployment.router.inputs.registry).unlink()
+    assert (box.reconcile(), box.stopped) == (2, [])
     assert json.loads(capsys.readouterr().err.splitlines()[-1])["outcome"] == "could_not_run"

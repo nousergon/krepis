@@ -87,7 +87,7 @@ def regenerate_config() -> bool:
     config_dir = Path(os.environ.get("CONFIG_DIR", DEFAULT_CONFIG_DIR))
     config_dir.mkdir(parents=True, exist_ok=True)
 
-    tmp_path = config_dir / f"{CONFIG_FILENAME}.tmp.{int(time.time())}"
+    tmp_path = config_dir / f"{CONFIG_FILENAME}.tmp.{int(time.time())}.{os.getpid()}"
     final_path = config_dir / CONFIG_FILENAME
 
     try:
@@ -149,7 +149,7 @@ def _cleanup_old_tmp(config_dir: Path) -> None:
             pass
 
 
-def restart_litellm(config_path: Path) -> bool:
+def _restart_litellm(config_path: Path) -> bool:
     """Restart the running litellm process. Returns True on success."""
     try:
         process = _find_litellm_process()
@@ -180,7 +180,7 @@ def restart_litellm(config_path: Path) -> bool:
     return True  # don't treat systemd recovery latency as failure
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [reconcile_litellm_config] %(message)s",
@@ -193,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="check only, do not regenerate or restart",
     )
-    args = ap.parse_args(argv)
+    args = ap.parse_args()
 
     config_path = _resolve_config_path()
 
@@ -227,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     log.info("restarting litellm with new config")
-    if not restart_litellm(config_path):
+    if not _restart_litellm(config_path):
         return 1
 
     fresh_check = run_provenance_check(config_path)

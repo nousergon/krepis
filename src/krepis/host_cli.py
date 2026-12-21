@@ -55,7 +55,7 @@ def deployment(parser: argparse.ArgumentParser, args: argparse.Namespace, model:
         parser.error("invalid YAML" + (f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""))
     except (ValidationError, OSError) as error:
         parser.error(str(error))  # the models hide the rejected input
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):  # how PyYAML reports a value its explicit tag can't hold
         parser.error("invalid YAML: a value does not fit its type tag")
     if args.command == "deploy":
         try:

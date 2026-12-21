@@ -47,8 +47,7 @@ class Listen(StrictModel):
 class Router(StrictModel):
     user: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
     path: tuple[UnitPath, ...] = Field(min_length=1)
-    venv: UnitPath
-    litellm_bin: UnitPath
+    venv: UnitPath = Field(description="The active release's environment, which holds krepis and litellm.")
     config_dir: UnitPath = Field(description="Durable directory for the generated proxy config.")
     region: Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]+$")]
     listen: Listen
@@ -98,7 +97,7 @@ class Systemd(StrictModel):
     start_limit_burst: PositiveInt = 5
     restart_s: PositiveInt = 10
     timeout_start_s: PositiveInt = 30
-    timeout_stop_s: PositiveInt = Field(default=300, description="How long systemd waits for a stop before it kills litellm.")
+    timeout_stop_s: PositiveInt = Field(default=300, description="How long a stop may drain before litellm is killed.")
     reconcile_minutes: Annotated[int, Field(strict=True, ge=1, le=59)] = 10
     reconcile_dead_man_minutes: PositiveInt = 30
     reconcile_timeout_s: PositiveInt = Field(default=60, description="Beyond the time a full restart may take.")
