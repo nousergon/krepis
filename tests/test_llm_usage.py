@@ -248,19 +248,47 @@ def test_an_outage_stays_visible_on_every_day_it_touches(connection, settings, s
         assert [n for n in range(-2, 3) if "partial" in states(rows, DAY + timedelta(days=n))] == partial_days
 
 
-def test_a_source_that_kept_fewer_calls_never_replaces_its_stored_day(connection, settings):
+def day_rows(rows, day=DAY):
+    return {key: {**row, "written_at": None} for key, row in rows.items() if key[0] == str(day)}
+
+
+@pytest.mark.parametrize("purged", ['"LiteLLM_SpendLogs"', "usage.traces"])
+def test_a_day_is_kept_whole_when_either_source_holds_fewer_calls(connection, settings, purged):
+    """A traced call is known to be routed only while both rows exist, so rewriting one source counts it twice."""
     history(connection)
-    router(connection, "a")
-    trace(connection, "a", at=END - timedelta(hours=2))
-    before = total(run(connection, settings)[0])
-    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "startTime" < %s', (MIDDAY,))
+    for n in range(5):
+        router(connection, f"both-{n}", at=MIDDAY + timedelta(minutes=n))
+        trace(connection, f"both-{n}", at=MIDDAY + timedelta(minutes=n), edge=f"both-{n}")
+    stored, _ = run(connection, settings)
+    assert calls(stored) == 5
+    column = '"startTime"' if purged.startswith('"') else "started_at"
+    connection.cursor().execute(f"DELETE FROM {purged} WHERE {column} < %s", (MIDDAY + timedelta(hours=1),))
     trace(connection, "late")
+    router(connection, "late", at=MIDDAY + timedelta(hours=2))
     rows, error = run(connection, settings)
-    assert "stored rows kept, the source now holds fewer calls: " in error
-    assert "2030-03-09 router" in error and "2030-03-09 trace" not in error
-    # The late trace row still arrives, and the total adds up without inventing a percentile.
-    assert (calls(rows), total(rows)["spend_usd"]) == (3, before["spend_usd"] + 0.25)
-    assert (total(rows)["input_tokens"], total(rows)["input_tokens_p50"]) == (before["input_tokens"] + 40, None)
+    assert day_rows(rows) == day_rows(stored)
+    assert "stored days kept, a source now holds less of them: " in error and "2030-03-09" in error
+
+
+def test_a_purge_of_the_day_before_does_not_turn_a_complete_day_partial(connection, settings):
+    history(connection)
+    router(connection, "first", at=START + timedelta(minutes=1))
+    stored, _ = run(connection, settings)
+    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "startTime" < %s', (START.replace(tzinfo=None),))
+    rows, _ = run(connection, settings, since=DAY)
+    assert states(rows) == ["complete", "complete", "complete"]
+    assert day_rows(rows) == day_rows(stored)
+
+
+def test_a_changed_day_start_rewrites_the_stored_days(connection, settings):
+    history(connection)
+    for n in range(5):
+        router(connection, f"evening-{n}", at=END - timedelta(minutes=10 + n))
+    assert calls(run(connection, settings)[0]) == 5
+    moved = settings.model_copy(update={"daily": settings.daily.model_copy(update={"day_start_hour": 18})})
+    rows, error = run(connection, moved)
+    assert (error, calls(rows)) == (None, 0)
+    assert datetime.fromisoformat(total(rows)["day_end"]) == END - timedelta(hours=1)
 
 
 @pytest.mark.parametrize("router_up", [True, False])
@@ -271,9 +299,8 @@ def test_a_rerun_after_the_sources_were_emptied_reports_that_nothing_was_written
     connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"; DELETE FROM usage.traces')
     connection.commit()
     rows, error = run(connection, settings, since=DAY)
-    assert "2030-03-09 router, 2030-03-09 trace" in error
-    assert {key: row for key, row in rows.items() if key[0] == str(DAY)} == {
-        key: row for key, row in stored.items() if key[0] == str(DAY)}
+    assert "stored days kept, a source now holds less of them: 2030-03-09" in error
+    assert day_rows(rows) == day_rows(stored)
 
 
 def test_the_summary_names_the_days_written(connection, settings):

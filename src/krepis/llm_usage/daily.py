@@ -53,8 +53,8 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     """Recompute the last closed days, or every closed day from `since`, and export. The caller holds `lock`.
 
     Without `since`, days the table has missed since its first one are filled too. Raises Unmeasured, after
-    exporting, when the newest closed day is stored as `partial`, or when a source now holds fewer calls for a
-    day than the table does and the stored rows were kept. Older gaps stay visible in the table.
+    exporting, when the newest closed day is stored as `partial`, or when a source now holds less of a day than
+    it did and the stored day was kept. Older gaps stay visible in the table.
     """
     cursor = connection.cursor()
     cursor.execute("SET application_name = 'krepis_llm_usage'")
@@ -65,7 +65,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
         "now": now, "since": since, "recompute": settings.recompute_days, "gap": settings.max_gap_hours,
         "zone": settings.timezone, "hour": settings.day_start_hour,
         "categories": json.dumps(list(settings.categories.items()))})
-    last, written, kept, gaps = cast("tuple[date | None, list[date], list[str], list[str]]", cursor.fetchall()[0])
+    last, written, kept, gaps = cast("tuple[date | None, list[date] | None, list[date] | None, list[str]]", cursor.fetchall()[0])
     if last is None:
         raise Unmeasured("the requested day has not closed; nothing was measured")
     cursor.execute(f"SELECT to_jsonb(t) FROM {settings.table} t WHERE day > %s::date - %s "
@@ -75,7 +75,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     publish(json.dumps({"schema_version": 1, "generated_utc": now.isoformat(), "rows": rows}).encode())
     problems = [f"usage unknown for {last}: no complete record from " + ", ".join(gaps)] if gaps else []
     if kept:
-        problems.append("stored rows kept, the source now holds fewer calls: " + ", ".join(kept))
+        problems.append("stored days kept, a source now holds less of them: " + ", ".join(map(str, kept)))
     if problems:
         raise Unmeasured("; ".join(problems))
-    return f"wrote {', '.join(map(str, written))}; {len(rows)} row(s) exported"
+    return f"wrote {', '.join(map(str, written or ()))}; {len(rows)} row(s) exported"

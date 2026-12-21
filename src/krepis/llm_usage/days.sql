@@ -48,15 +48,15 @@ WITH router AS MATERIALIZED (
     SELECT 'trace', started_at,
            NOT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogs" r
                        WHERE r.request_id = t.record #>> '{krepis,route,edge_request_id}')
-           AND (trace_id, span_id) NOT IN (
-               SELECT caller ->> 'trace_id', caller ->> 'span_id' FROM router
-               WHERE caller ->> 'trace_id' IS NOT NULL AND caller ->> 'span_id' IS NOT NULL),
+           AND routed.span IS NULL,
            callsite, coalesce(nullif(response_model, ''), nullif(request_model, '')),
            CASE WHEN status = 'success' THEN true WHEN status IN ('failed', 'failure', 'error') THEN false END,
            run_id, (record #>> '{krepis,route,fallback_used}')::boolean,
            coalesce((record #>> '{krepis,usage,usage_unknown}')::boolean, false), tokens_in, tokens_out, tokens_cached,
            duration_ms, cost_usd_estimate, true
     FROM {trace_table} t
+    LEFT JOIN (SELECT DISTINCT caller ->> 'trace_id' AS trace, caller ->> 'span_id' AS span FROM router) routed
+           ON routed.trace = trace_id AND routed.span = span_id
     WHERE started_at >= (SELECT min(read_from) FROM usage_days) AND started_at < (SELECT max(read_to) FROM usage_days)
 )
 SELECT day, source, started_at, counted, coalesce(nullif(model, ''), 'unknown') AS model, ok, run_id, fell_back,
@@ -75,7 +75,7 @@ LEFT JOIN usage_days ON started_at >= day_start AND started_at < day_end;
 -- neighbouring calls touches. The time after its last call so far is a gap too, and so is the time before its first.
 -- An outage no longer than that limit looks like a quiet spell and cannot be told apart from one.
 CREATE TEMP TABLE usage_states ON COMMIT DROP AS
-WITH gaps AS (
+WITH gaps AS MATERIALIZED (
     SELECT * FROM (
         SELECT source, at AS until, coalesce(lag(at) OVER (PARTITION BY source ORDER BY at), '-infinity') AS since
         FROM (SELECT source, started_at AS at FROM usage_calls
@@ -83,15 +83,20 @@ WITH gaps AS (
               GROUP BY source) stamps) neighbours
     WHERE until > since + make_interval(hours => %(gap)s)
 )
-SELECT d.*, source, (SELECT count(*) FROM usage_calls c WHERE c.day = d.day AND c.source = s.source) AS seen,
-       CASE WHEN EXISTS (SELECT 1 FROM gaps g WHERE g.source = s.source AND since < day_end AND until > day_start)
-            THEN 'partial' ELSE 'complete' END AS state
-FROM usage_days d CROSS JOIN unnest(ARRAY['router', 'trace']) s (source);
--- A source's stored day is never replaced by a read that saw fewer calls.
-DELETE FROM usage_states s USING {table} t
-WHERE t.day = s.day AND t.source = s.source AND t.category = 'ALL' AND t.calls_seen > s.seen;
+SELECT d.*, source, coalesce(c.seen, 0) AS seen,
+       CASE WHEN g.touching > 0 THEN 'partial' ELSE 'complete' END AS state, g.cut
+FROM usage_days d CROSS JOIN unnest(ARRAY['router', 'trace']) s (source)
+LEFT JOIN (SELECT day, source, count(*) AS seen FROM usage_calls GROUP BY day, source) c USING (day, source)
+CROSS JOIN LATERAL (SELECT count(*) AS touching, bool_or(since = '-infinity') AS cut FROM gaps
+                    WHERE gaps.source = s.source AND since < day_end AND until > day_start) g;
+-- A stored day is kept whole once either source holds less of it: fewer calls, or a complete day without the call
+-- before it. The two are deduplicated against each other, so neither can be rewritten alone, and a trace that
+-- arrives after its day's router rows are gone is not added.
+DELETE FROM usage_states WHERE day IN (
+    SELECT s.day FROM usage_states s JOIN {table} t USING (day, source, day_start, day_end)
+    WHERE t.category = 'ALL' AND (t.calls_seen > s.seen OR (t.state = 'complete' AND s.cut)));
 
-DELETE FROM {table} t USING usage_states s WHERE t.day = s.day AND t.source IN (s.source, 'ALL');
+DELETE FROM {table} WHERE day IN (SELECT day FROM usage_states);
 INSERT INTO {table} (
     day, state, day_start, day_end, source, category, model, calls_seen, calls, calls_failed, calls_unknown, calls_unpriced,
     calls_fallback, runs, input_tokens, output_tokens, cached_tokens, input_tokens_p50, input_tokens_p95,
@@ -119,22 +124,10 @@ SELECT s.day, CASE WHEN bool_and(s.state = 'complete') THEN 'complete' ELSE 'par
 FROM usage_states s LEFT JOIN usage_calls c ON c.day = s.day AND c.source = s.source AND counted
 GROUP BY GROUPING SETS ((s.day, day_start, day_end, s.source, category, model),
                         (s.day, day_start, day_end, s.source), (s.day, day_start, day_end))
-HAVING CASE WHEN GROUPING(s.source) = 1 THEN count(DISTINCT s.source) = 2
-            ELSE GROUPING(category) = 1 OR category IS NOT NULL END;
--- A day with one source kept as stored: its total adds the two, and has no percentile or run count.
-INSERT INTO {table} (
-    day, state, day_start, day_end, source, category, model, calls, calls_failed, calls_unknown, calls_unpriced,
-    calls_fallback, input_tokens, output_tokens, cached_tokens, input_tokens_max, spend_usd)
-SELECT day, CASE WHEN bool_and(state = 'complete') THEN 'complete' ELSE 'partial' END, day_start, day_end,
-       'ALL', 'ALL', 'ALL', sum(calls), sum(calls_failed), sum(calls_unknown), sum(calls_unpriced),
-       sum(calls_fallback), sum(input_tokens), sum(output_tokens), sum(cached_tokens), max(input_tokens_max), sum(spend_usd)
-FROM {table} WHERE category = 'ALL' AND day IN (SELECT day FROM usage_states)
-GROUP BY day, day_start, day_end HAVING bool_and(source <> 'ALL');
+HAVING GROUPING(category) = 1 OR category IS NOT NULL;
 
--- The verdict: the newest closed day, the days written, the source-days kept, and the newest day's partial sources.
-SELECT (SELECT max(day) FROM usage_days),
-       ARRAY(SELECT DISTINCT day FROM usage_states ORDER BY day),
-       ARRAY(SELECT t.day || ' ' || t.source FROM {table} t JOIN usage_days USING (day)
-             WHERE category = 'ALL' AND t.source <> 'ALL' AND written_at <> now() ORDER BY 1),
+-- The verdict: the newest closed day, the days written, the days kept, and the newest day's partial sources.
+SELECT max(day), array_agg(day ORDER BY day) FILTER (WHERE written), array_agg(day ORDER BY day) FILTER (WHERE NOT written),
        ARRAY(SELECT source FROM {table} WHERE day = (SELECT max(day) FROM usage_days)
              AND source <> 'ALL' AND category = 'ALL' AND state = 'partial' ORDER BY source)
+FROM (SELECT day, day IN (SELECT day FROM usage_states) AS written FROM usage_days) days
