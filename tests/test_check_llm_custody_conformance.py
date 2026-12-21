@@ -47,17 +47,6 @@ def test_custody_reports_unregistered_clients_without_echoing_credential_lines(
                         "path": "chokepoint.py",
                         "classification": "chokepoint",
                     },
-                    {
-                        "repo": "sample",
-                        "path": "missing.py",
-                        "classification": "dev_script",
-                    },
-                    {
-                        "repo": "unavailable",
-                        "path": "other.py",
-                        "classification": "exception",
-                    },
-                    {"classification": "unrelated"},
                 ]
             }
         )
@@ -75,43 +64,7 @@ def test_custody_reports_unregistered_clients_without_echoing_credential_lines(
     assert "sample/worker.py: SAMPLE_VENDOR_KEY" in captured.out
     assert "1 unauthorized" in captured.out
     assert "private source example" not in captured.out
-    assert "missing.py: file not found" in captured.err
-    assert "repo not available locally" in captured.err
     assert custody.main(args + ["--validate-registry"]) == 0
-
-
-@pytest.mark.parametrize(
-    "document",
-    [
-        [],
-        {"_custodial_exceptions": "broken"},
-        {"_custodial_exceptions": [1]},
-        {
-            "_custodial_exceptions": [
-                {"classification": "dev_script", "repo": "sample", "path": 2}
-            ]
-        },
-        {"_custodial_exceptions": [{"classification": "exception", "repo": 2}]},
-    ],
-)
-def test_malformed_custody_registry_fails_closed(
-    tmp_path: Path, document: object
-) -> None:
-    path = tmp_path / "callsites.yaml"
-    path.write_text(yaml.safe_dump(document))
-    assert (
-        custody.main(
-            [
-                "--registry",
-                str(path),
-                "--provider-key",
-                "SAMPLE_VENDOR_KEY",
-                "--repo-dir",
-                f"sample={tmp_path}",
-            ]
-        )
-        == 2
-    )
 
 
 def test_custody_cli_rejects_missing_repos_instead_of_printing_pass(
@@ -126,11 +79,10 @@ def test_custody_cli_rejects_missing_repos_instead_of_printing_pass(
         "SAMPLE_VENDOR_KEY",
         "--repo-dir",
     ]
-    assert custody.main(args + [f"sample={tmp_path}"]) == 2
     for spec in ("sample", f"sample={tmp_path / 'absent'}"):
         with pytest.raises(SystemExit, match="2"):
             custody.main(args + [spec])
-    path.write_text("{}")
+    path.write_text("callsites: []")
     monkeypatch.setattr(sys, "argv", ["custody", *args, f"sample={tmp_path}"])
     with pytest.raises(SystemExit, match="0"):
         runpy.run_path(custody.__file__, run_name="__main__")

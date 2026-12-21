@@ -12,7 +12,8 @@ import pytest
 import yaml
 
 from krepis import (
-    check_installed_price_card_drift, check_model_group_membership_drift,
+    check_installed_price_card_drift, check_llm_custody_conformance,
+    check_model_group_membership_drift, check_provider_balance, check_retired_callsites,
     check_tier_capability_contract, litellm_group_canary, reconcile_llm_model_registry,
     validate_llm_callsite_registry, validate_llm_model_registry,
 )
@@ -203,10 +204,45 @@ def test_unmeasurable_release_metadata(
     assert capsys.readouterr().err.startswith("Unmeasurable: https://pypi.org/")
 
 
+def _retired(path: Path) -> int:
+    return check_retired_callsites.main([
+        "--registry", str(path), "--repo-root", f"sample={path.parent}",
+    ])
+
+
+def _custody_args(path: Path) -> list[str]:
+    return [
+        "--registry", str(path), "--repo-dir", f"sample={path.parent}",
+        "--provider-key", "SAMPLE_PROVIDER_KEY",
+    ]
+
+
+def _custody(path: Path) -> int:
+    return check_llm_custody_conformance.main(_custody_args(path))
+
+
+def _balance(path: Path) -> int:
+    return check_provider_balance.main([
+        "--registry", str(path), "--ssm-region", "example-region", "--dry-run",
+    ])
+
+
 @pytest.mark.parametrize(
-    "run",
-    [_membership, _reconciler, _model_validator, _callsite_validator,
-     _price_cards, _tier_contract, _canary],
+    ("run", "bad_field"),
+    [
+        (_membership, {"schema_version": 1, "models": [], "model_groups": {"sample": "wrong"}}),
+        (_reconciler, {"schema_version": 1, "models": [{"id": False}]}),
+        (_model_validator, {"schema_version": 1, "model": {"instance": False}, "callsite": {}}),
+        (_callsite_validator, {"schema_version": 1, "model": {}, "callsite": {"primary_repository": False}}),
+        (_price_cards, {"cards": [{"model_name": 7, "effective_from": "2026-01-01"}]}),
+        (_tier_contract, {"sample": {"group": False}}),
+        (_canary, {"schema_version": 1, "models": [], "model_groups": {"sample": [False]}}),
+        (_retired, {"callsites": [{"status": "retired", "id": "sample", "repo": False, "function": "send_old_event"}]}),
+        (_custody, {"_custodial_exceptions": [{"repo": "sample", "path": 3, "classification": "exception"}]}),
+        (_balance, {"provider_billing": {"sample": {"balance_api": {"available": "true"}}}}),
+    ],
+    ids=["membership", "reconcile", "model-validator", "callsite-validator",
+         "price-cards", "tier-contract", "canary", "retired", "custody", "balance"],
 )
 @pytest.mark.parametrize(
     "content",
@@ -217,7 +253,7 @@ def test_unmeasurable_release_metadata(
         pytest.param("null", id="null"),
         pytest.param("{}", id="empty-mapping"),
         pytest.param("[]", id="wrong-top-level"),
-        pytest.param('{"schema_version": 1, "models": [{"id": []}], "model_groups": {}}', id="wrong-field"),
+        pytest.param(b"wrong-field", id="wrong-field"),
         pytest.param("{:", id="unparseable"),
         pytest.param("schema_version: 1\nschema_version: 2\nmodels: []", id="duplicate-key"),
     ],
@@ -225,11 +261,14 @@ def test_unmeasurable_release_metadata(
 def test_unmeasurable_input(
     run: Callable[[Path], int],
     content: Optional[str | bytes],
+    bad_field: dict[str, object],
     input_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if isinstance(content, bytes):
+    if content == b"wrong-field":
+        input_path.write_text(yaml.safe_dump(bad_field))
+    elif isinstance(content, bytes):
         _deny_read(input_path, monkeypatch)
     elif content is not None:
         input_path.write_text(content, encoding="utf-8")
@@ -289,3 +328,85 @@ def _deny_read(input_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read)
+
+
+@pytest.mark.parametrize("validate_only", [False, True])
+@pytest.mark.parametrize("repo", ["sample", "missing-repo"])
+def test_custody_rejects_unmeasurable_exception_paths(
+    validate_only: bool, repo: str, input_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    input_path.write_text(yaml.safe_dump({"_custodial_exceptions": [
+        {"repo": repo, "path": "missing.py", "classification": "exception"},
+    ]}))
+    args = _custody_args(input_path) + (["--validate-registry"] if validate_only else [])
+    assert check_llm_custody_conformance.main(args) == 2
+    report = capsys.readouterr()
+    assert "missing.py" in report.err
+    assert len(report.err.splitlines()) == 1
+    assert not report.out
+
+
+@pytest.mark.parametrize("content", [
+    "callsites: [null]",
+    'callsites: [{status: retired, id: sample, repo: "", function: send_old_event}]',
+    'callsites: [{status: retired, id: sample, repo: sample, function: null}]',
+])
+def test_retired_registry_rejects_rows_that_cannot_be_checked(
+    content: str, input_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    input_path.write_text(content)
+    assert _retired(input_path) == 2
+    assert capsys.readouterr().err.startswith(f"Unmeasurable: {input_path}: ")
+
+
+@pytest.mark.parametrize("run", [_retired, _custody])
+def test_source_walk_rejects_unreadable_files_and_directories(
+    run: Callable[[Path], int], input_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+
+    input_path.write_text(
+        "callsites: [{status: retired, repo: sample, id: old, function: send_old_event}]"
+    )
+    malformed = input_path.parent / "source.py"
+    malformed.write_bytes(b"\xff")
+    assert run(input_path) == 2
+    assert capsys.readouterr().err.startswith(f"Unmeasurable: {malformed}: ")
+
+    def inaccessible(root: Path, *, onerror: Callable[[OSError], None]) -> None:
+        onerror(PermissionError(13, "permission denied", root / "src"))
+
+    monkeypatch.setattr(os, "walk", inaccessible)
+    assert run(input_path) == 2
+    assert capsys.readouterr().err.startswith(f"Unmeasurable: {input_path.parent / 'src'}: ")
+
+
+@pytest.mark.parametrize("body", [
+    b"not JSON", b"[]", b"{}", b'{"credits":false}', b'{"credits":"NaN"}',
+])
+def test_balance_rejects_unmeasurable_http_input(
+    body: bytes, input_path: Path,
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    input_path.write_text(yaml.safe_dump({"provider_billing": {"sample": {
+        "ssm_key": "fixture_parameter",
+        "balance_api": {
+            "available": True, "endpoint": "https://example.invalid/credits",
+            "headroom_field": "credits",
+        },
+    }}}))
+    monkeypatch.setattr(check_provider_balance, "_ssm_param", lambda *_args: "fixture")
+    monkeypatch.setattr(request, "urlopen", lambda *_args, **_kw: BytesIO(body))
+    assert _balance(input_path) == 2
+    diagnostic = capsys.readouterr().err.splitlines()
+    assert len(diagnostic) == 1
+    assert "sample:" in diagnostic[0]
+
+
+def test_a_manual_provider_requires_an_explicit_unavailability_reason(
+    input_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    input_path.write_text("provider_billing: {sample: {balance_api: {available: false}}}")
+    assert _balance(input_path) == 2
+    assert "false with no reason" in capsys.readouterr().err

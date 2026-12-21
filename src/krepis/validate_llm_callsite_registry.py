@@ -35,12 +35,14 @@ from typing import Literal, NoReturn, cast
 import yaml
 from pydantic import BaseModel, ConfigDict
 
-from ._registry_check_inputs import InputError, load_input, read_document, read_file
+from ._registry_check_inputs import InputError, load_input, read_document, read_file, walk_files
 from ._registry_validation_inputs import CallsiteInputs, read_inputs
 from .llm_trace import CAPTURE_FULL, CAPTURE_HASH_ONLY
 from .model_registry import Registry, entry_transport
 
 _Callsite = dict[str, object]
+
+ANTHROPIC_CLIENT_NAMES = ("ChatAnthropic", "anthropic.Anthropic", "AsyncAnthropic")
 
 OPENROUTER_CARVEOUT_REQUIRED_KEYS = frozenset({"reason", "tracking_issue", "reexam"})
 ALLOWED_TRANSPORTS = frozenset(
@@ -1090,9 +1092,8 @@ def _source_paths(root: Path, patterns: tuple[str, ...]) -> list[Path]:
         return [Path(name) for name in result.stdout.split("\0") if name]
     return sorted(
         path.relative_to(root)
-        for pattern in patterns
-        for path in root.rglob(pattern)
-        if path.is_file()
+        for path in walk_files(root)
+        if any(path.match(pattern) for pattern in patterns)
     )
 
 
@@ -1194,9 +1195,8 @@ def _run_presence_check(
     etc.).
     """
     PY_PATTERNS = [
-        "ChatAnthropic(",
+        *(f"{name}(" for name in ANTHROPIC_CLIENT_NAMES),
         "ChatOpenAI(",
-        "anthropic.Anthropic(",
         "OpenAI(",
         "krepis.LLMClient",
     ]

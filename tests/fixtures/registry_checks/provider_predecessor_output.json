@@ -1,0 +1,5 @@
+{
+  "returncode": 0,
+  "stdout": "PROVIDER_BALANCE status=attention 1 provider(s) have no balance API and render as unknown (never green): sample\n  sample: [unknown] Synthetic manual provider\n",
+  "stderr": ""
+}

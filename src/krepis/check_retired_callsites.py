@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import re
-import sys
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import cast
+from typing import Optional, cast
 
-import yaml
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from krepis._registry_check_inputs import InputError, Name, load_input, read_file, walk_files
 
 _SKIP_DIRS = {
     ".git",
@@ -35,12 +36,7 @@ def symbols_for(row: Mapping[str, object], shared: frozenset[str]) -> list[str]:
 
 
 def _iter_files(root: Path) -> Iterator[Path]:
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.suffix not in _SUFFIXES:
-            continue
-        if _SKIP_DIRS.intersection(path.relative_to(root).parts):
-            continue
-        yield path
+    return (path for path in sorted(walk_files(root, _SKIP_DIRS)) if path.suffix in _SUFFIXES)
 
 
 def scan_repo(root: Path, symbols: Mapping[str, str]) -> list[str]:
@@ -48,10 +44,7 @@ def scan_repo(root: Path, symbols: Mapping[str, str]) -> list[str]:
     patterns = {symbol: re.compile(rf"\b{re.escape(symbol)}\b") for symbol in symbols}
     findings: list[str] = []
     for path in _iter_files(root):
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
+        lines = read_file(path).splitlines()
         for index, line in enumerate(lines):
             previous = lines[index - 1] if index else ""
             if _GUARD_MARKER in line or _GUARD_MARKER in previous:
@@ -65,18 +58,25 @@ def scan_repo(root: Path, symbols: Mapping[str, str]) -> list[str]:
     return findings
 
 
-def _load_rows(path: Path) -> list[dict[str, object]]:
-    doc: object = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if isinstance(doc, dict):
-        doc = cast("dict[str, object]", doc).get("callsites")
-    if not isinstance(doc, list):
-        raise ValueError("registry requires a callsites list")
-    return [
-        cast("dict[str, object]", row)
-        for row in cast("list[object]", doc)
-        if isinstance(row, dict)
-        and cast("dict[str, object]", row).get("status") == "retired"
-    ]
+class _CallsiteRow(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    status: Name
+    id: Optional[Name] = None
+    repo: Optional[Name] = None
+    function: Optional[Name] = None
+
+    @model_validator(mode="after")
+    def check_retired_shape(self) -> _CallsiteRow:
+        if self.status == "retired" and not (self.id and self.repo and self.function):
+            raise ValueError("retired rows require nonempty id, repo and function")
+        return self
+
+
+class _RetirementRegistry(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    callsites: list[_CallsiteRow]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -96,30 +96,26 @@ def main(argv: list[str] | None = None) -> int:
 
     path = cast(Path, args.registry)
     try:
-        retired = _load_rows(path)
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        print(f"Could not read retired callsites from {path}: {exc}", file=sys.stderr)
-        return 2
-    shared = frozenset(cast("list[str]", args.shared_symbol))
-    by_repo: dict[str, dict[str, str]] = {}
-    for row in retired:
-        repo = row.get("repo")
-        if not isinstance(repo, str) or not repo:
-            continue
-        for symbol in symbols_for(row, shared):
-            by_repo.setdefault(repo, {})[symbol] = str(row.get("id"))
+        registry = load_input(path, _RetirementRegistry.model_validate)
+        retired = [row for row in registry.callsites if row.status == "retired"]
+        shared = frozenset(cast("list[str]", args.shared_symbol))
+        by_repo: dict[str, dict[str, str]] = {}
+        for row in retired:
+            for symbol in symbols_for(row.model_dump(), shared):
+                by_repo.setdefault(cast(str, row.repo), {})[symbol] = cast(str, row.id)
+
+        measured: list[tuple[str, dict[str, str], list[str]]] = []
+        for repo, symbols in sorted(by_repo.items()):
+            root = roots.get(repo)
+            if root is None or not root.is_dir():
+                raise InputError(root or repo, "no readable --repo-root for retired callsites")
+            measured.append((repo, symbols, scan_repo(root, symbols)))
+    except InputError as exc:
+        return exc.report()
 
     print(f"retired rows: {len(retired)} | repos named: {len(by_repo)}")
     failed = False
-    for repo, symbols in sorted(by_repo.items()):
-        root = roots.get(repo)
-        if root is None or not root.is_dir():
-            print(
-                f"  ✗ {repo}: UNCHECKED — no readable --repo-root. {len(symbols)} retired symbol(s) unverified."
-            )
-            failed = True
-            continue
-        findings = scan_repo(root, symbols)
+    for repo, symbols, findings in measured:
         if findings:
             failed = True
             print(f"  ✗ {repo}: {len(findings)} reference(s) to retired callsites:")

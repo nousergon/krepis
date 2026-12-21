@@ -6,6 +6,7 @@ import runpy
 import sys
 from dataclasses import replace
 from pathlib import Path
+from subprocess import run
 from types import ModuleType
 from urllib.error import HTTPError
 
@@ -51,9 +52,9 @@ def test_low_balance_gate_distinguishes_unknown_degraded_and_exhausted(
     assert (ok.status, no_floor.status) == ("ok", "ok")
     assert balance.gate_exit_code([]) == 0
     assert balance.gate_exit_code([unknown]) == 0
-    assert balance.gate_exit_code([error]) == 1
+    assert balance.gate_exit_code([error]) == 2
     assert balance.gate_exit_code([low]) == 1
-    assert balance.gate_exit_code([low, exhausted]) == 2
+    assert balance.gate_exit_code([low, exhausted]) == 1
     assert balance.evaluate([exhausted])[0] == "error"
     assert balance.evaluate([unknown])[0] == "attention"
     assert balance.evaluate([low])[0] == "attention"
@@ -169,17 +170,7 @@ def test_provider_cli_never_overwrites_a_destination_without_an_explicit_publish
         "--json",
         str(output),
     ]
-    assert balance.main(args) == 3
-    assert balance.main(args + ["--dry-run"]) == 3
-    for broken in (
-        [],
-        {},
-        {"provider_billing": {}},
-        {"provider_billing": {"manual": {"balance_api": {"available": False}}}},
-    ):
-        path.write_text(yaml.safe_dump(broken))
-        assert balance.main(args + ["--dry-run"]) == 3
-
+    assert balance.main(args) == 2
     path.write_text(
         yaml.safe_dump(
             {
@@ -195,7 +186,7 @@ def test_provider_cli_never_overwrites_a_destination_without_an_explicit_publish
             }
         )
     )
-    assert balance.main(args + ["--dry-run", "--provider", "missing"]) == 3
+    assert balance.main(args + ["--dry-run", "--provider", "missing"]) == 2
     monkeypatch.setattr(balance, "fetch_headroom", lambda *_args: (13.0, None))
     assert balance.main(args + ["--dry-run", "--provider", "sample"]) == 0
     assert json.loads(output.read_text())["status"] == "ok"
@@ -204,12 +195,19 @@ def test_provider_cli_never_overwrites_a_destination_without_an_explicit_publish
     publications: list[dict[str, object]] = []
     module.emit = lambda **result: publications.append(result)
     module.invalid = "not callable"
+
+    def unavailable(**result: object) -> None:
+        raise OSError("fixture publisher unavailable")
+
+    module.unavailable = unavailable
     monkeypatch.setitem(sys.modules, module.__name__, module)
     for spec in ("synthetic_publisher", "synthetic_publisher:invalid"):
-        assert balance.main(args + ["--publisher", spec]) == 3
+        assert balance.main(args + ["--publisher", spec]) == 2
     assert balance.main(args[:-2] + ["--publisher", "synthetic_publisher:emit"]) == 0
     assert publications[0]["status"] == "attention"
     assert publications[0]["dry_run"] is False
+    assert balance.main(args + ["--publisher", "synthetic_publisher:unavailable"]) == 2
+    assert balance.main([*args[:-1], str(tmp_path), "--dry-run"]) == 2
 
     monkeypatch.setattr(
         sys, "argv", ["balance", *args, "--dry-run", "--provider", "manual"]
@@ -217,3 +215,23 @@ def test_provider_cli_never_overwrites_a_destination_without_an_explicit_publish
     with pytest.raises(SystemExit, match="0"):
         runpy.run_path(balance.__file__, run_name="__main__")
     assert json.loads(output.read_text())["findings"][0]["key"] == "manual"
+
+
+def test_provider_balance_output_matches_the_predecessor_cli_fixture() -> None:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_checks"
+    expected = json.loads((fixtures / "provider_predecessor_output.json").read_text())
+    result = run(
+        [
+            sys.executable, "-m", balance.__name__, "--registry", "provider_manual.yaml",
+            "--ssm-region", "example-region", "--dry-run",
+        ],
+        cwd=fixtures, capture_output=True, check=False,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (
+        expected["returncode"], expected["stdout"].encode(), expected["stderr"].encode(),
+    )
+
+
+def test_headroom_subtraction_cannot_produce_an_unbounded_balance() -> None:
+    with pytest.raises(ValueError, match="finite balance"):
+        balance.extract_field({"credits": 1e308, "adjustment": -1e308}, "credits - adjustment")

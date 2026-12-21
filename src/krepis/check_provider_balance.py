@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 import urllib.error
@@ -12,11 +13,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
-from typing import Protocol, TypedDict, cast
+from typing import Optional, Protocol, cast
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # dynamic boto3 client
 
-import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from krepis._registry_check_inputs import InputError, Name, load_input, model_document, read_input
 from krepis.publish_llm_model_registry_check import Finding
 
 CHECK_ID = "provider_balance"
@@ -28,15 +31,6 @@ STATUS_EXHAUSTED = "exhausted"
 STATUS_UNKNOWN = "unknown"
 STATUS_ERROR = "error"
 STATUS_ATTENTION = "attention"
-
-
-_SEVERITY = {
-    STATUS_OK: 0,
-    STATUS_UNKNOWN: 1,
-    STATUS_LOW: 2,
-    STATUS_ERROR: 3,
-    STATUS_EXHAUSTED: 4,
-}
 
 
 @dataclass
@@ -73,23 +67,39 @@ class ProviderResult:
     detail: str
 
 
-class _BalanceInput(TypedDict, total=False):
+class _BalanceInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     available: bool
-    endpoint: str
-    method: str
-    auth: str
-    headroom_field: str
-    reason: str
+    endpoint: Optional[Name] = None
+    method: Optional[Name] = None
+    auth: Optional[Name] = None
+    headroom_field: Optional[Name] = None
+    reason: Optional[Name] = None
+
+    @model_validator(mode="after")
+    def require_manual_reason(self) -> _BalanceInput:
+        if not self.available and self.reason is None:
+            raise ValueError("balance_api.available is false with no reason")
+        return self
 
 
-class _ProviderInput(TypedDict, total=False):
-    billing_model: str
+class _ProviderInput(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True, allow_inf_nan=False)
+
+    billing_model: Name = "unknown"
     balance_api: _BalanceInput
-    ssm_key: str
-    dashboard: str
-    typical_weekly_usd: float
-    headroom_floor_multiple: float
-    headroom_floor_usd_fallback: float
+    ssm_key: Optional[Name] = None
+    dashboard: Optional[Name] = None
+    typical_weekly_usd: Optional[float] = Field(default=None, ge=0)
+    headroom_floor_multiple: Optional[float] = Field(default=None, ge=0)
+    headroom_floor_usd_fallback: Optional[float] = Field(default=None, ge=0)
+
+
+class _ProviderRegistry(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    provider_billing: dict[Name, _ProviderInput] = Field(min_length=1)
 
 
 class _SSMReader(Protocol):
@@ -115,42 +125,25 @@ class _Publisher(Protocol):
 def load_provider_billing(registry_path: Path) -> list[ProviderBilling]:
     """Parse ``provider_billing`` out of LLM_MODEL_REGISTRY.yaml."""
 
-    if not registry_path.exists():
-        raise FileNotFoundError(f"registry not found: {registry_path}")
-    raw: object = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("model registry must be a mapping")
-    section = cast("dict[str, object]", raw).get("provider_billing")
-    if not isinstance(section, dict) or not section:
-        raise ValueError(
-            f"{registry_path} carries no provider_billing section — nothing to check"
-        )
+    registry = load_input(registry_path, _ProviderRegistry.model_validate)
     providers: list[ProviderBilling] = []
-    for provider_id, entry in cast("dict[str, _ProviderInput]", section).items():
-        balance_api = entry.get("balance_api") or {}
-        available = bool(balance_api.get("available"))
-        reason = balance_api.get("reason")
-        if not available and not reason:
-            raise ValueError(
-                f"provider_billing.{provider_id}.balance_api.available is "
-                f"false with no `reason` — an undeclared gap reads as "
-                "nobody having checked"
-            )
+    for provider_id, entry in registry.provider_billing.items():
+        balance_api = entry.balance_api
         providers.append(
             ProviderBilling(
                 provider_id=provider_id,
-                billing_model=entry.get("billing_model", "unknown"),
-                api_available=available,
-                endpoint=balance_api.get("endpoint"),
-                method=balance_api.get("method"),
-                auth=balance_api.get("auth"),
-                headroom_field=balance_api.get("headroom_field"),
-                reason=reason,
-                ssm_key=entry.get("ssm_key"),
-                dashboard=entry.get("dashboard"),
-                typical_weekly_usd=entry.get("typical_weekly_usd"),
-                headroom_floor_multiple=entry.get("headroom_floor_multiple"),
-                headroom_floor_usd_fallback=entry.get("headroom_floor_usd_fallback"),
+                billing_model=entry.billing_model,
+                api_available=balance_api.available,
+                endpoint=balance_api.endpoint,
+                method=balance_api.method,
+                auth=balance_api.auth,
+                headroom_field=balance_api.headroom_field,
+                reason=balance_api.reason,
+                ssm_key=entry.ssm_key,
+                dashboard=entry.dashboard,
+                typical_weekly_usd=entry.typical_weekly_usd,
+                headroom_floor_multiple=entry.headroom_floor_multiple,
+                headroom_floor_usd_fallback=entry.headroom_floor_usd_fallback,
             )
         )
     return providers
@@ -171,7 +164,7 @@ def _get_json(url: str, api_key: str) -> Mapping[str, object]:
         headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310 -- scheme validated above
-        return cast("Mapping[str, object]", json.loads(resp.read().decode()))
+        return read_input(url, lambda: resp.read().decode(), model_document, format="json")
 
 
 def extract_field(payload: Mapping[str, object], dotted_path: str) -> float:
@@ -179,9 +172,12 @@ def extract_field(payload: Mapping[str, object], dotted_path: str) -> float:
 
     if " - " in dotted_path:
         left, right = dotted_path.split(" - ", 1)
-        return extract_field(payload, left.strip()) - extract_field(
+        difference = extract_field(payload, left.strip()) - extract_field(
             payload, right.strip()
         )
+        if not math.isfinite(difference):
+            raise ValueError(f"expected a finite balance at {dotted_path!r}")
+        return difference
 
     node: object = payload
     for part in dotted_path.split("."):
@@ -198,9 +194,12 @@ def extract_field(payload: Mapping[str, object], dotted_path: str) -> float:
             if not isinstance(node, list):
                 raise ValueError(f"expected a list while resolving {dotted_path!r}")
             node = cast("list[object]", node)[int(idx)]
-    if not isinstance(node, (str, float, int)):
+    if isinstance(node, bool) or not isinstance(node, (str, float, int)):
         raise ValueError(f"expected a number at {dotted_path!r}")
-    return float(node)
+    amount = float(node)
+    if not math.isfinite(amount):
+        raise ValueError(f"expected a finite balance at {dotted_path!r}")
+    return amount
 
 
 def fetch_headroom(
@@ -221,6 +220,8 @@ def fetch_headroom(
         payload = _get_json(provider.endpoint, api_key)
     except urllib.error.HTTPError as exc:
         return None, f"HTTP {exc.code} from {provider.endpoint}: {exc.reason}"
+    except InputError as exc:
+        return None, str(exc)
     except Exception as exc:  # noqa: BLE001 — network/parse failure is a finding
         return None, f"balance call failed: {type(exc).__name__}"
 
@@ -326,10 +327,10 @@ def evaluate(results: list[ProviderResult]) -> tuple[str, str, list[Finding]]:
 
 
 def gate_exit_code(results: list[ProviderResult]) -> int:
-    worst = max((_SEVERITY[r.status] for r in results), default=0)
-    if worst >= _SEVERITY[STATUS_EXHAUSTED]:
+    statuses = {result.status for result in results}
+    if STATUS_ERROR in statuses:
         return 2
-    if worst >= _SEVERITY[STATUS_LOW]:
+    if statuses & {STATUS_LOW, STATUS_EXHAUSTED}:
         return 1
     return 0
 
@@ -376,19 +377,16 @@ def main(argv: list[str] | None = None) -> int:
         if publisher is None and not args.dry_run:
             raise ValueError("provide --publisher or --dry-run")
         providers = load_provider_billing(cast(Path, args.registry))
-    except (OSError, ValueError, ImportError, AttributeError, yaml.YAMLError) as exc:
-        print(f"PROVIDER_BALANCE usage error: {exc}", file=sys.stderr)
-        return 3
+    except InputError as exc:
+        return exc.report()
+    except (OSError, ValueError, ImportError, AttributeError) as exc:
+        return InputError(args.publisher or "--publisher", exc).report()
 
     if args.providers:
         wanted = set(cast("list[str]", args.providers))
         unknown_ids = wanted - {p.provider_id for p in providers}
         if unknown_ids:
-            print(
-                f"PROVIDER_BALANCE usage error: unknown provider id(s) {sorted(unknown_ids)}",
-                file=sys.stderr,
-            )
-            return 3
+            return InputError(args.registry, f"unknown provider id(s) {sorted(unknown_ids)}").report()
         providers = [p for p in providers if p.provider_id in wanted]
 
     results: list[ProviderResult] = []
@@ -403,28 +401,43 @@ def main(argv: list[str] | None = None) -> int:
     status, summary, findings = evaluate(results)
 
     if publisher is not None:
-        publisher(
-            check_id=CHECK_ID,
-            label=LABEL,
-            status=status,
-            summary=summary,
-            cadence_minutes=CADENCE_MINUTES,
-            findings=findings,
-            dry_run=bool(args.dry_run),
-        )
+        try:
+            publisher(
+                check_id=CHECK_ID,
+                label=LABEL,
+                status=status,
+                summary=summary,
+                cadence_minutes=CADENCE_MINUTES,
+                findings=findings,
+                dry_run=bool(args.dry_run),
+            )
+        except Exception as exc:  # noqa: BLE001 — external publishers can raise SDK errors
+            return InputError(args.publisher, type(exc).__name__).report()
 
     print(f"PROVIDER_BALANCE status={status} {summary}")
     for f in findings:
         print(f"  {f['key']}: {f['detail']}")
 
     if args.json:
-        Path(cast(str, args.json)).write_text(
-            json.dumps(
-                {"status": status, "summary": summary, "findings": findings}, indent=2
+        output = Path(cast(str, args.json))
+        try:
+            output.write_text(
+                json.dumps(
+                    {"status": status, "summary": summary, "findings": findings}, indent=2
+                ),
+                encoding="utf-8",
             )
-        )
+        except OSError as exc:
+            return InputError(output, exc).report()
 
-    return gate_exit_code(results)
+    exit_code = gate_exit_code(results)
+    if exit_code == 2:
+        failures = "; ".join(
+            f"{result.provider.provider_id}: {result.detail}"
+            for result in results if result.status == STATUS_ERROR
+        )
+        return InputError(args.registry, failures).report()
+    return exit_code
 
 
 if __name__ == "__main__":

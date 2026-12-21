@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import argparse
-import os
 import re
-import sys
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import Literal, NamedTuple, Optional, cast
 
-import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-_CLIENT = re.compile(r"(?:ChatAnthropic|anthropic\.Anthropic|AsyncAnthropic)\s*\(")
+from krepis._registry_check_inputs import InputError, Name, load_input, read_file, walk_files
+from krepis.validate_llm_callsite_registry import ANTHROPIC_CLIENT_NAMES
+
+_CLIENT = re.compile(r"(?:" + "|".join(map(re.escape, ANTHROPIC_CLIENT_NAMES)) + r")\s*\(")
 _EXCLUDED_DIRS = {
     ".git",
     "node_modules",
@@ -32,10 +33,25 @@ _EXCLUDED_DIRS = {
 _EXCLUDED_FILE = re.compile(r"(?:test_.*|.*_test|smoke_.*|conftest)\.py$")
 
 
-class CustodyEntry(NamedTuple):
-    repo: str
-    path: str
-    classification: str
+class CustodyEntry(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    repo: Name
+    path: Name
+    classification: Literal["exception", "dev_script", "chokepoint"]
+
+
+class _CustodyRegistry(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    callsites: Optional[list[dict[str, object]]] = None
+    exceptions: list[CustodyEntry] = Field(alias="_custodial_exceptions", default_factory=list)
+
+    @model_validator(mode="after")
+    def require_registry(self) -> _CustodyRegistry:
+        if self.callsites is None and "exceptions" not in self.model_fields_set:
+            raise ValueError("expected callsites or _custodial_exceptions")
+        return self
 
 
 class Violation(NamedTuple):
@@ -44,47 +60,26 @@ class Violation(NamedTuple):
 
 
 def load_registry(path: Path) -> list[CustodyEntry]:
-    raw: object = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("expected a callsite registry mapping")
-    entries: object = cast("dict[str, object]", raw).get("_custodial_exceptions") or []
-    if not isinstance(entries, list):
-        raise ValueError("_custodial_exceptions must be a list")
-    result: list[CustodyEntry] = []
-    for entry in cast("list[object]", entries):
-        if not isinstance(entry, dict):
-            raise ValueError("each custodial exception must be a mapping")
-        row = cast("dict[str, object]", entry)
-        classification = row.get("classification")
-        if classification not in ("exception", "dev_script", "chokepoint"):
-            continue
-        repo, relative = row.get("repo"), row.get("path")
-        if not isinstance(repo, str) or not isinstance(relative, str):
-            raise ValueError("custodial exceptions require string repo and path fields")
-        result.append(CustodyEntry(repo, relative, cast(str, classification)))
-    return result
+    return load_input(path, _CustodyRegistry.model_validate).exceptions
 
 
 def scan_repo(root: Path, allow: set[str], keys: set[str]) -> list[Violation]:
     patterns = {key: re.compile(rf"\b{re.escape(key)}\b") for key in sorted(keys)}
     findings: list[Violation] = []
-    for directory, dirs, files in os.walk(root):
-        dirs[:] = sorted(set(dirs) - _EXCLUDED_DIRS)
-        for name in sorted(files):
-            if not name.endswith(".py") or _EXCLUDED_FILE.fullmatch(name):
-                continue
-            path = Path(directory) / name
-            relative = path.relative_to(root)
-            if relative.as_posix() in allow:
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if not _CLIENT.search(text):
-                continue
-            found = tuple(
-                key for key, pattern in patterns.items() if pattern.search(text)
-            )
-            if found:
-                findings.append(Violation(relative, found))
+    for path in walk_files(root, _EXCLUDED_DIRS):
+        if path.suffix != ".py" or _EXCLUDED_FILE.fullmatch(path.name):
+            continue
+        relative = path.relative_to(root)
+        if relative.as_posix() in allow:
+            continue
+        text = read_file(path)
+        if not _CLIENT.search(text):
+            continue
+        found = tuple(
+            key for key, pattern in patterns.items() if pattern.search(text)
+        )
+        if found:
+            findings.append(Violation(relative, found))
     return findings
 
 
@@ -116,6 +111,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         entries = load_registry(cast(Path, args.registry))
+        for entry in entries:
+            root = repo_dirs.get(entry.repo)
+            if root is None:
+                raise InputError(f"{entry.repo}/{entry.path}", "repo not available locally")
+            read_file(root / entry.path)
         keys = set(cast("list[str]", args.provider_key))
         violations = (
             [
@@ -128,23 +128,9 @@ def main(argv: list[str] | None = None) -> int:
             if not args.validate_registry
             else []
         )
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        print(f"Custody check could not run: {exc}", file=sys.stderr)
-        return 2
+    except InputError as exc:
+        return exc.report()
 
-    for entry in entries:
-        if entry.classification == "chokepoint":
-            continue
-        root = repo_dirs.get(entry.repo)
-        if root is None:
-            print(
-                f"WARNING: {entry.repo}/{entry.path}: repo not available locally",
-                file=sys.stderr,
-            )
-        elif not (root / entry.path).exists():
-            print(
-                f"WARNING: {entry.repo}/{entry.path}: file not found", file=sys.stderr
-            )
     for repo, finding in violations:
         print(f"{repo}/{finding.path}: {', '.join(finding.keys)}")
     if violations:

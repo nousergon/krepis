@@ -7,14 +7,15 @@ and 2 means unmeasurable. Report an unmeasurable input on one stderr line.
 from __future__ import annotations
 
 import json
+import os
 import sys
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Collection, Hashable, Iterator
 from http.client import HTTPException
 from pathlib import Path
 from typing import Annotated, Literal, Optional, TypeVar, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict, StringConstraints, TypeAdapter
+from pydantic import BaseModel, ConfigDict, StringConstraints, TypeAdapter, ValidationError
 from yaml.nodes import MappingNode
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -25,8 +26,14 @@ class InputError(ValueError):
     """An input could not be read, parsed or validated."""
 
     def __init__(self, source: object, error: object) -> None:
-        detail = str(error).strip().splitlines()
-        super().__init__(f"{source}: {' '.join(detail)}")
+        if isinstance(error, ValidationError):
+            message = "; ".join(
+                f"{'.'.join(map(str, item['loc'])) or 'document'}: {item['msg']}"
+                for item in error.errors(include_url=False, include_context=False, include_input=False)
+            )
+        else:
+            message = str(error)
+        super().__init__(" ".join(f"{source}: {message}".splitlines()))
 
     def report(self) -> int:
         print(f"Unmeasurable: {self}", file=sys.stderr)
@@ -54,6 +61,18 @@ def read_source(source: object, read: Callable[[], _T]) -> _T:
 def read_file(path: Path) -> str:
     return read_source(path, lambda: path.read_text(encoding="utf-8"))
 
+
+
+def _walk_error(error: OSError) -> None:
+    raise InputError(error.filename or "source checkout", error) from error
+
+
+def walk_files(root: Path, excluded: Collection[str] = ()) -> Iterator[Path]:
+    """Enumerate a checkout without silently dropping directories on read errors."""
+    for directory, dirs, files in os.walk(root, onerror=_walk_error):
+        dirs[:] = sorted(set(dirs) - set(excluded))
+        for name in sorted(files):
+            yield Path(directory) / name
 
 def read_input(
     source: object,

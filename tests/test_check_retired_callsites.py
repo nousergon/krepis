@@ -12,7 +12,6 @@ from krepis import check_retired_callsites as retired
 
 def test_retired_scan_respects_word_boundaries_guard_lines_and_archives(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = tmp_path / "worker.py"
     source.write_text(
@@ -27,16 +26,6 @@ def test_retired_scan_respects_word_boundaries_guard_lines_and_archives(
     archive = tmp_path / "archive"
     archive.mkdir()
     (archive / "old.py").write_text("send_retired_event()")
-    unreadable = tmp_path / "gone.py"
-    unreadable.touch()
-    read_text = Path.read_text
-
-    def read(path: Path, *args: object, **kwargs: object) -> str:
-        if path == unreadable:
-            raise OSError("fixture")
-        return read_text(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", read)
     assert retired.scan_repo(tmp_path, {"send_retired_event": "old-event"}) == [
         "worker.py:1: 'send_retired_event' (retired row 'old-event') — send_retired_event()"
     ]
@@ -49,17 +38,10 @@ def test_retired_cli_names_unchecked_repos_and_supports_explicit_exclusions(
 ) -> None:
     path = tmp_path / "registry.yaml"
     args = ["--registry", str(path)]
-    assert retired.main(args) == 2
-    path.write_text("{}")
-    assert retired.main(args) == 2
     root = tmp_path / "source"
     root.mkdir()
     rows = [
-        None,
         {"status": "active"},
-        {"status": "retired", "repo": "", "function": "ignored_name"},
-        {"status": "retired", "repo": False, "function": "ignored_name"},
-        {"status": "retired", "repo": "example", "id": "empty", "function": None},
         {
             "status": "retired",
             "repo": "example",
@@ -68,9 +50,9 @@ def test_retired_cli_names_unchecked_repos_and_supports_explicit_exclusions(
         },
     ]
     path.write_text(yaml.safe_dump({"callsites": rows}))
-    assert retired.main(args) == 1
-    assert retired.main(args + ["--repo-root", f"example={tmp_path / 'absent'}"]) == 1
-    assert "UNCHECKED" in capsys.readouterr().out
+    assert retired.main(args) == 2
+    assert retired.main(args + ["--repo-root", f"example={tmp_path / 'absent'}"]) == 2
+    assert "no readable --repo-root" in capsys.readouterr().err
     with pytest.raises(SystemExit, match="2"):
         retired.main(args + ["--repo-root", "example"])
 
@@ -87,7 +69,6 @@ def test_retired_cli_names_unchecked_repos_and_supports_explicit_exclusions(
     assert retired.main(root_args) == 1
     assert "and 1 more" in capsys.readouterr().out
 
-    path.write_text(yaml.safe_dump(rows))
     source.write_text("shared_function()")
     monkeypatch.setattr(sys, "argv", ["retired", *root_args])
     with pytest.raises(SystemExit, match="0"):
