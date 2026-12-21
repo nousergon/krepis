@@ -1,13 +1,23 @@
-"""Input boundary for registry checks.
+"""Input boundary and exit-status contract for the registry check CLIs.
 
-Exit status 0 means measured and passed, 1 means measured and found drift,
-and 2 means unmeasurable. Report an unmeasurable input on one stderr line.
+Every CLI builds a :class:`CheckResult` and returns :func:`run_check`'s status:
+
+* 0: every item the check was given was examined, with no findings;
+* 1: every item was examined and at least one finding was reported;
+* 2: unmeasurable. An input could not be read, parsed or validated, the check
+  was given no items, or it examined fewer items than it was given.
+
+An item is in scope only by a declared field value, such as
+``status: deprecated``. A check never drops an in-scope item it could not
+examine: it names the item in :attr:`CheckResult.unexamined`. An unmeasurable
+run prints one ``Unmeasurable:`` line on stderr and no report.
 """
 
 from __future__ import annotations
 
 import json
 import sys
+from dataclasses import dataclass
 from collections.abc import Callable, Hashable
 from http.client import HTTPException
 from pathlib import Path
@@ -19,6 +29,9 @@ from yaml.nodes import MappingNode
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _T = TypeVar("_T")
+EXIT_PASS = 0
+EXIT_FINDINGS = 1
+EXIT_UNMEASURABLE = 2
 
 
 class InputError(ValueError):
@@ -30,7 +43,7 @@ class InputError(ValueError):
 
     def report(self) -> int:
         print(f"Unmeasurable: {self}", file=sys.stderr)
-        return 2
+        return EXIT_UNMEASURABLE
 
 
 class _UniqueKeysLoader(yaml.SafeLoader):
@@ -49,10 +62,6 @@ def read_text(source: object, read: Callable[[], str]) -> str:
         return read()
     except (OSError, ValueError, HTTPException) as exc:
         raise InputError(source, exc) from exc
-
-
-def read_file(path: Path) -> str:
-    return read_text(path, lambda: path.read_text(encoding="utf-8"))
 
 
 
@@ -122,3 +131,39 @@ class MembershipRegistryInput(ModelRegistryInput):
 def model_document(value: object) -> dict[str, object]:
     """Validate a mapping while preserving its original values and unset keys."""
     return TypeAdapter(dict[str, object]).validate_python(value, strict=True)
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """What one check was given, what it examined and what it found."""
+
+    source: object
+    item: str
+    given: int
+    examined: int
+    findings: int
+    report: Callable[[], None]
+    unexamined: tuple[str, ...] = ()
+
+
+def verdict(result: CheckResult) -> int:
+    """Map a check result to the shared exit status, printing its report if measured."""
+    if result.given == 0:
+        return InputError(result.source, f"no {result.item} to check").report()
+    if result.unexamined or result.examined != result.given:
+        missing = f"; not examined: {', '.join(result.unexamined)}" if result.unexamined else ""
+        return InputError(
+            result.source,
+            f"examined {result.examined} of {result.given} {result.item}{missing}",
+        ).report()
+    result.report()
+    return EXIT_FINDINGS if result.findings else EXIT_PASS
+
+
+def run_check(check: Callable[[], CheckResult]) -> int:
+    """Run one check and return its exit status; no CLI computes its own."""
+    try:
+        result = check()
+    except InputError as exc:
+        return exc.report()
+    return verdict(result)

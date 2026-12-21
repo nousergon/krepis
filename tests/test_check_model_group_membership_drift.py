@@ -89,10 +89,6 @@ class TestFindViolations:
         assert len(violations) == 1
         assert "does not exist in model_groups" in violations[0]
 
-    def test_non_dict_model_entries_are_skipped(self) -> None:
-        registry = _registry({"low": ["a"]}, [None, "not-a-model"])
-        assert drift.find_violations(registry) == []
-
 
 @pytest.mark.parametrize("reason,expected", [("Temporarily unavailable", 0), ("", 1)])
 def test_cli_checks_explicit_registry(

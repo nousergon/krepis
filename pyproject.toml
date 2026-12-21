@@ -39,7 +39,6 @@ Repository = "https://github.com/nousergon/krepis"
 Issues = "https://github.com/nousergon/krepis/issues"
 
 [project.optional-dependencies]
-registry = ["ruamel.yaml>=0.18.15"]
 # flow-doctor pipeline error-handler. krepis.logging owns the integration glue
 # (setup_logging attaches a FlowDoctorHandler; flow_doctor is imported lazily),
 # so the dependency is declared here — a consumer wires flow-doctor with
@@ -115,7 +114,6 @@ openai = ["openai==3.51.0"]
 webpush = ["pywebpush>=1.14"]
 router-tools = ["psutil>=5.9", "nousergon-lib>=0.124.150"]
 dev = [
-    "ruamel.yaml>=0.18.15",
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "moto>=5.0",
