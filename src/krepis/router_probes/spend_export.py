@@ -13,12 +13,15 @@ reported, not silently dropped.
 Each run grades every UTC day that closed since the last confirmed publish,
 at most :data:`MAX_DAYS` back; a day a missed run left behind is graded by the
 next one, and days past that limit are reported as not covered. Per day it
-owes every call and every name's group: a call is graded only when its
-requested name resolves through the generated proxy config, its served model
-matches one registry row and that row has a price card; otherwise it is
-ungraded with a reason, and graded plus ungraded must equal the rows read. A
-group is a finding when callers got errors or mostly a fallback, a model when
-calls were priced $0 against a non-zero card.
+owes every call: one is graded only when its requested name resolves through
+the generated proxy config, its served model matches one registry row and that
+row has a price card. A failed call for a name the router does not offer is a
+client's mistake it refused, counted in ``rejected_requests``. Any other call
+is ungraded with a reason, and the three counts must equal the rows read. It
+also owes every group with :data:`TRAFFIC_MIN_CALLS` graded calls, a finding
+when callers got errors or mostly a fallback; a smaller one is listed in
+``low_traffic``, neither owed nor healthy. A model is a finding when calls
+were priced $0 against a non-zero card.
 :class:`~krepis.router_probes._common.Account` turns that into the check
 status and the exit code.
 """
@@ -82,6 +85,8 @@ ATTRIBUTION_COLUMNS = ("metadata", "request_tags")
 ATTRIBUTION_FIELDS = ("callsite_id", "run_id", "trace_id", "span_id")
 CALLSITE_TAG = "callsite:"
 ATTRIBUTION_MAX_CHARS = 200
+#: Fewer graded calls than this in a day say too little about a group to grade it.
+TRAFFIC_MIN_CALLS = 10
 TRAFFIC_ERROR_SHARE = 0.10
 TRAFFIC_PRIMARY_SHARE = 0.50
 #: A day is graded once its last calls have had time to be written.
@@ -237,18 +242,22 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
     """Owe and end one closed day: its calls, each group they asked for, and any model priced $0."""
     calls: list[Call] = []
     reasons: Counter[str] = Counter()
+    rejected: Counter[str] = Counter()
     for r in rows:
         try:
             call = Call.model_validate(r)
         except ValidationError as exc:
             reasons["without a usable " + ", ".join(sorted({str(e["loc"][0]) for e in exc.errors()}))] += 1
             continue
+        if call.status == "failure" and call.model_group_requested not in routes:
+            rejected[call.model_group_requested] += 1
+            continue
         why = ungraded(call, routes, models)
         if why:
             reasons[why] += 1
         else:
             calls.append(call)
-    account.tally(f"calls:{day}", read=len(rows), graded=len(calls), ungraded=reasons)
+    account.tally(f"calls:{day}", read=len(rows), graded=len(calls) + sum(rejected.values()), ungraded=reasons)
     groups: dict[str, Counter[str]] = {}
     chaos: set[str] = set()
     zero: dict[str, Counter[str]] = {}
@@ -266,7 +275,10 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
         usd_in, usd_out = cast("tuple[float, float]", card.usd_per_1m)
         if c.spend_usd == 0 and str(c.cache_hit).lower() != "true" and usd_in * c.tokens_prompt + usd_out * c.tokens_completion > 0:
             zero.setdefault(card.model, Counter()).update(calls=1, tokens=c.tokens_prompt + c.tokens_completion)
+    low = {g: dict(seen) for g, seen in sorted(groups.items()) if seen["calls"] < TRAFFIC_MIN_CALLS}
     for group, seen in sorted(groups.items()):
+        if group in low:
+            continue
         item, served = f"traffic:{group}:{day}", seen["calls"] - seen["failed"]
         account.owe(item)
         if group not in chaos and (seen["failed"] >= TRAFFIC_ERROR_SHARE * seen["calls"]
@@ -279,7 +291,9 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
         account.owe(f"zero_priced:{model}:{day}")
         account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card")
     return {"day": str(day), "calls_read": len(rows), "calls_graded": len(calls), "calls_ungraded": dict(reasons),
-            "groups": {g: dict(seen) for g, seen in sorted(groups.items())},
+            # Names are the clients' own text, so only how many there were is kept.
+            "rejected_requests": {"calls": sum(rejected.values()), "distinct_names": len(rejected)},
+            "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
             "zero_priced": {m: dict(seen) for m, seen in sorted(zero.items())}}
 
 
@@ -311,7 +325,8 @@ def grade_calls(account: Account, spend: Sequence[Mapping[str, object]], days: S
     routes, models = wire_routes(registry), ServedModels(registry)
     graded = [grade_day(account, day, rows, routes, models) for day, rows in by_day.items()]
     # Nothing is owed for a group nobody called, but the check says which they were.
-    return [{**d, "groups_without_calls": sorted(set(registry.groups) - set(cast(Record, d["groups"])))} for d in graded]
+    return [{**d, "groups_without_calls": sorted(
+        set(registry.groups) - set(cast(Record, d["groups"])) - set(cast(Record, d["low_traffic"])))} for d in graded]
 
 
 def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: datetime | None = None) -> tuple[Record, int]:

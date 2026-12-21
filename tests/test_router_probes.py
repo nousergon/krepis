@@ -294,7 +294,7 @@ CASES_NOT_MEASURED = {
     "spend_export/column gone": _export_case([_spend()], columns={se.TOKEN_TABLE: set(se.TOKEN_FIELDS) - {"expires"}}),
     "spend_export/bad timestamp": _export_case([_spend(), _spend(startTime="not a time")]),
     "spend_export/no call that day": _export_case([_spend(startTime=YESTERDAY - timedelta(days=1))]),
-    "spend_export/unrouted name": _export_case([_spend(), _spend(model_group="nobody", status="failure")]),
+    "spend_export/served under an unrouted name": _export_case([_spend(), _spend(model_group="nobody")]),
     "spend_export/unknown served model": _export_case([_spend(), _spend(model="openai/unknown-x")]),
     "spend_export/no price card": _export_case([_spend(), _spend(model="openai/m-chaos")]),
     **{f"spend_export/no {column}": _export_case([_spend(), _spend(**{column: None})])
@@ -745,19 +745,37 @@ def test_failed_calls_are_found_whatever_wire_name_asked_for_them(tmp_path, name
     capable = {"capabilities": {"streaming": True, "tool_choice": True}}
     registry = {**REGISTRY, "models": [{**m, **capable} for m in REGISTRY["models"]]}
     group = "alpha" if name == "alpha" else "low"
-    _, code, found, rec = _export(tmp_path, [_spend(status="failure", model="", model_group=name)] * 5, registry=registry)
+    _, code, found, rec = _export(tmp_path, [_spend(status="failure", model="", model_group=name)] * 10, registry=registry)
     assert (code, list(found)) == (EXIT_FINDING, [f"traffic:{group}:2026-12-20"])
     assert rec.alerts == []  # nobody has to act on it today, so it is a check only
 
 
+def test_a_refused_request_for_an_unknown_name_is_counted_without_the_name(tmp_path):
+    refused = [_spend(status="failure", model="", model_group=name) for name in ("typo-a", "typo-a", "typo-b", "")]
+    payload, code, found, rec = _export(tmp_path, [_spend(), *refused])
+    assert (code, found) == (0, {})
+    assert payload["days"][0]["rejected_requests"] == {"calls": 4, "distinct_names": 3}
+    assert (payload["days"][0]["calls_read"], payload["days"][0]["calls_graded"]) == (5, 1)
+    assert "typo" not in repr(rec.checks)
+
+
+@pytest.mark.parametrize(("calls", "code"), [(9, 0), (10, EXIT_FINDING)])
+def test_a_group_with_too_few_calls_is_listed_not_graded(tmp_path, calls, code):
+    payload, got, found, rec = _export(tmp_path, [_spend(status="failure", model="")] * calls)
+    day, owed = payload["days"][0], rec.checks[0]["extra"]["coverage"]["owed"]
+    low = {} if code else {"low": {"calls": 9, "failed": 9}}
+    assert (got, day["low_traffic"], "low" in day["groups"], owed) == (code, low, bool(code), 3 if code else 2)
+    assert "low" not in day["groups_without_calls"] and bool(found) == bool(code)
+
+
 def test_a_capability_name_is_graded_against_its_first_capable_member(tmp_path):
     models = [REGISTRY["models"][0], {**REGISTRY["models"][1], "capabilities": {"streaming": True}}, *REGISTRY["models"][2:]]
-    calls = [_spend(model="openai/m-beta", model_group="low-cap-streaming")]
+    calls = [_spend(model="openai/m-beta", model_group="low-cap-streaming")] * 10
     assert _export(tmp_path, calls, registry={**REGISTRY, "models": models})[1] == 0
 
 
 def test_a_chaos_target_fails_by_design(tmp_path):
-    calls = [_spend(), *[_spend(status="failure", model_group=name) for name in ("chaos", "chaos_probe")]]
+    calls = [_spend(status="failure", model_group=name) for name in ("chaos", "chaos_probe")] * 10
     assert _export(tmp_path, calls)[1] == 0
 
 
@@ -792,13 +810,13 @@ def test_a_price_is_every_rows_price_or_the_call_is_ungraded(tmp_path, models, c
 def test_the_primary_is_the_first_live_member(tmp_path, wrong):
     models = [_alpha(status="deprecated" if wrong == "excluded_primary" else "active"),
               {**REGISTRY["models"][1]}, *REGISTRY["models"][2:]]
-    _, code, found, _ = _export(tmp_path, [_spend(model="openai/m-beta")], registry={**REGISTRY, "models": models})
+    _, code, found, _ = _export(tmp_path, [_spend(model="openai/m-beta")] * 10, registry={**REGISTRY, "models": models})
     assert (code, list(found)) == ((0, []) if wrong == "excluded_primary" else (3, ["traffic:low:2026-12-20"]))
 
 
 def test_every_closed_day_since_the_last_confirmed_publish_is_graded_once(tmp_path):
     late, day = _spend(startTime=datetime(2026, 12, 20, 23, 59, 59), status="failure"), timedelta(days=1)
-    rows = [_spend(startTime=YESTERDAY + n * day) for n in range(-1, 4)] + [late]
+    rows = [_spend(startTime=YESTERDAY + n * day) for n in range(-1, 4)] + [late] * 9
     graded = lambda payload: {d["day"]: d["calls_read"] for d in payload["days"]}
     # Before the settle delay the day that just closed is not graded yet.
     payload, code, _, _ = _export(tmp_path, rows, now=datetime(2026, 12, 21, 0, 30, tzinfo=timezone.utc))
@@ -808,7 +826,7 @@ def test_every_closed_day_since_the_last_confirmed_publish_is_graded_once(tmp_pa
     assert _export(tmp_path, rows, now=NOW, rec=SimpleNamespace(io=lambda: down, checks=[]))[1] == 2
     # That publish was not confirmed and two runs were missed: every day since is still graded.
     payload, code, found, _ = _export(tmp_path, rows, now=NOW + 2 * day)
-    assert graded(payload) == {"2026-12-20": 2, "2026-12-21": 1, "2026-12-22": 1}
+    assert graded(payload) == {"2026-12-20": 10, "2026-12-21": 1, "2026-12-22": 1}
     assert (code, list(found)) == (EXIT_FINDING, ["traffic:low:2026-12-20"])
     payload, code, _, _ = _export(tmp_path, rows, now=NOW + 2 * day)
     assert (graded(payload), code) == ({"2026-12-22": 1}, 0)
