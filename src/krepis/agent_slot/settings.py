@@ -5,17 +5,13 @@ from pathlib import Path
 from typing import Annotated
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, IPvAnyNetwork, PositiveInt, StringConstraints, model_validator
+from pydantic import Field, IPvAnyNetwork, PositiveInt, StringConstraints, model_validator
+
+from krepis.host_deploy import DeploySettings, StrictModel, UnitPath
 
 from .context import Layout
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
-UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
-Sha256 = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
-
-
-class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class SlotSettings(StrictModel):
@@ -90,54 +86,6 @@ class LiveSettings(StrictModel):
     health_path: str | None = None
 
     health_publish: HealthPublishSettings | None = None
-
-
-# Relative, and no segment starts with a dot, so it cannot leave the checkout.
-RelativePath = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$")]
-
-
-class Release(StrictModel):
-    version: Annotated[str, StringConstraints(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$")]
-    lock_sha256: Sha256
-    staged: bool = Field(
-        default=False,
-        description="Render and qualify the release without linking its units: another deployer still owns them.",
-    )
-
-
-class Source(StrictModel):
-    url: Annotated[str, StringConstraints(pattern=r"^https://[a-z0-9.-]+/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*\.git$")] = Field(
-        description="The configuration repository's HTTPS clone URL: https://<host>/<owner>/<name>.git.",
-    )
-    checkout: UnitPath
-    config: RelativePath = Field(description="This file, relative to the checkout.")
-    lock: RelativePath = Field(description="The hash lock deploy.release.lock_sha256 pins, relative to the checkout.")
-    branch: str = "main"
-
-
-class DeploySettings(StrictModel):
-    release: Release
-    root: UnitPath = Field(description="Releases, virtualenvs and the current/previous links live here.")
-    python: UnitPath = Field(description="The interpreter that creates each release's virtualenv.")
-    source: Source
-    credentials_ssm_prefix: Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_./-]*/$")] = Field(
-        description="SSM parameter-name prefix of the GitHub App that fetches the source repository.",
-    )
-    metric_namespace: str
-    health_seconds: PositiveInt
-
-    def current(self, *parts: str) -> str:
-        """A path inside the active release, as the rendered units name it."""
-        return "/".join((self.root.rstrip("/"), "current", *parts))
-
-    @property
-    def owner_and_name(self) -> tuple[str, str]:
-        owner, name = self.source.url.removesuffix(".git").split("/")[-2:]
-        return owner, name
-
-    @property
-    def config_name(self) -> str:
-        return self.source.config.rsplit("/", 1)[-1]
 
 
 class ImagePin(StrictModel):

@@ -21,7 +21,7 @@ PATTERNS = {
 
 def main() -> int:
     tracked = subprocess.check_output([
-        "git", "ls-files", "-z", "--", "src/krepis/agent_slot", "tests/test_agent_slot*.py",
+        "git", "ls-files", "-z", "--", "src/krepis/agent_slot", "src/krepis/host_deploy.py", "tests/test_agent_slot*.py",
     ])
     findings = 0
     for name in tracked.decode().split("\0"):
