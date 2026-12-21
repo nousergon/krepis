@@ -21,7 +21,7 @@ from typing import Protocol, cast
 from . import context as ctx
 from . import metrics, reply_check, secret_files
 from .reply_check import Prompt
-from .settings import Settings, load_integration
+from .settings import Settings
 
 RETRY_S = 60 * 60
 PROC_CGROUP = Path("/proc/self/cgroup")
@@ -501,14 +501,11 @@ def main(argv: list[str] | None = None) -> int:
     settings, _ = Settings.load(args.config)
     repo = args.repo or Path(settings.repo)
     state_dir = Path(settings.state_root) / args.agent
-    if not settings.metrics_module or not settings.metrics_dir or not settings.metrics_table:
-        parser.error("slot metrics integration, table and migrations are required")
-    integration = load_integration("agent_slot_metrics", settings.metrics_module)
-    store = partial(metrics.store, connect=integration.connect_store, table=settings.metrics_table,
-                    migrations=Path(settings.metrics_dir))
+    connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
+    store = partial(metrics.store, connect=connect, table="praxis.agent_slot_runs", migrations=metrics.MIGRATIONS)
     outbox = Path(settings.state_root) / "metrics-outbox"
     try:
-        metrics.flush_metrics(outbox, window_at=integration.metrics_write_window, store_row=store)
+        metrics.flush_metrics(outbox, window_at=metrics.metrics_write_window, store_row=store)
     except (OSError, ValueError, RuntimeError) as exc:
         print(json.dumps({"event": "agent_slot_metrics", "status": "error", "reason": type(exc).__name__}))
     record = slot_run(agent=args.agent, s3=s3_client(settings.region), repo=repo,

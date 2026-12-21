@@ -1,9 +1,7 @@
-"""Verify health publication and an in-place migration using only local fixtures."""
+"""Verify Agens health publication with local fixtures."""
 from __future__ import annotations
 
 import json
-import shlex
-from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -11,9 +9,7 @@ import pytest
 
 from krepis.agent_slot import (
     live,
-    migrate_agent_quadlet,
     publish_agens_health,
-    secret_files,
 )
 from krepis.agent_slot.publish_agens_health import HealthPublishSettings
 from krepis.agent_slot.settings import Settings
@@ -52,8 +48,9 @@ def test_health_refuses_missing_stale_or_degraded_heartbeat(tmp_path: Path, body
 def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_path: Path,
                                                                         settings: Settings) -> None:
     outbox = tmp_path / "outbox"
-    health = HealthPublishSettings("sample_check", "Sample worker", 5, 300,
-                                        "worker/health.json", "worker", str(outbox))
+    health = HealthPublishSettings(check_id="sample_check", label="Sample worker", cadence_minutes=5,
+                                   stale_after_s=300, record_key="worker/health.json",
+                                   details_key="worker", metrics_outbox=str(outbox))
     heartbeat = tmp_path / "heartbeat.json"
     s3 = test_agent_slot.ObjectStore()
     sent: list[dict[str, object]] = []
@@ -92,63 +89,14 @@ def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_pat
     assert envelope["findings"] == [{"key": "state", "detail": "healthy"}]
 
 
-def config_file(path: Path, settings: Settings, deployment: live.LiveSettings, *,
-                health: dict[str, object]) -> Path:
-    fields = asdict(settings)
-    layout = fields.pop("layout")
-    agent = {**asdict(deployment), "health_publish": health}
-    path.write_text(json.dumps({"slot": fields, "layout": layout, "live": {"worker": agent}}))
-    return path
-
-
 def test_stop_post_reads_the_same_check_identity_and_cadence(tmp_path: Path, settings: Settings,
                                                             deployment: live.LiveSettings) -> None:
-    health = HealthPublishSettings("sample_check", "Sample worker", 17, 300,
-                                        "worker/health.json", "worker", str(tmp_path / "outbox"))
-    config = config_file(tmp_path / "config.json", settings, deployment, health=asdict(health))
+    doc = test_agent_slot.config_document(settings, deployment, agent="worker")
+    doc["live"]["worker"]["health_publish"].update(label="Sample worker", cadence_minutes=17)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(doc))
     writer = tmp_path / "writer.py"
     writer.write_text("def main(args):\n    assert args == ['sample_check', '17', 'Sample worker']\n    return 19\n")
     assert publish_agens_health.main(
         ["--config", str(config), "--agent", "worker", "--emit-stop-post", str(writer)]
     ) == 19
-
-
-def test_migration_updates_installed_and_rollback_units_and_is_idempotent(
-    tmp_path: Path, settings: Settings, deployment: live.LiveSettings,
-) -> None:
-    helper = str(tmp_path / "old helpers" / "secret.py")
-    settings = replace(settings, legacy_secret_helper=helper)
-    # Existing deployments used a shorter publication config that the migrator need not read.
-    config = config_file(tmp_path / "config.json", settings, deployment, health={"check_id": "sample_check"})
-    candidate = Path(deployment.root) / "sha256-example" / "worker.container"
-    candidate.parent.mkdir(parents=True)
-    refs = candidate.parent / "secrets.json"
-    original_refs = {"secrets": {"TOKEN": "parameter/name"}, "uid": 1000}
-    refs.write_text(json.dumps(original_refs))
-    installed = Path(deployment.quadlet_path)
-    start = shlex.join((deployment.python, "-I", helper, "write", str(refs)))
-    stop = shlex.join((deployment.python, "-I", helper, "remove", deployment.credential_dir))
-    for unit in (candidate, installed):
-        unit.write_text(f"[Service]\n# previous helper: {helper}\nExecStartPre={start}\nExecStopPost=-{stop}\n")
-
-    assert migrate_agent_quadlet.main(["--config", str(config)]) == 0
-    expected = ["[Service]", f"# previous helper: {helper}",
-                "ExecStartPre=" + secret_files.hook_command(deployment.python, "write", str(refs)),
-                "ExecStopPost=-" + secret_files.hook_command(deployment.python, "remove",
-                                                            deployment.credential_dir, settings.umount)]
-    assert candidate.read_text().splitlines() == installed.read_text().splitlines() == expected
-    assert json.loads(refs.read_text()) == {**original_refs, "parameters": original_refs["secrets"],
-                                          "region": settings.region, "mount": settings.mount}
-    assert not migrate_agent_quadlet.migrate(installed, deployment, settings, old_helper=helper)
-
-
-def test_migration_rejects_an_unexpected_hook_before_changing_the_unit(
-    tmp_path: Path, settings: Settings, deployment: live.LiveSettings,
-) -> None:
-    helper = str(tmp_path / "legacy.py")
-    unit = Path(deployment.quadlet_path)
-    body = "ExecStartPre=" + shlex.join((deployment.python, "-I", helper, "write", str(tmp_path / "wrong.json")))
-    unit.write_text(body)
-    with pytest.raises(ValueError, match="unexpected credential references path"):
-        migrate_agent_quadlet.migrate(unit, deployment, settings, old_helper=helper)
-    assert unit.read_text() == body

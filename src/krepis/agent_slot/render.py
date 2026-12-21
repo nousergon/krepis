@@ -1,0 +1,136 @@
+"""Render the agent-slot systemd units to a directory."""
+
+from pathlib import Path, PurePosixPath
+
+from .settings import Deployment
+
+
+def duration(seconds: int) -> str:
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
+
+
+def state_directory(value: str) -> PurePosixPath:
+    path = PurePosixPath(value)
+    base = PurePosixPath("/var/lib")
+    if path == base or not path.is_relative_to(base) or ".." in path.parts:
+        raise ValueError("systemd state directories must be below /var/lib")
+    return path.relative_to(base)
+
+
+def render(deployment: Deployment, directory: Path) -> None:
+    unit = deployment.systemd
+    agent = deployment.live[unit.agent]
+    health = agent.health_publish
+    assert health is not None  # Deployment validates the selected agent.
+    calendar = f"*-*-* *:{unit.timer_offset_minutes:02d}/{deployment.slot.slot_cadence}:00 UTC"
+    home = f"HOME={unit.home}"
+    path = "PATH=" + ":".join(unit.path)
+    slot_state = state_directory(deployment.slot.state_root)
+    swap_state = state_directory(agent.root)
+    python = f"{agent.python} -I"
+    config = f"--config {unit.config_path}"
+    slot = f"{python} -m krepis.agent_slot.slot"
+    promote = f"{python} -m krepis.agent_slot.promote"
+    publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {unit.agent}"
+    address_deny = " ".join(map(str, unit.ip_address_deny))
+    slot_service = f"""[Unit]
+OnSuccess=agent-swap@%i.service
+Description=Staging slot: agent %i's image at the latest main commit
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={slot} run --agent %i {config}
+Environment={home}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
+Environment={path}
+StateDirectory={slot_state}
+StateDirectoryMode=0700
+PrivateTmp=yes
+Nice=10
+IOSchedulingClass=idle
+Delegate=yes
+MemoryMax=1G
+IPAddressDeny={address_deny}
+TasksMax=256
+TimeoutStartSec=50min
+ExecStopPost=-{agent.python} {unit.slot_failure_writer} agent-slot-%i {deployment.slot.slot_cadence} Staging slot - agent %i image at the latest main commit
+StandardOutput=journal
+StandardError=journal
+"""
+    slot_timer = f"""[Unit]
+X-RouterWriteWindow=hourly-utc
+Description=Staging slot for agent %i, every {deployment.slot.slot_cadence} minutes
+X-DeadManStaleness={duration(unit.slot_dead_man_minutes * 60)}
+
+[Timer]
+Unit=agent-slot@%i.service
+OnCalendar={calendar}
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+"""
+    swap_service = f"""[Unit]
+Description=Promote agent %i only to its slot-passed image and recover failed health
+After=network-online.target agent-slot@%i.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={promote} run --agent %i {config}
+ExecStopPost={promote} recover --agent %i {config}
+Environment={home}
+Environment={path}
+StateDirectory={swap_state}
+StateDirectoryMode=0700
+MemoryMax=1G
+TasksMax=256
+TimeoutStartSec=35min
+TimeoutStopSec=3min
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+StandardOutput=journal
+StandardError=journal
+"""
+    health_service = f"""[Unit]
+Description=Publish {health.label}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={publish}
+ExecStopPost=-{publish} --emit-stop-post {unit.health_failure_writer}
+TimeoutStartSec=90
+StandardOutput=journal
+StandardError=journal
+"""
+    health_timer = f"""[Unit]
+X-RouterWriteWindow=hourly-utc
+Description=Republish {health.label} every {deployment.slot.slot_cadence} minutes
+X-DeadManStaleness={duration(health.stale_after_s)}
+
+[Timer]
+OnCalendar={calendar}
+AccuracySec=30s
+Unit=gen-health.service
+
+[Install]
+WantedBy=timers.target
+"""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, body in (
+        ("agent-slot@.service", slot_service),
+        ("agent-slot@.timer", slot_timer),
+        ("agent-swap@.service", swap_service),
+        ("gen-health.service", health_service),
+        ("gen-health.timer", health_timer),
+    ):
+        _ = (directory / name).write_text(body, encoding="utf-8")

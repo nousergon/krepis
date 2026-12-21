@@ -10,37 +10,12 @@ import shutil
 import sqlite3
 import time
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from . import context, secret_files, slot, swap
+from .settings import LiveSettings as LiveSettings
 from .settings import Settings
-
-
-@dataclass(frozen=True)
-class LiveSettings:
-    unit: str
-    bundle_unit: str
-    quadlet_path: str
-    generator: str
-    activation_config: str
-    state: str
-    root: str
-    credential_dir: str
-    python: str
-    image_uid: int
-    account: str
-    container_name: str
-    config_target: str
-    description: str
-    committed_hold: str
-    installed_hold: str
-    install_lock: str
-    cadence: int
-    health_fresh_seconds: int
-    state_tables: tuple[str, ...] = ()
-    health_path: str | None = None
 
 
 def _checked(run: slot.Runner, argv: list[str], timeout: float = 60) -> str:

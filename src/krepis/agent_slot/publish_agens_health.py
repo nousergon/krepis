@@ -1,37 +1,19 @@
-"""Publish a configured Agens heartbeat using the fleet envelope from router-tools.
-
-The slot metrics integration supplies `metrics_write_window` and
-`write_health_record`. The row writer returns None after persisting the sample,
-or an error string to retain it in the outbox for retry.
-"""
+"""Publish a configured Agens heartbeat and queue its daily database record."""
 from __future__ import annotations
 
 import argparse
 import json
 import runpy
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
 
-from pydantic import TypeAdapter
-
 from . import live, metrics, slot
-from .context import mapping
-from .settings import Settings, load_integration
-
-
-@dataclass(frozen=True)
-class HealthPublishSettings:
-    check_id: str
-    label: str
-    cadence_minutes: int
-    stale_after_s: int
-    record_key: str
-    details_key: str
-    metrics_outbox: str
+from .settings import HealthPublishSettings as HealthPublishSettings
+from .settings import Settings
 
 
 class BuildEnvelope(Protocol):
@@ -114,25 +96,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--emit-stop-post", type=Path, metavar="WRITER")
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
-    raw = mapping(agents[args.agent], "live agent")
-    deployment = TypeAdapter(live.LiveSettings).validate_python(raw)
-    if "health_publish" not in raw:
+    deployment = agents.get(args.agent)
+    if deployment is None or deployment.health_publish is None:
         parser.error("agent health publication settings are required")
-    health = TypeAdapter(HealthPublishSettings).validate_python(raw["health_publish"])
+    health = deployment.health_publish
     if args.emit_stop_post:
         writer = cast(Callable[[list[str]], int], runpy.run_path(str(args.emit_stop_post))["main"])
         return writer([health.check_id, str(health.cadence_minutes), health.label])
 
-    if not deployment.health_path or not settings.metrics_module:
-        parser.error("heartbeat path and metrics integration are required")
-    integration = load_integration("agent_slot_metrics", settings.metrics_module)
+    if not deployment.health_path:
+        parser.error("heartbeat path is required")
+    connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
     envelope = import_module("nousergon_lib.fleet_check_result")
     now = datetime.now(timezone.utc)
     record = health_record(Path(deployment.health_path), now, deployment.health_fresh_seconds,
                            health.stale_after_s, health.details_key)
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
-            build=envelope.build, write_window=integration.metrics_write_window,
-            write_health=integration.write_health_record)
+            build=cast(BuildEnvelope, envelope.build), write_window=metrics.metrics_write_window,
+            write_health=partial(metrics.write_health_record, connect=connect, details_key=health.details_key))
     return 0
 
 

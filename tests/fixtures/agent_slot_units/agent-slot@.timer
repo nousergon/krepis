@@ -1,0 +1,12 @@
+[Unit]
+X-RouterWriteWindow=hourly-utc
+Description=Staging slot for agent %i, every 5 minutes
+X-DeadManStaleness=1h
+
+[Timer]
+Unit=agent-slot@%i.service
+OnCalendar=*-*-* *:02/5:00 UTC
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

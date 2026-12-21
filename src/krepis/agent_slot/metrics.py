@@ -7,11 +7,15 @@ import json
 import re
 import tempfile
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
 
+from .secret_files import ssm_secret
+
+MIGRATIONS = Path(__file__).with_name("sql")
 STORE_COLUMNS = ("run_id", "agent", "ops_sha", "inputs_sha256", "image_digest", "verdict", "reason",
                  "reused", "cases", "passed", "build_s", "run_s", "ran_at", "runner_version")
 
@@ -118,3 +122,73 @@ def flush_metrics(outbox: Path, *, window_at: Callable[[datetime], datetime | No
                 raise RuntimeError("agent slot metrics flush failed")
             pending.unlink()
         _ = stamp.write_text(window.isoformat())
+
+
+def metrics_write_window(now: datetime) -> datetime | None:
+    """Return the router window identity for the first five minutes of each UTC hour."""
+    utc = now.astimezone(timezone.utc)
+    return utc.replace(minute=0, second=0, microsecond=0) if utc.minute < 5 else None
+
+
+def connect_store(parameter: str, *, region: str) -> _Connection:
+    """Read the DSN on demand and keep connection diagnostics free of credentials."""
+    driver = import_module("psycopg2")
+    try:
+        dsn = ssm_secret(parameter, region=region)
+    except Exception:
+        raise RuntimeError("could not read metrics DSN from SSM") from None
+    if "-pooler." in dsn:
+        raise ValueError("metrics DSN must use the direct PostgreSQL endpoint")
+    try:
+        return cast(_Connection, driver.connect(
+            dsn, connect_timeout=20, application_name="agent_slot",
+            options="-c statement_timeout=30s -c lock_timeout=5s",
+        ))
+    except Exception:
+        raise RuntimeError("could not connect to the metrics database") from None
+
+
+HEALTH_COLUMNS = (
+    "run_id", "key", "kind", "name", "doing", "started_at", "last_seen", "state_changed_at",
+    "ended_at", "outcome", "reason", "call_count", "source", "updated_at",
+)
+HEALTH_UPSERT = (
+    f"INSERT INTO praxis.runs AS r ({', '.join(HEALTH_COLUMNS)}) "
+    f"VALUES ({', '.join(['%s'] * len(HEALTH_COLUMNS))}) ON CONFLICT (run_id) DO UPDATE SET "
+    "doing = EXCLUDED.doing, last_seen = EXCLUDED.last_seen, state_changed_at = EXCLUDED.state_changed_at, "
+    "ended_at = EXCLUDED.ended_at, outcome = EXCLUDED.outcome, reason = EXCLUDED.reason, "
+    "call_count = EXCLUDED.call_count, updated_at = EXCLUDED.updated_at WHERE r.source = EXCLUDED.source"
+)
+
+
+def health_record_row(sample: dict[str, object], updated: datetime, *,
+                      details_key: str) -> tuple[object, ...] | None:
+    """Preserve the daily Agens run identity and the existing praxis.runs contract."""
+    try:
+        at = datetime.strptime(str(sample.get("observed_at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    details = sample.get(details_key)
+    jobs = cast(dict[str, object], details).get("jobs") if isinstance(details, dict) else None
+    counters = cast(dict[str, object], jobs) if isinstance(jobs, dict) else {}
+    delivered, failed = counters.get("delivered"), counters.get("failed")
+    return (
+        f"gen-health:agens:{at.date().isoformat()}", "gen-health", "gen-health", "Gen health",
+        json.dumps({"failed": failed if type(failed) is int else None}),
+        at, at, at, at, str(sample.get("state") or "unobserved"), str(sample.get("state_reason") or "")[:300],
+        delivered if type(delivered) is int else None, "gen-qualification", updated,
+    )
+
+
+def write_health_record(sample: dict[str, object], *, connect: Callable[[], _Connection],
+                        details_key: str) -> str | None:
+    row = health_record_row(sample, datetime.now(timezone.utc), details_key=details_key)
+    if row is None:
+        return "Agens health sample has no valid observed_at"
+    try:
+        with closing(connect()) as conn:
+            _ = conn.cursor().execute(HEALTH_UPSERT, row)
+            conn.commit()
+    except Exception as error:
+        return f"Agens health write failed ({type(error).__name__})"
+    return None
