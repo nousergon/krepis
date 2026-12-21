@@ -102,6 +102,30 @@ def test_model_inputs_require_distinct_groups(
 
 
 @pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("schema_version", 2, "expected schema_version 1"),
+        ("minimum_capability_depth", "2", "valid integer"),
+    ],
+)
+def test_model_inputs_reject_invalid_version_and_type(
+    key: str,
+    value: object,
+    message: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_validators"
+    policy = yaml.safe_load((fixtures / "inputs.yaml").read_text())
+    target = policy if key == "schema_version" else policy["model"]
+    target[key] = value
+    path = tmp_path / "inputs.yaml"
+    path.write_text(yaml.safe_dump(policy))
+    assert _model_validator(path) == 2
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
     ("kind", "option"),
     [("model", "--api-output"), ("callsite", "--write-necessity-baseline")],
 )
@@ -282,6 +306,8 @@ def test_unmeasurable_input(
     ("catalogue", "body"),
     [
         ("litellm", b"not JSON"),
+        ("litellm", b'{"fixture":{},"fixture":{}}'),
+        ("litellm", b'{"fixture":{"input_cost_per_token":NaN}}'),
         ("litellm", b'{"fixture": {"max_input_tokens": "wrong"}}'),
         ("openrouter", b'{"error": "not a catalogue"}'),
         ("openrouter", b'{"data": [{"id": false}]}'),
@@ -410,3 +436,18 @@ def test_a_manual_provider_requires_an_explicit_unavailability_reason(
     input_path.write_text("provider_billing: {sample: {balance_api: {available: false}}}")
     assert _balance(input_path) == 2
     assert "false with no reason" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("row", [
+    {"id": "sample", "execution_transport": "invalid"},
+    {"id": "sample", "provider": "fixture"},
+    {"id": "sample", "provider": "fixture", "model": "sample", "route": "invalid"},
+])
+def test_reconciler_requires_measurable_api_identity(
+    row: dict[str, object], input_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    input_path.write_text(json.dumps({"schema_version": 1, "models": [row]}))
+    assert _reconciler(input_path) == 2
+    assert capsys.readouterr().err.startswith(f"Unmeasurable: {input_path}: ")

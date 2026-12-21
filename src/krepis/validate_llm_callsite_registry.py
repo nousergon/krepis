@@ -30,12 +30,14 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, NoReturn, cast
+from typing import NoReturn, Optional, Union, cast
 
 import yaml
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
-from ._registry_check_inputs import InputError, load_input, read_document, read_file, walk_files
+from ._registry_check_inputs import (
+    InputError, MembershipRegistryInput, ModelRow, Name, load_input, read_file, walk_files,
+)
 from ._registry_validation_inputs import CallsiteInputs, read_inputs
 from .llm_trace import CAPTURE_FULL, CAPTURE_HASH_ONLY
 from .model_registry import Registry, entry_transport
@@ -76,20 +78,22 @@ ALLOWED_CONTEXT_MECHANISMS = frozenset(
         "none",
     }
 )
-REQUIRED_KEYS = frozenset(
-    {
-        "id",
-        "repo",
-        "file",
-        "function",
-        "provider",
-        "model",
-        "transport",
-        "model_group",
-        "context_delivery",
-        "status",
-    }
-)
+class _CallsiteRowInput(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    id: Name
+    repo: Name
+    file: Name
+    function: Name
+    provider: Name
+    model: Name
+    transport: Name
+    model_group: Name
+    context_delivery: dict[str, object]
+    status: Name
+
+
+REQUIRED_KEYS = frozenset(_CallsiteRowInput.model_fields)
 CONTEXT_DELIVERY_REQUIRED_KEYS = frozenset(
     {
         "mechanism",
@@ -164,13 +168,37 @@ class _ModelIndex:
     identifiers: frozenset[str]
 
 
+class _RegistryIndexModel(ModelRow):
+    provider: Optional[Name] = None
+    model: Optional[Name] = None
+    execution_transport: Optional[Name] = None
+
+    @field_validator("execution_transport")
+    @classmethod
+    def validate_transport(cls, value: object) -> str:
+        return entry_transport({"execution_transport": value})
+
+
+class _NativeIndexModel(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    provider: Optional[Name] = None
+
+
+class _NativeIndex(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    models: list[_NativeIndexModel]
+
+
+class _ModelIndexInput(MembershipRegistryInput):
+    models: list[_RegistryIndexModel]  # pyright: ignore[reportIncompatibleVariableOverride]
+    native_registry: Optional[_NativeIndex] = None
+
+
 def _model_index(path: Path, extra_providers: set[str]) -> _ModelIndex:
-    doc = read_document(path)
-    if not isinstance(doc.get("model_groups"), dict) or not isinstance(
-        doc.get("models"), list
-    ):
-        _fail(f"{path}: expected a models list and model_groups mapping")
-    registry = Registry(path, doc)
+    document = load_input(path, _ModelIndexInput.model_validate)
+    registry = Registry(path, document.model_dump(exclude_unset=True))
     providers = extra_providers | {"litellm", "none"}
     api_ids: set[str] = set()
     identifiers: set[str] = set()
@@ -184,19 +212,10 @@ def _model_index(path: Path, extra_providers: set[str]) -> _ModelIndex:
             model: object = row.get("model")
             if isinstance(model, str) and model:
                 identifiers.add(model)
-    if "native_registry" in doc:
-        native = doc["native_registry"]
-        if not isinstance(native, dict):
-            _fail(f"{path}: native_registry must be a mapping")
-        rows = cast("dict[str, object]", native).get("models")
-        if not isinstance(rows, list):
-            _fail(f"{path}: native_registry.models must be a list")
-        for row in cast("list[object]", rows):
-            if not isinstance(row, dict):
-                _fail(f"{path}: native model must be a mapping")
-            provider = cast("dict[str, object]", row).get("provider")
-            if isinstance(provider, str) and provider:
-                providers.add(provider)
+    if document.native_registry is not None:
+        providers.update(
+            row.provider for row in document.native_registry.models if row.provider is not None
+        )
     groups = {"none"} | {
         group
         for group, ids in registry.groups.items()
@@ -289,17 +308,12 @@ def _drift_fail(cid: str, file_path: str, detail: str) -> None:
 
 
 def _validate_entry(
-    value: object,
+    entry: _Callsite,
     index: int,
     seen_ids: set[str],
     models: _ModelIndex,
     policy: CallsiteInputs,
 ) -> None:
-    entry = value
-    if not isinstance(entry, dict):
-        _fail(f"callsites[{index}] is not a mapping (got {type(entry).__name__})")
-
-    entry = cast(_Callsite, entry)
     missing = REQUIRED_KEYS - entry.keys()
     if missing:
         _fail(
@@ -898,46 +912,58 @@ def _validate_dlp_coverage(cid: str, entry: _Callsite, policy: CallsiteInputs) -
                     )
 
 
+class _VersionedInput(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    schema_version: int
+
+    @field_validator("schema_version")
+    @classmethod
+    def validate_version(cls, version: int) -> int:
+        if version != 1:
+            raise ValueError("expected schema_version 1")
+        return version
+
+
+class _NecessityBaseline(_VersionedInput):
+    model_config = ConfigDict(extra="forbid")
+
+    generated_from: Name
+    unrecorded_ids: list[Name]
+
+    @field_validator("unrecorded_ids")
+    @classmethod
+    def validate_ids(cls, ids: list[str]) -> list[str]:
+        if any(not _CALLSITE_ID_SHAPE.fullmatch(cid) for cid in ids):
+            raise ValueError("unrecorded_ids must be a list of callsite ids")
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate unrecorded_ids")
+        return ids
+
+
 def load_necessity_baseline(path: Path, registry: Path) -> frozenset[str]:
     """Load the ratchet's shrink-only allowance."""
-    doc = read_document(path)
-    version = doc.get("schema_version")
-    if (
-        type(version) is not int
-        or version != 1
-        or doc.get("generated_from") != registry.name
-    ):
-        _fail(
-            f"{path}: malformed necessity baseline metadata; expected generated_from: {registry.name}"
-        )
-    raw_ids = doc.get("unrecorded_ids")
-    if not isinstance(raw_ids, list):
-        _fail(f"{path}: unrecorded_ids must be a list of callsite ids")
-    ids: set[str] = set()
-    for cid in cast("list[object]", raw_ids):
-        if not isinstance(cid, str) or not _CALLSITE_ID_SHAPE.fullmatch(cid):
-            _fail(f"{path}: unrecorded_ids must be a list of callsite ids")
-        if cid in ids:
-            _fail(f"{path}: duplicate unrecorded_ids")
-        ids.add(cid)
-    return frozenset(ids)
+    baseline = load_input(path, _NecessityBaseline.model_validate)
+    if baseline.generated_from != registry.name:
+        raise InputError(path, f"expected generated_from: {registry.name}")
+    return frozenset(baseline.unrecorded_ids)
 
 
-class _CallsiteDocument(BaseModel):
-    model_config = ConfigDict(extra="allow", strict=True)
+class _CallsiteDocument(_VersionedInput):
+    model_config = ConfigDict(extra="allow")
 
-    schema_version: Literal[1]
-    callsites: list[object]
+    callsites: list[_CallsiteRowInput]
 
 
 def _load_callsites(
     path: Path, models: _ModelIndex, policy: CallsiteInputs
 ) -> list[_Callsite]:
-    rows = load_input(path, _CallsiteDocument.model_validate).callsites
+    document = load_input(path, _CallsiteDocument.model_validate)
+    rows = [row.model_dump(exclude_unset=True) for row in document.callsites]
     seen: set[str] = set()
     for index, entry in enumerate(rows):
         _validate_entry(entry, index, seen, models, policy)
-    return cast("list[_Callsite]", rows)
+    return rows
 
 
 def write_necessity_baseline(
@@ -1101,21 +1127,21 @@ def _python_sources(root: Path) -> list[Path]:
     return [path for path in _source_paths(root, ("*.py",)) if not _is_test_path(path)]
 
 
+class _DelegatedRow(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    id: Name
+
+
+class _DelegatedRegistry(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    callsites: Union[dict[Name, dict[str, object]], list[_DelegatedRow]]
+
+
 def _delegated_ids(path: Path) -> set[str]:
-    rows = read_document(path).get("callsites")
-    if isinstance(rows, dict):
-        return set(map(str, cast("dict[object, object]", rows)))
-    if isinstance(rows, list):
-        ids: set[str] = set()
-        for row in cast("list[object]", rows):
-            if not isinstance(row, dict):
-                _fail(f"{path}: delegated callsite row must be a mapping")
-            cid = cast(_Callsite, row).get("id")
-            if not _nonempty_str(cid):
-                _fail(f"{path}: delegated callsite row needs an id")
-            ids.add(cast(str, cid))
-        return ids
-    _fail(f"{path}: delegated callsites must be a mapping or list")
+    rows = load_input(path, _DelegatedRegistry.model_validate).callsites
+    return set(rows) if isinstance(rows, dict) else {row.id for row in rows}
 
 
 def _run_emitted_id_check(
@@ -1305,8 +1331,8 @@ def main(argv: list[str] | None = None) -> None:
                 raise InputError(root, f"repository_roots.{repo} is not a directory")
         for repo, manifest in delegated.items():
             if repo not in roots or not manifest.is_file():
-                _fail(
-                    f"delegated_registries.{repo}: requires an existing manifest and checkout"
+                raise InputError(
+                    manifest, f"delegated_registries.{repo} requires an existing manifest and checkout"
                 )
         callsites = validate(
             path, model_registry=model_path, baseline_path=baseline_path, policy=policy

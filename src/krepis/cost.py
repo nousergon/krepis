@@ -132,15 +132,15 @@ class PriceCard(BaseModel):
 
     model_name: str = Field(min_length=1, pattern=r"\S")
     effective_from: date
-    input_per_1m: float = Field(ge=0.0)
-    output_per_1m: float = Field(ge=0.0)
-    cache_read_per_1m: float = Field(ge=0.0)
-    cache_create_per_1m: float = Field(ge=0.0)
+    input_per_1m: float = Field(ge=0.0, strict=True)
+    output_per_1m: float = Field(ge=0.0, strict=True)
+    cache_read_per_1m: float = Field(ge=0.0, strict=True)
+    cache_create_per_1m: float = Field(ge=0.0, strict=True)
     # 1-hour-TTL cache-write rate (~2.0× input). Optional: when ``None`` a
     # card prices 1-hour cache writes at ``cache_create_per_1m`` (the 5-min
     # rate), preserving behavior for cards authored before this field
     # existed. See ``compute_cost``'s ``cache_create_1h_tokens`` handling.
-    cache_create_1h_per_1m: float | None = Field(default=None, ge=0.0)
+    cache_create_1h_per_1m: float | None = Field(default=None, ge=0.0, strict=True)
 
 
 # ── Errors ────────────────────────────────────────────────────────────────
