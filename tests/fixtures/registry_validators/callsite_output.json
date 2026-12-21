@@ -1,5 +1,0 @@
-{
-  "exit_code": 0,
-  "stdout": "inference_necessity (active rows): justified 0 \u00b7 unresolved 0 \u00b7 not_applicable 1 \u00b7 unrecorded 0 of 1 \u00b7 baseline 0\ntrace_capture (active rows): full 1 \u00b7 hash_only 0 \u00b7 off 0 \u00b7 undeclared 0 of 1\ngrounded_output (active rows): not_factual 0 \u00b7 required 1 \u00b7 undeclared 0 of 1\n\u2705 LLM_CALLSITE_REGISTRY.yaml OK \u2014 1 callsite(s); same-repo (drift-checkable): 0\n",
-  "stderr": ""
-}

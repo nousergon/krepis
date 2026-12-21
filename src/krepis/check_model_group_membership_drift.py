@@ -2,7 +2,8 @@
 
 A model declaring a group must appear in its membership list unless it
 records an exclusion. Excluded models must omit membership fields and stay
-out of every membership list. The CLI reports all violations and exits with status 1.
+out of every membership list. Exit status follows
+:mod:`krepis._registry_check_inputs`.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional, cast
 
-from ._registry_check_inputs import InputError, MembershipRegistryInput, load_input
+from ._registry_check_inputs import CheckResult, MembershipRegistryInput, load_input, run_check
 
 
 def find_violations(registry: Mapping[str, object]) -> list[str]:
@@ -28,8 +29,6 @@ def find_violations(registry: Mapping[str, object]) -> list[str]:
 
     violations: list[str] = []
     for entry in models:
-        if not isinstance(entry, dict):
-            continue
         model = cast("Mapping[str, object]", entry)
         model_id = model.get("id") or "<no id>"
         reason = model.get("excluded_from_group_reason")
@@ -105,43 +104,42 @@ def find_violations(registry: Mapping[str, object]) -> list[str]:
     return violations
 
 
+def check(registry_path: Path) -> CheckResult:
+    """Examine every model row of the registry for membership drift."""
+    registry = load_input(
+        registry_path, MembershipRegistryInput.model_validate
+    ).model_dump(exclude_unset=True)
+    models = cast("list[Mapping[str, object]]", registry["models"])
+    violations = find_violations(registry)
+
+    def report() -> None:
+        if violations:
+            print(
+                f"Model/group membership contract VIOLATED ({len(violations)} "
+                f"finding(s)) in {registry_path}:",
+                file=sys.stderr,
+            )
+            for v in violations:
+                print(f"  - {v}", file=sys.stderr)
+            return
+        model_count = sum(1 for model in models if model.get("group"))
+        print(
+            f"OK: {model_count} group-declaring model(s) checked against "
+            f"{registry_path}, no unexplained membership drift"
+        )
+
+    return CheckResult(
+        registry_path, "model rows", len(models), len(models), len(violations), report=report
+    )
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--registry", required=True, type=Path, help="model registry YAML path"
     )
     args = ap.parse_args(argv)
-
-    registry_path = cast(Path, args.registry)
-    try:
-        registry = load_input(
-            registry_path, MembershipRegistryInput.model_validate
-        ).model_dump(exclude_unset=True)
-    except InputError as exc:
-        return exc.report()
-
-    violations = find_violations(registry)
-    if violations:
-        print(
-            f"Model/group membership contract VIOLATED ({len(violations)} "
-            f"finding(s)) in {registry_path}:",
-            file=sys.stderr,
-        )
-        for v in violations:
-            print(f"  - {v}", file=sys.stderr)
-        return 1
-
-    models = cast("list[object]", registry.get("models") or [])
-    model_count = sum(
-        1
-        for model in models
-        if isinstance(model, dict) and cast("Mapping[str, object]", model).get("group")
-    )
-    print(
-        f"OK: {model_count} group-declaring model(s) checked against "
-        f"{registry_path}, no unexplained membership drift"
-    )
-    return 0
+    return run_check(lambda: check(cast(Path, args.registry)))
 
 
 if __name__ == "__main__":

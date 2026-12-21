@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from krepis import validate_llm_callsite_registry as v
-from krepis._registry_check_inputs import InputError
+from krepis._registry_check_inputs import Findings, InputError
 from krepis.validate_llm_callsite_registry import (
     check_necessity_ratchet,
     emitted_callsite_ids,
@@ -78,17 +78,10 @@ def _validate_row(row: object, policy: v.CallsiteInputs | None = None) -> None:
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("id", _OMIT, "missing required keys"),
-        ("id", "", "id must be a non-empty string"),
         ("id", "case_changed", "not lowercase kebab-case"),
-        ("repo", "", "repo must be a non-empty string"),
-        ("file", "", "file must be a non-empty string"),
-        ("function", "", "function must be a non-empty string"),
-        ("provider", [], "provider [] not in"),
-        ("model", "", "model must be a non-empty string"),
+        ("provider", "unknown", "provider 'unknown' not in"),
         ("transport", "unknown-mode", "transport 'unknown-mode' not in"),
         ("model_group", "nonexistent", "model_group 'nonexistent' not in"),
-        ("context_delivery", "", "context_delivery must be a mapping"),
         ("context_delivery", {}, "context_delivery missing required keys"),
         ("context_delivery.mechanism", "", "context_delivery.mechanism"),
         ("context_delivery.source", "", "context_delivery.source"),
@@ -165,10 +158,9 @@ def test_callsite_schema_rejects_invalid_declarations(
     else:
         container[field] = value
 
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(Findings):
         _validate_row(row)
 
-    assert exc.value.code == 1
     assert message in capsys.readouterr().err
 
 
@@ -176,8 +168,7 @@ def test_callsite_validation_reports_missing_required_input(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     missing = tmp_path / "absent.yaml"
-    with pytest.raises(SystemExit) as exc:
-        v.main(
+    assert v.main(
             [
                 "--registry",
                 str(_FIXTURE / "LLM_CALLSITE_REGISTRY.yaml"),
@@ -188,8 +179,7 @@ def test_callsite_validation_reports_missing_required_input(
                 "--inputs",
                 str(_FIXTURE / "inputs.yaml"),
             ]
-        )
-    assert exc.value.code == 2
+        ) == 2
     assert f"Unmeasurable: {missing}:" in capsys.readouterr().err
 
 
@@ -286,16 +276,6 @@ def test_callsite_validation_reports_missing_required_input(
         ),
         (
             "cache",
-            {"floor_status": "measured", "bucket": 1, "hit_rate_floor": True},
-            "requires a hit_rate_floor",
-        ),
-        (
-            "cache",
-            {"floor_status": "measured", "bucket": 1, "hit_rate_floor": 1.1},
-            "requires a hit_rate_floor",
-        ),
-        (
-            "cache",
             {"floor_status": "pending_measurement", "bucket": 1, "hit_rate_floor": 0.5},
             "must carry hit_rate_floor: null",
         ),
@@ -365,7 +345,7 @@ def test_policy_exceptions_expire_and_require_evidence(
         else:
             data[key] = value
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(Findings):
         _validate_row(
             row,
             _policy(extra_providers=["openrouter"], openrouter_exempt_repositories=[]),
@@ -400,7 +380,7 @@ def _necessity(**changes: object) -> dict[str, object]:
 def test_justified_inference_requires_current_evidence(
     changes: dict[str, object], message: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with pytest.raises(SystemExit):
+    with pytest.raises(Findings):
         _validate_row(_row(inference_necessity=_necessity(**changes)))
     assert message in capsys.readouterr().err
 
@@ -456,7 +436,7 @@ def test_retired_calls_cannot_claim_a_measured_cache_floor(
 ) -> None:
     row = _row(status="retired", retired_reason="Removed", retired_date="2020-01-01")
     row["cache"].update(floor_status=status, hit_rate_floor=floor)
-    with pytest.raises(SystemExit):
+    with pytest.raises(Findings):
         _validate_row(row)
     assert "status=retired" in capsys.readouterr().err
 
@@ -466,7 +446,7 @@ def test_retired_calls_cannot_claim_a_measured_cache_floor(
     [
         ({"schema_version": True}, "valid integer"),
         ({"schema_version": 2}, "expected schema_version 1"),
-        ({"generated_from": "other.yaml"}, "expected generated_from"),
+        ({"generated_from": "other.yaml"}, "does not name"),
         ({"unrecorded_ids": {}}, "valid list"),
         ({"unrecorded_ids": [None]}, "valid string"),
         ({"unrecorded_ids": ["a_bad_id"]}, "unrecorded_ids must be a list"),
@@ -508,7 +488,6 @@ def test_callsite_audits_distinguish_delegated_registered_and_retired_rows(
     rows = [
         _row(id="tracked", file="active.py"),
         _row(id="retired", file="retired.py", status="retired"),
-        _row(id="external", repo="external", file="external.py"),
         _row(id="placeholder", repo="n/a", file="n/a"),
     ]
 
@@ -518,7 +497,6 @@ def test_callsite_audits_distinguish_delegated_registered_and_retired_rows(
 
     report = capsys.readouterr()
     assert "retired; retired.py removed" in report.out
-    assert "1 skipped" in report.out
     assert "Emitted-id check passed" in report.out
     assert "presence miss: example/unregistered.ts" in report.out
 
@@ -532,7 +510,7 @@ def test_callsite_audit_names_stale_allowances_and_spelling_drift(
     manifest = tmp_path / "delegated.yaml"
     manifest.write_text("callsites: [{id: delegated}]")
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(Findings):
         v._run_emitted_id_check(
             [_row()],
             {"example": tmp_path},
@@ -550,7 +528,7 @@ def test_drift_detects_a_missing_member_of_a_split_source_path(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (tmp_path / "part.py").touch()
-    with pytest.raises(SystemExit):
+    with pytest.raises(Findings):
         v._run_drift_check([_row(file="part.py + missing.py")], {"example": tmp_path})
     assert "source file not found in missing.py" in capsys.readouterr().err
 
@@ -614,17 +592,17 @@ def test_callsite_cli_bootstrap_and_audit_use_explicit_checkout(
         delegated_registries={"example": "delegated.yaml"},
     )
 
-    with pytest.raises(SystemExit):
-        v.main(args)
+    assert v.main(args) == 1
     assert "new active row synthetic-call" in capsys.readouterr().err
 
-    v.main([*args, "--write-necessity-baseline"])
+    assert v.main([*args, "--write-necessity-baseline"]) == 0
     assert yaml.safe_load((tmp_path / "baseline.yaml").read_text())[
         "unrecorded_ids"
     ] == ["synthetic-call"]
-    v.main([*args, "--drift", "--presence"])
+    assert v.main([*args, "--drift"]) == 0
+    assert "All 2 drift check(s) passed." in capsys.readouterr().out
+    assert v.main([*args, "--presence"]) == 0
     report = capsys.readouterr()
-    assert "All 2 drift check(s) passed." in report.out
     assert "No unregistered LLM call sites detected." in report.out
     assert "same-repo (drift-checkable): 2" in report.out
 
@@ -656,8 +634,7 @@ def test_callsite_source_audits_fail_when_explicit_inputs_are_missing(
     arguments: list[str],
     message: str,
 ) -> None:
-    with pytest.raises(SystemExit):
-        v.main([*_cli_args(tmp_path, **policy), *arguments])
+    assert v.main([*_cli_args(tmp_path, **policy), *arguments]) == 2
     assert message in capsys.readouterr().err
 
 
@@ -667,8 +644,7 @@ def test_pinned_model_must_be_a_real_api_registry_identity(
     row = _row(
         pinned_model="absent", pin_reason="Fixture", unpin_trigger="After migration"
     )
-    with pytest.raises(SystemExit):
-        v.main(_cli_args(tmp_path, rows=[row]))
+    assert v.main(_cli_args(tmp_path, rows=[row])) == 1
     assert "pinned_model 'absent' is not in" in capsys.readouterr().err
 
 
@@ -676,7 +652,7 @@ def test_pinned_model_must_be_a_real_api_registry_identity(
     ("text", "message"),
     [
         ("schema_version: 1\ncallsites: [oops]\n", "callsites.0"),
-        ("schema_version: 1\ncallsites: []\n", ""),
+        ("schema_version: 1\ncallsites: []\n", "no callsite rows to check"),
     ],
 )
 def test_callsite_registry_rejects_invalid_document_shape(
@@ -684,19 +660,14 @@ def test_callsite_registry_rejects_invalid_document_shape(
 ) -> None:
     args = _cli_args(tmp_path)
     (tmp_path / "callsites.yaml").write_text(text)
-    if not message:
-        v.main(args)
-        return
-    with pytest.raises(SystemExit):
-        v.main(args)
+    assert v.main(args) == 2
     assert message in capsys.readouterr().err
 
 
 def test_duplicate_callsite_id_is_rejected_before_audit(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    with pytest.raises(SystemExit):
-        v.main(_cli_args(tmp_path, rows=[_row(), _row()]))
+    assert v.main(_cli_args(tmp_path, rows=[_row(), _row()])) == 1
     assert "duplicate id: 'synthetic-call'" in capsys.readouterr().err
 
 

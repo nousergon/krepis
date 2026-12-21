@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from krepis import validate_llm_model_registry as v
+from krepis._registry_check_inputs import Findings, InputError
 
 from krepis.validate_llm_model_registry import (
     DisjointnessExemption,
@@ -88,14 +89,20 @@ def _validate(
     callsites: Path | None = None,
     ports: Path | None = None,
 ) -> v.Registry:
+    """Validate, raising SystemExit with the CLI's exit status on failure."""
     path = tmp_path / "registry.yaml"
     path.write_text(yaml.safe_dump(doc), encoding="utf-8")
-    return v.validate(
-        path,
-        inputs=inputs or _inputs(),
-        callsites=callsites or _FIXTURE / "LLM_CALLSITE_REGISTRY.yaml",
-        ports=ports or _FIXTURE / "ports.yaml",
-    )
+    try:
+        return v.validate(
+            path,
+            inputs=inputs or _inputs(),
+            callsites=callsites or _FIXTURE / "LLM_CALLSITE_REGISTRY.yaml",
+            ports=ports or _FIXTURE / "ports.yaml",
+        )
+    except InputError as exc:
+        raise SystemExit(exc.report()) from exc
+    except Findings:
+        raise SystemExit(1) from None
 
 
 @pytest.mark.parametrize(
@@ -416,6 +423,8 @@ def test_only_current_disjointness_exceptions_waive_exact_collisions(
     report = capsys.readouterr().err
     assert "resolve to the same (provider, model) pair" in report
     assert ("EXPIRED" in report) == bool(expiry)
+    # The reported pair collision is not repeated as an upstream-name warning.
+    assert "WARNING (non-blocking)" not in report
 
 
 def test_disjointness_names_come_from_consumer_policy(
@@ -497,9 +506,8 @@ def test_model_registry_rejects_duplicate_yaml_keys(
 ) -> None:
     path = tmp_path / "registry.yaml"
     path.write_text("model_groups: {}\nmodel_groups: {}\n")
-    with pytest.raises(SystemExit):
+    with pytest.raises(InputError, match="duplicate mapping key"):
         v.validate(path, inputs=_inputs(), callsites=path, ports=path)
-    assert "duplicate mapping key" in capsys.readouterr().err
 
 
 def _proxy_row(model: dict[str, object], host: str) -> dict[str, object]:

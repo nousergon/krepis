@@ -36,7 +36,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from ._registry_check_inputs import (
-    InputError, MembershipRegistryInput, ModelRow, Name, load_input, read_file,
+    CheckResult, Findings, InputError, MembershipRegistryInput, ModelRow, Name, load_input,
+    read_file, read_source, run_check,
 )
 from ._registry_validation_inputs import CallsiteInputs, read_inputs
 from .llm_trace import CAPTURE_FULL, CAPTURE_HASH_ONLY
@@ -91,7 +92,6 @@ class _CallsiteRowInput(BaseModel):
     status: Name
 
 
-REQUIRED_KEYS = frozenset(_CallsiteRowInput.model_fields)
 CONTEXT_DELIVERY_REQUIRED_KEYS = frozenset(
     {
         "mechanism",
@@ -226,7 +226,7 @@ def _fail(msg: str) -> NoReturn:
     print(
         f"❌ LLM_CALLSITE_REGISTRY.yaml validation failure:\n   {msg}", file=sys.stderr
     )
-    sys.exit(1)
+    raise Findings
 
 
 def check_necessity_ratchet(
@@ -295,14 +295,14 @@ def emitted_callsite_ids(source: str) -> list[tuple[str, int]]:
     return found
 
 
-def _drift_fail(cid: str, file_path: str, detail: str) -> None:
+def _drift_fail(cid: str, file_path: str, detail: str) -> NoReturn:
     print(
         f"❌ DRIFT: {cid} — {detail} in {file_path}\n"
         f"   Run `python -m krepis.validate_llm_callsite_registry --drift` "
         f"to reproduce locally.",
         file=sys.stderr,
     )
-    sys.exit(1)
+    raise Findings
 
 
 def _validate_entry(
@@ -312,16 +312,9 @@ def _validate_entry(
     models: _ModelIndex,
     policy: CallsiteInputs,
 ) -> None:
-    missing = REQUIRED_KEYS - entry.keys()
-    if missing:
-        _fail(
-            f"callsites[{index}] (id={entry.get('id', '<unknown>')}) "
-            f"is missing required keys: {sorted(missing)}"
-        )
-
-    cid = entry["id"]
-    if not isinstance(cid, str) or not cid:
-        _fail(f"callsites[{index}].id must be a non-empty string")
+    # _CallsiteRowInput has already required these keys as non-empty strings
+    # and context_delivery as a mapping.
+    cid = cast(str, entry["id"])
     if not _CALLSITE_ID_SHAPE.match(cid):
         _fail(
             f"callsites[{index}].id {cid!r} is not lowercase kebab-case "
@@ -334,37 +327,19 @@ def _validate_entry(
     seen_ids.add(cid)
 
     repo = entry["repo"]
-    if not isinstance(repo, str) or not repo:
-        _fail(f"{cid}: repo must be a non-empty string")
-
-    file_val = entry["file"]
-    if not isinstance(file_val, str) or not file_val:
-        _fail(f"{cid}: file must be a non-empty string")
-
-    func = entry["function"]
-    if not isinstance(func, str) or not func:
-        _fail(f"{cid}: function must be a non-empty string")
-
     provider = entry["provider"]
-    if not isinstance(provider, str) or provider not in models.providers:
+    if provider not in models.providers:
         _fail(f"{cid}: provider {provider!r} not in {sorted(models.providers)}")
 
-    model = entry["model"]
-    if not isinstance(model, str) or not model:
-        _fail(f"{cid}: model must be a non-empty string")
-
     transport = entry["transport"]
-    if not isinstance(transport, str) or transport not in ALLOWED_TRANSPORTS:
+    if transport not in ALLOWED_TRANSPORTS:
         _fail(f"{cid}: transport {transport!r} not in {sorted(ALLOWED_TRANSPORTS)}")
 
     model_group = entry["model_group"]
-    if not isinstance(model_group, str) or model_group not in models.groups:
+    if model_group not in models.groups:
         _fail(f"{cid}: model_group {model_group!r} not in {sorted(models.groups)}")
 
     ctx = entry["context_delivery"]
-    if not isinstance(ctx, dict):
-        _fail(f"{cid}: context_delivery must be a mapping, got {type(ctx).__name__}")
-
     ctx = cast(_Callsite, ctx)
     ctx_missing = CONTEXT_DELIVERY_REQUIRED_KEYS - ctx.keys()
     if ctx_missing:
@@ -942,8 +917,9 @@ class _NecessityBaseline(_VersionedInput):
 def load_necessity_baseline(path: Path, registry: Path) -> frozenset[str]:
     """Load the ratchet's shrink-only allowance."""
     baseline = load_input(path, _NecessityBaseline.model_validate)
-    if baseline.generated_from != registry.name:
-        raise InputError(path, f"expected generated_from: {registry.name}")
+    source = Path(baseline.generated_from).parts
+    if registry.resolve().parts[-len(source):] != source:
+        raise InputError(path, f"generated_from {baseline.generated_from!r} does not name {registry}")
     return frozenset(baseline.unrecorded_ids)
 
 
@@ -966,31 +942,26 @@ def _load_callsites(
 
 def write_necessity_baseline(
     path: Path, destination: Path, models: _ModelIndex, policy: CallsiteInputs
-) -> None:
+) -> int:
     """Bootstrap a new allowance explicitly."""
+    rows = _load_callsites(path, models, policy)
     ids = sorted(
         cast(str, row["id"])
-        for row in _load_callsites(path, models, policy)
+        for row in rows
         if row["status"] == "active" and "inference_necessity" not in row
     )
-    destination.write_text(
-        "# Shrink-only: delete an entry in the same PR that records the row.\n"
-        + yaml.safe_dump(
-            {
-                "schema_version": 1,
-                "generated_from": path.name,
-                "unrecorded_ids": ids,
-            },
-            sort_keys=False,
-        ),
-        encoding="utf-8",
+    text = "# Shrink-only: delete an entry in the same PR that records the row.\n" + yaml.safe_dump(
+        {"schema_version": 1, "generated_from": path.as_posix(), "unrecorded_ids": ids},
+        sort_keys=False,
     )
+    read_source(destination, lambda: destination.write_text(text, encoding="utf-8"))
+    return len(rows)
 
 
 def validate(
     path: Path, *, model_registry: Path, baseline_path: Path, policy: CallsiteInputs
-) -> list[_Callsite]:
-    """Validate the file and return the callsites for optional source audits."""
+) -> tuple[list[_Callsite], frozenset[str]]:
+    """Validate the file and return its callsites and necessity baseline."""
     models = _model_index(model_registry, policy.extra_providers)
     callsites = _load_callsites(path, models, policy)
     for row in callsites:
@@ -1003,7 +974,12 @@ def validate(
     errors = check_necessity_ratchet(callsites, baseline)
     if errors:
         _fail("\n   ".join(errors))
+    return callsites, baseline
 
+
+def _print_summary(
+    callsites: list[_Callsite], baseline: frozenset[str], policy: CallsiteInputs
+) -> None:
     nc = necessity_counts(callsites)
     active = sum(nc.values())
     print(
@@ -1027,38 +1003,40 @@ def validate(
         f"✅ LLM_CALLSITE_REGISTRY.yaml OK — {len(callsites)} callsite(s); "
         f"same-repo (drift-checkable): {same_repo}"
     )
-    return callsites
+
+
+def _source_files(entry: _Callsite) -> Optional[tuple[str, list[str]]]:
+    """The repo and files a row declares, or None when it declares ``n/a``."""
+    repo = cast(str, entry["repo"])
+    file_path_str = cast(str, entry["file"])
+    if file_path_str == "n/a" or repo == "n/a":
+        return None
+    return repo, [p.strip() for p in file_path_str.split(" + ")]
+
+
+def _unreachable(callsites: list[_Callsite], roots: dict[str, Path]) -> tuple[str, ...]:
+    """Rows a source audit must examine whose repo has no checkout root."""
+    return tuple(
+        f"{entry['id']} (repo {source[0]!r})"
+        for entry in callsites
+        if (source := _source_files(entry)) is not None and source[0] not in roots
+    )
 
 
 def _run_drift_check(
     callsites: list[_Callsite],
     roots: dict[str, Path],
 ) -> None:
-    """Verify the ``file`` path exists for every checkable entry.
-
-    Entries whose repo is not reachable (no sibling checkout provided) are
-    skipped with a note rather than failed.
-    """
+    """Verify the ``file`` path exists for every row that declares one."""
     checked = 0
-    skipped = 0
     for entry in callsites:
-        repo = cast(str, entry["repo"])
-        file_path_str = cast(str, entry["file"])
-
-        if file_path_str == "n/a" or repo == "n/a":
+        source = _source_files(entry)
+        if source is None:
             continue
-
-        root = roots.get(repo)
-        if root is None:
-            skipped += 1
-            cid = cast(str, entry["id"])
-            print(
-                f"  ⏭  drift skip: {cid} — repo {repo!r} not reachable (no repository_roots entry)"
-            )
-            continue
-
+        repo, paths = source
+        root = roots[repo]
         cid = cast(str, entry["id"])
-        paths = [p.strip() for p in file_path_str.split(" + ")]
+        file_path_str = cast(str, entry["file"])
         if entry.get("status") == "retired" and not any(
             (root / p).exists() for p in paths
         ):
@@ -1073,14 +1051,10 @@ def _run_drift_check(
         checked += 1
         print(f"  ✓ drift ok: {cid} ({file_path_str})")
 
-    if checked == 0 and skipped == 0:
+    if checked == 0:
         print("  (no entries to drift-check)")
     else:
-        summary = f"✅ All {checked} drift check(s) passed"
-        if skipped:
-            summary += f" ({skipped} skipped — missing sibling checkouts)"
-        summary += "."
-        print(summary)
+        print(f"✅ All {checked} drift check(s) passed.")
 
 
 def _is_test_path(rel: Path) -> bool:
@@ -1233,21 +1207,14 @@ def _run_presence_check(
 
     registry_by_repo: dict[str, list[tuple[str, list[str]]]] = {}
     for entry in callsites:
-        repo = cast(str, entry["repo"])
-        file_val = cast(str, entry["file"])
-        if file_val == "n/a":
-            continue
-        parts = [p.strip() for p in file_val.split(" + ")]
-        registry_by_repo.setdefault(repo, []).append((cast(str, entry["id"]), parts))
+        source = _source_files(entry)
+        if source is not None:
+            registry_by_repo.setdefault(source[0], []).append((cast(str, entry["id"]), source[1]))
 
     misses: list[tuple[str, str, str]] = []  # (repo, rel_path, pattern)
 
     for repo, _rows in sorted(registry_by_repo.items()):
-        root = roots.get(repo)
-        if root is None:
-            print(f"  ⏭  presence skip: repo {repo!r} not reachable")
-            continue
-
+        root = roots[repo]
         candidates = _source_paths(root, ("*.py", "*.ts", "*.tsx", "*.js", "*.mjs"))
 
         all_patterns = PY_PATTERNS.copy()
@@ -1290,7 +1257,76 @@ def _run_presence_check(
         print("✅ No unregistered LLM call sites detected.")
 
 
-def main(argv: list[str] | None = None) -> None:
+def _source_roots(
+    inputs: Path, policy: CallsiteInputs, *, audits: bool
+) -> tuple[dict[str, Path], dict[str, Path]]:
+    roots = {
+        repo: (inputs.parent / root).resolve()
+        for repo, root in policy.repository_roots.items()
+    }
+    delegated = {
+        repo: (inputs.parent / manifest).resolve()
+        for repo, manifest in policy.delegated_registries.items()
+    }
+    if audits and policy.primary_repository not in roots:
+        raise InputError(
+            inputs,
+            f"repository_roots must name the primary repository {policy.primary_repository!r} for source audits",
+        )
+    for repo, root in roots.items():
+        if not root.is_dir():
+            raise InputError(root, f"repository_roots.{repo} is not a directory")
+    for repo, manifest in delegated.items():
+        if repo not in roots or not manifest.is_file():
+            raise InputError(
+                manifest, f"delegated_registries.{repo} requires an existing manifest and checkout"
+            )
+    return roots, delegated
+
+
+def check(
+    path: Path,
+    *,
+    model_registry: Path,
+    baseline_path: Path,
+    inputs: Path,
+    drift: bool = False,
+    presence: bool = False,
+) -> CheckResult:
+    """Validate every callsite row, then audit the sources of the rows that name files."""
+    policy = read_inputs(inputs, "callsite", CallsiteInputs)
+    roots, delegated = _source_roots(inputs, policy, audits=drift or presence)
+    callsites, baseline = validate(
+        path, model_registry=model_registry, baseline_path=baseline_path, policy=policy
+    )
+    unexamined = _unreachable(callsites, roots) if drift or presence else ()
+
+    def report() -> None:
+        _print_summary(callsites, baseline, policy)
+        if drift:
+            print("Running drift checks...")
+            _run_drift_check(callsites, roots)
+            print("Running emitted-id check...")
+            _run_emitted_id_check(callsites, roots, delegated, policy.grandfathered_ids)
+        if presence:
+            print("Running presence check...")
+            _run_presence_check(callsites, roots)
+
+    return CheckResult(
+        path, "callsite rows", len(callsites), len(callsites) - len(unexamined), 0,
+        report, unexamined,
+    )
+
+
+def _write_baseline(path: Path, model_registry: Path, destination: Path, inputs: Path) -> CheckResult:
+    policy = read_inputs(inputs, "callsite", CallsiteInputs)
+    rows = write_necessity_baseline(
+        path, destination, _model_index(model_registry, policy.extra_providers), policy
+    )
+    return CheckResult(path, "callsite rows", rows, rows, 0, lambda: None)
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate a callsite registry.")
     parser.add_argument("--registry", "--path", type=Path, required=True)
     parser.add_argument("--model-registry", type=Path, required=True)
@@ -1304,52 +1340,19 @@ def main(argv: list[str] | None = None) -> None:
     model_path = cast(Path, args.model_registry)
     baseline_path = cast(Path, args.necessity_baseline)
     inputs = cast(Path, args.inputs)
-    try:
-        policy = read_inputs(inputs, "callsite", CallsiteInputs)
-        if args.write_necessity_baseline:
-            write_necessity_baseline(
-                path,
-                baseline_path,
-                _model_index(model_path, policy.extra_providers),
-                policy,
-            )
-            return
-        roots = {
-            repo: (inputs.parent / root).resolve()
-            for repo, root in policy.repository_roots.items()
-        }
-        delegated = {
-            repo: (inputs.parent / manifest).resolve()
-            for repo, manifest in policy.delegated_registries.items()
-        }
-        if (args.drift or args.presence) and policy.primary_repository not in roots:
-            _fail(
-                f"repository_roots must name the primary repository {policy.primary_repository!r} for source audits"
-            )
-        for repo, root in roots.items():
-            if not root.is_dir():
-                raise InputError(root, f"repository_roots.{repo} is not a directory")
-        for repo, manifest in delegated.items():
-            if repo not in roots or not manifest.is_file():
-                raise InputError(
-                    manifest, f"delegated_registries.{repo} requires an existing manifest and checkout"
-                )
-        callsites = validate(
-            path, model_registry=model_path, baseline_path=baseline_path, policy=policy
+    if args.write_necessity_baseline:
+        return run_check(lambda: _write_baseline(path, model_path, baseline_path, inputs))
+    return run_check(
+        lambda: check(
+            path,
+            model_registry=model_path,
+            baseline_path=baseline_path,
+            inputs=inputs,
+            drift=bool(args.drift),
+            presence=bool(args.presence),
         )
-        if args.drift:
-            print("Running drift checks...")
-            _run_drift_check(callsites, roots)
-            print("Running emitted-id check...")
-            _run_emitted_id_check(callsites, roots, delegated, policy.grandfathered_ids)
-        if args.presence:
-            print("Running presence check...")
-            _run_presence_check(callsites, roots)
-    except InputError as exc:
-        raise SystemExit(exc.report()) from None
-    except (OSError, ValueError) as exc:
-        raise SystemExit(InputError(baseline_path, exc).report()) from None
+    )
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

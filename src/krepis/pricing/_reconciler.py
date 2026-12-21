@@ -54,9 +54,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Optional, SupportsFloat, SupportsIndex, Union, cast
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
-from krepis._registry_check_inputs import Name, load_input, read_input
+from krepis._registry_check_inputs import InputError, Name, load_input, read_input
 from krepis.model_registry import LITELLM_CACHE_READ_PRICE_FIELDS, LITELLM_PRICE_FIELDS
 
 Document = Mapping[str, object]
@@ -111,18 +111,36 @@ class UnknownOpenRouterModel(ReconcileError):
 # ── upstream loaders ────────────────────────────────────────────────────────
 
 
-class _LiteLLMCard(BaseModel):
-    model_config = ConfigDict(extra="allow", strict=True, allow_inf_nan=False)
+_LITELLM_PRICE_KEYS = (
+    *(upstream for _, _, upstream in LITELLM_PRICE_FIELDS),
+    "input_cost_per_token_cache_hit",
+)
+_LITELLM_PRICES = TypeAdapter(
+    dict[str, Annotated[Optional[float], Field(strict=True, allow_inf_nan=False)]]
+)
 
-    input_cost_per_token: Optional[float] = None
-    output_cost_per_token: Optional[float] = None
-    cache_read_input_token_cost: Optional[float] = None
-    input_cost_per_token_cache_hit: Optional[float] = None
+
+class _LiteLLMCard(BaseModel):
+    """The non-price fields of a LiteLLM card; prices follow ``LITELLM_PRICE_FIELDS``."""
+
+    model_config = ConfigDict(extra="allow", strict=True)
+
     max_input_tokens: Optional[int] = None
     max_output_tokens: Optional[int] = None
     supports_prompt_caching: Optional[bool] = None
     supports_function_calling: Optional[bool] = None
     supports_response_schema: Optional[bool] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_prices(cls, card: object) -> object:
+        if not isinstance(card, dict):
+            return card
+        prices = cast(Document, card)
+        _LITELLM_PRICES.validate_python(
+            {key: prices[key] for key in _LITELLM_PRICE_KEYS if key in prices}
+        )
+        return prices
 
 
 class _OpenRouterPricing(BaseModel):
@@ -148,13 +166,32 @@ class _OpenRouterModel(BaseModel):
     context_length: Optional[int] = None
 
 
+class _OpenRouterListing(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    id: Name
+
+
 class _OpenRouterCatalogue(BaseModel):
     model_config = ConfigDict(extra="allow", strict=True)
 
-    data: list[_OpenRouterModel]
+    data: Annotated[list[_OpenRouterListing], Field(min_length=1)]
 
 
-_LITELLM_CATALOGUE = TypeAdapter(Annotated[dict[Name, _LiteLLMCard], Field(min_length=1)])
+# A catalogue is validated as a whole for shape; each card is validated when a
+# registry row looks it up, so an unused malformed card (LiteLLM ships a
+# ``sample_spec`` documentation entry) never blocks the check.
+_LITELLM_CATALOGUE = TypeAdapter(
+    Annotated[dict[Name, dict[str, object]], Field(min_length=1)]
+)
+
+
+def _card(catalogue: str, key: str, card: Document, schema: type[BaseModel]) -> Document:
+    """Validate the one upstream card a registry row resolves to."""
+    try:
+        return schema.model_validate(card).model_dump(exclude_unset=True)
+    except ValidationError as exc:
+        raise InputError(f"{catalogue} card {key!r}", exc) from exc
 
 
 def _fetch_text(url: str) -> str:
@@ -169,13 +206,11 @@ def _fetch_text(url: str) -> str:
 def load_litellm_prices(offline: Optional[str] = None) -> Catalogue:
     """Return the validated LiteLLM price database keyed by model name."""
     if offline:
-        cards = load_input(Path(offline), _LITELLM_CATALOGUE.validate_python, format="json")
-    else:
-        cards = read_input(
-            _LITELLM_URL, lambda: _fetch_text(_LITELLM_URL),
-            _LITELLM_CATALOGUE.validate_python, format="json",
-        )
-    return {name: card.model_dump(exclude_unset=True) for name, card in cards.items()}
+        return load_input(Path(offline), _LITELLM_CATALOGUE.validate_python, format="json")
+    return read_input(
+        _LITELLM_URL, lambda: _fetch_text(_LITELLM_URL),
+        _LITELLM_CATALOGUE.validate_python, format="json",
+    )
 
 
 def load_openrouter_models(offline: Optional[str] = None) -> Catalogue:
@@ -188,7 +223,7 @@ def load_openrouter_models(offline: Optional[str] = None) -> Catalogue:
             _OpenRouterCatalogue.model_validate, format="json",
         )
     return {
-        model.id: model.model_dump(exclude_unset=True)
+        model.id: cast(Document, model.model_dump(exclude_unset=True))
         for model in catalogue.data
     }
 
@@ -278,7 +313,9 @@ def upstream_for(
     if route == "openrouter":
         hit = openrouter_db.get(model)
         if hit is not None:
-            return "openrouter", model, normalise_openrouter(hit)
+            return "openrouter", model, normalise_openrouter(
+                _card("OpenRouter", model, hit, _OpenRouterModel)
+            )
         raise UnknownOpenRouterModel(
             f"model {model!r} is not in OpenRouter's catalogue — "
             "this entry can never be served. Check the slug against "
@@ -290,7 +327,9 @@ def upstream_for(
         key = f"{prefix}{model}"
         card = litellm_db.get(key)
         if card is not None:
-            return "litellm", key, normalise_litellm(card)
+            return "litellm", key, normalise_litellm(
+                _card("LiteLLM", key, card, _LiteLLMCard)
+            )
     return None, None, None
 
 
