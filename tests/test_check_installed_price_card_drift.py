@@ -51,12 +51,22 @@ def test_cli_keeps_local_and_release_inputs_and_targets_only_the_requested_track
 
     pushed: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        drift, "file_issue", lambda repo, body: pushed.append((repo, body))
+        drift, "file_issue", lambda _client, repo, body: pushed.append((repo, body))
     )
     with pytest.raises(SystemExit, match="2"):
         drift.main(args[:2] + ["--file-issue"])
     assert (
-        drift.main(args[:2] + ["--file-issue", "--issue-repo", "example/tracker"]) == 0
+        drift.main(
+            args[:2]
+            + [
+                "--file-issue",
+                "--issue-repo",
+                "example/tracker",
+                "--issue-client",
+                "gh",
+            ]
+        )
+        == 0
     )
     assert pushed[0][0] == "example/tracker"
 
@@ -87,8 +97,8 @@ def test_issue_reporter_deduplicates_and_reports_missing_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(drift.shutil, "which", lambda _name: None)
-    with pytest.raises(SystemExit, match="gh is not on PATH"):
-        drift.file_issue("example/tracker", "synthetic")
+    with pytest.raises(SystemExit, match="issue client .* is unavailable"):
+        drift.file_issue("gh", "example/tracker", "synthetic")
     monkeypatch.setattr(drift.shutil, "which", lambda _name: "/bin/gh")
     calls: list[list[str]] = []
 
@@ -97,8 +107,8 @@ def test_issue_reporter_deduplicates_and_reports_missing_cli(
         return CompletedProcess(args, 0, stdout="[{}]" if len(calls) == 1 else "[]")
 
     monkeypatch.setattr(drift.subprocess, "run", run)
-    drift.file_issue("example/tracker", "synthetic")
+    drift.file_issue("gh", "example/tracker", "synthetic")
     assert len(calls) == 1
-    drift.file_issue("example/tracker", "synthetic")
+    drift.file_issue("gh", "example/tracker", "synthetic")
     assert calls[-1][2] == "create"
     assert calls[-1][-1] == "synthetic"

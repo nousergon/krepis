@@ -75,11 +75,13 @@ def read_latest() -> tuple[str, str]:
     return _fetch(url), version
 
 
-def file_issue(repo: str, body: str) -> None:
+def file_issue(client: str, repo: str, body: str) -> None:
     """Create the one issue; skip if an open one with this title exists."""
-    gh = shutil.which("gh")
+    gh = shutil.which(client)
     if gh is None:
-        raise SystemExit("gh is not on PATH; cannot file the drift issue")
+        raise SystemExit(
+            f"issue client {client!r} is unavailable; cannot file the drift issue"
+        )
     found = subprocess.run(  # noqa: S603
         [
             gh,
@@ -119,9 +121,10 @@ def main(argv: list[str] | None = None) -> int:
         "--file-issue", action="store_true", help="file one issue on drift (via gh)"
     )
     ap.add_argument("--issue-repo", help="owner/repo for drift issues")
+    ap.add_argument("--issue-client", help="caller-provided GitHub CLI executable")
     args = ap.parse_args(argv)
-    if args.file_issue and not args.issue_repo:
-        ap.error("--file-issue requires --issue-repo")
+    if args.file_issue and not (args.issue_repo and args.issue_client):
+        ap.error("--file-issue requires --issue-repo and --issue-client")
     try:
         inst_text, inst_v = (
             (Path(cast(str, args.installed)).read_text(encoding="utf-8"), "file")
@@ -145,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(body)
     if args.file_issue:
-        file_issue(cast(str, args.issue_repo), body)
+        file_issue(cast(str, args.issue_client), cast(str, args.issue_repo), body)
         return 0
     return 1
 
