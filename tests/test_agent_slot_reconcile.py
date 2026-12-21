@@ -30,7 +30,7 @@ def fake_lib() -> Any:
 
 
 @pytest.mark.parametrize("staged", [True, False], ids=["staged", "installed"])
-def test_a_staged_release_never_probes_units_another_deployer_owns_and_an_installed_one_needs_its_timers(
+def test_a_staged_release_never_probes_units_another_deployer_owns_and_each_installed_timer_must_be_active(
     tmp_path: Path, settings: Settings, deployment: LiveSettings, staged: bool,
 ) -> None:
     document = test_agent_slot.config_document(settings, deployment)
@@ -50,7 +50,7 @@ def test_a_staged_release_never_probes_units_another_deployer_owns_and_an_instal
     observed = facts["health_probe"](tmp_path / "root/current", run)
     assert observed.pid is None and observed.config == str(release.resolve() / "config/agent.yaml")
     systemctl = [call for call in calls if call[0] == "systemctl"]
-    assert systemctl == ([] if staged else [["systemctl", "is-active", "--quiet", *TIMERS]])
+    assert systemctl == ([] if staged else [["systemctl", "is-active", "--quiet", timer] for timer in TIMERS])
     helper = facts["credential_helper"](Path("/release/bin"))
     grants = yaml.safe_load((tmp_path / "root/github-app.yaml").read_text())["github_app"]
     assert grants["modes"] == {"deploy": {"permissions": {"contents": "read"}, "repositories": ["host-config"]}}

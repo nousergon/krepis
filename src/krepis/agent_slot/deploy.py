@@ -97,9 +97,9 @@ def spec(deployment: Deployment, lib: HostRelease) -> object:
         release = current.resolve()
         _ = run(agent_slot(release, name, "config", "check"))
         if not release_pin(release / "config" / name).staged:
-            timers = [unit for unit in lib.installable(release / "systemd") if unit.endswith(".timer")]
-            if timers:
-                _ = run(["systemctl", "is-active", "--quiet", *timers])
+            # One unit per call: `systemctl is-active a b` exits 0 when any one of them is active.
+            for timer in (unit for unit in lib.installable(release / "systemd") if unit.endswith(".timer")):
+                _ = run(["systemctl", "is-active", "--quiet", timer])
         return lib.HealthObservation(None, str(release / "config" / name))
 
     return lib.ReleaseSpec(
