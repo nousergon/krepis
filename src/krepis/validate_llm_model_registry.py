@@ -39,7 +39,6 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
-    ValidationError,
     WithJsonSchema,
     field_validator,
     model_validator,
@@ -48,12 +47,8 @@ from pydantic.json_schema import SkipJsonSchema
 from yaml.nodes import MappingNode, ScalarNode
 
 from . import model_registry, thinking
-from ._registry_validation_inputs import (
-    ModelInputs,
-    RegistryLoader,
-    read_document,
-    read_inputs,
-)
+from ._registry_check_inputs import InputError, RegistryLoader, load_input, read_document, read_source
+from ._registry_validation_inputs import ModelInputs, read_inputs
 from .cache_minimums import cache_minimum
 from .llm_config import PROVIDER_REGISTRY  # pyright: ignore[reportUnknownVariableType]  # Only its provider keys are used.
 from .router import EXEC_CONTEXT_EC2, EXEC_CONTEXTS, WIRE_FORMATS
@@ -236,52 +231,9 @@ class NativeRegistry(BaseModel):
         return value
 
 
-class AgentRunsVia(BaseModel):
-    """How to run the CLI non-interactively. A command, never a credential."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    argv: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r"\S")]] = (
-        Field(min_length=1)
-    )
-    prompt: Literal["stdin", "arg"]
-
-
-class AgentEntry(BaseModel):
-    """An agent CLI run on a subscription.
-
-    ``credential_type`` names the KIND of sign-in the CLI uses. The row never
-    carries a credential value, an SSM name or a path to a credential file.
-    """
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    id: str = Field(min_length=1, max_length=512, pattern=r"^[a-z0-9][a-z0-9.-]*$")
-    name: str = Field(min_length=1, max_length=512, pattern=r"\S")
-    kind: Literal["agent"]
-    family: Literal["openai", "anthropic", "xai"]
-    provider: Literal["openai", "anthropic", "cursor"]
-    status: Status | Literal["pending"]
-    billing: Literal["subscription"]
-    credential_type: Literal[
-        "chatgpt_subscription_login",
-        "claude_subscription_login",
-        "cursor_subscription_login",
-    ]
-    runs_via: AgentRunsVia
-
-
-class AgentRegistry(BaseModel):
-    """Agent CLIs by id, and agent groups. Outside every API and native index."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    schema_version: Literal[1]
-    agents: list[AgentEntry] = Field(min_length=1)
-    agent_groups: dict[str, list[str]] = Field(min_length=1)
-    plans: dict[str, str] = Field(default_factory=dict)
-
-
 class CanonicalRegistry(_RegistryBase[ModelEntry]):
     native_registry: NativeRegistry | SkipJsonSchema[None] = None
-    agent_registry: AgentRegistry | SkipJsonSchema[None] = None
+    agent_registry: model_registry.AgentRegistryDocument | SkipJsonSchema[None] = None
 
     @field_validator("agent_registry", mode="before")
     @classmethod
@@ -740,23 +692,19 @@ def validate(
 ) -> Registry:
     """Validate one registry snapshot and its required consumer inputs."""
     try:
-        content = path.read_bytes()
+        content = read_source(path, path.read_bytes)
         raw = read_document(path, content=content)
-        usages = _Callsites.model_validate(read_document(callsites))
-        listeners = _PortRegistry.model_validate(read_document(ports))
-    except (OSError, ValueError) as exc:
-        _fail([str(exc)])
+        usages = load_input(callsites, _Callsites.model_validate)
+        listeners = load_input(ports, _PortRegistry.model_validate)
+    except InputError as exc:
+        raise SystemExit(exc.report()) from None
 
     try:
         canonical = CanonicalRegistry.model_validate(raw)
         complete_registry = canonical.combined()
         canonical.check_agents(complete_registry)
-    except ValidationError as exc:
-        _fail(
-            [f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()]
-        )
     except ValueError as exc:
-        _fail([str(exc)])
+        raise SystemExit(InputError(path, exc).report()) from None
 
     errors: list[str] = []
     seen: set[str] = set()
@@ -800,6 +748,7 @@ def validate(
 
     for entry in reg.models:
         if entry.id in by_id:
+            errors.append(f"duplicate model id {entry.id!r}")
             continue
         by_id[entry.id] = entry
 
@@ -1269,8 +1218,10 @@ def main(argv: list[str] | None = None) -> None:
             ports=cast(Path, args.ports),
             api_output=cast("Path | None", args.api_output),
         )
-    except (ValueError, OSError) as exc:
-        _fail([str(exc)])
+    except InputError as exc:
+        raise SystemExit(exc.report()) from None
+    except OSError as exc:
+        raise SystemExit(InputError(args.api_output, exc).report()) from None
 
 
 if __name__ == "__main__":

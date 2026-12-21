@@ -14,11 +14,11 @@ AGENT_A = {
     "id": "agent-a",
     "name": "Agent A",
     "kind": "agent",
-    "family": "family-a",
-    "provider": "vendor-a",
+    "family": "openai",
+    "provider": "openai",
     "status": "active",
     "billing": "subscription",
-    "credential_type": "vendor_a_subscription_login",
+    "credential_type": "chatgpt_subscription_login",
     "runs_via": {"argv": ["agent-a", "exec", "-"], "prompt": "stdin"},
 }
 
@@ -34,8 +34,8 @@ BASE = {
         "agent_groups": {"agents": ["agent-off", "agent-a", "agent-b"]},
         "agents": [
             AGENT_A,
-            {**AGENT_A, "id": "agent-b", "name": "Agent B", "family": "family-b",
-             "provider": "vendor-b", "credential_type": "vendor_b_subscription_login",
+            {**AGENT_A, "id": "agent-b", "name": "Agent B", "family": "anthropic",
+             "provider": "anthropic", "credential_type": "claude_subscription_login",
              "runs_via": {"argv": ["agent-b", "-p"], "prompt": "stdin"}},
             {**AGENT_A, "id": "agent-off", "status": "unavailable"},
         ],
@@ -55,8 +55,8 @@ def test_agent_id_resolves_to_runs_via_and_credential_type(tmp_path, monkeypatch
     got = router.resolve_agent_structured("agent-a")
     assert got == {
         "kind": "agent", "registry_id": "agent-a", "group": None, "name": "Agent A",
-        "family": "family-a", "provider": "vendor-a", "billing": "subscription",
-        "credential_type": "vendor_a_subscription_login",
+        "family": "openai", "provider": "openai", "billing": "subscription",
+        "credential_type": "chatgpt_subscription_login",
         "argv": ["agent-a", "exec", "-"], "prompt": "stdin",
     }
 
@@ -109,10 +109,10 @@ def test_agents_never_enter_api_derivation(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mutate, match", [
-    (lambda d: d["agent_registry"]["agents"][0].update(api_key="x"), "fields must be exactly"),
-    (lambda d: d["agent_registry"]["agents"][0].update(kind="api"), "kind must be 'agent'"),
-    (lambda d: d["agent_registry"]["agents"][0]["runs_via"].update(argv=[]), "nonempty list"),
-    (lambda d: d["agent_registry"]["agents"][0]["runs_via"].update(prompt="file"), "prompt must be"),
+    (lambda d: d["agent_registry"]["agents"][0].update(api_key="x"), "Extra inputs are not permitted"),
+    (lambda d: d["agent_registry"]["agents"][0].update(kind="api"), "Input should be 'agent'"),
+    (lambda d: d["agent_registry"]["agents"][0]["runs_via"].update(argv=[]), "at least 1 item"),
+    (lambda d: d["agent_registry"]["agents"][0]["runs_via"].update(prompt="file"), "Input should be 'stdin' or 'arg'"),
     (lambda d: d["agent_registry"]["agents"].append({**AGENT_A, "id": "api-one"}), "also used by API"),
     (lambda d: d["agent_registry"]["agent_groups"].update(low=["agent-a"]), "also used by API"),
     (lambda d: d["agent_registry"]["agent_groups"].update(bad=["nope"]), "unique known agent ids"),
@@ -120,7 +120,7 @@ def test_agents_never_enter_api_derivation(tmp_path, monkeypatch):
     (lambda d: d["agent_registry"]["agents"].append(dict(AGENT_A)), "duplicate agent id"),
     (lambda d: d["agent_registry"]["plans"].update(p="nope"), "unknown target"),
     (lambda d: d["agent_registry"]["plans"].update(low="agent-a"), "already another registry name"),
-    (lambda d: d["agent_registry"].update(plans=["x"]), "plans must be a mapping"),
+    (lambda d: d["agent_registry"].update(plans=["x"]), "valid dictionary"),
 ])
 def test_malformed_agent_section_fails_closed(tmp_path, monkeypatch, mutate, match):
     doc = copy.deepcopy(BASE)

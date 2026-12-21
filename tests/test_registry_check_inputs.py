@@ -9,8 +9,12 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
+import yaml
 
-from krepis import check_model_group_membership_drift, reconcile_llm_model_registry
+from krepis import (
+    check_model_group_membership_drift, reconcile_llm_model_registry,
+    validate_llm_callsite_registry, validate_llm_model_registry,
+)
 
 
 def _membership(path: Path) -> int:
@@ -35,7 +39,87 @@ def _exit_status(main: Callable[[list[str]], Optional[int]], argv: list[str]) ->
         return exc.code
 
 
-@pytest.mark.parametrize("run", [_membership, _reconciler])
+
+
+def _model_validator(path: Path) -> int:
+    return _validator("model", ["--inputs", str(path)])
+
+
+def _callsite_validator(path: Path) -> int:
+    return _validator("callsite", ["--inputs", str(path)])
+
+
+def _validator(kind: str, extra: list[str]) -> int:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_validators"
+    registry = fixtures / "LLM_MODEL_REGISTRY.yaml"
+    callsites = fixtures / "LLM_CALLSITE_REGISTRY.yaml"
+    if kind == "model":
+        args = ["--registry", str(registry), "--callsites", str(callsites),
+                "--ports", str(fixtures / "ports.yaml")]
+        return _exit_status(validate_llm_model_registry.main, [*args, *extra])
+    args = ["--registry", str(callsites), "--model-registry", str(registry),
+            "--necessity-baseline", str(fixtures / "baseline.yaml")]
+    return _exit_status(validate_llm_callsite_registry.main, [*args, *extra])
+
+
+@pytest.mark.parametrize(("mode", "source_bytes"), [("--presence", b"\xff"), ("--drift", b"broken ("), ("--drift", b"\xff")])
+def test_validator_source_scan_fails_closed(
+    mode: str,
+    source_bytes: bytes,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_validators"
+    policy = yaml.safe_load((fixtures / "inputs.yaml").read_text())
+    policy["callsite"]["primary_repository"] = "example"
+    policy["callsite"]["repository_roots"] = {"example": "."}
+    (tmp_path / "task.py").touch()
+    policy["callsite"]["delegated_registries"] = {}
+    policy["callsite"]["grandfathered_ids"] = {}
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(yaml.safe_dump(policy))
+    source = tmp_path / "broken.py"
+    source.write_bytes(source_bytes)
+
+    assert _validator("callsite", ["--inputs", str(policy_path), mode]) == 2
+    diagnostic = capsys.readouterr().err.splitlines()
+    assert len(diagnostic) == 1
+    assert str(source) in diagnostic[0]
+
+
+def test_model_inputs_require_distinct_groups(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_validators"
+    policy = yaml.safe_load((fixtures / "inputs.yaml").read_text())
+    policy["model"]["disjoint_groups"] = ["same", "same"]
+    path = tmp_path / "inputs.yaml"
+    path.write_text(yaml.safe_dump(policy))
+    assert _model_validator(path) == 2
+    assert "disjoint_groups must name two different groups" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("kind", "option"),
+    [("model", "--api-output"), ("callsite", "--write-necessity-baseline")],
+)
+def test_validator_cannot_write_to_an_output_directory(
+    kind: str, option: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_validators"
+    args = ["--inputs", str(fixtures / "inputs.yaml"), option]
+    if kind == "model":
+        args.append(str(tmp_path))
+    else:
+        args.extend(["--necessity-baseline", str(tmp_path)])
+    assert _validator(kind, args) == 2
+    assert any(
+        line.startswith(f"Unmeasurable: {tmp_path}: ")
+        for line in capsys.readouterr().err.splitlines()
+    )
+
+
+@pytest.mark.parametrize("run", [_membership, _reconciler, _model_validator, _callsite_validator])
 @pytest.mark.parametrize(
     "content",
     [

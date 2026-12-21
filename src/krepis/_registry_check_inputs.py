@@ -33,7 +33,7 @@ class InputError(ValueError):
         return 2
 
 
-class _UniqueKeysLoader(yaml.SafeLoader):
+class RegistryLoader(yaml.SafeLoader):
     def construct_mapping(
         self, node: MappingNode, deep: bool = False
     ) -> dict[Hashable, object]:
@@ -43,8 +43,8 @@ class _UniqueKeysLoader(yaml.SafeLoader):
         return mapping
 
 
-def read_text(source: object, read: Callable[[], str]) -> str:
-    """Read text from a file, resource or HTTP response."""
+def read_source(source: object, read: Callable[[], _T]) -> _T:
+    """Read from a file, resource or HTTP response."""
     try:
         return read()
     except (OSError, ValueError, HTTPException) as exc:
@@ -52,7 +52,7 @@ def read_text(source: object, read: Callable[[], str]) -> str:
 
 
 def read_file(path: Path) -> str:
-    return read_text(path, lambda: path.read_text(encoding="utf-8"))
+    return read_source(path, lambda: path.read_text(encoding="utf-8"))
 
 
 def read_input(
@@ -63,10 +63,10 @@ def read_input(
     format: Literal["yaml", "json"] = "yaml",
 ) -> _T:
     """Read and validate a structured input with its source attached to errors."""
-    text = read_text(source, read)
+    text = read_source(source, read)
     try:
         value: object = (
-            json.loads(text) if format == "json" else yaml.load(text, Loader=_UniqueKeysLoader)
+            json.loads(text) if format == "json" else yaml.load(text, Loader=RegistryLoader)
         )
         return validate(value)
     except (ValueError, yaml.YAMLError, RecursionError) as exc:
@@ -109,3 +109,9 @@ class MembershipRegistryInput(ModelRegistryInput):
 def model_document(value: object) -> dict[str, object]:
     """Validate a mapping while preserving its original values and unset keys."""
     return TypeAdapter(dict[str, object]).validate_python(value, strict=True)
+
+
+def read_document(path: Path, *, content: bytes | None = None) -> dict[str, object]:
+    if content is None:
+        return load_input(path, model_document)
+    return read_input(path, lambda: content.decode("utf-8"), model_document)
