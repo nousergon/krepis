@@ -1,0 +1,11 @@
+[Unit]
+Description=Reconcile agent assistant every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30
+Unit=assistant-deploy.service
+
+[Install]
+WantedBy=timers.target

@@ -24,13 +24,13 @@ def test_config_check_rejects_a_misspelled_host_setting(
     tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
 ) -> None:
     document = test_agent_slot.config_document(settings, deployment)
-    document["systemd"]["config_pth"] = document["systemd"].pop("config_path")
+    document["systemd"]["hom"] = document["systemd"].pop("home")
     config = tmp_path / "agent.yaml"
     config.write_text(yaml.safe_dump(document))
     with pytest.raises(SystemExit) as error:
         main(["config", "check", "--config", str(config)])
     assert error.value.code == 2
-    assert "systemd.config_pth" in capsys.readouterr().err
+    assert "systemd.hom" in capsys.readouterr().err
 
 
 def test_render_keeps_the_committed_systemd_directives(

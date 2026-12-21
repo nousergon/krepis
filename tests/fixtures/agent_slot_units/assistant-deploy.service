@@ -1,0 +1,22 @@
+[Unit]
+Description=Reconcile agent assistant with its configuration repository and pinned host release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/example/current/venv/bin/python -I -m krepis.agent_slot deploy --config /opt/example/current/config/agent.yaml
+Environment=HOME=/var/cache/assistant-deploy
+Environment=PATH=/usr/bin:/bin
+CacheDirectory=assistant-deploy
+TimeoutStartSec=2h
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ReadWritePaths=/opt/example /opt/example/source /etc/systemd/system
+StandardOutput=journal
+StandardError=journal

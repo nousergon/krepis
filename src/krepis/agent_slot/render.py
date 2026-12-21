@@ -31,8 +31,11 @@ def render(deployment: Deployment, directory: Path) -> None:
     path = "PATH=" + ":".join(unit.path)
     slot_state = state_directory(deployment.slot.state_root)
     swap_state = state_directory(agent.root)
-    python = f"{agent.python} -I"
-    config = f"--config {unit.config_path}"
+    # Every unit runs the active release's own interpreter and configuration copy.
+    release = deployment.deploy
+    interpreter = release.current("venv", "bin", "python")
+    python = f"{interpreter} -I"
+    config = f"--config {release.current('config', release.config_name)}"
     slot = f"{python} -m krepis.agent_slot.slot"
     promote = f"{python} -m krepis.agent_slot.promote"
     publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {unit.agent}"
@@ -59,7 +62,7 @@ MemoryMax=1G
 IPAddressDeny={address_deny}
 TasksMax=256
 TimeoutStartSec=50min
-ExecStopPost=-{agent.python} {unit.slot_failure_writer} agent-slot-%i {deployment.slot.slot_cadence} Staging slot - agent %i image at the latest main commit
+ExecStopPost=-{interpreter} {unit.slot_failure_writer} agent-slot-%i {deployment.slot.slot_cadence} Staging slot - agent %i image at the latest main commit
 StandardOutput=journal
 StandardError=journal
 """
@@ -75,6 +78,7 @@ AccuracySec=30s
 
 [Install]
 WantedBy=timers.target
+DefaultInstance={unit.agent}
 """
     swap_service = f"""[Unit]
 Description=Promote agent %i only to its slot-passed image and recover failed health
@@ -127,8 +131,46 @@ Unit={health_service_name}
 [Install]
 WantedBy=timers.target
 """
+    deploy_base = f"{unit.agent}-deploy"
+    deploy_service = f"""[Unit]
+Description=Reconcile agent {unit.agent} with its configuration repository and pinned host release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot deploy {config}
+Environment=HOME=/var/cache/{deploy_base}
+Environment={path}
+CacheDirectory={deploy_base}
+TimeoutStartSec=2h
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ReadWritePaths={release.root} {release.source.checkout} /etc/systemd/system
+StandardOutput=journal
+StandardError=journal
+"""
+    deploy_timer = f"""[Unit]
+Description=Reconcile agent {unit.agent} every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30
+Unit={deploy_base}.service
+
+[Install]
+WantedBy=timers.target
+"""
     directory.mkdir(parents=True, exist_ok=True)
     for name, body in (
+        (f"{deploy_base}.service", deploy_service),
+        (f"{deploy_base}.timer", deploy_timer),
         ("agent-slot@.service", slot_service),
         ("agent-slot@.timer", slot_timer),
         ("agent-swap@.service", swap_service),

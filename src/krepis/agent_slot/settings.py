@@ -92,13 +92,45 @@ class LiveSettings(StrictModel):
     health_publish: HealthPublishSettings | None = None
 
 
+# Relative, and no segment starts with a dot, so it cannot leave the checkout.
+RelativePath = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$")]
+
+
 class Release(StrictModel):
     version: Annotated[str, StringConstraints(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$")]
     lock_sha256: Sha256
+    staged: bool = Field(
+        default=False,
+        description="Render and qualify the release without linking its units: another deployer still owns them.",
+    )
+
+
+class Source(StrictModel):
+    repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")]
+    checkout: UnitPath
+    config: RelativePath = Field(description="This file, relative to the checkout.")
+    lock: RelativePath = Field(description="The hash lock deploy.release.lock_sha256 pins, relative to the checkout.")
+    branch: str = "main"
 
 
 class DeploySettings(StrictModel):
-    release: Release = Field(description="MG-3b uses this to install the pinned host release.")
+    release: Release
+    root: UnitPath = Field(description="Releases, virtualenvs and the current/previous links live here.")
+    python: UnitPath = Field(description="The interpreter that creates each release's virtualenv.")
+    source: Source
+    credentials_ssm_prefix: Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_./-]*/$")] = Field(
+        description="SSM parameter-name prefix of the GitHub App that fetches the source repository.",
+    )
+    metric_namespace: str
+    health_seconds: PositiveInt
+
+    def current(self, *parts: str) -> str:
+        """A path inside the active release, as the rendered units name it."""
+        return "/".join((self.root.rstrip("/"), "current", *parts))
+
+    @property
+    def config_name(self) -> str:
+        return self.source.config.rsplit("/", 1)[-1]
 
 
 class ImagePin(StrictModel):
@@ -108,7 +140,6 @@ class ImagePin(StrictModel):
 
 class SystemdSettings(StrictModel):
     agent: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,30}$")]
-    config_path: UnitPath
     home: UnitPath
     path: tuple[UnitPath, ...] = Field(min_length=1)
     failure_registry: UnitPath
@@ -124,7 +155,7 @@ class Deployment(StrictModel):
     slot: SlotSettings
     live: dict[str, LiveSettings]
     deploy: DeploySettings
-    image: ImagePin = Field(description="MG-3b uses this to select the pinned deployment image.")
+    image: ImagePin = Field(description="The pinned deployment image, used from the image cutover.")
     systemd: SystemdSettings
 
     @model_validator(mode="after")

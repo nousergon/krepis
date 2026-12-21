@@ -5,8 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I -m krepis.agent_slot.promote run --agent %i --config /etc/example/agent.yaml
-ExecStopPost=/usr/bin/python3 -I -m krepis.agent_slot.promote recover --agent %i --config /etc/example/agent.yaml
+ExecStart=/opt/example/current/venv/bin/python -I -m krepis.agent_slot.promote run --agent %i --config /opt/example/current/config/agent.yaml
+ExecStopPost=/opt/example/current/venv/bin/python -I -m krepis.agent_slot.promote recover --agent %i --config /opt/example/current/config/agent.yaml
 Environment=HOME=/srv/example/home
 Environment=PATH=/usr/bin:/bin
 StateDirectory=example-agent/assistant
