@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 import subprocess
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,7 +34,7 @@ def settings(tmp_path):
     return Settings(layout=layout, repo=str(tmp_path / "repo"), ref="refs/remotes/origin/main",
                     bucket="example", check_prefix="checks", region="test-region", podman="podman",
                     state_root=str(tmp_path / "state"), slot_secrets=str(tmp_path / "credentials"),
-                    slot_cadence=5, mount='/usr/bin/mount', umount='/usr/bin/umount')
+                    slot_cadence=5, metrics_dsn_parameter="/example/postgres-dsn", mount='/usr/bin/mount', umount='/usr/bin/umount')
 
 
 @pytest.fixture
@@ -265,7 +264,7 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     with closing(sqlite3.connect(deployment.state)) as db:
         db.execute("create table jobs (run text)")
         db.commit()
-    deployment = replace(deployment, state_tables=("jobs",))
+    deployment = deployment.model_copy(update={"state_tables": ("jobs",)})
     monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
     calls = []
 
@@ -312,10 +311,9 @@ def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settin
     assert not Path(deployment.quadlet_path).exists()
 
 
-def test_metrics_make_schema_and_run_row_one_transaction(tmp_path):
+def test_metrics_make_schema_and_run_row_one_transaction():
     from krepis.agent_slot import metrics
 
-    (tmp_path / "0001_table.sql").write_text("-- Description\nCREATE TABLE example (run_id text);\n")
     executions = []
 
     class Connection:
@@ -336,9 +334,15 @@ def test_metrics_make_schema_and_run_row_one_transaction(tmp_path):
 
     row = {"run_id": "example", "agent": AGENT, "ran_at": "2026-01-01T00:00:00Z",
            "verdict": "pass", "reason": "qualified", "swap": {"outcome": "kept"}}
-    assert metrics.store(row, connect=Connection, table="example", migrations=tmp_path) is None
-    assert executions[0] == ("CREATE TABLE example (run_id text)", None)
-    sql, params = executions[1]
+    assert metrics.store(row, connect=Connection) is None
+    schema, table, index, runner_version, swap, insert, *_ = executions
+    assert schema[0] == "CREATE SCHEMA IF NOT EXISTS praxis"
+    assert table[0].startswith(f"CREATE TABLE IF NOT EXISTS {metrics.SLOT_RUNS_TABLE} (")
+    assert index[0].endswith(f"ON {metrics.SLOT_RUNS_TABLE} (agent, ran_at)")
+    assert runner_version[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS runner_version ")
+    assert swap[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS swap ")
+    sql, params = insert
+    assert sql.startswith(f"INSERT INTO {metrics.SLOT_RUNS_TABLE} (")
     assert "ON CONFLICT (run_id) DO NOTHING" in sql
     assert params[0] == "example" and json.loads(params[-1]) == row["swap"]
     assert executions[-2:] == ["commit", "close"]
@@ -347,7 +351,7 @@ def test_metrics_make_schema_and_run_row_one_transaction(tmp_path):
         def commit(self):
             raise RuntimeError("database offline")
 
-    assert metrics.store(row, connect=Broken, table="example", migrations=tmp_path) == "RuntimeError: database offline"
+    assert metrics.store(row, connect=Broken) == "RuntimeError: database offline"
     assert executions[-2:] == ["rollback", "close"]
 
 
@@ -401,22 +405,50 @@ def test_packaged_context_preserves_the_pinned_policy(candidate, tmp_path, setti
     assert (out / "assistant/role/pinned-policies.md").read_bytes() == policy
 
 
+def config_document(settings, deployment, *, agent=AGENT):
+    fields = settings.model_dump()
+    layout = fields.pop("layout")
+    health = {
+        "check_id": "sample_check",
+        "label": "Sample agent health",
+        "cadence_minutes": 8,
+        "stale_after_s": 1200,
+        "record_key": "sample/health.json",
+        "details_key": "sample",
+        "metrics_outbox": "/var/lib/example/health-outbox",
+        "run_id_prefix": f"{agent}-checks:",
+        "run_key": f"{agent}-heartbeat",
+        "run_name": f"{agent.title()} heartbeat",
+        "run_source": f"{agent}-publisher",
+    }
+    return {
+        "layout": layout,
+        "slot": fields,
+        "live": {agent: {
+            **deployment.model_dump(), "health_path": "/run/example/health.json", "health_publish": health,
+        }},
+        "image": {"ref": "example/assistant:v1", "digest": DIGEST},
+        "deploy": {"release": {"version": "1.2.3", "lock_sha256": "a" * 64}},
+        "systemd": {
+            "agent": agent,
+            "config_path": "/etc/example/agent.yaml",
+            "home": "/srv/example/home",
+            "path": ["/usr/bin", "/bin"],
+            "failure_registry": "/srv/example/registry",
+            "slot_failure_writer": "/srv/example/slot-failure.py",
+            "health_failure_writer": "/srv/example/health-failure.py",
+            "ip_address_deny": ["192.0.2.0/24", "2001:db8::/32"],
+            "timer_offset_minutes": 2,
+            "slot_dead_man_minutes": 60,
+        },
+    }
+
+
 def test_cli_build_slot_and_swap_share_config_and_keep_recovery_available(candidate, tmp_path, settings,
                                                                          deployment, monkeypatch, capsys):
-    from dataclasses import asdict
-
     repo, sha = candidate
-    metrics_dir = tmp_path / "migrations"
-    metrics_dir.mkdir()
-    integration = tmp_path / "integration.py"
-    integration.write_text("def metrics_write_window(now): return None\n"
-                           "def connect_store(): raise AssertionError('no pending writes')\n")
-    settings = replace(settings, metrics_module=str(integration), metrics_dir=str(metrics_dir),
-                       metrics_table="example")
     config = tmp_path / "deployment.json"
-    values = asdict(settings)
-    config.write_text(json.dumps({"layout": values.pop("layout"), "slot": values,
-                                  "live": {AGENT: asdict(deployment)}}))
+    config.write_text(json.dumps(config_document(settings, deployment)))
     args = ["--config", str(config), "--agent", AGENT]
     assert context.main([*args, "--commit", sha, "--repo", str(repo), "--out", str(tmp_path / "out")]) == 0
     assert json.loads(capsys.readouterr().out)["agent"] == AGENT, "context emitted an unexpected record"

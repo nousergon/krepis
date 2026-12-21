@@ -1,0 +1,43 @@
+"""Validate an agent-slot deployment or render its systemd units."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import yaml
+
+from .render import render
+from .settings import Deployment
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    config = commands.add_parser("config")
+    config_commands = config.add_subparsers(dest="config_command", required=True)
+    check = config_commands.add_parser("check")
+    check.add_argument("--config", type=Path, required=True)
+    _ = config_commands.add_parser("schema")
+
+    deploy = commands.add_parser("deploy")
+    deploy.add_argument("--config", type=Path, required=True)
+    deploy.add_argument("--render", type=Path, required=True, metavar="DIR")
+
+    args = parser.parse_args(argv)
+    if args.command == "config" and args.config_command == "schema":
+        print(json.dumps(Deployment.model_json_schema(), indent=2))
+        return 0
+
+    try:
+        deployment = Deployment.load(args.config)
+        if args.command == "deploy":
+            render(deployment, args.render)
+    except (ValueError, OSError, yaml.YAMLError) as error:
+        parser.error(str(error))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

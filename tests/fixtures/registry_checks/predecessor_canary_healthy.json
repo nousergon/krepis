@@ -1,0 +1,11 @@
+{
+  "predecessor": "alpha-engine-config@dc8ef453c97b:scripts/litellm_group_canary.py",
+  "argv": [
+    "--router-url",
+    "http://127.0.0.1:18981"
+  ],
+  "raw_sha256": "c5bec455289a7020773c51c647dcb8e17c62fd64e8edc1c0487eba93de820c53",
+  "returncode": 0,
+  "stdout": "OK   alpha  served='vendor/primary'                         served by declared primary\nOK   beta   served='other/backup'                           served by declared primary\n\nProbed: /v1/chat/completions + /v1/messages at minimal size; admission limits audited statically against a 200000-token floor.\n\nAll 2 group(s) served by their declared primary.\n",
+  "stderr": ""
+}

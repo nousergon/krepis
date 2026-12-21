@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from io import BytesIO
 from urllib import request
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import pytest
 import yaml
@@ -16,20 +17,10 @@ from krepis import (
     check_tier_capability_contract, litellm_group_canary, reconcile_llm_model_registry,
     validate_llm_callsite_registry, validate_llm_model_registry,
 )
+from krepis._registry_check_inputs import CheckResult, verdict
 
 
-def _membership(path: Path) -> int:
-    return check_model_group_membership_drift.main(["--registry", str(path)])
-
-
-def _reconciler(path: Path) -> int:
-    fixtures = Path(__file__).parent / "fixtures" / "registry_cli"
-    args = [
-        "--registry", str(path), "--check",
-        "--offline-litellm", str(fixtures / "litellm.json"),
-        "--offline-openrouter", str(fixtures / "openrouter.json"),
-    ]
-    return _exit_status(reconcile_llm_model_registry.main, args)
+_CLI_FIXTURES = Path(__file__).parent / "fixtures" / "registry_cli"
 
 
 def _exit_status(main: Callable[[list[str]], Optional[int]], argv: list[str]) -> int:
@@ -40,18 +31,214 @@ def _exit_status(main: Callable[[list[str]], Optional[int]], argv: list[str]) ->
         return exc.code
 
 
+class Cli(NamedTuple):
+    """One CLI, run with ``path`` as its primary input, and its bad documents."""
+
+    run: Callable[[Path], int]
+    wrong_field: object
+    no_items: object
+    unexaminable: object
+
+
+def _membership(path: Path) -> int:
+    return check_model_group_membership_drift.main(["--registry", str(path)])
+
+
+def _reconciler(path: Path) -> int:
+    return reconcile_llm_model_registry.main([
+        "--registry", str(path),
+        "--offline-litellm", str(_CLI_FIXTURES / "litellm.json"),
+        "--offline-openrouter", str(_CLI_FIXTURES / "openrouter.json"),
+    ])
+
+
+_VALIDATOR_FIXTURES = Path(__file__).parent / "fixtures" / "registry_validators"
 
 
 def _model_validator(path: Path) -> int:
-    return _validator("model", ["--inputs", str(path)])
+    fixtures = _VALIDATOR_FIXTURES
+    return validate_llm_model_registry.main([
+        "--registry", str(path), "--callsites", str(fixtures / "LLM_CALLSITE_REGISTRY.yaml"),
+        "--ports", str(fixtures / "ports.yaml"), "--inputs", str(fixtures / "inputs.yaml"),
+    ])
 
 
 def _callsite_validator(path: Path) -> int:
-    return _validator("callsite", ["--inputs", str(path)])
+    policy = yaml.safe_load((_VALIDATOR_FIXTURES / "inputs.yaml").read_text())
+    policy["callsite"].update(primary_repository="example", repository_roots={"example": "."})
+    inputs = path.parent / "inputs.yaml"
+    inputs.write_text(yaml.safe_dump(policy))
+    baseline = path.parent / "baseline.yaml"
+    baseline.write_text(f"schema_version: 1\ngenerated_from: {path.name}\nunrecorded_ids: []\n")
+    return validate_llm_callsite_registry.main([
+        "--registry", str(path), "--model-registry", str(_VALIDATOR_FIXTURES / "LLM_MODEL_REGISTRY.yaml"),
+        "--necessity-baseline", str(baseline), "--inputs", str(inputs), "--drift",
+    ])
+
+
+def _callsite_row(**changes: object) -> dict[str, object]:
+    rows = yaml.safe_load((_VALIDATOR_FIXTURES / "LLM_CALLSITE_REGISTRY.yaml").read_text())
+    return {**rows["callsites"][0], **changes}
+
+
+def _api_row(model: str) -> dict[str, object]:
+    return {"id": "sample", "provider": "example", "route": "direct", "model": model, "status": "active"}
+
+
+def _price_cards(path: Path) -> int:
+    return check_installed_price_card_drift.main(["--installed", str(path), "--latest", str(path)])
+
+
+def _tier_contract(path: Path) -> int:
+    return check_tier_capability_contract.main([
+        "--tiers-file", str(path), "--tiers-key", "app.llm.tiers",
+        "--registry", str(_VALIDATOR_FIXTURES / "LLM_MODEL_REGISTRY.yaml"),
+    ])
+
+
+def _canary_args(path: Path) -> list[str]:
+    return [
+        "--registry", str(path), "--router-url", "https://example.invalid",
+        "--must-admit-input-tokens", "100",
+    ]
+
+
+def _canary(path: Path) -> int:
+    return litellm_group_canary.main(_canary_args(path))
+
+
+# A CLI added here inherits every kind of unmeasurable input below.
+CLIS = {
+    "membership": Cli(
+        _membership,
+        wrong_field={"schema_version": 1, "models": [], "model_groups": {"sample": "wrong"}},
+        no_items={"schema_version": 1, "models": [], "model_groups": {}},
+        unexaminable={"schema_version": 1, "models": [{"group": "sample"}], "model_groups": {}},
+    ),
+    "reconcile": Cli(
+        _reconciler,
+        wrong_field={"schema_version": 1, "models": [{"id": False}]},
+        no_items={"schema_version": 1, "models": [
+            {"id": "native", "execution_transport": "native", "status": "active"},
+            {**_api_row("synthetic"), "status": "deprecated"},
+        ]},
+        # The only upstream card this row resolves to is malformed.
+        unexaminable={"schema_version": 1, "models": [_api_row("malformed")]},
+    ),
+    "model-validator": Cli(
+        _model_validator,
+        wrong_field={"schema_version": 1, "models": [{"id": False}], "model_groups": {}},
+        no_items={"schema_version": 1, "models": [], "model_groups": {}},
+        unexaminable={"schema_version": 1, "models": [{"id": "sample"}], "model_groups": {}},
+    ),
+    "callsite-validator": Cli(
+        _callsite_validator,
+        wrong_field={"schema_version": 1, "callsites": [{"id": False}]},
+        no_items={"schema_version": 1, "callsites": []},
+        # --drift cannot reach a repository the inputs give no checkout for.
+        unexaminable={"schema_version": 1, "callsites": [_callsite_row(repo="elsewhere")]},
+    ),
+    "price-card": Cli(
+        _price_cards,
+        wrong_field={"cards": [{"model_name": False}]},
+        no_items={"cards": []},
+        unexaminable={"cards": [{"model_name": "sample"}]},
+    ),
+    "tier-contract": Cli(
+        _tier_contract,
+        wrong_field={"app": {"llm": {"tiers": {"sample": {"group": False}}}}},
+        no_items={"app": {"llm": {"tiers": {}}}},
+        # A tier that addresses no group has nothing to check against.
+        unexaminable={"app": {"llm": {"tiers": {"sample": {"structured_outputs": True}}}}},
+    ),
+    "canary": Cli(
+        _canary,
+        wrong_field={"schema_version": 1, "models": [], "model_groups": {"sample": "wrong"}},
+        no_items={"schema_version": 1, "models": [], "model_groups": {}},
+        # A group with no members has no primary to probe.
+        unexaminable={"schema_version": 1, "models": [], "model_groups": {"sample": []}},
+    ),
+}
+
+KINDS: dict[str, Callable[[Cli], object]] = {
+    "missing": lambda _: None,
+    "unreadable": lambda _: PermissionError,
+    "empty": lambda _: "",
+    "null": lambda _: "null",
+    "empty-mapping": lambda _: "{}",
+    "wrong-top-level": lambda _: "[]",
+    "unparseable": lambda _: "{:",
+    "duplicate-key": lambda _: "schema_version: 1\nschema_version: 2\nmodels: []",
+    "wrong-field": lambda cli: cli.wrong_field,
+    "no-items": lambda cli: cli.no_items,
+    "unexaminable-item": lambda cli: cli.unexaminable,
+}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("cli", CLIS)
+def test_every_cli_exits_2_on_input_it_did_not_fully_examine(
+    cli: str,
+    kind: str,
+    input_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    content = KINDS[kind](CLIS[cli])
+    if content is PermissionError:
+        _deny_read(input_path, monkeypatch)
+    elif isinstance(content, str):
+        input_path.write_text(content, encoding="utf-8")
+    elif content is not None:
+        input_path.write_text(json.dumps(content), encoding="utf-8")
+    assert CLIS[cli].run(input_path) == 2
+    report = capsys.readouterr()
+    assert len(report.err.splitlines()) == 1
+    assert report.err.startswith("Unmeasurable: ")
+    assert not report.out
+
+
+@pytest.mark.parametrize(
+    ("catalogue", "body"),
+    [
+        ("litellm", b"not JSON"),
+        ("litellm", b'{"fixture":{},"fixture":{}}'),
+        ("litellm", b'{"fixture":{"input_cost_per_token":NaN}}'),
+        ("openrouter", b'{"error": "not a catalogue"}'),
+        ("openrouter", b'{"data": []}'),
+        ("litellm", None),
+        ("openrouter", b'{"data": [{"id": false}]}'),
+    ],
+)
+def test_unmeasurable_catalogue_response(
+    catalogue: str,
+    body: Optional[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fixtures = Path(__file__).parent / "fixtures" / "registry_cli"
+    args = ["--registry", str(fixtures / "registry.yaml")]
+    other = "openrouter" if catalogue == "litellm" else "litellm"
+    args.extend([f"--offline-{other}", str(fixtures / f"{other}.json")])
+
+    class Response(BytesIO):
+        status = 503 if body is None else 200
+
+    urls: list[str] = []
+
+    def fetch(url: str, *, timeout: int) -> Response:
+        urls.append(url)
+        return Response(body or b"")
+
+    monkeypatch.setattr(request, "urlopen", fetch)
+    assert _exit_status(reconcile_llm_model_registry.main, args) == 2
+    diagnostic = capsys.readouterr().err.splitlines()
+    assert len(urls) == len(diagnostic) == 1
+    assert diagnostic[0].startswith(f"Unmeasurable: {urls[0]}: ")
 
 
 def _validator(kind: str, extra: list[str]) -> int:
-    fixtures = Path(__file__).parent / "fixtures" / "registry_validators"
+    fixtures = _VALIDATOR_FIXTURES
     registry = fixtures / "LLM_MODEL_REGISTRY.yaml"
     callsites = fixtures / "LLM_CALLSITE_REGISTRY.yaml"
     if kind == "model":
@@ -96,7 +283,7 @@ def test_model_inputs_require_distinct_groups(
     policy["model"]["disjoint_groups"] = ["same", "same"]
     path = tmp_path / "inputs.yaml"
     path.write_text(yaml.safe_dump(policy))
-    assert _model_validator(path) == 2
+    assert _validator("model", ["--inputs", str(path)]) == 2
     assert "disjoint_groups must name two different groups" in capsys.readouterr().err
 
 
@@ -120,7 +307,7 @@ def test_model_inputs_reject_invalid_version_and_type(
     target[key] = value
     path = tmp_path / "inputs.yaml"
     path.write_text(yaml.safe_dump(policy))
-    assert _model_validator(path) == 2
+    assert _validator("model", ["--inputs", str(path)]) == 2
     assert message in capsys.readouterr().err
 
 
@@ -142,28 +329,6 @@ def test_validator_cannot_write_to_an_output_directory(
         line.startswith(f"Unmeasurable: {tmp_path}: ")
         for line in capsys.readouterr().err.splitlines()
     )
-
-
-def _price_cards(path: Path) -> int:
-    return check_installed_price_card_drift.main(["--installed", str(path), "--latest", str(path)])
-
-
-def _tier_contract(path: Path) -> int:
-    fixtures = Path(__file__).parent / "fixtures" / "registry_validators"
-    return check_tier_capability_contract.main([
-        "--tiers-file", str(path), "--registry", str(fixtures / "LLM_MODEL_REGISTRY.yaml"),
-    ])
-
-
-def _canary_args(path: Path) -> list[str]:
-    return [
-        "--registry", str(path), "--router-url", "https://example.invalid",
-        "--must-admit-input-tokens", "100",
-    ]
-
-
-def _canary(path: Path) -> int:
-    return litellm_group_canary.main(_canary_args(path))
 
 
 @pytest.mark.parametrize(
@@ -227,80 +392,6 @@ def test_unmeasurable_release_metadata(
     assert capsys.readouterr().err.startswith("Unmeasurable: https://pypi.org/")
 
 
-@pytest.mark.parametrize(
-    "run",
-    [_membership, _reconciler, _model_validator, _callsite_validator,
-     _price_cards, _tier_contract, _canary],
-)
-@pytest.mark.parametrize(
-    "content",
-    [
-        pytest.param(None, id="missing"),
-        pytest.param(b"unreadable", id="unreadable"),
-        pytest.param("", id="empty"),
-        pytest.param("null", id="null"),
-        pytest.param("{}", id="empty-mapping"),
-        pytest.param("[]", id="wrong-top-level"),
-        pytest.param('{"schema_version": 1, "models": [{"id": []}], "model_groups": {}}', id="wrong-field"),
-        pytest.param("{:", id="unparseable"),
-        pytest.param("schema_version: 1\nschema_version: 2\nmodels: []", id="duplicate-key"),
-    ],
-)
-def test_unmeasurable_input(
-    run: Callable[[Path], int],
-    content: Optional[str | bytes],
-    input_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    if isinstance(content, bytes):
-        _deny_read(input_path, monkeypatch)
-    elif content is not None:
-        input_path.write_text(content, encoding="utf-8")
-    assert run(input_path) == 2
-    diagnostic = capsys.readouterr().err.splitlines()
-    assert len(diagnostic) == 1
-    assert diagnostic[0].startswith(f"Unmeasurable: {input_path}: ")
-
-
-@pytest.mark.parametrize(
-    ("catalogue", "body"),
-    [
-        ("litellm", b"not JSON"),
-        ("litellm", b'{"fixture":{},"fixture":{}}'),
-        ("litellm", b'{"fixture":{"input_cost_per_token":NaN}}'),
-        ("litellm", b'{"fixture": {"max_input_tokens": "wrong"}}'),
-        ("openrouter", b'{"error": "not a catalogue"}'),
-        ("openrouter", b'{"data": [{"id": false}]}'),
-    ],
-)
-def test_unmeasurable_catalogue_response(
-    catalogue: str,
-    body: bytes,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    fixtures = Path(__file__).parent / "fixtures" / "registry_cli"
-    args = ["--registry", str(fixtures / "registry.yaml"), "--check"]
-    other = "openrouter" if catalogue == "litellm" else "litellm"
-    args.extend([f"--offline-{other}", str(fixtures / f"{other}.json")])
-
-    class Response(BytesIO):
-        status = 200
-
-    urls: list[str] = []
-
-    def fetch(url: str, *, timeout: int) -> Response:
-        urls.append(url)
-        return Response(body)
-
-    monkeypatch.setattr(request, "urlopen", fetch)
-    assert _exit_status(reconcile_llm_model_registry.main, args) == 2
-    diagnostic = capsys.readouterr().err.splitlines()
-    assert len(urls) == len(diagnostic) == 1
-    assert diagnostic[0].startswith(f"Unmeasurable: {urls[0]}: ")
-
-
 @pytest.fixture
 def input_path(tmp_path: Path) -> Path:
     return tmp_path / "input.yaml"
@@ -325,8 +416,16 @@ def _deny_read(input_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_reconciler_requires_measurable_api_identity(
     row: dict[str, object], input_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import json
-
     input_path.write_text(json.dumps({"schema_version": 1, "models": [row]}))
     assert _reconciler(input_path) == 2
     assert capsys.readouterr().err.startswith(f"Unmeasurable: {input_path}: ")
+
+
+def test_a_count_mismatch_without_names_is_unmeasurable_and_suppresses_the_report(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def report() -> None:
+        raise AssertionError("an unmeasurable result must not print its report")
+
+    assert verdict(CheckResult("source", "rows", 2, 3, 0, report)) == 2
+    assert capsys.readouterr().err == "Unmeasurable: source: examined 3 of 2 rows\n"

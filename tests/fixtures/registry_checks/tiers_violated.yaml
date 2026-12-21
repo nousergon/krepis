@@ -1,0 +1,4 @@
+llm:
+  tiers:
+    draft: {group: slow, structured_outputs: true}
+    review: {group: absent}

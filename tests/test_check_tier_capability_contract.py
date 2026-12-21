@@ -8,81 +8,72 @@ import pytest
 import yaml
 
 from krepis import check_tier_capability_contract as tier
-from krepis.check_tier_capability_contract import find_violations, main
+from krepis.check_tier_capability_contract import main
 
 
-def test_tiers_reject_unusable_groups_and_accept_a_capable_fallback() -> None:
-    registry = {
+def _write(path: Path, document: object) -> str:
+    path.write_text(yaml.safe_dump(document))
+    return str(path)
+
+
+def test_tiers_reject_unusable_groups_and_accept_a_capable_fallback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    registry = _write(tmp_path / "registry.yaml", {
+        "schema_version": 1,
         "model_groups": {
-            "working": [False, "first", "second"],
+            "working": ["first", "second"],
             "declined": ["first"],
             "empty": [],
-            "malformed": {},
             "unknown_member": ["missing"],
             "native_group": ["native-model"],
         },
         "models": [
-            False,
             {"id": "first", "capabilities": {"structured_outputs": False}},
             {"id": "second", "params": {"structured_outputs": True}},
             {"id": "native-model", "execution_transport": "native"},
         ],
-    }
-    tiers = {
-        "ignored": None,
-        "unassigned": {"structured_outputs": True, "group": None},
-        **{
-            group: {"group": group, "structured_outputs": True, "web_search": True}
-            for group in (
-                "working",
-                "declined",
-                "missing",
-                "empty",
-                "malformed",
-                "unknown_member",
-                "native_group",
-            )
-        },
-        "non-string": {"group": 12},
-    }
-    findings = find_violations(tiers, registry)
-    assert len(findings) == 9
-    assert any("working" in finding and "web_search" in finding for finding in findings)
-    assert all(
-        "working" not in finding or "structured_outputs" not in finding
-        for finding in findings
-    )
-    assert "NO member" in findings[0]
-    assert find_violations({"unassigned": {"group": "missing"}}, {})[0].endswith(
-        "(known: [])"
-    )
+    })
+    groups = ("working", "declined", "missing", "empty", "unknown_member", "native_group")
+    tiers = _write(tmp_path / "tiers.yaml", {"llm": {"tiers": {
+        group: {"group": group, "structured_outputs": True, "web_search": True}
+        for group in groups
+    }}})
+    assert main(["--tiers-file", tiers, "--tiers-key", "llm.tiers", "--registry", registry]) == 1
+    findings = capsys.readouterr().err.splitlines()[1:]
+    assert len(findings) == 7
+    assert any("'working'" in line and "web_search" in line for line in findings)
+    assert not any("'working'" in line and "structured_outputs" in line for line in findings)
+    assert f"exist in {registry} model_groups (known: " in "".join(findings)
 
 
-def test_cli_distinguishes_missing_empty_incompatible_and_compatible_files(
+@pytest.mark.parametrize(
+    ("key", "transport", "message"),
+    [("other.tiers", "api", "no 'other' key on the tiers path"),
+     ("app.llm.tiers", "invalid", "invalid execution transport")],
+)
+def test_unresolvable_tiers_key_or_transport_is_unmeasurable(
+    key: str, transport: str, message: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tiers = _write(tmp_path / "tiers.yaml", {"app": {"llm": {"tiers": {"t": {"group": "g"}}}}})
+    registry = _write(tmp_path / "registry.yaml", {
+        "schema_version": 1, "model_groups": {"g": ["m"]},
+        "models": [{"id": "m", "execution_transport": transport}],
+    })
+    assert main(["--tiers-file", tiers, "--tiers-key", key, "--registry", registry]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_cli_reports_contract_and_runs_as_a_module(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    config = tmp_path / "tiers.yaml"
-    registry = tmp_path / "registry.yaml"
-    args = ["--tiers-file", str(config), "--registry", str(registry)]
-    config.write_text(
-        yaml.safe_dump(
-            {
-                "thinktank": {
-                    "llm": {"tiers": {"sample": {"group": "example"}}}
-                }
-            }
-        )
-    )
-    registry.write_text("schema_version: 1\nmodels: []\nmodel_groups: {}\n")
-    assert main(args) == 1
-    assert "VIOLATED" in capsys.readouterr().err
-    registry.write_text(
-        yaml.safe_dump(
-            {"schema_version": 1, "models": [{"id": "model"}], "model_groups": {"example": ["model"]}}
-        )
-    )
+    tiers = _write(tmp_path / "tiers.yaml", {"app": {"llm": {"tiers": {"sample": {"group": "example"}}}}})
+    registry = _write(tmp_path / "registry.yaml", {
+        "schema_version": 1, "models": [{"id": "model"}], "model_groups": {"example": ["model"]},
+    })
+    args = ["--tiers-file", tiers, "--tiers-key", "app.llm.tiers", "--registry", registry]
     monkeypatch.setattr(sys, "argv", ["tier-check", *args])
     with pytest.raises(SystemExit, match="0"):
         runpy.run_path(tier.__file__, run_name="__main__")

@@ -1,4 +1,10 @@
-"""Compare an installed krepis price card with the latest public release."""
+"""Compare an installed krepis price card with the latest public release.
+
+Every (model_name, effective_from) card on either side is one item. A
+difference is ``CHANGED`` (a field differs), ``MISSING`` (released, not
+installed) or ``EXTRA`` (installed, not released). Drift exits 1, also after
+``--file-issue`` files or finds the one drift issue.
+"""
 
 from __future__ import annotations
 
@@ -7,12 +13,16 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
 from pydantic import BaseModel, TypeAdapter
 
-from krepis._registry_check_inputs import InputError, Name, load_input, model_document, read_input, read_source
+from krepis._registry_check_inputs import (
+    CheckResult, InputError, Name, load_input, model_document, read_input, read_source,
+    run_check,
+)
 from krepis.cost import PriceTableLoadError, validate_price_table
 
 ISSUE_TITLE = "krepis price card drift: installed card differs from latest release"
@@ -92,6 +102,13 @@ def file_issue(client: str, repo: str, body: str) -> None:
     gh = shutil.which(client)
     if gh is None:
         raise InputError(client, "issue client is unavailable; cannot file the drift issue")
+    try:
+        _file_issue(gh, repo, body)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InputError("issue client", exc) from exc
+
+
+def _file_issue(gh: str, repo: str, body: str) -> None:
     found = subprocess.run(  # noqa: S603
         [
             gh,
@@ -123,6 +140,47 @@ def file_issue(client: str, repo: str, body: str) -> None:
     )
 
 
+def _cards(path: str | None, read: Callable[[], tuple[str, str]], side: str) -> tuple[dict[Key, Card], str]:
+    if path:
+        return load_input(Path(path), _validate_cards), "file"
+    text, version = read()
+    return load_cards(text, source=f"{side} {version} model_pricing.yaml"), version
+
+
+def _report(
+    lines: list[str], versions: tuple[str, str], issue: tuple[str, str] | None
+) -> None:
+    inst_v, lat_v = versions
+    if not lines:
+        print(f"price-card drift: none (installed {inst_v}, latest {lat_v})")
+        return
+    body = f"Installed krepis {inst_v} vs latest release {lat_v}:\n\n" + "\n".join(
+        f"- {x}" for x in lines
+    )
+    print(body)
+    if issue:
+        file_issue(*issue, body)
+
+
+def check(
+    installed: str | None, latest: str | None, issue: tuple[str, str] | None = None
+) -> CheckResult:
+    inst_cards, inst_v = _cards(
+        installed, lambda: read_source("installed model_pricing.yaml", read_installed), "installed"
+    )
+    lat_cards, lat_v = _cards(latest, read_latest, "release")
+    keys = set(inst_cards) | set(lat_cards)
+    lines = diff_cards(inst_cards, lat_cards)
+    return CheckResult(
+        source=installed or "installed model_pricing.yaml",
+        item="price cards",
+        given=len(keys),
+        examined=len(keys),
+        findings=len(lines),
+        report=lambda: _report(lines, (inst_v, lat_v), issue),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument(
@@ -137,39 +195,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--issue-repo", help="owner/repo for drift issues")
     ap.add_argument("--issue-client", help="caller-provided GitHub CLI executable")
     args = ap.parse_args(argv)
-    if args.file_issue and not (args.issue_repo and args.issue_client):
-        ap.error("--file-issue requires --issue-repo and --issue-client")
-    try:
-        if args.installed:
-            inst_cards = load_input(Path(cast(str, args.installed)), _validate_cards)
-            inst_v = "file"
-        else:
-            inst_text, inst_v = read_source("installed model_pricing.yaml", read_installed)
-            inst_cards = load_cards(inst_text, source="installed model_pricing.yaml")
-        if args.latest:
-            lat_cards = load_input(Path(cast(str, args.latest)), _validate_cards)
-            lat_v = "file"
-        else:
-            lat_text, lat_v = read_latest()
-            lat_cards = load_cards(lat_text, source=f"release {lat_v} model_pricing.yaml")
-    except InputError as exc:
-        return exc.report()
-    lines = diff_cards(inst_cards, lat_cards)
-    if not lines:
-        print(f"price-card drift: none (installed {inst_v}, latest {lat_v})")
-        return 0
-    body = f"Installed krepis {inst_v} vs latest release {lat_v}:\n\n" + "\n".join(
-        f"- {x}" for x in lines
-    )
-    print(body)
+    issue: tuple[str, str] | None = None
     if args.file_issue:
-        try:
-            file_issue(cast(str, args.issue_client), cast(str, args.issue_repo), body)
-        except InputError as exc:
-            return exc.report()
-        except (OSError, subprocess.SubprocessError) as exc:
-            return InputError("issue client", exc).report()
-    return 1
+        if not (args.issue_repo and args.issue_client):
+            ap.error("--file-issue requires --issue-repo and --issue-client")
+        issue = (cast(str, args.issue_client), cast(str, args.issue_repo))
+    return run_check(lambda: check(
+        cast("str | None", args.installed), cast("str | None", args.latest), issue
+    ))
 
 
 if __name__ == "__main__":

@@ -10,14 +10,15 @@ import urllib.request
 from collections.abc import Mapping
 from http.client import HTTPException
 from pathlib import Path
-from typing import Annotated, Union, cast
+from typing import Annotated, NamedTuple, Union, cast
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 from typing_extensions import TypedDict
 
 from krepis import model_registry as _mr
 from krepis._registry_check_inputs import (
-    InputError, MembershipRegistryInput, Name, load_input, read_input, read_source,
+    CheckResult, InputError, MembershipRegistryInput, Name, load_input, read_input,
+    read_source, run_check,
 )
 
 # Share the established router HTTP and credential handling.
@@ -34,40 +35,52 @@ _CANARY_MAX_TOKENS = 1
 _ANTHROPIC_PROBE_MAX_TOKENS = 1
 
 
-class CanaryError(RuntimeError):
-    """The canary could not run — distinct from a group failing it."""
-
-
 class _ModelEntry(TypedDict, total=False):
     """The one field of a registry ``models`` entry read here."""
 
     model: str
 
 
-def load_expected_primaries(registry_path: Path) -> dict[str, str]:
-    """Return {group: upstream model string of its DECLARED primary}."""
+class Primaries(NamedTuple):
+    """Each in-scope group's declared primary, and the groups with no members."""
+
+    expected: dict[str, str]
+    empty: tuple[str, ...]
+
+
+def load_expected_primaries(registry_path: Path) -> Primaries:
+    """Return {group: upstream model string of its DECLARED primary}.
+
+    A group is in scope unless every member declares ``execution_transport:
+    native``; the native runtime observer owns those. A group with no members
+    cannot be probed, so it is named rather than skipped.
+    """
 
     document = load_input(registry_path, MembershipRegistryInput.model_validate)
     registry = _mr.Registry(registry_path, document.model_dump(exclude_unset=True))
 
     models = cast(Mapping[str, _ModelEntry], registry.models)
     out: dict[str, str] = {}
+    empty: list[str] = []
     for group, chain in registry.groups.items():
         if not chain:
+            empty.append(group)
             continue
 
         unknown = [mid for mid in chain if mid not in models]
         if unknown:
-            raise CanaryError(
-                f"group {group!r} names primary {unknown[0]!r}, which is not in models"
+            raise InputError(
+                registry_path,
+                f"group {group!r} names primary {unknown[0]!r}, which is not in models",
             )
 
         if all(_mr.entry_transport(registry.models[mid]) == "native" for mid in chain):
-            continue  # Native health is owned by the native runtime observer.
+            continue
 
         live = registry.live_group_ids(group)
         if not live:
-            raise CanaryError(
+            raise InputError(
+                registry_path,
                 f"group {group!r} has no live members — nothing to canary. Every "
                 "member is deprecated or unavailable, which is a registry defect "
                 "the R2 validator should have caught."
@@ -76,7 +89,7 @@ def load_expected_primaries(registry_path: Path) -> dict[str, str]:
         if not isinstance(model, str) or not model.strip():
             raise InputError(registry_path, f"primary model {live[0]!r} needs a model name")
         out[group] = model
-    return out
+    return Primaries(out, tuple(sorted(empty)))
 
 
 class _ProbeExtras(TypedDict, total=False):
@@ -324,17 +337,12 @@ def _same_model(served: str, expected: str) -> bool:
 
 
 def run(
-    registry: Path, router_url: str, timeout: int, must_admit: int
+    expected: Mapping[str, str], router_url: str, timeout: int, must_admit: int
 ) -> list[ProbeResult]:
     try:
-        expected = load_expected_primaries(registry)
-        if not expected:
-            raise CanaryError("registry declares no model_groups — nothing to probe")
         api_key = resolve_api_key()
-    except InputError:
-        raise
     except (OSError, ValueError, RuntimeError) as exc:
-        raise CanaryError(str(exc)) from exc
+        raise InputError("router API key", exc) from exc
     results: list[ProbeResult] = []
     for group, primary in sorted(expected.items()):
         r = probe_group(
@@ -381,6 +389,56 @@ def run(
     return results
 
 
+def _print_results(results: list[ProbeResult], must_admit: int, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(results, indent=2))
+    else:
+        for r in results:
+            mark = "OK  " if r["healthy"] else "FAIL"
+            print(
+                f"{mark} {r['group']:<6} served={r['served_model']!r:<40} {r['detail']}"
+            )
+
+        print(
+            f"\nProbed: /v1/chat/completions + /v1/messages at minimal size; "
+            f"admission limits audited statically against a "
+            f"{must_admit}-token floor."
+        )
+
+    degraded = [r for r in results if not r["healthy"]]
+    if degraded:
+        names = ", ".join(r["group"] for r in degraded)
+        print(
+            f"\n{len(degraded)} of {len(results)} group(s) NOT on their declared "
+            f"primary: {names}",
+            file=sys.stderr,
+        )
+        return
+
+    summary = f"\nAll {len(results)} group(s) served by their declared primary."
+    print(summary, file=sys.stderr if as_json else sys.stdout)
+
+
+def check(
+    registry: Path, router_url: str, timeout: int, must_admit: int, *, as_json: bool = False
+) -> CheckResult:
+    """Probe every in-scope group; a group with no members is unexamined."""
+    primaries = load_expected_primaries(registry)
+    given = len(primaries.expected) + len(primaries.empty)
+    results: list[ProbeResult] = []
+    if given and not primaries.empty:
+        results = run(primaries.expected, router_url, timeout, must_admit)
+    return CheckResult(
+        source=registry,
+        item="API model groups",
+        given=given,
+        examined=len(primaries.expected),
+        findings=sum(not r["healthy"] for r in results),
+        report=lambda: _print_results(results, must_admit, as_json),
+        unexamined=primaries.empty,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("--registry", required=True, type=Path)
@@ -399,46 +457,13 @@ def main(argv: list[str] | None = None) -> int:
     if cast(int, args.must_admit_input_tokens) <= 0:
         ap.error("--must-admit-input-tokens must be positive")
 
-    try:
-        results = run(
-            cast(Path, args.registry),
-            cast(str, args.router_url),
-            cast(int, args.timeout),
-            cast(int, args.must_admit_input_tokens),
-        )
-    except InputError as exc:
-        return exc.report()
-    except CanaryError as exc:
-        return InputError(args.registry, exc).report()
-
-    if args.as_json:
-        print(json.dumps(results, indent=2))
-    else:
-        for r in results:
-            mark = "OK  " if r["healthy"] else "FAIL"
-            print(
-                f"{mark} {r['group']:<6} served={r['served_model']!r:<40} {r['detail']}"
-            )
-
-        print(
-            f"\nProbed: /v1/chat/completions + /v1/messages at minimal size; "
-            f"admission limits audited statically against a "
-            f"{args.must_admit_input_tokens}-token floor."
-        )
-
-    degraded = [r for r in results if not r["healthy"]]
-    if degraded:
-        names = ", ".join(r["group"] for r in degraded)
-        print(
-            f"\n{len(degraded)} of {len(results)} group(s) NOT on their declared "
-            f"primary: {names}",
-            file=sys.stderr,
-        )
-        return 1
-
-    summary = f"\nAll {len(results)} group(s) served by their declared primary."
-    print(summary, file=sys.stderr if args.as_json else sys.stdout)
-    return 0
+    return run_check(lambda: check(
+        cast(Path, args.registry),
+        cast(str, args.router_url),
+        cast(int, args.timeout),
+        cast(int, args.must_admit_input_tokens),
+        as_json=cast(bool, args.as_json),
+    ))
 
 
 if __name__ == "__main__":

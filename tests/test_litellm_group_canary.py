@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from krepis import litellm_group_canary as canary
+from krepis._registry_check_inputs import InputError
 from krepis.probe_llm_capabilities import ProbeError
 
 
@@ -42,12 +43,12 @@ def test_canary_expects_first_live_api_primary_and_rejects_unservable_chains(
         tmp_path / "registry.yaml",
         {"example": ["parked", "active"], "native": ["native"], "empty": []},
     )
-    assert canary.load_expected_primaries(path) == {"example": "vendor/primary"}
+    assert canary.load_expected_primaries(path) == ({"example": "vendor/primary"}, ("empty",))
     for member, message in [
         ("missing", "not in models"),
         ("parked", "no live members"),
     ]:
-        with pytest.raises(canary.CanaryError, match=message):
+        with pytest.raises(InputError, match=message):
             canary.load_expected_primaries(_registry(path, {"example": [member]}))
 
 

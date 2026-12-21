@@ -1,0 +1,11 @@
+{
+  "predecessor": "alpha-engine-config@dc8ef453c97b:scripts/validate_llm_callsite_registry.py",
+  "argv": [
+    "--path",
+    "LLM_CALLSITE_REGISTRY.invalid.yaml"
+  ],
+  "raw_sha256": "0599c328adee6bf1e1820b77edee4a929c043685de23b746d45a49b15dd033b7",
+  "returncode": 1,
+  "stdout": "",
+  "stderr": "❌ LLM_CALLSITE_REGISTRY.yaml validation failure:\n   duplicate id: 'synthetic-call'\n"
+}

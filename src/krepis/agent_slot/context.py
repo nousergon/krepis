@@ -12,14 +12,15 @@ from pathlib import Path
 from typing import cast
 
 import yaml
-from pydantic import TypeAdapter
+from pydantic import ConfigDict
+from pydantic.dataclasses import dataclass as validated_dataclass
 
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
 MAX_SOURCE = 4 * 1024 * 1024
 
 
-@dataclass(frozen=True)
+@validated_dataclass(frozen=True, config=ConfigDict(extra="forbid"))
 class Layout:
     agents_dir: str
     image_prefix: str
@@ -173,8 +174,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.out.exists() and any(args.out.iterdir()):
         parser.error("--out must be absent or empty")
-    doc = mapping(json.loads(args.config.read_text()), "deployment")
-    layout = TypeAdapter(Layout).validate_python(doc.get("layout"))
+    from .settings import Deployment
+
+    layout = Deployment.load(args.config).layout
     print(json.dumps(stage(args.repo, args.commit, args.agent, args.out, layout), sort_keys=True))
     return 0
 

@@ -1,17 +1,23 @@
-"""Check that each configured tier can use its model group capabilities."""
+"""Check that each configured tier can use its model group capabilities.
+
+For every tier T addressing group G, and every boolean capability C that T
+declares true, at least one member of G must declare C true. The tiers are
+read from ``--tiers-key``, a dotted path into ``--tiers-file``.
+"""
 
 from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated, Optional, cast
+from collections.abc import Callable
+from typing import Optional, cast
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
 
 from krepis._registry_check_inputs import (
-    InputError, MembershipRegistryInput, ModelRow, Name, load_input, model_document,
+    CheckResult, MembershipRegistryInput, ModelRow, Name, load_input, model_document,
+    run_check,
 )
 from krepis.model_registry import entry_transport
 
@@ -23,16 +29,6 @@ _CAPABILITY_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
-Config = dict[str, object]
-
-
-def _mapping(value: object) -> Config | None:
-    """Narrow a dynamically loaded YAML value to this config's mappings."""
-    if not isinstance(value, dict):
-        return None
-    return cast(Config, value)
-
-
 class _CapabilityFlags(BaseModel):
     model_config = ConfigDict(extra="allow", strict=True)
 
@@ -42,90 +38,62 @@ class _CapabilityFlags(BaseModel):
 
 
 class _Tier(_CapabilityFlags):
-    group: Optional[Name] = None
+    group: Name
 
 
 class _TierModel(ModelRow):
     params: Optional[_CapabilityFlags] = None
     capabilities: Optional[_CapabilityFlags] = None
 
+    @model_validator(mode="after")
+    def _known_transport(self) -> _TierModel:
+        entry_transport(self.model_dump(exclude_unset=True))
+        return self
+
 
 class _TierRegistry(MembershipRegistryInput):
     models: list[_TierModel]  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
-_TIERS = TypeAdapter(Annotated[dict[Name, _Tier], Field(min_length=1)])
+_TIERS = TypeAdapter(dict[Name, _Tier])
 
 
-def _tiers(value: object) -> dict[str, Config]:
-    doc = model_document(value)
-    if "thinktank" in doc:
-        doc = model_document(doc["thinktank"])
-    if "llm" in doc:
-        return _dump_tiers(model_document(doc["llm"]).get("tiers"))
-    return _dump_tiers(doc)
+def tiers_at(key: str) -> Callable[[object], dict[str, _Tier]]:
+    """Return a validator for the tier mapping at dotted ``key``."""
+
+    def validate(value: object) -> dict[str, _Tier]:
+        for part in key.split("."):
+            document = model_document(value)
+            if part not in document:
+                raise ValueError(f"no {part!r} key on the tiers path {key!r}")
+            value = document[part]
+        return _TIERS.validate_python(value)
+
+    return validate
 
 
-def _dump_tiers(value: object) -> dict[str, Config]:
-    tiers = _TIERS.validate_python(value)
-    return {name: row.model_dump(exclude_unset=True) for name, row in tiers.items()}
-
-
-def _model_declares(model: Config, key: str) -> bool | None:
+def _model_declares(model: _TierModel, key: str) -> bool | None:
     """Whether ``model`` declares boolean ``key``, or None if it is silent."""
     for section in _CAPABILITY_KEYS[key]:
-        block = _mapping(model.get(section)) or {}
-        if key in block:
-            return bool(block[key])
+        block = cast(Optional[_CapabilityFlags], getattr(model, section))
+        if block is not None and key in block.model_fields_set:
+            return cast(bool, getattr(block, key))
     return None
 
 
-def find_violations(tiers: Mapping[str, object], registry: Config) -> list[str]:
-    groups = _mapping(registry.get("model_groups")) or {}
-    raw_models = registry.get("models")
-    models = cast(list[object], raw_models) if isinstance(raw_models, list) else []
-    models_by_id: dict[str, Config] = {}
-    for value in models:
-        model = _mapping(value)
-        model_id = model.get("id") if model is not None else None
-        if model is not None and isinstance(model_id, str):
-            models_by_id[model_id] = model
-
+def find_violations(
+    tiers: dict[str, _Tier], registry: _TierRegistry, registry_path: object
+) -> list[str]:
+    groups = registry.model_groups
+    models = {model.id: model for model in registry.models}
     violations: list[str] = []
-    for tier_name, value in sorted(tiers.items()):
-        tier = _mapping(value)
-        if tier is None:
-            continue
-        group_name = tier.get("group")
-        if not group_name:
-            continue
-        if not isinstance(group_name, str):
-            violations.append(
-                f"tier {tier_name!r} addresses group {group_name!r}, which does not "
-                f"exist in the registry model_groups (known: {sorted(groups)})"
-            )
-            continue
-        raw_member_ids = groups.get(group_name)
-        if group_name in groups and not isinstance(raw_member_ids, list):
-            violations.append(
-                f"tier {tier_name!r} addresses group {group_name!r}, which is not a "
-                f"list of model ids in the registry model_groups (got "
-                f"{type(raw_member_ids).__name__})"
-            )
-            continue
-        member_ids = (
-            [
-                member_id
-                for member_id in cast(list[object], raw_member_ids)
-                if isinstance(member_id, str)
-            ]
-            if isinstance(raw_member_ids, list)
-            else None
-        )
+    for tier_name, tier in sorted(tiers.items()):
+        group_name = tier.group
+        member_ids = groups.get(group_name)
         if member_ids is None:
             violations.append(
                 f"tier {tier_name!r} addresses group {group_name!r}, which does not "
-                f"exist in the registry model_groups (known: {sorted(groups)})"
+                f"exist in {registry_path} model_groups (known: {sorted(groups)})"
             )
             continue
         if not member_ids:
@@ -136,7 +104,8 @@ def find_violations(tiers: Mapping[str, object], registry: Config) -> list[str]:
             continue
 
         if any(
-            mid not in models_by_id or entry_transport(models_by_id[mid]) != "api"
+            mid not in models
+            or entry_transport(models[mid].model_dump(exclude_unset=True)) != "api"
             for mid in member_ids
         ):
             violations.append(
@@ -145,11 +114,9 @@ def find_violations(tiers: Mapping[str, object], registry: Config) -> list[str]:
             continue
 
         for cap in _CAPABILITY_KEYS:
-            if not tier.get(cap):
+            if not getattr(tier, cap):
                 continue  # tier does not demand it
-            declared = {
-                mid: _model_declares(models_by_id[mid], cap) for mid in member_ids
-            }
+            declared = {mid: _model_declares(models[mid], cap) for mid in member_ids}
             if not any(declared.values()):
                 violations.append(
                     f"tier {tier_name!r} declares {cap}=true but NO member of its "
@@ -161,23 +128,7 @@ def find_violations(tiers: Mapping[str, object], registry: Config) -> list[str]:
     return violations
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--tiers-file", required=True, type=Path)
-    ap.add_argument("--registry", required=True, type=Path)
-    args = ap.parse_args(argv)
-
-    tiers_path = cast(Path, args.tiers_file)
-    registry_path = cast(Path, args.registry)
-    try:
-        tiers = load_input(tiers_path, _tiers)
-        registry = load_input(
-            registry_path, _TierRegistry.model_validate
-        ).model_dump(exclude_unset=True)
-    except InputError as exc:
-        return exc.report()
-
-    violations = find_violations(tiers, registry)
+def _report(tiers: int, registry_path: Path, violations: list[str]) -> None:
     if violations:
         print(
             f"Tier/group capability contract VIOLATED ({len(violations)} finding(s)):",
@@ -185,12 +136,38 @@ def main(argv: list[str] | None = None) -> int:
         )
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
-        return 1
-
+        return
     print(
-        f"OK: {len(tiers)} tier(s) checked against {registry_path}, no capability contradictions"
+        f"OK: {tiers} tier(s) checked against {registry_path}, no capability contradictions"
     )
-    return 0
+
+
+def check(tiers_path: Path, tiers_key: str, registry_path: Path) -> CheckResult:
+    tiers = load_input(tiers_path, tiers_at(tiers_key))
+    registry = load_input(registry_path, _TierRegistry.model_validate)
+    violations = find_violations(tiers, registry, registry_path)
+    return CheckResult(
+        source=tiers_path,
+        item="tiers",
+        given=len(tiers),
+        examined=len(tiers),
+        findings=len(violations),
+        report=lambda: _report(len(tiers), registry_path, violations),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--tiers-file", required=True, type=Path)
+    ap.add_argument(
+        "--tiers-key", required=True,
+        help="dotted path to the tier mapping in --tiers-file, e.g. app.llm.tiers",
+    )
+    ap.add_argument("--registry", required=True, type=Path)
+    args = ap.parse_args(argv)
+    return run_check(lambda: check(
+        cast(Path, args.tiers_file), cast(str, args.tiers_key), cast(Path, args.registry)
+    ))
 
 
 if __name__ == "__main__":

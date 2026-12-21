@@ -1,0 +1,11 @@
+{
+  "predecessor": "alpha-engine-config@dc8ef453c97b:scripts/litellm_group_canary.py",
+  "argv": [
+    "--router-url",
+    "http://127.0.0.1:18981"
+  ],
+  "raw_sha256": "45862c096ae67311b58db0eced108e16072e74ea7f4eb1ac3fd395d5bb3e9305",
+  "returncode": 1,
+  "stdout": "OK   alpha  served='vendor/primary'                         served by declared primary\nFAIL beta   served='other/fallback'                         DEGRADED — served by 'other/fallback', not the declared primary 'other/backup'. The group is answering, so nothing else will alarm, but it is on a fallback. | ADMISSION: tpm=50 is below the 200000-token floor this fleet sends. usage-based-routing applies tpm as a per-request admission gate, so any prompt above it is refused permanently with 'No deployments available … cooldown_list=[]'.\n\nProbed: /v1/chat/completions + /v1/messages at minimal size; admission limits audited statically against a 200000-token floor.\n",
+  "stderr": "\n1 of 2 group(s) NOT on their declared primary: beta\n"
+}
