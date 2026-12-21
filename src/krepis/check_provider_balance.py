@@ -17,7 +17,7 @@ from typing import Optional, Protocol, cast
 
 import boto3  # pyright: ignore[reportMissingTypeStubs]  # dynamic boto3 client
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from krepis._registry_check_inputs import InputError, Name, load_input, model_document, read_input
 from krepis.publish_llm_model_registry_check import Finding
@@ -149,13 +149,13 @@ def load_provider_billing(registry_path: Path) -> list[ProviderBilling]:
     return providers
 
 
+_SSM_VALUE = TypeAdapter(Name)
+
+
 def _ssm_param(name: str, region: str) -> str:
     ssm = cast(_SSMReader, boto3.client("ssm", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # boto3 generates the client
-    return ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"][
-        "Value"
-    ].strip()
-
-
+    response = ssm.get_parameter(Name=name, WithDecryption=True)
+    return _SSM_VALUE.validate_python(response["Parameter"]["Value"])
 def _get_json(url: str, api_key: str) -> Mapping[str, object]:
     if not url.startswith("https://"):
         raise ValueError(f"refusing non-https URL: {url!r}")

@@ -144,9 +144,17 @@ def test_supported_balance_api_formats_and_failure_classification(
         )[1]
     )
 
+    class EmptySSM:
+        def get_parameter(self, **kwargs: object) -> dict[str, dict[str, str]]:
+            return {"Parameter": {"Value": " "}}
+
+    monkeypatch.setattr(balance.boto3, "client", lambda *_args, **_kw: EmptySSM())
+    assert "could not read provider credential" in balance.fetch_headroom(provider, "example-region")[1]
+
     def http_error(*_args: object, **_kwargs: object) -> None:
         raise HTTPError("", 402, "example failure", {}, None)
 
+    monkeypatch.setattr(balance.boto3, "client", client)
     monkeypatch.setattr(balance.urllib.request, "urlopen", http_error)
     assert "HTTP 402" in balance.fetch_headroom(provider, "example-region")[1]
     monkeypatch.setattr(balance.boto3, "client", http_error)
