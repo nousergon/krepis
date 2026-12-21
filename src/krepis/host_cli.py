@@ -51,6 +51,10 @@ def deployment(parser: argparse.ArgumentParser, args: argparse.Namespace, model:
         loaded = cast(D, model.load(cast(Path, args.config)))
         if args.command == "deploy" and args.render is not None:
             _ = render(loaded, cast(Path, args.render))
-    except (ValueError, OSError, yaml.YAMLError) as error:
+    except yaml.YAMLError as error:
+        mark = cast("yaml.Mark | None", getattr(error, "problem_mark", None))
+        # The error's own text quotes the line, which can hold a value that belongs in a secret store.
+        parser.error("invalid YAML" + (f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""))
+    except (ValueError, OSError) as error:
         parser.error(str(error))
     return loaded

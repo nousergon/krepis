@@ -45,7 +45,7 @@ def _resolve_config_path() -> Path:
         return DEFAULT_CONFIG_DIR / CONFIG_FILENAME
 
 
-def _find_litellm_process() -> prov.RouterProcess | None:
+def find_litellm_process() -> prov.RouterProcess | None:
     match = next(prov.running_routers("--port"), None)
     return match[0] if match else None
 
@@ -78,7 +78,7 @@ def _registry_args() -> list[str]:
     An installed release holds the committed file and no repository, so there it reads the file.
     """
     registry = model_registry.find_registry(configured_only=True).absolute()
-    in_checkout = any((parent / ".git").exists() for parent in registry.parents)
+    in_checkout = any((parent / ".git").exists() for parent in (*registry.parents, *registry.resolve().parents))
     return [] if in_checkout else ["--working-tree"]
 
 
@@ -152,7 +152,7 @@ def _cleanup_old_tmp(config_dir: Path) -> None:
 def restart_litellm(config_path: Path) -> bool:
     """Restart the running litellm process. Returns True on success."""
     try:
-        process = _find_litellm_process()
+        process = find_litellm_process()
     except prov.ProvenanceError as exc:
         log.error("could not find the running router: %s", exc)
         return False
@@ -172,7 +172,7 @@ def restart_litellm(config_path: Path) -> bool:
 
     for _ in range(15):
         time.sleep(1)
-        replacement = _find_litellm_process()
+        replacement = find_litellm_process()
         if replacement is not None and replacement.pid != process.pid:
             log.info("litellm restarted (new pid=%s)", replacement.pid)
             return True

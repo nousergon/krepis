@@ -14,7 +14,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     deployment = host_cli.deployment(parser, args, Deployment, render)
     if deployment is not None and args.command == "reconcile":
-        return reconcile(deployment.router)
+        return reconcile(deployment)
     if deployment is not None and args.command == "serve":
         try:
             serve(deployment.router)

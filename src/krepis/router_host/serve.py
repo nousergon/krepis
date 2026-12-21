@@ -6,8 +6,9 @@ SSM name, regenerates the proxy config with the existing generator, ensures the
 Prisma client exists when a key store is configured, then execs litellm with a
 clean environment, leaving a record of what litellm was started with.
 ``reconcile`` runs the existing :mod:`krepis.reconcile_litellm_config`, which
-restarts litellm when those files would generate a different config, and then
-restarts it if it still serves an older config or release than the installed one.
+restarts litellm when those files would generate a different config. It succeeds
+only once the live process is the one started with the installed config, settings
+and release, restarting it when it is not.
 
 Each key step writes one JSON line to stderr: ``step``, ``target``,
 ``outcome`` and ``run_id`` (systemd's ``INVOCATION_ID``). Values are never logged.
@@ -18,8 +19,10 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
+import time
 import uuid
 from functools import partial
 from pathlib import Path
@@ -27,13 +30,16 @@ from typing import Callable, NoReturn
 
 from krepis import reconcile_litellm_config
 from krepis.agent_slot.secret_files import ssm_secret
+from krepis.check_router_config_provenance import ProvenanceError
+from krepis.model_registry import EGRESS_PLACEHOLDER_DEFAULT, EGRESS_PLACEHOLDER_ENV
 
-from .settings import Router
+from .settings import Deployment, Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 NOT_GENERATED = "hasn't been generated"
 #: What the running litellm was started with, beside the generated config.
 STARTED_WITH = "litellm_started_with.json"
+POLL_S = 5
 
 
 class Refused(Exception):
@@ -51,11 +57,14 @@ def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, st
     for env, parameter in names.items():
         if parameter is None:
             continue
+        value, failure = "", None
         try:
             value = fetch(parameter)
-        except Exception as exc:
-            log("resolve_secret", env, "failed", reason=type(exc).__name__)
-            raise Refused(f"{env} could not be resolved") from exc
+        except Exception as exc:  # noqa: BLE001 - reported below by class, so no SDK error stays attached
+            failure = type(exc).__name__
+        if failure is not None:
+            log("resolve_secret", env, "failed", reason=failure)
+            raise Refused(f"{env} could not be resolved")
         if not value.strip():
             log("resolve_secret", env, "empty")
             raise Refused(f"{env} resolved to an empty value")
@@ -90,21 +99,20 @@ def litellm_python(litellm_bin: str) -> str | None:
 
 
 def ensure_prisma_client(router: Router, run: Callable[..., subprocess.CompletedProcess[str]]) -> None:
-    """Generate litellm's Prisma client if, and only if, it is ungenerated."""
+    """Generate litellm's Prisma client if it is ungenerated; refuse if it can't be used."""
     python = litellm_python(router.litellm_bin)
     env = {"HOME": os.path.expanduser("~"), "PATH": ":".join(router.path)}
     probe = partial(run, check=False, capture_output=True, text=True, env=env)
     if python is None or not os.access(python, os.X_OK):
-        log("prisma_client", router.litellm_bin, "skipped", reason="interpreter unresolved")
-        return
+        log("prisma_client", router.litellm_bin, "failed", reason="interpreter unresolved")
+        raise Refused("litellm's interpreter could not be read from its launcher")
     first = probe([python, "-c", "from prisma import Prisma"])
     if first.returncode == 0:
         log("prisma_client", python, "ok")
         return
     if NOT_GENERATED not in first.stderr:
-        # litellm reports this itself at start; the precondition must not add a failure.
-        log("prisma_client", python, "skipped", reason=first.stderr.strip()[-200:])
-        return
+        log("prisma_client", python, "failed", reason="import")
+        raise Refused("litellm's environment cannot import prisma, which the key store needs")
     schema = probe([python, "-c", ("import importlib.util, os; s = importlib.util.find_spec('litellm');"
                     " print(os.path.join(list(s.submodule_search_locations)[0], 'proxy', 'schema.prisma'))")])
     schema_path = schema.stdout.strip()
@@ -119,9 +127,10 @@ def ensure_prisma_client(router: Router, run: Callable[..., subprocess.Completed
 
 
 def installed(router: Router) -> dict[str, str]:
-    """The generated config and the release environment a start would use now."""
+    """The generated config, release environment and settings a start would use now."""
     config = Path(router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
-    return {"config_sha256": hashlib.sha256(config.read_bytes()).hexdigest(),
+    return {"config": hashlib.sha256(config.read_bytes()).hexdigest(),
+            "settings": hashlib.sha256(router.model_dump_json().encode()).hexdigest(),
             "environment": str(Path(sys.prefix).resolve())}
 
 
@@ -134,6 +143,7 @@ def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
     if "DATABASE_URL" in secrets:
         ensure_prisma_client(router, run)
     env = {
+        EGRESS_PLACEHOLDER_ENV: EGRESS_PLACEHOLDER_DEFAULT,
         **router.environment,
         "HOME": os.path.expanduser("~"),
         "PATH": ":".join(router.path),
@@ -142,29 +152,59 @@ def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
     }
     argv = [router.litellm_bin, "--config", str(config), "--port", str(router.listen.port),
             "--host", str(router.listen.host)]
-    _ = (Path(router.config_dir) / STARTED_WITH).write_text(json.dumps(installed(router)), encoding="utf-8")
+    _ = (Path(router.config_dir) / STARTED_WITH).write_text(
+        json.dumps({**installed(router), "pid": os.getpid()}), encoding="utf-8")  # exec keeps the pid
     log("exec_litellm", router.litellm_bin, "starting", config=str(config))
     execve(router.litellm_bin, argv, env)
 
 
-def _serves_installed(router: Router) -> bool:
+def accepts_connections(router: Router) -> bool:
+    try:
+        with socket.create_connection((str(router.listen.host), router.listen.port), timeout=POLL_S):
+            return True
+    except OSError:
+        return False
+
+
+def _serving(router: Router) -> str:
+    """What the live process is: ``current``, ``older``, ``not_listening`` or ``not_running``."""
+    process = reconcile_litellm_config.find_litellm_process()
+    if process is None:
+        return "not_running"
     try:
         started: object = json.loads((Path(router.config_dir) / STARTED_WITH).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False  # started by something that leaves no record
-    return started == installed(router)
+        return "older"  # started by something that leaves no record
+    if started != {**installed(router), "pid": process.pid}:
+        return "older"
+    return "current" if accepts_connections(router) else "not_listening"  # still starting, draining, or failing to start
 
 
-def reconcile(router: Router) -> int:
-    """Restart litellm unless it serves the installed release and inputs (exit 2: unknown)."""
+def reconcile(deployment: Deployment, *, sleep: Callable[[float], None] = time.sleep) -> int:
+    """0 only when the live litellm runs the installed release, settings and inputs; 2 when unknown."""
+    router = deployment.router
     os.environ.update(router.input_environment())
     config = Path(router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
     before = config.read_bytes() if config.is_file() else None
     code = reconcile_litellm_config.main([])
-    # A config this run just rewrote was followed by its own restart; the next run confirms that one.
-    if code == 0 and before == config.read_bytes() and not _serves_installed(router):
-        log("restart", router.litellm_bin, "started_with_older_release_or_config")
-        code = 0 if reconcile_litellm_config.restart_litellm(config) else 1
-    log("reconcile", router.inputs.registry, {0: "fresh_or_fixed", 1: "failed"}.get(code, "could_not_run"),
-        exit=code)
+    if code != 0:
+        log("reconcile", router.inputs.registry, "failed" if code == 1 else "could_not_run", exit=code)
+        return code
+    try:
+        serving = _serving(router)
+        # A config this run rewrote was followed by its own restart request; a second would cut the drain short.
+        if serving == "older" and before == config.read_bytes():
+            log("restart", router.litellm_bin, "requested", reason="older config, settings or release")
+            _ = reconcile_litellm_config.restart_litellm(config)
+            serving = _serving(router)
+        for _ in range(deployment.systemd.restart_window_s // POLL_S):
+            if serving == "current":
+                break
+            sleep(POLL_S)
+            serving = _serving(router)
+    except ProvenanceError:
+        log("reconcile", router.litellm_bin, "could_not_run", reason="processes unreadable", exit=2)
+        return 2
+    code = 0 if serving == "current" else 1
+    log("reconcile", router.inputs.registry, serving, exit=code)
     return code

@@ -1,7 +1,7 @@
 [Unit]
 Description=LiteLLM config reconcile: regenerate and restart on input change
 After=litellm-proxy.service
-Requires=litellm-proxy.service
+Wants=litellm-proxy.service
 
 [Service]
 Type=oneshot
@@ -11,4 +11,4 @@ Group=router
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=/srv/example/litellm
-TimeoutStartSec=60
+TimeoutStartSec=400

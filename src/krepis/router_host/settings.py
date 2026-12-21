@@ -17,6 +17,7 @@ from krepis.agent_slot.settings import DeploySettings, StrictModel, UnitPath
 
 #: An SSM parameter NAME. The value is resolved at start and never stored.
 ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$")]
+AwsName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")]
 EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")]
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL"})
@@ -43,12 +44,12 @@ class Listen(StrictModel):
 
 
 class Router(StrictModel):
-    user: str
+    user: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
     path: tuple[UnitPath, ...] = Field(min_length=1)
     venv: UnitPath
     litellm_bin: UnitPath
     config_dir: UnitPath = Field(description="Durable directory for the generated proxy config.")
-    region: str
+    region: Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]+$")]
     listen: Listen
     secrets: Secrets
     inputs: Inputs
@@ -78,9 +79,16 @@ class Router(StrictModel):
 
 class RestartMetric(StrictModel):
     aws: UnitPath
-    namespace: str
-    name: str
-    dimensions: dict[str, str] = Field(default_factory=dict)
+    namespace: AwsName
+    name: AwsName
+    dimensions: dict[AwsName, AwsName] = Field(default_factory=dict)
+
+    @field_validator("dimensions")
+    @classmethod
+    def _no_result(cls, value: dict[str, str]) -> dict[str, str]:
+        if "Result" in value:
+            raise ValueError("the unit sets the Result dimension itself")
+        return value
 
 
 class Systemd(StrictModel):
@@ -92,8 +100,13 @@ class Systemd(StrictModel):
     timeout_stop_s: PositiveInt = Field(default=300, description="Drain window for in-flight requests.")
     reconcile_minutes: Annotated[int, Field(strict=True, ge=1, le=59)] = 10
     reconcile_dead_man_minutes: PositiveInt = 30
-    reconcile_timeout_s: PositiveInt = 60
+    reconcile_timeout_s: PositiveInt = Field(default=60, description="Beyond the time a full restart may take.")
     restart_metric: RestartMetric | None = None
+
+    @property
+    def restart_window_s(self) -> int:
+        """The longest a restart takes: drain, systemd's delay, start."""
+        return self.timeout_stop_s + self.restart_s + self.timeout_start_s
 
 
 class Deployment(StrictModel):

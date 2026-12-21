@@ -50,7 +50,7 @@ WantedBy=multi-user.target
     reconcile = f"""[Unit]
 Description=LiteLLM config reconcile: regenerate and restart on input change
 After={PROXY_UNIT}
-Requires={PROXY_UNIT}
+Wants={PROXY_UNIT}
 
 [Service]
 Type=oneshot
@@ -60,7 +60,7 @@ Group={router.user}
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths={router.config_dir}
-TimeoutStartSec={unit.reconcile_timeout_s}
+TimeoutStartSec={unit.restart_window_s + unit.reconcile_timeout_s}
 """
     timer = f"""[Unit]
 Description=Reconcile LiteLLM config every {unit.reconcile_minutes} minutes

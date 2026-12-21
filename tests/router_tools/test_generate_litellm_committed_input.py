@@ -123,13 +123,31 @@ def test_provenance_names_the_canonical_path_and_the_committed_sha(
     assert prov["registry_sha256"] != hashlib.sha256(canonical.read_bytes()).hexdigest()
 
 
-def test_reconcile_in_a_checkout_never_reads_local_edits(repo_with_dirty_registry, monkeypatch):
+def test_reconcile_in_a_checkout_never_reads_local_edits(repo_with_dirty_registry, tmp_path_factory, monkeypatch):
     """Production regeneration inside a checkout must use the committed registry."""
     from krepis import reconcile_litellm_config
 
     registry = repo_with_dirty_registry / "fixtures" / "LLM_MODEL_REGISTRY.yaml"
     monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry))
     assert reconcile_litellm_config._registry_args() == []
+    link = tmp_path_factory.mktemp("elsewhere") / "linked.yaml"  # outside any checkout, but its target is a committed file with local edits
+    link.symlink_to(registry)
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(link))
+    assert reconcile_litellm_config._registry_args() == []
+
+
+def test_a_registry_without_models_is_refused(tmp_path, monkeypatch, capsys):
+    from krepis import generate_litellm_proxy_config as gen
+
+    registry = tmp_path / "LLM_MODEL_REGISTRY.yaml"
+    registry.write_text("model_groups: {}\nmodels: []\n")
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry))
+    monkeypatch.setattr("sys.argv", ["gen", "--working-tree", "--stdout"])
+    with pytest.raises(SystemExit) as error:
+        gen.main()
+    assert error.value.code == 1
+    assert "no router model" in capsys.readouterr().err
+
 
 def _case_not_a_git_work_tree_raises_rather_than_falling_back(tmp_path: Path):
     """The silent fallback IS the defect — it must not exist."""
