@@ -91,7 +91,9 @@ class Edge:
 
 
 @pytest.fixture
-def edge(tmp_path, store):
+def edge(tmp_path, store, monkeypatch):
+    monkeypatch.setattr(edge_secrets, "INTERVAL", 0.002)  # the stand-in has no old workers
+    monkeypatch.setattr(edge_secrets, "OVERLAP_SECONDS", 0.05)
     edge = Edge(tmp_path)
     yield edge
     edge.server.shutdown()
@@ -108,11 +110,13 @@ def refusal(capfd, store):
     return record
 
 
-def test_real_nginx_admits_only_exact_tokens_and_confirms_each_change(tmp_path, store, edge, capfd):
+def test_real_nginx_admits_only_exact_tokens_and_confirms_each_change(tmp_path, store, edge, capfd, monkeypatch):
     """An edge that admits a near-miss token, leaks a consumer's token upstream or keeps serving a revoked one."""
     if NGINX is None:
         assert not os.environ.get("CI"), "CI must run this against a real nginx"
         pytest.skip("nginx is not installed")
+    monkeypatch.setattr(edge_secrets, "INTERVAL", 0.05)
+    monkeypatch.setattr(edge_secrets, "OVERLAP_SECONDS", 0.5)
     seen = []
     upstream = serve(lambda headers: seen.append((headers["Authorization"], headers["X-Consumer"])) or b"")
     ports = []
@@ -160,18 +164,13 @@ http {{
         finally:
             connection.close()
 
-    def eventually(authorization, expected):
-        # Old workers accept for about 100 ms after the new ones start, so one answer may be either's.
-        deadline, matches = time.monotonic() + 10, 0
-        while matches < 10 and time.monotonic() < deadline:
-            matches = matches + 1 if status(authorization) == expected else 0
-            time.sleep(0.05)
-        assert matches == 10
+    def always(authorization, expected):
+        assert {status(authorization) for _ in range(20)} == {expected}
 
     assert edge(**{**settings, "reload_command": base}) == 0  # first start; it daemonises once it listens
     try:
         old = STORE["/example/alpha"]
-        assert status(f"Bearer {old}") == status(f"Bearer {STORE['/example/beta']}") == 200
+        assert status(f"Bearer {old}") == status(f"bEARER {STORE['/example/beta']}") == 200
         assert seen == [("Bearer upstream-key", "alpha"), ("Bearer upstream-key", "beta")]
         for wrong in (None, "Bearer ", f"Bearer {old}x", f"Bearer x{old}", f"Bearer {old.upper()}",
                       f"Bearer {old.replace('.', 'X')}", old, "Bearer upstream-key"):
@@ -180,8 +179,18 @@ http {{
 
         store["/example/alpha"] = "alpha-rotated"
         assert edge(**settings) == 0
-        eventually("Bearer alpha-rotated", 200)
-        eventually(f"Bearer {old}", 401)
+        always("Bearer alpha-rotated", 200)
+        always(f"Bearer {old}", 401)
+        assert edge(**{**settings, "reload_command": ["false"]}) == 0, "a run right after a reload changes nothing"
+
+        # A first generation that nginx serves but no run recorded, then a refused run.
+        edge.confirmed.unlink()
+        del store["/example/beta"]
+        assert edge(**settings) == 2
+        subprocess.run([*base, "-t"], check=True, capture_output=True)
+        store["/example/beta"] = STORE["/example/beta"]
+        assert edge(**{**settings, "reload_command": ["false"]}) == 0
+        assert edge.confirmed.read_bytes() == edge.live.read_bytes()
 
         confirmed = edge.live.read_bytes()
         store["/example/alpha"] = "alpha-third"
@@ -202,7 +211,7 @@ http {{
         assert edge(**settings) == 2
         broken.write_text("")
         assert edge(**settings) == 0
-        eventually("Bearer alpha-third", 200)
+        always("Bearer alpha-third", 200)
         log = (tmp_path / "error.log").read_text()
         assert "no_such_directive" in log
         assert not [value for value in [*STORE.values(), "alpha-rotated", "alpha-third"] if value in log]
@@ -248,6 +257,10 @@ def test_unusable_secret_changes_nothing(edge, store, capfd, parameter, value, c
     {"consumers": [{"name": 'a" "b', "parameter": "/example/alpha"}]},
     {"consumers": [{"name": "alpha", "parameter": "pasted-secret"}]},
     {"status_url": "http://example.com:80/generation"},
+    {"status_url": "http://127.0.0.1:65536/generation"},
+    {"status_url": "http://127.0.0.1:0/generation"},
+    {"confirm_seconds": float("inf")},
+    {"confirm_seconds": float("nan")},
     {"test_command": []},
     {"unknown": 1},
 ])
@@ -299,34 +312,66 @@ def test_reloads_only_when_the_store_or_the_served_generation_differs(edge, stor
     edge.loaded.write_text("")
     assert edge() == 0
     assert edge.calls() == ["test", "reload"]
-    second = edge.settled()
-    assert second != first
-    edge.loaded.write_text("")
-    store["/example/alpha"] = ""
-    assert edge() == 2
-    assert edge.settled() == second
+    assert edge.settled() != first
 
 
-@pytest.mark.parametrize("changes, code", [
-    ({"test_command": ["false"]}, "nginx_test_failed"),
-    ({"reload_command": ["false"]}, "nginx_reload_failed"),
-    ({"reload_command": ["true"]}, "generation_not_served"),
+@pytest.mark.parametrize("changes, code, kept", [
+    ({"test_command": ["false"]}, "nginx_test_failed", False),
+    ({"reload_command": ["false"]}, "nginx_reload_failed", True),
+    ({"reload_command": ["true"]}, "generation_not_served", True),
 ])
-def test_failed_activation_restores_the_confirmed_generation(edge, store, capfd, changes, code):
-    """A rejected generation left on disk for the next nginx restart, or a reload's exit 0 taken as serving."""
-    assert edge(**changes) == 2
-    assert refusal(capfd, store)["code"] == code
-    assert not edge.live.exists()
+def test_failed_activation_never_leaves_a_worse_file(edge, store, capfd, changes, code, kept):
+    """A rejected or missing file at the next nginx restart, or a reload's exit 0 taken as serving."""
+    def refused():
+        capfd.readouterr()
+        assert edge(**changes) == 2
+        record = refusal(capfd, store)
+        assert record["code"] == code
+        return record["previous_served"]
+
+    assert not refused()
+    assert edge.live.exists() is kept, "with no predecessor, only a file that nginx rejected is removed"
     assert not edge.confirmed.exists()
     assert edge() == 0
     before = edge.settled()
     store["/example/alpha"] = "alpha-new"
-    capfd.readouterr()
-    assert edge(**changes) == 2
-    assert refusal(capfd, store)["code"] == code
+    assert refused(), "nginx went on serving the confirmed generation"
     assert edge.settled() == before
+    edge.confirmed.unlink()
+    refused()
+    assert edge.live.read_bytes() == before, "with no confirmed generation, the file found is put back"
     assert edge() == 0
     assert b"alpha\\-new" in edge.settled()
+
+
+@pytest.mark.parametrize("established", [True, False])
+def test_unwritable_record_is_refused_and_settled_later(edge, store, capfd, monkeypatch, established):
+    """A full disk after activation deleting the file that nginx serves."""
+    if established:
+        assert edge() == 0
+        before = edge.settled()
+        store["/example/alpha"] = "alpha-new"
+        capfd.readouterr()
+    write = edge_secrets._write
+
+    def full(path, content):
+        if path == edge.confirmed:
+            raise OSError("full")
+        write(path, content)
+
+    monkeypatch.setattr(edge_secrets, "_write", full)
+    assert edge() == 2
+    assert refusal(capfd, store)["code"] == "record_unwritable"
+    if established:
+        assert edge.settled() == before
+    else:
+        assert edge.live.read_bytes() == edge.loaded.read_bytes()
+        assert edge() == 2
+        assert edge.calls() == []
+    monkeypatch.setattr(edge_secrets, "_write", write)
+    assert edge() == 0
+    assert edge.calls() == (["test", "reload"] if established else [])
+    edge.settled()
 
 
 def test_a_second_run_waits_for_the_first(edge, store):
@@ -372,33 +417,46 @@ def killed_at(edge, point, when, **changes):
 
             os.replace = dying(os.replace)
             edge_secrets._run = dying(edge_secrets._run)
-            edge_secrets._confirm = dying(edge_secrets._confirm)
+            edge_secrets._settles = dying(edge_secrets._settles)
             edge(**changes)
         finally:
             os._exit(0)
     return os.WEXITSTATUS(os.waitpid(child, 0)[1]) == 9
 
 
-@pytest.mark.parametrize("next_run_succeeds", [True, False])
 @pytest.mark.parametrize("when", ["before", "after"])
-@pytest.mark.parametrize("changes, steps", [
-    ({}, 5),  # swap, test, reload, confirm, record
-    ({"test_command": ["false"]}, 3),  # swap, test, swap back
-    ({"reload_command": ["true"]}, 7),  # swap, test, reload, confirm, swap back, reload, confirm
+@pytest.mark.parametrize("established, changes, steps", [
+    (True, {}, 5),  # swap, test, reload, confirm, record
+    (True, {"test_command": ["false"]}, 4),  # swap, test, swap back, confirm
+    (True, {"reload_command": ["true"]}, 7),  # swap, test, reload, confirm, swap back, reload, confirm
+    (False, {}, 5),
+    (False, {"test_command": ["false"]}, 2),  # the rejected file is removed
+    (False, {"reload_command": ["true"]}, 4),  # the tested file stays
 ])
-def test_killed_run_is_settled_by_the_next(edge, store, changes, steps, when, next_run_succeeds):
-    """A run killed at any step leaving a state that a later run records, restores or reports as fine."""
-    assert edge() == 0
+def test_killed_run_then_refused_run_then_healthy_run(edge, store, established, changes, steps, when):
+    """A run killed at any step, and refusals after it, leaving no file for nginx to start with or no way back."""
     for point in range(1, steps + 2):
-        before = edge.settled()
+        shutil.rmtree(edge.directory, ignore_errors=True)
+        edge.loaded.unlink(missing_ok=True)
+        store["/example/alpha"] = "alpha-old"
+        before = None
+        if established:
+            assert edge() == 0
+            before = edge.settled()
         store["/example/alpha"] = token = f"alpha-{point}"
         assert killed_at(edge, point, when, **changes) == (point <= steps)
-        confirmed = edge.confirmed.read_bytes()
-        assert confirmed == before or re.escape(token).encode() in confirmed
-        if next_run_succeeds:
-            assert edge() == 0
-            assert re.escape(token).encode() in edge.settled()
-        else:
-            store["/example/alpha"] = ""
-            assert edge() == 2
-            assert edge.settled() == confirmed
+        left = edge_secrets._read(edge.live)
+        confirmed = edge_secrets._read(edge.confirmed)
+        assert confirmed in (before, left)
+
+        store["/example/alpha"] = ""
+        assert edge() == 2
+        assert edge_secrets._read(edge.live) == left, "a run that wrote nothing touches nothing"
+        store["/example/alpha"] = "alpha-later"
+        assert edge(test_command=["false"]) == 2
+        assert edge_secrets._read(edge.live) == (confirmed or left)
+        assert edge_secrets._read(edge.confirmed) == confirmed
+
+        store["/example/alpha"] = token
+        assert edge() == 0
+        assert re.escape(token).encode() in edge.settled()
