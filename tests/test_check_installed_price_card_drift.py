@@ -166,3 +166,12 @@ def test_price_drift_output_matches_the_predecessor_cli_fixture() -> None:
     assert (result.returncode, result.stdout, result.stderr) == (
         expected["returncode"], expected["stdout"].encode(), expected["stderr"].encode(),
     )
+
+
+def test_price_card_rejects_boolean_rates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    price_card = tmp_path / "pricing.yaml"
+    price_card.write_text(_cards(("example", 100)).replace("input_per_1m: 100", "input_per_1m: true"))
+    assert drift.main(["--installed", str(price_card), "--latest", str(price_card)]) == 2
+    assert "input_per_1m" in capsys.readouterr().err
