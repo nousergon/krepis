@@ -23,11 +23,12 @@ MASTER_KEY = "sk-test-master-value"
 def restore_input_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """serve and reconcile export their inputs; keep them out of other tests."""
     for name in ("LLM_MODEL_REGISTRY_PATH", "LITELLM_PROVIDER_RPM_PATH", "LITELLM_PROXY_SETTINGS_PATH", "CONFIG_DIR"):
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name, "")  # recorded, so teardown removes what the test exports
+        monkeypatch.delenv(name)
 
 
 def document(root: Path = Path("/srv/example")) -> dict[str, object]:
-    checkout = root / "registry-checkout"
+    release = root / "release"
     return {
         "deploy": {"release": {"version": "1.2.3", "lock_sha256": "0" * 64}},
         "router": {
@@ -40,10 +41,9 @@ def document(root: Path = Path("/srv/example")) -> dict[str, object]:
             "listen": {"host": "127.0.0.1", "port": 4000},
             "secrets": {"master_key": "/example/router/master-key"},
             "inputs": {
-                "checkout": str(checkout),
-                "registry": "registry/models.yaml",
-                "provider_rpm": str(checkout / "settings" / "provider-rpm.json"),
-                "proxy_settings": str(checkout / "settings" / "proxy-settings.json"),
+                "registry": str(release / "models.yaml"),
+                "provider_rpm": str(release / "provider-rpm.json"),
+                "proxy_settings": str(release / "proxy-settings.json"),
             },
             "environment": {"PRISMA_HEALTH_WATCHDOG_INTERVAL_SECONDS": "3600"},
         },
@@ -104,8 +104,6 @@ def capture_exec(calls: list[tuple[str, list[str], dict[str, str]]]) -> Callable
 
 
 def stub_generation(monkeypatch: pytest.MonkeyPatch, root: Path, *, ok: bool) -> None:
-    monkeypatch.setattr(host, "refresh_checkout", lambda _router: True)
-
     def regenerate() -> bool:
         if ok:
             target = root / "litellm"
@@ -201,38 +199,40 @@ def test_prisma_generate_runs_only_for_an_ungenerated_client(tmp_path: Path) -> 
     assert len(ran) == 1  # a generated client costs one import probe
 
 
-def test_reconcile_does_not_run_on_a_checkout_off_its_branch(
+def test_reconcile_applies_a_new_release_without_a_git_repository(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A release directory has no Git repository; generation must not need one to pick up new inputs."""
     deployment = router(tmp_path)
-    checkout = deployment.router.inputs.checkout
-    subprocess.run(["git", "init", "-q", "-b", "stale-branch", checkout], check=True)
-    monkeypatch.setattr(reconcile_litellm_config, "main", pytest.fail)
-    assert host.reconcile(deployment.router) == 2
-    outcomes = [json.loads(line)["outcome"] for line in capsys.readouterr().err.splitlines()]
-    assert outcomes == ["wrong_branch", "could_not_run"]
+    checks = iter([1, 0])
+    release = Path(deployment.router.inputs.registry)
+    release.parent.mkdir()
+    release.write_text("models: []\n")
+    generated: list[list[str]] = []
 
+    def checked(_path: Path) -> int:
+        return next(checks)
 
-def test_reconcile_fast_forwards_the_registry_before_checking_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    deployment = router(tmp_path)
-    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
-    origin = tmp_path / "origin"
-    subprocess.run([*git, "init", "-q", "-b", "main", str(origin)], check=True)
-    subprocess.run([*git, "-C", str(origin), "commit", "-q", "--allow-empty", "-m", "one"], check=True)
-    checkout = deployment.router.inputs.checkout
-    subprocess.run(["git", "clone", "-q", str(origin), checkout], check=True)
-    subprocess.run([*git, "-C", str(origin), "commit", "-q", "--allow-empty", "-m", "merged"], check=True)
-    seen: list[str] = []
+    def restarted(_path: Path) -> bool:
+        return True
 
-    def checked(argv: list[str]) -> int:
-        head = ["git", "-C", checkout, "log", "-1", "--format=%s"]
-        seen.append(subprocess.run(head, check=True, capture_output=True, text=True).stdout.strip())
-        return 0
+    def generate(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        generated.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "model_list: []\n", "")
 
-    monkeypatch.setattr(reconcile_litellm_config, "main", checked)
+    monkeypatch.setattr(reconcile_litellm_config, "_run_provenance_check", checked)
+    monkeypatch.setattr(reconcile_litellm_config, "_restart_litellm", restarted)
+    monkeypatch.setattr(reconcile_litellm_config.subprocess, "run", generate)
     assert host.reconcile(deployment.router) == 0
-    assert seen == ["merged"]
-    outcomes = [json.loads(line)["outcome"] for line in capsys.readouterr().err.splitlines()]
-    assert outcomes == ["ok", "fresh_or_fixed"]
+    assert generated[0][-1] == "--working-tree"  # the installed file; there is no commit to read
+    assert json.loads(capsys.readouterr().err.splitlines()[-1])["outcome"] == "fresh_or_fixed"
+
+
+def test_reconcile_reports_unknown_when_an_input_is_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = tmp_path / "litellm" / reconcile_litellm_config.CONFIG_FILENAME
+    config.parent.mkdir(parents=True)
+    config.write_text("model_list: []\n")
+    assert host.reconcile(router(tmp_path).router) == 2
+    assert json.loads(capsys.readouterr().err.splitlines()[-1])["outcome"] == "could_not_run"

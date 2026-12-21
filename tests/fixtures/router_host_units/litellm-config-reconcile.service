@@ -10,5 +10,5 @@ User=router
 Group=router
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/srv/example/litellm /srv/example/registry-checkout
+ReadWritePaths=/srv/example/litellm
 TimeoutStartSec=60

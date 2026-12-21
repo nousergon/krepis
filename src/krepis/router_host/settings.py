@@ -30,23 +30,11 @@ class Secrets(StrictModel):
 
 
 class Inputs(StrictModel):
-    checkout: UnitPath = Field(description="Git checkout that holds the model registry.")
-    branch: str = "main"
-    registry: str = Field(description="Registry path inside the checkout.")
+    """Files of the installed release that the proxy config is generated from."""
+
+    registry: UnitPath
     provider_rpm: UnitPath
     proxy_settings: UnitPath
-
-    @field_validator("registry")
-    @classmethod
-    def _inside_checkout(cls, value: str) -> str:
-        path = PurePosixPath(value)
-        if path.is_absolute() or ".." in path.parts:
-            raise ValueError("registry must be a relative path inside the checkout")
-        return value
-
-    @property
-    def registry_path(self) -> str:
-        return str(PurePosixPath(self.checkout) / self.registry)
 
 
 class Listen(StrictModel):
@@ -81,7 +69,7 @@ class Router(StrictModel):
     def input_environment(self) -> dict[str, str]:
         """What the existing generator, checker and reconcile read."""
         return {
-            "LLM_MODEL_REGISTRY_PATH": self.inputs.registry_path,
+            "LLM_MODEL_REGISTRY_PATH": self.inputs.registry,
             "LITELLM_PROVIDER_RPM_PATH": self.inputs.provider_rpm,
             "LITELLM_PROXY_SETTINGS_PATH": self.inputs.proxy_settings,
             "CONFIG_DIR": self.config_dir,

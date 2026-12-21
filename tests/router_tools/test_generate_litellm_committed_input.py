@@ -123,17 +123,13 @@ def test_provenance_names_the_canonical_path_and_the_committed_sha(
     assert prov["registry_sha256"] != hashlib.sha256(canonical.read_bytes()).hexdigest()
 
 
-def test_reconcile_inherits_the_committed_default():
-    """The reconcile loop shells out to this CLI, so it must inherit the mode."""
+def test_reconcile_in_a_checkout_never_reads_local_edits(repo_with_dirty_registry, monkeypatch):
+    """Production regeneration inside a checkout must use the committed registry."""
     from krepis import reconcile_litellm_config
 
-    source = Path(reconcile_litellm_config.__file__).read_text()
-    assert '"krepis.generate_litellm_proxy_config"' in source
-    assert "--working-tree" not in source, (
-        "reconcile must not opt the production regeneration path back into "
-        "mutable working-tree bytes"
-    )
-
+    registry = repo_with_dirty_registry / "fixtures" / "LLM_MODEL_REGISTRY.yaml"
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry))
+    assert reconcile_litellm_config._registry_args() == []
 
 def _case_not_a_git_work_tree_raises_rather_than_falling_back(tmp_path: Path):
     """The silent fallback IS the defect — it must not exist."""

@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from krepis import check_router_config_provenance as prov
+from krepis import model_registry
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +72,16 @@ def _run_provenance_check(config_path: Path) -> int:
     return res.returncode
 
 
+def _registry_args() -> list[str]:
+    """Inside a Git checkout, the generator's default: the committed registry, never local edits.
+
+    An installed release holds the committed file and no repository, so there it reads the file.
+    """
+    registry = model_registry.find_registry(configured_only=True).absolute()
+    in_checkout = any((parent / ".git").exists() for parent in registry.parents)
+    return [] if in_checkout else ["--working-tree"]
+
+
 def regenerate_config() -> bool:
     """Regenerate the config to the durable path. Returns True on success."""
     config_dir = Path(os.environ.get("CONFIG_DIR", DEFAULT_CONFIG_DIR))
@@ -79,11 +90,12 @@ def regenerate_config() -> bool:
     tmp_path = config_dir / f"{CONFIG_FILENAME}.tmp.{int(time.time())}"
     final_path = config_dir / CONFIG_FILENAME
 
-    cmd = [
-        GEN_PYTHON,
-        "-m",
-        "krepis.generate_litellm_proxy_config",
-    ]
+    try:
+        source = _registry_args()
+    except OSError as exc:
+        log.error("config regeneration failed: %s", exc)
+        return False
+    cmd = [GEN_PYTHON, "-m", "krepis.generate_litellm_proxy_config", *source]
     try:
         res = subprocess.run(
             cmd, capture_output=True, text=True, timeout=REGENERATE_TIMEOUT

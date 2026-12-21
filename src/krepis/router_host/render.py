@@ -59,7 +59,7 @@ User={router.user}
 Group={router.user}
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths={router.config_dir} {router.inputs.checkout}
+ReadWritePaths={router.config_dir}
 TimeoutStartSec={unit.reconcile_timeout_s}
 """
     timer = f"""[Unit]

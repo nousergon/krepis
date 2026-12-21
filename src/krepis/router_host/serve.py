@@ -1,11 +1,12 @@
 """Start the LiteLLM proxy, and reconcile it, from the router host config.
 
-``serve`` resolves the master key and key-store DSN by SSM name, refreshes the
-registry checkout, regenerates the proxy config with the existing generator,
-ensures the Prisma client exists when a key store is configured, then execs
-litellm with a clean environment. ``reconcile`` refreshes the checkout and runs
-the existing :mod:`krepis.reconcile_litellm_config`, whose provenance step is
-:mod:`krepis.check_router_config_provenance`.
+The registry and settings are files of the installed release; whatever deploys
+the release updates them. ``serve`` resolves the master key and key-store DSN by
+SSM name, regenerates the proxy config with the existing generator, ensures the
+Prisma client exists when a key store is configured, then execs litellm with a
+clean environment. ``reconcile`` runs the existing
+:mod:`krepis.reconcile_litellm_config`, which restarts litellm only when those
+files would generate a different config.
 
 Each key step writes one JSON line to stderr: ``step``, ``target``,
 ``outcome`` and ``run_id`` (systemd's ``INVOCATION_ID``). Values are never logged.
@@ -38,25 +39,6 @@ class Refused(Exception):
 def log(step: str, target: str, outcome: str, **detail: object) -> None:
     record = {"step": step, "target": target, "outcome": outcome, "run_id": RUN_ID, **detail}
     print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
-
-
-def refresh_checkout(router: Router) -> bool:
-    """Fast-forward the registry checkout; False (logged) when it cannot."""
-    checkout, branch = router.inputs.checkout, router.inputs.branch
-    head = subprocess.run(
-        ["git", "-C", checkout, "rev-parse", "--abbrev-ref", "HEAD"], check=False, capture_output=True, text=True
-    )
-    if head.returncode != 0 or head.stdout.strip() != branch:
-        log("refresh_checkout", checkout, "wrong_branch", branch=head.stdout.strip() or None, want=branch)
-        return False
-    pull = subprocess.run(
-        ["git", "-C", checkout, "pull", "--ff-only", "origin", branch], check=False, capture_output=True, text=True
-    )
-    if pull.returncode != 0:
-        log("refresh_checkout", checkout, "failed", reason=pull.stderr.strip()[-300:])
-        return False
-    log("refresh_checkout", checkout, "ok")
-    return True
 
 
 def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, str]:
@@ -137,7 +119,6 @@ def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
           execve: Callable[[str, list[str], dict[str, str]], NoReturn] = os.execve) -> NoReturn:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s [%(name)s] %(message)s")
     secrets = resolve_secrets(router, fetch or partial(ssm_secret, region=router.region))
-    _ = refresh_checkout(router)  # A stale checkout still generates; the reconcile reports it.
     config = generate_config(router)
     if "DATABASE_URL" in secrets:
         ensure_prisma_client(router, run)
@@ -155,12 +136,9 @@ def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
 
 
 def reconcile(router: Router) -> int:
-    """Refresh the checkout, then run the existing reconcile (exit 2: could not run)."""
+    """Restart litellm if the installed inputs would now generate another config (exit 2: unknown)."""
     os.environ.update(router.input_environment())
-    if not refresh_checkout(router):
-        log("reconcile", router.inputs.registry_path, "could_not_run")
-        return 2
     code = reconcile_litellm_config.main([])
-    log("reconcile", router.inputs.registry_path, {0: "fresh_or_fixed", 1: "failed"}.get(code, "could_not_run"),
+    log("reconcile", router.inputs.registry, {0: "fresh_or_fixed", 1: "failed"}.get(code, "could_not_run"),
         exit=code)
     return code
