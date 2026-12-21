@@ -11,7 +11,7 @@ from typing import Annotated, Optional, cast
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from krepis._registry_check_inputs import (
-    InputError, MembershipRegistryInput, Name, load_input, model_document,
+    InputError, MembershipRegistryInput, ModelRow, Name, load_input, model_document,
 )
 from krepis.model_registry import entry_transport
 
@@ -33,13 +33,25 @@ def _mapping(value: object) -> Config | None:
     return cast(Config, value)
 
 
-class _Tier(BaseModel):
+class _CapabilityFlags(BaseModel):
     model_config = ConfigDict(extra="allow", strict=True)
 
-    group: Optional[Name] = None
     structured_outputs: bool = False
     tool_choice: bool = False
     web_search: bool = False
+
+
+class _Tier(_CapabilityFlags):
+    group: Optional[Name] = None
+
+
+class _TierModel(ModelRow):
+    params: Optional[_CapabilityFlags] = None
+    capabilities: Optional[_CapabilityFlags] = None
+
+
+class _TierRegistry(MembershipRegistryInput):
+    models: list[_TierModel]  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 _TIERS = TypeAdapter(Annotated[dict[Name, _Tier], Field(min_length=1)])
@@ -160,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         tiers = load_input(tiers_path, _tiers)
         registry = load_input(
-            registry_path, MembershipRegistryInput.model_validate
+            registry_path, _TierRegistry.model_validate
         ).model_dump(exclude_unset=True)
     except InputError as exc:
         return exc.report()
