@@ -6,18 +6,19 @@ units install (`[Install]`), restarts nothing, and proves a release live by this
 the active release's own interpreter validates the active release's configuration, and every
 installed timer is active. A release whose `deploy.release.staged` is set is rendered and
 qualified only; its units stay owned by another deployer until the commit that clears it.
+
+host_release comes from the agent-slot-host extra, so it is loaded only when a deploy runs.
 """
 
 from __future__ import annotations
 
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from importlib import import_module
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 import yaml
-from nousergon_lib import host_release
-from nousergon_lib.host_release import HealthObservation, ReleasePin, ReleaseSpec, Run
 
 from .settings import Deployment, Release
 
@@ -25,14 +26,35 @@ from .settings import Deployment, Release
 UNIT_USER = "root"
 #: The one credential mode the deploy mints: read access to its source repository.
 CREDENTIAL_MODE = "deploy"
+Run = Callable[[Sequence[str]], str]
 
 
-def load_pin(config: Path) -> ReleasePin:
+class HostRelease(Protocol):
+    """The parts of `nousergon_lib.host_release` this module calls."""
+
+    def ReleasePin(self, version: str, lock_sha256: str, staged: bool) -> object: ...
+
+    def HealthObservation(self, pid: str | None, config: str | None) -> object: ...
+
+    def ReleaseSpec(self, **facts: object) -> object: ...
+
+    def installable(self, directory: Path) -> tuple[str, ...]: ...
+
+    def main(self, spec: object) -> int: ...
+
+    def describe(self, product: str, namespace: str, alarm: Path | None) -> int: ...
+
+
+def host_release() -> HostRelease:
+    """The shared deployer, from the agent-slot-host extra."""
+    return cast(HostRelease, import_module("nousergon_lib.host_release"))
+
+
+def release_pin(config: Path) -> Release:
     """The release pin alone, so a running deployer can read a newer release's configuration;
     that release's own interpreter validates the whole file when it is qualified."""
     document = cast(dict[str, dict[str, object]], yaml.safe_load(config.read_text(encoding="utf-8")))
-    release = Release.model_validate(document["deploy"]["release"])
-    return ReleasePin(release.version, release.lock_sha256, release.staged)
+    return Release.model_validate(document["deploy"]["release"])
 
 
 def agent_slot(release: Path, config_name: str, *argv: str) -> list[str]:
@@ -41,12 +63,16 @@ def agent_slot(release: Path, config_name: str, *argv: str) -> list[str]:
     return [str(release / "venv/bin/python"), "-I", "-m", "krepis.agent_slot", *argv, "--config", str(config)]
 
 
-def spec(deployment: Deployment) -> ReleaseSpec:
+def spec(deployment: Deployment, lib: HostRelease) -> object:
     deploy = deployment.deploy
     source = deploy.source
     name = deploy.config_name
     root = Path(deploy.root)
     owner, repository = deploy.owner_and_name
+
+    def load_pin(config: Path) -> object:
+        pin = release_pin(config)
+        return lib.ReleasePin(pin.version, pin.lock_sha256, pin.staged)
 
     def credential_helper(bin_dir: Path) -> str:
         root.mkdir(parents=True, exist_ok=True)
@@ -67,16 +93,16 @@ def spec(deployment: Deployment) -> ReleaseSpec:
     def qualify_argv(release: Path) -> Sequence[Sequence[str]]:
         return [agent_slot(release, name, "config", "check")]
 
-    def health_probe(current: Path, run: Run) -> HealthObservation:
+    def health_probe(current: Path, run: Run) -> object:
         release = current.resolve()
         _ = run(agent_slot(release, name, "config", "check"))
-        if not load_pin(release / "config" / name).staged:
-            timers = [unit for unit in host_release.installable(release / "systemd") if unit.endswith(".timer")]
+        if not release_pin(release / "config" / name).staged:
+            timers = [unit for unit in lib.installable(release / "systemd") if unit.endswith(".timer")]
             if timers:
                 _ = run(["systemctl", "is-active", "--quiet", *timers])
-        return HealthObservation(pid=None, config=str(release / "config" / name))
+        return lib.HealthObservation(None, str(release / "config" / name))
 
-    return ReleaseSpec(
+    return lib.ReleaseSpec(
         product=deployment.systemd.agent,
         lock_path=Path(source.lock),
         user=UNIT_USER,
@@ -102,9 +128,10 @@ def spec(deployment: Deployment) -> ReleaseSpec:
 def main(deployment: Deployment) -> int:
     """One reconciliation under the host deploy lock; its result is published as host_release's
     `<agent>_deploy` envelope and `<agent>_deploy_ok` metric."""
-    return host_release.main(spec(deployment))
+    lib = host_release()
+    return lib.main(spec(deployment, lib))
 
 
 def contract(deployment: Deployment, alarm: Path | None) -> int:
     """Print the deploy contract, or check an alarm definition against it."""
-    return host_release.describe(deployment.systemd.agent, deployment.deploy.metric_namespace, alarm)
+    return host_release().describe(deployment.systemd.agent, deployment.deploy.metric_namespace, alarm)
