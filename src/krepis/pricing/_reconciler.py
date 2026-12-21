@@ -49,12 +49,14 @@ Each consumer maps these to its own schema (registry: ``cost_per_1m_input``,
 
 from __future__ import annotations
 
-import json
 import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Optional, SupportsFloat, SupportsIndex, Union, cast
+from typing import Annotated, Optional, SupportsFloat, SupportsIndex, Union, cast
 
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+from krepis._registry_check_inputs import Name, load_input, read_input
 from krepis.model_registry import LITELLM_CACHE_READ_PRICE_FIELDS, LITELLM_PRICE_FIELDS
 
 Document = Mapping[str, object]
@@ -109,47 +111,85 @@ class UnknownOpenRouterModel(ReconcileError):
 # ── upstream loaders ────────────────────────────────────────────────────────
 
 
-def _fetch_json(url: str) -> object:
-    """GET *url* over HTTPS and decode JSON. Any failure is fatal.
+class _LiteLLMCard(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
 
-    The scheme is enforced rather than assumed: ``urlopen`` will happily
-    open ``file:`` and other schemes, so a URL reaching here from anywhere
-    but the two module constants could read local disk and pass it off as
-    upstream pricing. This function decides prices — the cheap guard is
-    worth more than the assumption that callers behave.
-    """
+    input_cost_per_token: Optional[float] = None
+    output_cost_per_token: Optional[float] = None
+    cache_read_input_token_cost: Optional[float] = None
+    input_cost_per_token_cache_hit: Optional[float] = None
+    max_input_tokens: Optional[int] = None
+    max_output_tokens: Optional[int] = None
+    supports_prompt_caching: Optional[bool] = None
+    supports_function_calling: Optional[bool] = None
+    supports_response_schema: Optional[bool] = None
+
+
+class _OpenRouterPricing(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    prompt: Optional[float] = None
+    completion: Optional[float] = None
+    input_cache_read: Optional[float] = None
+
+
+class _OpenRouterProvider(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    max_completion_tokens: Optional[int] = None
+
+
+class _OpenRouterModel(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    id: Name
+    pricing: Optional[_OpenRouterPricing] = None
+    top_provider: Optional[_OpenRouterProvider] = None
+    context_length: Optional[int] = None
+
+
+class _OpenRouterCatalogue(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    data: list[_OpenRouterModel]
+
+
+_LITELLM_CATALOGUE = TypeAdapter(Annotated[dict[Name, _LiteLLMCard], Field(min_length=1)])
+
+
+def _fetch_text(url: str) -> str:
     if not url.startswith("https://"):
-        raise ReconcileError(
-            f"refusing to fetch {url!r}: only https:// sources are permitted"
-        )
-    try:
-        with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT) as resp:  # noqa: S310 — scheme enforced above
-            if resp.status != 200:
-                raise ReconcileError(f"{url} returned HTTP {resp.status}")
-            return json.loads(resp.read().decode("utf-8"))
-    except ReconcileError:
-        raise
-    except Exception as exc:  # network, DNS, TLS, JSON — all fatal
-        raise ReconcileError(f"could not load {url}: {exc}") from exc
+        raise ValueError("only HTTPS sources are permitted")
+    with urllib.request.urlopen(url, timeout=_HTTP_TIMEOUT) as response:  # noqa: S310
+        if response.status != 200:
+            raise OSError(f"HTTP {response.status}")
+        return response.read().decode("utf-8")
 
 
 def load_litellm_prices(offline: Optional[str] = None) -> Catalogue:
-    """Return the litellm price database keyed by litellm model name."""
+    """Return the validated LiteLLM price database keyed by model name."""
     if offline:
-        return cast(Catalogue, json.loads(Path(offline).read_text()))
-    return cast(Catalogue, _fetch_json(_LITELLM_URL))
+        cards = load_input(Path(offline), _LITELLM_CATALOGUE.validate_python, format="json")
+    else:
+        cards = read_input(
+            _LITELLM_URL, lambda: _fetch_text(_LITELLM_URL),
+            _LITELLM_CATALOGUE.validate_python, format="json",
+        )
+    return {name: card.model_dump(exclude_unset=True) for name, card in cards.items()}
 
 
 def load_openrouter_models(offline: Optional[str] = None) -> Catalogue:
-    """Return OpenRouter's model catalogue keyed by model id (slug)."""
+    """Return the validated OpenRouter model catalogue keyed by slug."""
     if offline:
-        doc = cast(Document, json.loads(Path(offline).read_text()))
+        catalogue = load_input(Path(offline), _OpenRouterCatalogue.model_validate, format="json")
     else:
-        doc = cast(Document, _fetch_json(_OPENROUTER_URL))
+        catalogue = read_input(
+            _OPENROUTER_URL, lambda: _fetch_text(_OPENROUTER_URL),
+            _OpenRouterCatalogue.model_validate, format="json",
+        )
     return {
-        cast(str, model["id"]): model
-        for model in cast("list[Document]", doc.get("data", []))
-        if "id" in model
+        model.id: model.model_dump(exclude_unset=True)
+        for model in catalogue.data
     }
 
 
