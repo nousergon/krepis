@@ -194,15 +194,15 @@ def test_a_lost_check_record_fails_the_run(monkeypatch, tmp_path):
 
 
 def test_an_error_that_quotes_the_key_is_reported_without_it(monkeypatch, tmp_path, capsys, caplog):
-    monkeypatch.setattr(provider_spend.run, "__kwdefaults__", {"get": provider_spend.http_get})
+    def quoting(_period, key):  # As the HTTP stack does for a key with a trailing newline.
+        raise ValueError(f"Invalid header value: Bearer {key}")
     checks: list[str] = []
     path = tmp_path / "config.yaml"
     path.write_text(CONFIG)
-    monkeypatch.setattr(cli, "ssm_secret", lambda *_, **__: "hidden-value\n")  # The HTTP stack quotes this header in its error.
+    monkeypatch.setattr(provider_spend.run, "__kwdefaults__", {"get": quoting})
+    monkeypatch.setattr(cli, "ssm_secret", lambda *_, **__: "hidden-value")
     monkeypatch.setattr(cli, "publisher", lambda *_: None)
     monkeypatch.setattr(cli, "report", lambda _id, _label, error, *_: checks.append(error) or True)
-    with pytest.raises(Exception, match="hidden-value"):
-        provider_spend.http_get("2030.03", "hidden-value\n")
     assert cli.main(["provider-spend", "--config", str(path)]) == 2
     assert len(checks) == 1 and checks[0].startswith("failed: ")
     assert "hidden-value" not in "".join([*checks, *capsys.readouterr(), caplog.text])
