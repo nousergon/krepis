@@ -1,0 +1,14 @@
+# Synthetic registry for comparison with the predecessor CLI output.
+schema_version: 1
+model_groups:
+  example: [sample]
+models:
+  - id: sample
+    provider: example
+    route: direct
+    model: synthetic
+    group: example
+    status: active
+    excluded_from_group: example
+    excluded_from_group_reason: Temporarily unavailable
+    cost_per_1m_input: 12

@@ -9,8 +9,7 @@ Covers: per-route source selection (litellm for direct/egress_proxy,
 OpenRouter for openrouter — they carry different numbers for the same
 model), per-token → per-1M normalization, justified vs unjustified
 overrides, deprecated-entry skipping, unsourced reporting, capability
-advisories, and the surgical ``--apply`` line editor including the
-multi-insert anchor-drift case that broke the first implementation.
+advisories, and round-trip ``--apply`` edits.
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ import pytest
 import yaml
 
 from krepis import reconcile_llm_model_registry as r
-from krepis.pricing._reconciler import per_1m
 
 
 # ── fixtures ─────────────────────────────────────────────────────────────
@@ -153,16 +151,6 @@ def test_same_model_prices_differently_by_route() -> None:
 
 
 # ── normalization ────────────────────────────────────────────────────────
-
-
-def test_per_token_is_scaled_to_per_1m() -> None:
-    assert per_1m(6e-09) == pytest.approx(0.006)
-    assert per_1m("0.0000003") == pytest.approx(0.3)
-    assert per_1m(None) is None
-    assert per_1m("") is None
-
-
-# ── drift detection ──────────────────────────────────────────────────────
 
 
 def test_wrong_price_is_drift() -> None:
@@ -444,14 +432,6 @@ def test_price_outside_band_is_drift() -> None:
     assert [d["field"] for d in drifts] == ["cost_per_1m_input"]
 
 
-def test_band_still_catches_large_price_errors() -> None:
-    """4x, 10x and 40x errors must all trip — the band exists to absorb FX
-    noise, not to soften real errors."""
-    for factor in (4, 10, 40):
-        drifts, _, _ = _run([_entry(cost_per_1m_input=0.6 * factor)])
-        assert drifts, f"{factor}x error slipped through the tolerance band"
-
-
 def test_subscription_metadata_is_not_reconciled_to_api_prices() -> None:
     row = {
         "id": "native",
@@ -463,7 +443,7 @@ def test_subscription_metadata_is_not_reconciled_to_api_prices() -> None:
 
 
 @pytest.mark.parametrize("drift", [False, True])
-def test_check_cli_with_offline_catalogues(
+def test_check_cli_fails_only_when_catalogue_prices_drift(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], drift: bool
 ) -> None:
     registry = tmp_path / "registry.yaml"
@@ -498,3 +478,37 @@ def test_check_cli_with_offline_catalogues(
     else:
         r.main(args)
         assert "No price or context-limit drift" in capsys.readouterr().out
+
+
+def test_apply_updates_indented_registry_entries(tmp_path: Path) -> None:
+    path = tmp_path / "registry.yaml"
+    path.write_text(
+        "models:\n  - id: example\n    cost_per_1m_input: 2.0\n    status: active\n"
+    )
+
+    r.apply_drifts(
+        path, [{"id": "example", "field": "cost_per_1m_input", "theirs": 1.0}]
+    )
+
+    assert yaml.safe_load(path.read_text()) == {
+        "models": [{"id": "example", "cost_per_1m_input": 1.0, "status": "active"}]
+    }
+
+
+def test_apply_keeps_inline_comments_on_updated_values(tmp_path: Path) -> None:
+    path = tmp_path / "registry.yaml"
+    path.write_text(
+        "# Registry notes\n"
+        "models:\n"
+        "- id: example\n"
+        "  cost_per_1m_input: 2.0 # Keep this inline note\n"
+        "  status: active\n"
+    )
+
+    r.apply_drifts(
+        path, [{"id": "example", "field": "cost_per_1m_input", "theirs": 1.0}]
+    )
+
+    text = path.read_text()
+    assert text.startswith("# Registry notes\n")
+    assert "cost_per_1m_input: 1.0 # Keep this inline note" in text

@@ -12,14 +12,16 @@ reason preserves the corresponding declared registry value.
 from __future__ import annotations
 
 import argparse
-import re
 import sys
+from collections.abc import MutableMapping
+from decimal import Decimal
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Optional, cast
 
 import yaml
-from .model_registry import entry_transport
 
+from .model_registry import entry_transport
 from .pricing._reconciler import (
     Catalogue,
     Document,
@@ -183,118 +185,65 @@ def reconcile(
     return drifts, unsourced, advisories, dead
 
 
-# ── --apply: surgical, comment-preserving edits ──────────────────────────
-#
-# The registry carries a load-bearing header comment block and per-entry
-# notes. A yaml round-trip through safe_dump would destroy them, and
-# ruamel is not a repo dependency. So --apply edits LINES: it replaces the
-# scalar on an existing "field: value" line, or inserts a new line
-# immediately before the entry's "status:" line (every entry has one) at
-# matching indentation. It never reflows, reorders, or rewrites structure.
-
-
-def _entry_line_span(lines: list[str], entry_id: str) -> Optional[tuple[int, int]]:
-    """Return ``(start, end)`` line indices of the block for *entry_id*."""
-    start = None
-    for i, line in enumerate(lines):
-        if re.match(rf"^- id:\s*{re.escape(entry_id)}\s*$", line):
-            start = i
-            break
-    if start is None:
-        return None
-    for j in range(start + 1, len(lines)):
-        if lines[j].startswith("- ") or (
-            lines[j] and not lines[j][0].isspace() and not lines[j].startswith("-")
-        ):
-            return start, j
-    return start, len(lines)
-
-
-def _format_number(value: object, field: str = "") -> str:
-    """Render *value* for *field*, keeping YAML types honest.
-
-    Token limits render as ints; prices always render as floats — a price
-    written as bare ``2`` parses back as an int and reads as a count, which
-    is exactly the kind of ambiguity a money column should not have.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return str(value)
-    if field in _LIMIT_FIELDS:
-        return str(int(value))
-    if isinstance(value, int):
-        return f"{float(value):.1f}"
-    # repr round-trips exactly and avoids scientific-notation surprises on
-    # the sub-cent cache-read rates that matter most here.
-    text = repr(float(value))
-    if "e" in text or "E" in text:
-        # Sub-1e-4 values repr as 1e-05; write them out longhand so the YAML
-        # stays greppable and diff-readable.
-        text = f"{float(value):.12f}".rstrip("0")
-    return text
-
-
 def apply_drifts(path: Path, drifts: list[_Finding]) -> int:
-    text = path.read_text()
-    lines = text.split("\n")
-    applied = 0
+    """Update registry scalars while retaining the YAML document's comments."""
+    try:
+        from ruamel.yaml import YAML
+        from ruamel.yaml.comments import CommentedMap
+    except ImportError as exc:
+        raise ReconcileError("--apply requires krepis[registry]") from exc
 
-    # Apply bottom-up per entry so inserts do not invalidate later spans.
-    by_entry: dict[str, list[_Finding]] = {}
-    for d in drifts:
-        by_entry.setdefault(cast(str, d["id"]), []).append(d)
+    codec = YAML(typ="rt")
+    codec.preserve_quotes = True
+    codec.width = 4096
 
-    spans: list[tuple[int, str, tuple[int, int]]] = []
-    for entry_id in by_entry:
-        span = _entry_line_span(lines, entry_id)
-        if span is None:
-            raise ReconcileError(
-                f"--apply: could not locate the block for entry {entry_id!r} "
-                "— refusing to guess. Fix the value by hand."
-            )
-        spans.append((span[0], entry_id, span))
-    spans.sort(reverse=True)
+    path = path.resolve()
+    with path.open(encoding="utf-8") as stream:
+        # ruamel's round-trip containers and load/dump methods are untyped.
+        document = codec.load(stream)  # pyright: ignore[reportUnknownMemberType]
+        registry = cast("dict[str, list[CommentedMap]]", document)
 
-    for _, entry_id, (start, end) in spans:
-        # `end` is advanced on every insertion below: an inserted line shifts
-        # the rest of the block down, and a stale `end` would push the
-        # entry's `status:` anchor outside the search window (it did — the
-        # anchor lookup failed on the third field of an entry).
-        for d in by_entry[entry_id]:
-            field, new_value = cast(str, d["field"]), d["theirs"]
-            pattern = re.compile(rf"^(\s*){re.escape(field)}:\s*.*$")
-            replaced = False
-            for i in range(start, end):
-                m = pattern.match(lines[i])
-                if m:
-                    lines[i] = (
-                        f"{m.group(1)}{field}: {_format_number(new_value, field)}"
-                    )
-                    replaced = True
-                    applied += 1
-                    break
-            if replaced:
-                continue
-            # Insert before the entry's "status:" line.
-            for i in range(start, end):
-                m = re.match(r"^(\s*)status:\s*", lines[i])
-                if m:
-                    lines.insert(
-                        i, f"{m.group(1)}{field}: {_format_number(new_value, field)}"
-                    )
-                    applied += 1
-                    end += 1
-                    break
-            else:
-                raise ReconcileError(
-                    f"--apply: entry {entry_id!r} has no 'status:' anchor to "
-                    f"insert {field!r} before — refusing to guess."
-                )
+    entries: dict[object, CommentedMap] = {}
+    duplicate_ids: set[object] = set()
+    for entry in registry.get("models", []):
+        entry_id = cast("MutableMapping[str, object]", entry).get("id")
+        if entry_id in entries:
+            duplicate_ids.add(entry_id)
+        entries[entry_id] = entry
 
-    path.write_text("\n".join(lines))
-    return applied
+    for drift in drifts:
+        entry_id, field = drift["id"], cast(str, drift["field"])
+        if entry_id not in entries or entry_id in duplicate_ids:
+            raise ReconcileError(f"--apply: could not locate a unique entry for {entry_id!r}")
+        entry = entries[entry_id]
+        upstream = cast("int | float", drift["theirs"])
+        if field in _LIMIT_FIELDS:
+            value: object = int(upstream)
+        else:
+            # Retain full precision while displaying small prices in decimal form.
+            decimal = format(Decimal(str(float(upstream))), "f")
+            value = codec.load(decimal if "." in decimal else decimal + ".0")  # pyright: ignore[reportUnknownMemberType]
+        if field in entry:
+            entry[field] = value
+        elif "status" in entry:
+            keys = list(cast("MutableMapping[str, object]", entry))
+            entry.insert(keys.index("status"), field, value)  # pyright: ignore[reportUnknownMemberType]
+        else:
+            raise ReconcileError(f"--apply: entry {entry_id!r} has no 'status:' anchor")
 
-
-# ── reporting ────────────────────────────────────────────────────────────
+    mode = path.stat().st_mode
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    ) as temporary:
+        temp_path = Path(temporary.name)
+        try:
+            codec.dump(registry, temporary)  # pyright: ignore[reportUnknownMemberType]
+            temporary.close()
+            temp_path.chmod(mode)
+            temp_path.replace(path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+    return len(drifts)
 
 
 def _report(
@@ -343,7 +292,7 @@ def _report(
                 f"ours={d['ours']} upstream={d['theirs']}  "
                 f"[{d['source']}:{d['key']}]{note}"
             )
-        print("\n   Run the reconciler with --apply to update those fields.")
+        print("\n   Fix with:  python3 scripts/reconcile_llm_model_registry.py --apply")
         print(
             "   Or pin a value with a `pricing_overrides:` reason if ours is "
             "deliberately different."
@@ -415,7 +364,11 @@ def main(argv: Optional[list[str]] = None) -> None:
         if not drifts:
             print("\n✅ Nothing to apply — no drift.")
             return
-        n = apply_drifts(path, drifts)
+        try:
+            n = apply_drifts(path, drifts)
+        except ReconcileError as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            sys.exit(1)
         print(f"\n✅ Applied {n} corrected value(s) to {path}.")
         print(
             "   Review the diff before committing — these are provider "

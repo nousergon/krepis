@@ -55,6 +55,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional, SupportsFloat, SupportsIndex, Union, cast
 
+from krepis.model_registry import LITELLM_CACHE_READ_PRICE_FIELDS, LITELLM_PRICE_FIELDS
+
 Document = Mapping[str, object]
 Catalogue = Mapping[str, Document]
 _FloatInput = Union[str, SupportsFloat, SupportsIndex]
@@ -166,14 +168,15 @@ def per_1m(per_token: object) -> Optional[float]:
 
 def normalise_litellm(card: Document) -> dict[str, object]:
     """Normalise a litellm price card into canonical field names."""
+    prices = {
+        canonical: per_1m(card.get(upstream))
+        for _, canonical, upstream in LITELLM_PRICE_FIELDS
+    }
+    _, cache_canonical, cache_upstream = LITELLM_CACHE_READ_PRICE_FIELDS
+    if card.get(cache_upstream) is None:
+        prices[cache_canonical] = per_1m(card.get("input_cost_per_token_cache_hit"))
     return {
-        "input_per_1m": per_1m(card.get("input_cost_per_token")),
-        "output_per_1m": per_1m(card.get("output_cost_per_token")),
-        "cache_read_per_1m": per_1m(
-            card.get("cache_read_input_token_cost")
-            if card.get("cache_read_input_token_cost") is not None
-            else card.get("input_cost_per_token_cache_hit")
-        ),
+        **prices,
         "max_context_tokens": card.get("max_input_tokens"),
         "max_output_tokens": card.get("max_output_tokens"),
     }

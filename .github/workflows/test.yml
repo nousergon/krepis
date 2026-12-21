@@ -10,6 +10,8 @@ permissions:
 on:
   pull_request:
     branches: [main]
+  # The merge queue tests each PR on top of current main before it merges.
+  merge_group:
   push:
     branches: [main]
 
@@ -42,6 +44,10 @@ jobs:
           curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/hardcoded_env_refs.py" \
             https://raw.githubusercontent.com/nousergon/nousergon-lib/main/scripts/hardcoded_env_refs.py
           python3 "$RUNNER_TEMP/hardcoded_env_refs.py" --repo .
+
+      - name: Agent slot publication check
+        if: matrix.python-version == '3.12'
+        run: python3 scripts/check_publication.py
 
       # tests/test_spot_bootstrap.py parity-checks the rendered bootstrap
       # script against the two live Bash copies it replaces. Both sibling
@@ -174,6 +180,25 @@ jobs:
           sys.exit(1 if grown else 0)
           PY
             fi
+          fi
+
+      - name: Smoke-test the installed registry publisher
+        if: matrix.python-version == '3.9' || matrix.python-version == '3.12'
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/router-tools"
+          smoke_python="$RUNNER_TEMP/router-tools/bin/python"
+          "$smoke_python" -m pip install --quiet '.[router-tools]'
+          cd "$RUNNER_TEMP"
+          # The shared publisher logs a deployment destination even in dry runs.
+          if ! "$smoke_python" -I -m krepis.publish_llm_model_registry_check \
+              --settings "$GITHUB_WORKSPACE/tests/router_tools/fixtures/publisher-settings.json" \
+              --event-name push --repo-sha abcdef --pre-sha abcdef --post-sha abcdef \
+              --dry-run > "$RUNNER_TEMP/router-tools-smoke.log" 2>&1; then
+            echo "::error::Installed registry publisher dry run failed"
+            exit 1
           fi
 
       - name: Run pytest

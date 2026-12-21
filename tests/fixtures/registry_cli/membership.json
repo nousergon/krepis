@@ -1,0 +1,5 @@
+{
+  "returncode": 1,
+  "stdout": "",
+  "stderr": "Model/group membership contract VIOLATED (2 finding(s)) in registry.yaml:\n  - model 'sample' carries excluded_from_group_reason AND group='example'. A row that is deliberately out of its group must not also declare membership-shaped fields — a reader cannot tell it from an available arm. Use `excluded_from_group: <group>` and drop `group`/`group_role`.\n  - model 'sample' carries excluded_from_group_reason ('Temporarily unavailable') yet appears in model_groups['example']. An exclusion is never resolved by re-adding the model to a group; if the exclusion no longer holds, the REASON is what gets removed, and that is a funding/routing decision made elsewhere.\n"
+}
