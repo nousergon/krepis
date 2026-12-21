@@ -149,7 +149,7 @@ def _cleanup_old_tmp(config_dir: Path) -> None:
             pass
 
 
-def _restart_litellm(config_path: Path) -> bool:
+def restart_litellm(config_path: Path) -> bool:
     """Restart the running litellm process. Returns True on success."""
     try:
         process = _find_litellm_process()
@@ -227,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     log.info("restarting litellm with new config")
-    if not _restart_litellm(config_path):
+    if not restart_litellm(config_path):
         return 1
 
     fresh_check = _run_provenance_check(config_path)

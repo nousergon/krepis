@@ -221,7 +221,7 @@ def test_reconcile_applies_a_new_release_without_a_git_repository(
         return subprocess.CompletedProcess(cmd, 0, "model_list: []\n", "")
 
     monkeypatch.setattr(reconcile_litellm_config, "_run_provenance_check", checked)
-    monkeypatch.setattr(reconcile_litellm_config, "_restart_litellm", restarted)
+    monkeypatch.setattr(reconcile_litellm_config, "restart_litellm", restarted)
     monkeypatch.setattr(reconcile_litellm_config.subprocess, "run", generate)
     assert host.reconcile(deployment.router) == 0
     assert generated[0][-1] == "--working-tree"  # the installed file; there is no commit to read
@@ -236,3 +236,39 @@ def test_reconcile_reports_unknown_when_an_input_is_missing(
     config.write_text("model_list: []\n")
     assert host.reconcile(router(tmp_path).router) == 2
     assert json.loads(capsys.readouterr().err.splitlines()[-1])["outcome"] == "could_not_run"
+
+
+def test_reconcile_restarts_a_router_still_running_an_older_release_or_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The config file can be fresh while the process never restarted onto it, or onto the new release."""
+    stub_generation(monkeypatch, tmp_path, ok=True)
+    deployment = router(tmp_path)
+    restarts: list[Path] = []
+
+    def restarted(path: Path) -> bool:
+        restarts.append(path)
+        return True
+
+    def fresh(_path: Path) -> int:
+        return 0
+
+    monkeypatch.setattr(reconcile_litellm_config, "_run_provenance_check", fresh)
+    monkeypatch.setattr(reconcile_litellm_config, "restart_litellm", restarted)
+    with pytest.raises(Exec):
+        host.serve(deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec([]))
+    assert host.reconcile(deployment.router) == 0
+    assert restarts == []
+
+    release = host.sys.prefix
+    monkeypatch.setattr(host.sys, "prefix", str(tmp_path / "next-release"))
+    assert host.reconcile(deployment.router) == 0
+    assert len(restarts) == 1
+    monkeypatch.setattr(host.sys, "prefix", release)
+    assert host.reconcile(deployment.router) == 0
+    assert len(restarts) == 1
+
+    config = tmp_path / "litellm" / reconcile_litellm_config.CONFIG_FILENAME
+    config.write_text("model_list: [changed]\n")
+    assert host.reconcile(deployment.router) == 0
+    assert len(restarts) == 2

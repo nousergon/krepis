@@ -4,15 +4,17 @@ The registry and settings are files of the installed release; whatever deploys
 the release updates them. ``serve`` resolves the master key and key-store DSN by
 SSM name, regenerates the proxy config with the existing generator, ensures the
 Prisma client exists when a key store is configured, then execs litellm with a
-clean environment. ``reconcile`` runs the existing
-:mod:`krepis.reconcile_litellm_config`, which restarts litellm only when those
-files would generate a different config.
+clean environment, leaving a record of what litellm was started with.
+``reconcile`` runs the existing :mod:`krepis.reconcile_litellm_config`, which
+restarts litellm when those files would generate a different config, and then
+restarts it if it still serves an older config or release than the installed one.
 
 Each key step writes one JSON line to stderr: ``step``, ``target``,
 ``outcome`` and ``run_id`` (systemd's ``INVOCATION_ID``). Values are never logged.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -30,6 +32,8 @@ from .settings import Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 NOT_GENERATED = "hasn't been generated"
+#: What the running litellm was started with, beside the generated config.
+STARTED_WITH = "litellm_started_with.json"
 
 
 class Refused(Exception):
@@ -114,6 +118,13 @@ def ensure_prisma_client(router: Router, run: Callable[..., subprocess.Completed
     log("prisma_client", python, "generated")
 
 
+def installed(router: Router) -> dict[str, str]:
+    """The generated config and the release environment a start would use now."""
+    config = Path(router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
+    return {"config_sha256": hashlib.sha256(config.read_bytes()).hexdigest(),
+            "environment": str(Path(sys.prefix).resolve())}
+
+
 def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           execve: Callable[[str, list[str], dict[str, str]], NoReturn] = os.execve) -> NoReturn:
@@ -131,14 +142,29 @@ def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
     }
     argv = [router.litellm_bin, "--config", str(config), "--port", str(router.listen.port),
             "--host", str(router.listen.host)]
+    _ = (Path(router.config_dir) / STARTED_WITH).write_text(json.dumps(installed(router)), encoding="utf-8")
     log("exec_litellm", router.litellm_bin, "starting", config=str(config))
     execve(router.litellm_bin, argv, env)
 
 
+def _serves_installed(router: Router) -> bool:
+    try:
+        started: object = json.loads((Path(router.config_dir) / STARTED_WITH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False  # started by something that leaves no record
+    return started == installed(router)
+
+
 def reconcile(router: Router) -> int:
-    """Restart litellm if the installed inputs would now generate another config (exit 2: unknown)."""
+    """Restart litellm unless it serves the installed release and inputs (exit 2: unknown)."""
     os.environ.update(router.input_environment())
+    config = Path(router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
+    before = config.read_bytes() if config.is_file() else None
     code = reconcile_litellm_config.main([])
+    # A config this run just rewrote was followed by its own restart; the next run confirms that one.
+    if code == 0 and before == config.read_bytes() and not _serves_installed(router):
+        log("restart", router.litellm_bin, "started_with_older_release_or_config")
+        code = 0 if reconcile_litellm_config.restart_litellm(config) else 1
     log("reconcile", router.inputs.registry, {0: "fresh_or_fixed", 1: "failed"}.get(code, "could_not_run"),
         exit=code)
     return code
