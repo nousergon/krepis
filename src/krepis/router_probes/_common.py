@@ -1,5 +1,5 @@
-"""What the router probes share: exit codes, step logs, the Postgres row
-writer, and the host I/O a run reaches through (injected, so tests never touch
+"""What the router probes share: exit codes, step logs, secret-free
+failure text, the validated registry, the Postgres row writer, and the host I/O a run reaches through (injected, so tests never touch
 a network, a database or a bucket)."""
 from __future__ import annotations
 
@@ -11,6 +11,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from importlib import import_module
 from typing import Protocol, TypedDict, cast
+
+from pydantic import ValidationError
+
+from krepis.llm_errors import http_status_of
+from krepis.model_registry import Registry
+from krepis.model_registry import load_registry as _load_registry
 
 from .settings import RouterProbeSettings
 
@@ -28,6 +34,40 @@ def log_step(logger: logging.Logger, step: str, *, run_id: str, outcome: str, **
     """One structured line per key step: what ran, on what, the outcome, the run id."""
     logger.info(json.dumps({"step": step, "run_id": run_id, "outcome": outcome, **fields},
                            sort_keys=True, default=str))
+
+
+class Unmeasured(RuntimeError):
+    """Input a run could not examine. The text is ours (codes, table and column names), so it is publishable."""
+
+
+def failure(exc: BaseException) -> str:
+    """Class names, SQLSTATE, HTTP status and settings field names only: a driver,
+    HTTP or validation message can quote a DSN, a header or a provider body."""
+    if isinstance(exc, Unmeasured):
+        return str(exc)
+    out = " from ".join(type(e).__name__ for e in (exc, exc.__cause__) if e is not None)
+    state: object = getattr(exc, "pgcode", None)
+    if state:
+        return f"{out}, SQLSTATE {state}"
+    if isinstance(exc, ValidationError):
+        fields = {str(e["loc"][0]) for e in exc.errors() if e["loc"]} & set(RouterProbeSettings.model_fields)
+        return f"{out} ({', '.join(sorted(fields))})" if fields else out
+    status = http_status_of(exc)
+    return f"{out}, HTTP {status}" if status else out
+
+
+def load_registry(settings: RouterProbeSettings) -> Registry:
+    """The settings' registry, refused when any row or group would go unexamined."""
+    registry = _load_registry(settings.registry_path)
+    if not registry.models:
+        raise Unmeasured("registry lists no models")
+    if (len(registry.models) != len(cast("list[object]", registry.doc["models"]))
+            or not all(isinstance(mid, str) and mid for mid in cast("Mapping[object, object]", registry.models))):
+        raise Unmeasured("registry rows without a unique id")
+    for members in cast("Mapping[object, object]", registry.groups).values():
+        if not isinstance(members, list) or not all(isinstance(m, str) for m in cast("list[object]", members)):
+            raise Unmeasured("registry model_groups must list model ids")
+    return registry
 
 
 def finding(key: object, detail: object) -> dict[str, object]:
@@ -87,7 +127,7 @@ def write_rows(connect: Callable[[], Connection], *, ddl: Sequence[str], table: 
         if conn is not None:
             with suppress(Exception):
                 conn.rollback()
-        return {"table": table, "rows": len(rows), "error": f"{type(exc).__name__}: {exc}"[:300].replace("\n", " ")}
+        return {"table": table, "rows": len(rows), "error": failure(exc)}
     finally:
         if conn is not None:
             with suppress(Exception):
@@ -118,6 +158,17 @@ class HostIO:
     publish_check: PublishCheck
     alert: Alert
     get_secret: Callable[[str], str]
+
+
+def publish_unmeasured(io: HostIO | None, *, check_id: str, label: str, cadence_minutes: int, run_id: str,
+                       reason: str) -> tuple[dict[str, object], int]:
+    """The run examined nothing it can report: an ``error`` check and exit 2. *io* is None on a dry run."""
+    summary = f"NOT MEASURED: {reason}"
+    if io is not None:
+        io.publish_check(check_id=check_id, label=label, status="error", summary=summary,
+                         cadence_minutes=cadence_minutes, findings=[finding("not_measured", reason)],
+                         deep_link=None, extra={"run_id": run_id})
+    return {"run_id": run_id, "status": "error", "summary": summary}, EXIT_UNMEASURABLE
 
 
 def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:  # pragma: no cover - live AWS, Postgres

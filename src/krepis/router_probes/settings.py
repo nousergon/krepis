@@ -9,10 +9,17 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Optional
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 #: An https origin with no path: the router's authenticated edge.
 Origin = Annotated[str, StringConstraints(pattern=r"^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$")]
@@ -56,13 +63,14 @@ class RouterProbeSettings(_Strict):
     state_dir: Path
     request_timeout_s: float = Field(gt=0, le=600)
     #: Console page an alert links to; omitted means alerts carry the record URI only.
-    details_url: str | None = None
+    details_url: Optional[str] = None
     #: Subscription CLI lanes probed under their own identity: agent id -> flags
     #: inserted after ``exec`` in the router's argv.
     cli_lanes: dict[AgentId, tuple[str, ...]] = Field(default_factory=dict)
-    #: Lanes deliberately not probed here, with the reason recorded on the record.
+    #: Registry agent and native targets deliberately not probed here, with the
+    #: reason put on the record. One that is neither here nor a lane is unmeasured.
     skipped_lanes: dict[AgentId, str] = Field(default_factory=dict)
-    native_lane: NativeLane | None = None
+    native_lane: Optional[NativeLane] = None
 
     @field_validator("exec_context")
     @classmethod
@@ -72,6 +80,14 @@ class RouterProbeSettings(_Strict):
         if value not in EXEC_CONTEXTS:
             raise ValueError(f"exec_context must be one of {list(EXEC_CONTEXTS)}")
         return value
+
+    @model_validator(mode="after")
+    def _one_role_per_lane(self) -> RouterProbeSettings:
+        native = [self.native_lane.agent_id] if self.native_lane else []
+        lanes = [*self.cli_lanes, *self.skipped_lanes, *native]
+        if len(set(lanes)) != len(lanes):
+            raise ValueError("an agent id may be a cli lane, the native lane or skipped, not two of them")
+        return self
 
     @classmethod
     def load(cls, path: Path) -> RouterProbeSettings:

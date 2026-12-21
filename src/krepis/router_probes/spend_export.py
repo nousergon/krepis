@@ -5,19 +5,21 @@ own Postgres tables. They are fleet facts that happen to be stored by the
 runtime, so this writes them daily as gzipped JSON with an explicit
 ``schema_version`` and field names of our choosing (:data:`SPEND_FIELDS`,
 :data:`TOKEN_FIELDS`), not a ``pg_dump`` and not LiteLLM's column names: a
-runtime swap re-points those maps and every field keeps its meaning. The key
-hash column is never selected; a mapped column that disappears from the live
-schema is reported, not silently dropped.
+runtime swap re-points those maps and every field keeps its meaning. No key,
+key hash or key fragment is selected: a spend row names its caller by the
+key's alias. A mapped column that disappears from the live schema is
+reported, not silently dropped.
 
-From the same rows it grades the last day's real traffic per group (error
-share, share served by the group's primary route) and flags calls priced
-$0 against a non-zero registry price card, using the registry the settings
-file names.
+From the rows of the last 24 hours it grades each group's traffic (error
+share, share served by the group's primary route, in the live group order the
+proxy config is generated from) and flags calls priced $0 against a non-zero
+registry price card.
 
 Exit: 0 every table exported and nothing to report; 3 every table exported
-and a finding (an empty table, a zero-priced route, a group failing or on its
-fallback); 2 the export could not read all of its input (database, a table, a
-mapped column, or the registry).
+and a finding (a zero-priced route, a group failing or on its fallback); 2
+part of the input was missing or unusable (database, an absent or empty
+table, a mapped column, a timestamp, no call in the window, a field the
+grades need, or the registry): the check is ``error`` and nothing is exported.
 """
 from __future__ import annotations
 
@@ -27,20 +29,26 @@ import io as _io
 import json
 import logging
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Annotated, Literal, Protocol, cast
 
-from krepis.model_registry import Registry
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from krepis.model_registry import Registry, litellm_model
 
 from ._common import (
     EXIT_UNMEASURABLE,
     HostIO,
+    Unmeasured,
     exit_code,
+    failure,
     finding,
     live_io,
+    load_registry,
     log_step,
+    publish_unmeasured,
     run_stamp,
 )
 from .settings import RouterProbeSettings
@@ -50,22 +58,21 @@ logger = logging.getLogger("krepis.router_probes.spend_export")
 CHECK_ID = "router-spend-export"
 LABEL = "Router spend export"
 CADENCE_MINUTES = 1440
-#: 3: every spend record carries callsite_id, run_id, trace_id and span_id.
-SCHEMA_VERSION = 3
+#: 4: no key-derived field; a spend record names its caller in ``consumer``, the key's alias.
+SCHEMA_VERSION = 4
 SPEND_TABLE = "LiteLLM_SpendLogs"
 TOKEN_TABLE = "LiteLLM_VerificationToken"
 #: LiteLLM column -> our field. Their schema is theirs to change; ours is the contract.
 SPEND_FIELDS = {
     "request_id": "request_id", "call_type": "call_type",
-    "api_key": "consumer_key_hash_prefix",  # truncated: enough to correlate, never a credential
     "spend": "spend_usd", "total_tokens": "tokens_total", "prompt_tokens": "tokens_prompt",
     "completion_tokens": "tokens_completion", "startTime": "started_at", "endTime": "ended_at",
     "model": "model_served", "model_group": "model_group_requested", "custom_llm_provider": "provider",
     "cache_hit": "cache_hit", "end_user": "end_user", "status": "status",
 }
-#: Key metadata only; the ``token`` hash is never exported.
+#: Key metadata only: never ``token`` (the key's hash) or ``key_name`` (its last characters).
 TOKEN_FIELDS = {
-    "key_alias": "consumer", "key_name": "key_name", "spend": "spend_usd", "max_budget": "max_budget_usd",
+    "key_alias": "consumer", "spend": "spend_usd", "max_budget": "max_budget_usd",
     "tpm_limit": "tpm_limit", "rpm_limit": "rpm_limit", "budget_duration": "budget_duration",
     "created_at": "created_at", "expires": "expires_at",
 }
@@ -74,12 +81,11 @@ ATTRIBUTION_COLUMNS = ("metadata", "request_tags")
 ATTRIBUTION_FIELDS = ("callsite_id", "run_id", "trace_id", "span_id")
 CALLSITE_TAG = "callsite:"
 ATTRIBUTION_MAX_CHARS = 200
-FORBIDDEN_COLUMNS = frozenset({"token", "key", "api_key_secret", "password", "secret"})
 #: A group needs this many calls in the window before it is graded at all.
 TRAFFIC_MIN_CALLS = 10
 TRAFFIC_ERROR_SHARE = 0.10
 TRAFFIC_PRIMARY_SHARE = 0.50
-TRAFFIC_WINDOW_HOURS = 24
+WINDOW_HOURS = 24
 
 Record = dict[str, object]
 
@@ -88,10 +94,6 @@ class Cursor(Protocol):
     def execute(self, sql: str, params: Sequence[object] | None = ...) -> object: ...
 
     def fetchall(self) -> list[tuple[object, ...]]: ...
-
-
-class Unmeasurable(RuntimeError):
-    """The export could not read part of its input."""
 
 
 def _json(value: object) -> object:
@@ -113,9 +115,11 @@ def _bounded(value: object) -> str | None:
 
 
 def attribution(metadata: object, request_tags: object) -> Record:
-    """The call site, run and trace an edge request declared; ``None`` per field it did not send."""
+    """The key alias the router recorded, and the call site, run and trace the
+    request declared; ``None`` per field it did not send."""
     declared = _mapping(_mapping(metadata).get("spend_logs_metadata"))
     out: Record = {f: _bounded(declared.get(f)) for f in ATTRIBUTION_FIELDS}
+    out["consumer"] = _bounded(_mapping(metadata).get("user_api_key_alias"))
     tags = _json(request_tags)
     if out["callsite_id"] is None and isinstance(tags, list):
         out["callsite_id"] = next((_bounded(t[len(CALLSITE_TAG):]) for t in cast("list[object]", tags)
@@ -134,24 +138,23 @@ def cached_tokens(metadata: object) -> int | None:
 
 def _jsonable(value: object) -> object:
     if isinstance(value, datetime):
-        return value.astimezone(timezone.utc).isoformat()
+        # LiteLLM's timestamps carry no zone and are UTC.
+        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
     return float(cast(float, value)) if hasattr(value, "quantize") else value
 
 
 def export_table(cur: Cursor, table: str, fields: Mapping[str, str],
                  attribution_columns: Sequence[str] = ()) -> list[Record]:
-    """Every row of *table* under our field names. Raises :class:`Unmeasurable`
-    for an absent table or a mapped column the live schema no longer has."""
+    """Every row of *table* under our field names. Raises :class:`Unmeasured` for an
+    absent or empty table or a mapped column the live schema no longer has."""
     _ = cur.execute("select column_name from information_schema.columns "
                     "where table_schema = 'public' and table_name = %s", (table,))
     present = {str(r[0]) for r in cur.fetchall()}
     if not present:
-        raise Unmeasurable(f"{table} does not exist")
-    if FORBIDDEN_COLUMNS & set(fields):
-        raise ValueError(f"{table}: the field map names a credential column")
+        raise Unmeasured(f"{table} does not exist")
     missing = sorted((set(fields) | set(attribution_columns)) - present)
     if missing:
-        raise Unmeasurable(f"{table}: mapped columns absent from the live schema: {', '.join(missing)}")
+        raise Unmeasured(f"{table}: mapped columns absent from the live schema: {', '.join(missing)}")
     columns = [*fields, *attribution_columns]
     _ = cur.execute("select " + ", ".join(f'"{c}"' for c in columns) + f' from "{table}"')
     out: list[Record] = []
@@ -164,147 +167,121 @@ def export_table(cur: Cursor, table: str, fields: Mapping[str, str],
             if cached is not None:
                 rec["tokens_cached"] = cached
         for column, name in fields.items():
-            value = values[column]
-            rec[name] = value[:12] if name == "consumer_key_hash_prefix" and isinstance(value, str) else _jsonable(value)
+            rec[name] = _jsonable(values[column])
         out.append(rec)
+    if not out:
+        raise Unmeasured(f"{table} has no rows")
     return out
 
 
-def registry_cards(registry: Registry) -> tuple[dict[str, Record], dict[str, list[str]], dict[str, str]]:
-    """``(price card, group members, provider)`` keyed by the derived LiteLLM model
-    string, which is what a spend row's ``model_served`` carries."""
-    from krepis import model_registry as mr
-
-    cards: dict[str, Record] = {}
-    strings: dict[str, str] = {}
-    providers: dict[str, str] = {}
-    for mid, entry in registry.models.items():
-        try:
-            model = mr.litellm_model(entry)
-        except Exception as exc:  # noqa: BLE001 - a row that derives no string is not served under one
-            logger.warning(json.dumps({"step": "registry", "outcome": "no_litellm_model", "model": mid,
-                                       "error": type(exc).__name__}))
-            continue
-        strings[mid] = model
-        providers[model] = str(entry.get("provider") or "unknown")
-        cards[model] = {"cost_per_1m_input": entry.get("cost_per_1m_input"),
-                        "cost_per_1m_output": entry.get("cost_per_1m_output")}
-    groups = {g: [strings[m] for m in members if m in strings]
-              for g, members in registry.groups.items()}
-    return cards, groups, providers
+Count = Annotated[int, Field(ge=0)]
 
 
-def _num(value: object) -> float:
-    return float(cast(float, value)) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+class Call(BaseModel):
+    """The fields of a spend record the grades need; a record without them cannot be graded."""
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    status: Literal["success", "failure"]
+    #: Empty for a call that named no group; such a call is no group's traffic.
+    model_group_requested: str
+    model_served: str
+    spend_usd: Annotated[float, Field(ge=0, allow_inf_nan=False)]
+    tokens_prompt: Count
+    tokens_completion: Count
+    cache_hit: object = None
+
+    @model_validator(mode="after")
+    def _served(self) -> Call:
+        if self.status == "success" and not self.model_served:
+            raise ValueError("a successful call names the model that served it")
+        return self
 
 
-def _by_model(spend: Iterable[Mapping[str, object]]) -> dict[str, dict[str, float]]:
-    agg: dict[str, dict[str, float]] = {}
+def window_calls(spend: Sequence[Mapping[str, object]], now: datetime) -> list[Call]:
+    """The calls started in the 24 hours before *now*, which both grades use."""
+    since = now - timedelta(hours=WINDOW_HOURS)
+    out: list[Call] = []
     for r in spend:
-        model = r.get("model_served")
-        if isinstance(model, str) and model:
-            a = agg.setdefault(model, {"calls": 0, "tokens_total": 0, "tokens_completion": 0, "spend_usd": 0.0})
-            a["calls"] += 1
-            for field in ("tokens_total", "tokens_completion", "spend_usd"):
-                a[field] += _num(r.get(field))
-    return agg
-
-
-def pricing_findings(spend: Sequence[Mapping[str, object]], cards: Mapping[str, Mapping[str, object]]) -> list[Record]:
-    """Models that recorded tokens at $0 against a non-zero price card: invisible spend."""
-    out: list[Record] = []
-    for model, a in sorted(_by_model(spend).items()):
-        card = cards.get(model) or {}
-        rate = max(_num(card.get("cost_per_1m_input")), _num(card.get("cost_per_1m_output")))
-        if a["tokens_total"] > 0 and a["spend_usd"] == 0 and rate > 0:
-            out.append({"model_served": model, "calls": int(a["calls"]), "tokens_total": int(a["tokens_total"]),
-                        "expected_usd_at_card": round(a["tokens_total"] * rate / 1_000_000, 6)})
+        try:
+            started = datetime.fromisoformat(str(r["started_at"]).replace("Z", "+00:00"))
+        except ValueError:
+            raise Unmeasured(f"{SPEND_TABLE}: a row has no usable started_at") from None
+        if not since <= (started if started.tzinfo else started.replace(tzinfo=timezone.utc)) <= now:
+            continue
+        try:
+            out.append(Call.model_validate(r))
+        except ValidationError as exc:
+            fields = {str(e["loc"][0]) if e["loc"] else "model_served" for e in exc.errors()}
+            raise Unmeasured(f"{SPEND_TABLE}: a row in the window has no usable {', '.join(sorted(fields))}") from None
+    if not out:
+        raise Unmeasured(f"{SPEND_TABLE}: no call in the last {WINDOW_HOURS} hours")
     return out
 
 
-def cost_summary(spend: Sequence[Mapping[str, object]]) -> list[Record]:
-    """Implied $/1M completion tokens from what was billed, so a wrong card shows as an odd number."""
-    return [{"model_served": model, "calls": int(a["calls"]), "tokens_total": int(a["tokens_total"]),
-             "tokens_completion": int(a["tokens_completion"]), "spend_usd": round(a["spend_usd"], 6),
-             "implied_usd_per_1m_completion": round(a["spend_usd"] / a["tokens_completion"] * 1_000_000, 6)
-             if a["tokens_completion"] else None}
-            for model, a in sorted(_by_model(spend).items())]
+def pricing_findings(calls: Sequence[Call], registry: Registry) -> list[Record]:
+    """Models with calls recorded at $0 that their price card says cost money: invisible spend."""
+    cards = {litellm_model(row): row for row in registry.live_models.values()}
+    zero: dict[str, tuple[int, int, float]] = {}
+    for c in calls:
+        card = cards.get(c.model_served) or {}
+        cost = (c.tokens_prompt * float(card.get("cost_per_1m_input") or 0)
+                + c.tokens_completion * float(card.get("cost_per_1m_output") or 0)) / 1_000_000
+        if cost > 0 and c.spend_usd == 0 and str(c.cache_hit).lower() != "true":
+            n, tokens, expected = zero.get(c.model_served, (0, 0, 0.0))
+            zero[c.model_served] = n + 1, tokens + c.tokens_prompt + c.tokens_completion, expected + cost
+    return [{"model_served": model, "calls": n, "tokens_total": tokens, "expected_usd_at_card": round(expected, 6)}
+            for model, (n, tokens, expected) in sorted(zero.items())]
 
 
-def _is_primary(served: object, primary: str) -> bool:
+def _is_primary(served: str, primary: str) -> bool:
     """A served string with a route prefix must match the primary route exactly;
     a bare name, which carries no route, matches on the name."""
-    text = str(served or "").lower()
-    if "/" in text:
-        return text == primary.lower()
-    return text == primary.rsplit("/", 1)[-1].lower()
+    text = served.lower()
+    return text == (primary if "/" in text else primary.rsplit("/", 1)[-1]).lower()
 
 
-def traffic_health(spend: Sequence[Mapping[str, object]], groups: Mapping[str, Sequence[str]],
-                   providers: Mapping[str, str], now: datetime) -> Record:
+def traffic_health(calls: Sequence[Call], registry: Registry) -> Record:
     """Each group graded from the calls it served in the window; too little traffic is ``not_graded``."""
-    since = now - timedelta(hours=TRAFFIC_WINDOW_HOURS)
-    window: list[Mapping[str, object]] = []
-    for r in spend:
-        try:
-            started = datetime.fromisoformat(str(r.get("started_at")).replace("Z", "+00:00"))
-        except ValueError:
-            started = since
-        if (started if started.tzinfo else started.replace(tzinfo=timezone.utc)) >= since:
-            window.append(r)
-    by_group: dict[str, list[Mapping[str, object]]] = {}
-    for r in window:
-        by_group.setdefault(str(r.get("model_group_requested") or "(none)"), []).append(r)
+    primaries = {group: litellm_model(registry.models[ids[0]]) for group, ids in registry.iter_live_groups()}
+    by_group: dict[str, list[Call]] = {}
+    for c in calls:
+        by_group.setdefault(c.model_group_requested or "(none)", []).append(c)
     graded: list[Record] = []
     for group, rows in sorted(by_group.items()):
-        failed = sum(1 for r in rows if str(r.get("status") or "").lower() == "failure")
-        served = [r for r in rows if str(r.get("status") or "").lower() != "failure"]
-        primary = (list(groups.get(group) or []) or [""])[0]
-        on_primary = sum(1 for r in served if primary and _is_primary(r.get("model_served"), primary))
+        served = [c for c in rows if c.status == "success"]
+        failed = len(rows) - len(served)
+        primary = primaries.get(group)
+        on_primary = sum(1 for c in served if primary and _is_primary(c.model_served, primary))
         problems: list[str] = []
-        if group in groups and len(rows) >= TRAFFIC_MIN_CALLS:
+        verdict = "not_graded"
+        if primary and len(rows) >= TRAFFIC_MIN_CALLS:
             if failed / len(rows) >= TRAFFIC_ERROR_SHARE:
                 problems.append("errors")
-            if served and primary and on_primary / len(served) < TRAFFIC_PRIMARY_SHARE:
+            if served and on_primary / len(served) < TRAFFIC_PRIMARY_SHARE:
                 problems.append("fallback")
             verdict = "attention" if problems else "ok"
-        else:
-            verdict = "not_graded"
-        graded.append({"group": group, "calls": len(rows), "failed": failed, "primary": primary or None,
+        graded.append({"group": group, "calls": len(rows), "failed": failed, "primary": primary,
                        "served_by_primary": on_primary, "verdict": verdict, "problems": problems})
-    by_provider: dict[str, Record] = {}
-    for r in window:
-        provider = providers.get(str(r.get("model_served") or "")) or str(r.get("provider") or "unknown")
-        p = by_provider.setdefault(provider, {"calls": 0, "spend_usd": 0.0})
-        p["calls"] = cast(int, p["calls"]) + 1
-        p["spend_usd"] = round(cast(float, p["spend_usd"]) + _num(r.get("spend_usd")), 6)
-    return {"window_hours": TRAFFIC_WINDOW_HOURS, "calls": len(window), "groups": graded,
-            "by_provider": dict(sorted(by_provider.items()))}
+    return {"window_hours": WINDOW_HOURS, "calls": len(calls), "groups": graded}
 
 
 def build(cur: Cursor, registry: Registry, now: datetime) -> Record:
     spend = export_table(cur, SPEND_TABLE, SPEND_FIELDS, ATTRIBUTION_COLUMNS)
     keys = export_table(cur, TOKEN_TABLE, TOKEN_FIELDS)
-    cards, groups, providers = registry_cards(registry)
+    calls = window_calls(spend, now)
     return {
         "schema_version": SCHEMA_VERSION, "exported_at": now.isoformat(),
         "source": {"runtime": "litellm", "field_maps": "krepis.router_probes.spend_export"},
         "spend_records": spend, "consumer_records": keys,
         "attribution": {"rows": len(spend), "with_callsite_id": sum(1 for r in spend if r.get("callsite_id")),
                         "with_trace_id": sum(1 for r in spend if r.get("trace_id"))},
-        "pricing_findings": pricing_findings(spend, cards), "model_cost_summary": cost_summary(spend),
-        "traffic_health": traffic_health(spend, groups, providers, now),
+        "pricing_findings": pricing_findings(calls, registry), "traffic_health": traffic_health(calls, registry),
     }
 
 
 def findings(payload: Mapping[str, object]) -> list[dict[str, object]]:
-    out: list[dict[str, object]] = []
-    for table, key in ((SPEND_TABLE, "spend_records"), (TOKEN_TABLE, "consumer_records")):
-        if not payload[key]:
-            out.append(finding(f"empty:{table}", f"{table} exported 0 rows"
-                               + (": no per-consumer key exists, so spend cannot be attributed or limited per consumer"
-                                  if table == TOKEN_TABLE else "")))
-    out += [finding(f"zero_priced:{f['model_served']}", f"{f['calls']} calls, {f['tokens_total']} tokens recorded "
+    out = [finding(f"zero_priced:{f['model_served']}", f"{f['calls']} calls, {f['tokens_total']} tokens recorded "
                     f"at $0 against a card implying ${f['expected_usd_at_card']}")
             for f in cast("list[Record]", payload["pricing_findings"])]
     health = cast(Record, payload["traffic_health"])
@@ -319,22 +296,16 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
     now = now or datetime.now(timezone.utc)
     run_id = f"{settings.exec_context}/{run_stamp(now)}"
     try:
-        from krepis import model_registry
-
-        registry = model_registry.load_registry(settings.registry_path)
+        registry = load_registry(settings)
         conn = io.connect()
         try:
             payload = build(cast(Cursor, conn.cursor()), registry, now)
         finally:
             conn.close()
     except Exception as exc:  # noqa: BLE001 - reported as unmeasurable, never as an empty store
-        detail = f"{type(exc).__name__}: {exc}"[:300].replace("\n", " ")
-        log_step(logger, "export", run_id=run_id, outcome="unmeasurable", detail=detail)
-        if not dry_run:
-            io.publish_check(check_id=CHECK_ID, label=LABEL, status="error", summary=f"export could not run: {detail}",
-                             cadence_minutes=CADENCE_MINUTES, findings=[finding("could_not_run", detail)],
-                             deep_link=None, extra={"run_id": run_id})
-        return {"run_id": run_id, "status": "error", "summary": detail}, EXIT_UNMEASURABLE
+        log_step(logger, "export", run_id=run_id, outcome="unmeasurable", detail=failure(exc))
+        return publish_unmeasured(None if dry_run else io, check_id=CHECK_ID, label=LABEL,
+                                  cadence_minutes=CADENCE_MINUTES, run_id=run_id, reason=failure(exc))
     log_step(logger, "export", run_id=run_id, outcome="ok", spend_rows=len(cast("list[Record]", payload["spend_records"])),
              consumer_rows=len(cast("list[Record]", payload["consumer_records"])))
     found = findings(payload)
@@ -372,7 +343,7 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None) -> int:
     try:
         settings = RouterProbeSettings.load(cast(Path, args.config))
     except Exception as exc:  # noqa: BLE001 - nothing can be read without settings
-        log_step(logger, "configure", run_id="", outcome="unmeasurable", detail=f"{type(exc).__name__}: {exc}"[:300])
+        log_step(logger, "configure", run_id="", outcome="unmeasurable", detail=failure(exc))
         return EXIT_UNMEASURABLE
     record, code = run(settings, io or live_io(settings, "router_spend_export"), dry_run=bool(args.dry_run))
     print(json.dumps({k: record.get(k) for k in ("run_id", "status", "summary")}))

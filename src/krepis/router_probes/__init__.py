@@ -14,6 +14,8 @@ Three command-line components, each run by the operator's scheduler with one
 
 Every CLI exits 0 when the run measured everything it was given and found
 nothing, 3 when it measured everything and has a finding, and 2 when it could
-not measure all of its input. No host, bucket, parameter or account appears
+not measure all of its input, whatever else it found; that run's check is
+``error``. Stored and published diagnostics are reason codes, exception class
+names, HTTP status and SQLSTATE, never a provider body or exception text. No host, bucket, parameter or account appears
 here: those are fields of the settings file.
 """
