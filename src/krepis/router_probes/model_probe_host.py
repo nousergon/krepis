@@ -15,24 +15,23 @@ its own host user, so each lane runs as a separate step under that user:
 ``native``   (the native router's admitted identity) asks the native router
              whether it is ready and, if so, submits the prompt and grades
              the answer.
-``publish``  (probe user) consumes the marker, so a cycle publishes once,
-             probes the API models, folds in each lane's result for THIS
-             cycle, accounts for every active registry target, writes one row
-             per model to ``praxis.router_model_probe`` and publishes the
-             check.
+``publish``  (probe user) consumes the marker, so a cycle publishes once
+             (a repeat keeps the first result and its exit code), probes the
+             API models, folds in each lane's result for THIS cycle, writes
+             one row per model to ``praxis.router_model_probe`` and publishes
+             the check.
 
 A lane step claims its cycle with an exclusive file before it sends anything,
 so a second run, a crash or a restart never sends twice. A cycle older than
 :data:`CYCLE_MAX_AGE` is never sent or published. Each state file is a typed
-document bound to its cycle and lane.
+document bound to its cycle and lane, in a directory the host gives to that
+lane's user alone.
 
-Exit: 0 every owed target answered and is ok; 3 every owed target answered
-and there is a finding; 2 an owed target gave no answer that could be graded
-(no lane here, not run this cycle, unusable stream, client or CLI that could
-not start), or the step's input was missing or malformed. ``publish`` makes
-the check ``error`` then. A target in ``skipped_lanes`` is not owed; it is
-reported as skipped, which :func:`krepis.model_probe.build_record` grades
-``attention`` (exit 3).
+``publish`` owes every live API model reachable from here and every live
+agent and native target the registry names, except ``skipped_lanes``. A
+target is measured only by an answer that could be graded.
+:class:`~krepis.router_probes._common.Account` turns how each ended into the
+check status and every step's exit code.
 """
 from __future__ import annotations
 
@@ -44,6 +43,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
@@ -63,18 +63,17 @@ from krepis import model_probe as mp
 from krepis import model_registry as mr
 
 from ._common import (
-    EXIT_OK,
-    EXIT_UNMEASURABLE,
+    Account,
     HostIO,
     Unmeasured,
-    exit_code,
+    checked_dir,
     failure,
-    finding,
     live_io,
     load_registry,
     log_step,
-    publish_unmeasured,
+    native_registry,
     run_stamp,
+    write_atomic,
     write_rows,
 )
 from .settings import AgentId, NativeLane, RouterProbeSettings
@@ -82,7 +81,6 @@ from .settings import AgentId, NativeLane, RouterProbeSettings
 logger = logging.getLogger("krepis.router_probes.model_probe_host")
 
 LABEL = "Router model probe (every model answers, thinking on)"
-CADENCE_MINUTES = 1440
 TABLE = "praxis.router_model_probe"
 COLUMNS = ("run_id", "model", "ran_at", "exec_context", "status", "reason", "thinking", "thinking_level",
            "calls", "reasoning_tokens", "output_tokens", "elapsed_ms", "detail")
@@ -125,14 +123,6 @@ class _State(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    def write(self, path: Path) -> None:
-        """Atomic and world-readable."""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.tmp")
-        _ = tmp.write_text(self.model_dump_json())
-        tmp.chmod(0o644)
-        _ = tmp.replace(path)
-
 
 class Cycle(_State):
     id: Annotated[str, StringConstraints(pattern=r"^[0-9TZ]+-[0-9a-f]{32}$")]
@@ -140,6 +130,13 @@ class Cycle(_State):
 
     def fresh(self, now: datetime) -> bool:
         return abs(now - self.prepared_at) <= CYCLE_MAX_AGE
+
+
+class Published(_State):
+    """The outcome of the last cycle published, kept so that a repeat is a no-op."""
+
+    cycle: Cycle
+    code: int
 
 
 class LaneRequest(_State):
@@ -182,25 +179,18 @@ class LaneResult(_State):
                               detail=self.error or "", thinking=self.thinking, calls=[call] if self.measured else [])
 
 
-def _request_path(settings: RouterProbeSettings, lane: str) -> Path:
-    return settings.state_dir / "requests" / f"{lane}.json"
-
-
-def _result_path(settings: RouterProbeSettings, lane: str) -> Path:
-    return settings.state_dir / "results" / f"{lane}.json"
-
-
-def _marker(settings: RouterProbeSettings) -> Path:
-    return settings.state_dir / "requests" / "cycle"
+def _requests(settings: RouterProbeSettings) -> Path:
+    return checked_dir(settings.state_dir / "requests")
 
 
 def lane_command(argv: Sequence[str], flags: Sequence[str]) -> list[str]:
-    """The router's argv with the lane's flags right after ``exec``."""
-    out = list(argv)
-    if "exec" not in out:
-        raise ValueError("lane argv has no exec subcommand")
-    at = out.index("exec") + 1
-    return out[:at] + [f for f in flags if f not in out] + out[at:]
+    """The router's argv with the lane's flags, unchanged, right after ``exec``. Refused when
+    the argv sets one of them itself, because one of the two would silently lose."""
+    options = {f.partition("=")[0] for f in flags if f.startswith("-")}
+    if "exec" not in argv or options & {a.partition("=")[0] for a in argv}:
+        raise Unmeasured("lane argv has no exec subcommand or already sets one of the lane's flags")
+    at = list(argv).index("exec") + 1
+    return [*argv[:at], *flags, *argv[at:]]
 
 
 def grade_codex_events(stdout: bytes) -> Doc:
@@ -229,7 +219,7 @@ def grade_codex_events(stdout: bytes) -> Doc:
                 completed = True
                 if isinstance(ev.get("usage"), dict):
                     usage = cast(Doc, ev["usage"])
-            elif ev.get("type") in ("turn.failed", "error"):
+            elif ev.get("type") == "turn.failed":  # an ``error`` event may be a retry that succeeds
                 return {"measured": True, "reason": "agent_failed", "thinking": "not_observed"}
     except ValueError:
         return broken
@@ -242,43 +232,40 @@ def grade_codex_events(stdout: bytes) -> Doc:
 
 
 def prepare(settings: RouterProbeSettings, *, resolve: Callable[[str], Mapping[str, object]],
-            now: datetime) -> tuple[Cycle, list[str]]:
-    """Write a new cycle's requests, then its marker. Returns the lanes that could not be resolved."""
+            now: datetime) -> Account:
+    """Write a new cycle's requests, then its marker. Owes every configured lane a request."""
     cycle = Cycle(id=f"{run_stamp(now)}-{uuid4().hex}", prepared_at=now)
+    account = Account(logger, cycle.id, settings.lanes)
+    requests = _requests(settings)
     prompt = f"{mp.PROMPT_SYSTEM} {mp.PROMPT_USER}"
-    failed: list[str] = []
-    for lane in settings.cli_lanes:
+    for lane in settings.lanes:
+        request: Doc = {"cycle": cycle, "lane": lane, "prompt": prompt}
         try:
-            answer = resolve(lane)
-            request = LaneRequest.model_validate({"cycle": cycle, "lane": lane, "prompt": prompt,
-                                                  "prompt_channel": answer["prompt"],
-                                                  "argv": tuple(cast("Sequence[str]", answer["argv"]))})
-            request.write(_request_path(settings, lane))
+            if lane in settings.cli_lanes:
+                answer = resolve(lane)
+                request.update(prompt_channel=answer["prompt"], argv=tuple(cast("Sequence[str]", answer["argv"])))
+            write_atomic(requests / f"{lane}.json", LaneRequest.model_validate(request).model_dump_json())
+            account.ok(lane)
         except Exception as exc:  # noqa: BLE001 - this lane goes unmeasured; publish reports it
-            log_step(logger, "prepare", run_id=cycle.id, outcome="unresolved", lane=lane, error=failure(exc))
-            failed.append(lane)
-    if settings.native_lane is not None:
-        lane = settings.native_lane.agent_id
-        LaneRequest(cycle=cycle, lane=lane, prompt=prompt).write(_request_path(settings, lane))
-    cycle.write(_marker(settings))
-    return cycle, failed
+            account.unmeasured(lane, failure(exc))
+    write_atomic(requests / "cycle", cycle.model_dump_json())
+    return account
 
 
 def run_lane(settings: RouterProbeSettings, lane: str, ask: Callable[[LaneRequest], Doc], *,
              now: datetime | None = None) -> LaneResult:
     """Claim the lane's request, ask once, and write the graded result."""
-    request = LaneRequest.model_validate_json(_request_path(settings, lane).read_text())
+    request = LaneRequest.model_validate_json((_requests(settings) / f"{lane}.json").read_text())
     if request.lane != lane or not request.cycle.fresh(now or datetime.now(timezone.utc)):
         raise Unmeasured("the lane's request is not for this lane or its cycle is too old")
-    path = _result_path(settings, lane)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    claim = path.with_name(f"{request.cycle.id}.{lane}.claim")
+    own = checked_dir(settings.state_dir / "results" / lane, {os.geteuid()})
+    claim = own / f"{request.cycle.id}.claim"
     try:
         claim.touch(exist_ok=False)
     except FileExistsError:
         raise Unmeasured("the lane was already asked this cycle") from None
-    for old in path.parent.glob("*.claim"):
-        if old != claim and old.name.partition(".")[2] == f"{lane}.claim":
+    for old in own.glob("*.claim"):
+        if old != claim:
             old.unlink(missing_ok=True)
     started = time.monotonic()
 
@@ -291,7 +278,7 @@ def run_lane(settings: RouterProbeSettings, lane: str, ask: Callable[[LaneReques
     except Exception as exc:  # noqa: BLE001 - no answer that could be graded; sent or not, it is not sent again
         reason = "cli_not_installed" if isinstance(exc, FileNotFoundError) else "agent_failed"
         out = result({"measured": False, "reason": reason, "thinking": "not_observed", "error": type(exc).__name__})
-    out.write(path)
+    write_atomic(own / "result.json", out.model_dump_json())
     return out
 
 
@@ -327,40 +314,25 @@ def ask_native(request: LaneRequest, client: NativeClient) -> Doc:
     return {"measured": True, "reason": mp.grade_text(answer.text)[1], "thinking": "cli_internal"}
 
 
-def consume_cycle(settings: RouterProbeSettings, now: datetime) -> str | None:
-    """Take the cycle marker, so it publishes once; None when it is absent, unreadable or too old."""
-    taken = _marker(settings).with_suffix(".published")
-    try:
-        _ = _marker(settings).replace(taken)
-        cycle = Cycle.model_validate_json(taken.read_text())
-    except (OSError, ValueError):
-        return None
-    return cycle.id if cycle.fresh(now) else None
-
-
-def lane_results(settings: RouterProbeSettings, cycle: str | None) -> list[mp.ProbeResult]:
-    """Each configured lane's result for THIS cycle; anything else is unmeasured, never ok."""
-    def one(lane: str) -> mp.ProbeResult:
-        reason = "cycle_missing"
-        if cycle is not None:
-            try:
-                result = LaneResult.model_validate_json(_result_path(settings, lane).read_text())
-                if result.lane != lane:
-                    reason = "lane_result_invalid"
-                elif result.cycle != cycle:
-                    reason = "lane_not_run_this_cycle"
-                else:
-                    return result.probe_result()
-            except FileNotFoundError:
-                reason = "lane_result_missing"
-            except (OSError, ValueError):
+def lane_result(settings: RouterProbeSettings, lane: str, cycle: Cycle | None) -> mp.ProbeResult:
+    """The lane's result for THIS cycle; anything else is unmeasured, never ok."""
+    reason = "cycle_missing"
+    if cycle is not None:
+        try:
+            own = checked_dir(checked_dir(settings.state_dir / "results", {0, os.geteuid()}) / lane)
+            path = own / "result.json"
+            result = LaneResult.model_validate_json(path.read_text())
+            if result.lane != lane or path.lstat().st_uid != own.lstat().st_uid:
                 reason = "lane_result_invalid"
-        return mp.ProbeResult(lane, "agent", "subscription", "unavailable", reason=reason)
-
-    native = [settings.native_lane.agent_id] if settings.native_lane else []
-    return [one(lane) for lane in [*settings.cli_lanes, *native]] + [
-        mp.ProbeResult(lane, "agent", "subscription", "skipped", reason="unsupported_probe_transport", detail=why)
-        for lane, why in settings.skipped_lanes.items()]
+            elif result.cycle != cycle.id:
+                reason = "lane_not_run_this_cycle"
+            else:
+                return result.probe_result()
+        except FileNotFoundError:
+            reason = "lane_result_missing"
+        except (OSError, ValueError, Unmeasured):
+            reason = "lane_result_invalid"
+    return mp.ProbeResult(lane, "agent", "subscription", "unavailable", reason=reason)
 
 
 def lane_targets(registry: mr.Registry) -> list[mp.ProbeResult]:
@@ -369,16 +341,28 @@ def lane_targets(registry: mr.Registry) -> list[mp.ProbeResult]:
     if "agent_registry" in registry.doc:
         out += [mp.ProbeResult(mid, "agent", "subscription", "unavailable", reason="agent_lane_unavailable")
                 for mid, row in mr.load_agents(registry).agents.items() if row["status"] not in mr.EXCLUDED_STATUSES]
-    native = [registry]
-    if "native_registry" in registry.doc:
-        native.append(mr.Registry(registry.path, cast("mr.RegistryMapping", registry.doc["native_registry"])))
     return out + [mp.ProbeResult(mid, "native", "subscription", "unavailable", reason="native_lane_unavailable")
-                  for source in native for mid in source.live_models_for("native")]
+                  for source in (registry, native_registry(registry)) if source is not None
+                  for mid in source.live_models_for("native")]
 
 
-def store_rows(record: Mapping[str, object], *, run_id: str, ran_at: str, context: str) -> list[tuple[object, ...]]:
+def account_result(account: Account, r: mp.ProbeResult) -> None:
+    if r.status == "skipped":
+        return
+    account.owe(r.id)
+    if not r.measured:
+        account.unmeasured(r.id, f"{r.reason} {r.detail}".strip())
+    elif r.status != "ok":
+        account.find(r.id, f"{r.reason} {r.detail}".strip(), failing=r.status == "fail")
+    elif r.thinking == "not_observed":
+        account.find(r.id, "thinking not observed")
+    else:
+        account.ok(r.id)
+
+
+def store_rows(results: object, *, run_id: str, ran_at: str, context: str) -> list[tuple[object, ...]]:
     rows: list[tuple[object, ...]] = []
-    for r in cast("list[Mapping[str, object]]", record["results"]):
+    for r in cast("list[Mapping[str, object]]", results):
         calls = cast("list[Mapping[str, object]]", r.get("calls") or [])
         rows.append((run_id, r["id"], ran_at, context, r["status"], r.get("reason"), r.get("thinking"),
                      r.get("thinking_level"), len(calls),
@@ -390,44 +374,49 @@ def store_rows(record: Mapping[str, object], *, run_id: str, ran_at: str, contex
 
 
 def publish(settings: RouterProbeSettings, io: HostIO, *, api: Callable[..., mp.ProbeResult] = mp.probe_api_model,
-            now: datetime | None = None) -> tuple[Doc, int]:
+            now: datetime | None = None) -> int:
     ran_at = now or datetime.now(timezone.utc)
     context = settings.exec_context
     run_id = f"{context}/{run_stamp(ran_at)}"
-    cycle = consume_cycle(settings, ran_at)
+    cycle: Cycle | None = None
     try:
+        if settings.lanes:
+            marker, last = _requests(settings) / "cycle", _requests(settings) / "published.json"
+            if marker.exists():
+                taken = marker.replace(marker.with_name("cycle.taken"))
+                cycle = Cycle.model_validate_json(taken.read_text())
+                cycle = cycle if cycle.fresh(ran_at) else None
+            elif last.exists():
+                earlier = Published.model_validate_json(last.read_text())
+                if earlier.cycle.fresh(ran_at):
+                    log_step(logger, "publish", run_id=run_id, outcome="already published", cycle=earlier.cycle.id)
+                    return earlier.code
         registry = load_registry(settings)
         revision = registry.snapshot_revision()
-        lanes = {r.id: r for r in [*lane_targets(registry), *lane_results(settings, cycle)]}
+        lanes = {r.id: r for r in lane_targets(registry)}
+        lanes.update({lane: lane_result(settings, lane, cycle) for lane in settings.lanes})
+        lanes.update({lane: mp.ProbeResult(lane, "agent", "subscription", "skipped", detail=why,
+                                           reason="unsupported_probe_transport")
+                      for lane, why in settings.skipped_lanes.items()})
         if any(mr.entry_transport(row) == "api" for mid, row in registry.models.items() if mid in lanes):
             raise Unmeasured("a lane is named like an API model")
-        log_step(logger, "fold_lanes", run_id=run_id, outcome="ok", cycle=cycle,
-                 lanes={r.id: r.reason or r.status for r in lanes.values()})
         models = [r for r in mp.probe_all(registry, exec_context=context, kinds=("api",), api=api) if r.id not in lanes]
     except Exception as exc:  # noqa: BLE001 - what is owed is unknown: unmeasurable, reported
-        log_step(logger, "publish", run_id=run_id, outcome="unmeasurable", detail=failure(exc))
-        return publish_unmeasured(io, check_id=mp.CHECK_ID, label=LABEL, cadence_minutes=CADENCE_MINUTES,
-                                  run_id=run_id, reason=failure(exc))
-    results = sorted([*models, *lanes.values()], key=lambda r: r.id)
-    log_step(logger, "probe_api", run_id=run_id, outcome="ok", models=len(models))
-    unmeasured = [r.id for r in results if r.status != "skipped" and not r.measured]
-    record = mp.build_record(results, ran_at=ran_at.isoformat(), cadence_minutes=CADENCE_MINUTES)
-    if unmeasured:
-        record.update(status="error", summary=f"NOT MEASURED: {', '.join(unmeasured)}. {record['summary']}")
-    rows = store_rows(record, run_id=run_id, ran_at=ran_at.isoformat(), context=context)
-    store = write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows)
-    log_step(logger, "store", run_id=run_id, outcome="error" if store["error"] else "ok", table=TABLE, rows=len(rows))
-    findings = cast("list[dict[str, object]]", record["findings"])
-    status = str(record["status"])
-    if store["error"]:
-        findings.append(finding(f"postgres:{context}", f"{TABLE} not written: {store['error']}"))
-        status = "attention" if status == "ok" else status
-    record.update(status=status, run_id=run_id, krepis_version=_version(), registry_revision=revision)
-    io.publish_check(check_id=mp.CHECK_ID, label=LABEL, status=status, summary=str(record["summary"]),
-                     cadence_minutes=CADENCE_MINUTES, findings=findings, deep_link=None,
-                     extra={k: record[k] for k in ("results", "run_id", "registry_revision", "krepis_version")})
-    log_step(logger, "publish", run_id=run_id, outcome=status, unmeasured=unmeasured)
-    return record, exit_code(measured_all=not unmeasured, finding=status != "ok")
+        return Account.refused(logger, run_id, exc).finish(io, check_id=mp.CHECK_ID, label=LABEL)
+    # A target that gave no answer to grade is unavailable, not failing.
+    results = [replace(r, status="unavailable") if r.status == "fail" and not r.measured else r
+               for r in sorted([*models, *lanes.values()], key=lambda r: r.id)]
+    account = Account(logger, run_id)
+    for result in results:
+        account_result(account, result)
+    published = mp.build_record(results)["results"]
+    rows = store_rows(published, run_id=run_id, ran_at=ran_at.isoformat(), context=context)
+    account.attempt(TABLE, lambda: write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows))
+    code = account.finish(io, check_id=mp.CHECK_ID, label=LABEL, extra={
+        "results": published, "registry_revision": revision, "krepis_version": _version()})
+    if cycle is not None and account.published:
+        write_atomic(_requests(settings) / "published.json", Published(cycle=cycle, code=code).model_dump_json())
+    return code
 
 
 def _version() -> str:
@@ -471,33 +460,27 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
         if step == "prepare":
             from krepis import router
 
-            cycle, failed = prepare(settings, resolve=resolve or router.resolve_agent_structured,
-                                    now=datetime.now(timezone.utc))
-            log_step(logger, "prepare", run_id=cycle.id, outcome="partial" if failed else "ok", unresolved=failed)
-            return EXIT_UNMEASURABLE if failed else EXIT_OK
+            return prepare(settings, resolve=resolve or router.resolve_agent_structured,
+                           now=datetime.now(timezone.utc)).finish()
         if step == "publish":
-            record, code = publish(settings, io or live_io(settings, "router_model_probe"),
-                                   api=api or mp.probe_api_model)
+            return publish(settings, io or live_io(settings, "router_model_probe"), api=api or mp.probe_api_model)
+        if step == "agent":
+            lane = cast(Optional[str], args.agent_id) or ""
+            if lane not in settings.cli_lanes:
+                raise Unmeasured("the agent id is not a configured cli lane")
+            run = run_cli or _run_supervised
+            result = run_lane(settings, lane, lambda q: ask_cli(q, settings.cli_lanes[lane], run))
         else:
-            if step == "agent":
-                lane = cast(Optional[str], args.agent_id) or ""
-                if lane not in settings.cli_lanes:
-                    raise Unmeasured("the agent id is not a configured cli lane")
-                run = run_cli or _run_supervised
-                result = run_lane(settings, lane, lambda q: ask_cli(q, settings.cli_lanes[lane], run))
-            else:
-                native_lane = settings.native_lane
-                if native_lane is None:
-                    raise Unmeasured("no native lane is configured")
-                result = run_lane(settings, native_lane.agent_id,
-                                  lambda q: ask_native(q, native or _native_client(native_lane)))
-            log_step(logger, step, run_id=result.cycle, lane=result.lane, outcome=result.status, reason=result.reason)
-            return exit_code(measured_all=result.measured, finding=result.reason is not None)
+            native_lane = settings.native_lane
+            if native_lane is None:
+                raise Unmeasured("no native lane is configured")
+            result = run_lane(settings, native_lane.agent_id,
+                              lambda q: ask_native(q, native or _native_client(native_lane)))
+        account = Account(logger, result.cycle)
+        account_result(account, result.probe_result())
+        return account.finish()
     except Exception as exc:  # noqa: BLE001 - the step's input is missing or malformed: unmeasurable
-        log_step(logger, step, run_id="", outcome="unmeasurable", detail=failure(exc))
-        return EXIT_UNMEASURABLE
-    print(json.dumps({"status": record["status"], "summary": record["summary"], "run_id": record["run_id"]}))
-    return code
+        return Account.refused(logger, "", exc).finish()
 
 
 if __name__ == "__main__":

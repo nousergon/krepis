@@ -1,33 +1,37 @@
-"""What the router probes share: exit codes, step logs, secret-free
-failure text, the validated registry, the Postgres row writer, and the host I/O a run reaches through (injected, so tests never touch
-a network, a database or a bucket)."""
+"""What the router probes share: the account every run finishes through,
+secret-free failure text, the validated registry and its wire names, the
+Postgres row writer, and the host I/O a run reaches through (injected, so
+tests never touch a network, a database or a bucket)."""
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Mapping, Sequence
+import stat
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import import_module
-from typing import Protocol, TypedDict, cast
+from pathlib import Path
+from typing import NamedTuple, Protocol, cast
 
 from pydantic import ValidationError
 
+from krepis.generate_litellm_proxy_config import (
+    capability_group_name,
+    capability_subsets,
+    generate,
+)
 from krepis.llm_errors import http_status_of
-from krepis.model_registry import Registry
+from krepis.model_registry import Registry, entry_transport, litellm_model
 from krepis.model_registry import load_registry as _load_registry
 
 from .settings import RouterProbeSettings
 
-#: Measured everything it was given; nothing to report.
-EXIT_OK = 0
-#: Measured everything it was given; something needs attention. Not 1: that is
-#: Python's own exit for an uncaught exception, and a unit that accepts a
-#: finding (``SuccessExitStatus=3``) must still fail on a crash.
-EXIT_FINDING = 3
-#: Could not measure all of its input: empty, malformed or partly unexaminable.
-EXIT_UNMEASURABLE = 2
+#: Every probe runs daily.
+CADENCE_MINUTES = 1440
+#: Findings and reasons named in one summary line; the check carries them all.
+SUMMARY_ITEMS = 12
 
 
 def log_step(logger: logging.Logger, step: str, *, run_id: str, outcome: str, **fields: object) -> None:
@@ -56,36 +60,217 @@ def failure(exc: BaseException) -> str:
     return f"{out}, HTTP {status}" if status else out
 
 
-def load_registry(settings: RouterProbeSettings) -> Registry:
-    """The settings' registry, refused when any row or group would go unexamined."""
-    registry = _load_registry(settings.registry_path)
-    if not registry.models:
-        raise Unmeasured("registry lists no models")
-    if (len(registry.models) != len(cast("list[object]", registry.doc["models"]))
-            or not all(isinstance(mid, str) and mid for mid in cast("Mapping[object, object]", registry.models))):
-        raise Unmeasured("registry rows without a unique id")
-    for members in cast("Mapping[object, object]", registry.groups).values():
-        if not isinstance(members, list) or not all(isinstance(m, str) for m in cast("list[object]", members)):
-            raise Unmeasured("registry model_groups must list model ids")
+def _checked(registry: Registry) -> Registry:
+    """*registry*, refused when any row or group would go unexamined."""
+    ids = cast("Mapping[object, object]", registry.models)
+    if (not ids or len(ids) != len(cast("list[object]", registry.doc["models"]))
+            or not all(isinstance(mid, str) and mid for mid in ids)):
+        raise Unmeasured("registry has no models or rows without a unique id")
+    groups = [cast("list[str]", m) if isinstance(m, list) else [] for m in cast("dict[str, object]", registry.groups).values()]
+    if not groups or not all(m and set(m) <= set(registry.models) for m in groups):
+        raise Unmeasured("registry model_groups must be present and list known model ids")
     return registry
 
 
-def finding(key: object, detail: object) -> dict[str, object]:
-    """One check-envelope finding."""
-    return {"key": str(key), "detail": str(detail)[:500]}
+def load_registry(settings: RouterProbeSettings) -> Registry:
+    return _checked(_load_registry(settings.registry_path))
+
+
+def native_registry(registry: Registry) -> Registry | None:
+    """The registry's native section, held to the same rules; every row must declare the native transport."""
+    if "native_registry" not in registry.doc:
+        return None
+    native = _checked(Registry(registry.path, registry.doc["native_registry"]))
+    if any(entry_transport(row) != "native" for row in native.models.values()):
+        raise Unmeasured("native_registry has a row without the native transport")
+    return native
+
+
+class Route(NamedTuple):
+    """What a requested wire name addresses."""
+
+    #: A group, or a model's own id.
+    group: str
+    #: The LiteLLM string of the deployment that should answer it.
+    primary: str
+    #: A chaos probe target: its calls fail by design.
+    chaos: bool
+
+
+def wire_routes(registry: Registry) -> dict[str, Route]:
+    """Every name the generated proxy config serves, and every API model by its own id."""
+    config = generate(registry.path)
+    served = {str(d["model_name"]): str(cast("dict[str, object]", d["litellm_params"])["model"])
+              for d in cast("list[dict[str, object]]", config["model_list"])}
+    aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
+    served.update({group: served[name] for group, name in aliases.items()})
+    owner = {mid: mid for mid in registry.models}
+    for group, members in registry.groups.items():
+        for name in (group, *(f"{group}-{mid}" for mid in members),
+                     *(capability_group_name(group, caps) for caps in capability_subsets())):
+            _ = owner.setdefault(name, group)
+    if not set(served) <= set(owner):
+        raise Unmeasured("the generated proxy config has a name outside every model and group")
+    own = {mid: litellm_model(row) for mid, row in registry.models.items() if entry_transport(row) == "api"}
+    chaos = {mid for mid, row in registry.models.items() if row.get("chaos_probe") is True}
+    chaos |= {group for group, members in registry.groups.items() if set(members) <= chaos}
+    return {name: Route(owner[name], primary, owner[name] in chaos) for name, primary in {**own, **served}.items()}
+
+
+def checked_dir(path: Path, owners: Collection[int] | None = None) -> Path:
+    """A directory the host provides for one writer. Refused when it is missing, a
+    link, writable by anyone else, or (given *owners*) not owned by one of them."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        raise Unmeasured(f"state directory {path.name} is missing") from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o022 or (owners is not None and st.st_uid not in owners):
+        raise Unmeasured(f"state directory {path.name} must be its writer's own and writable by no one else")
+    return path
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """World-readable: another step's user reads it."""
+    tmp = path.with_name(f"{path.name}.tmp")
+    _ = tmp.write_text(text)
+    tmp.chmod(0o644)
+    _ = tmp.replace(path)
 
 
 def run_stamp(when: datetime) -> str:
     return when.strftime("%Y%m%dT%H%M%SZ")
 
 
-def exit_code(*, measured_all: bool, finding: bool) -> int:
-    if not measured_all:
-        return EXIT_UNMEASURABLE
-    return EXIT_FINDING if finding else EXIT_OK
+class _End(NamedTuple):
+    outcome: str  # "ok" | "attention" | "error" | "unmeasured"
+    detail: str = ""
+
+
+class Account:
+    """What a run owes and how each item ended: the only source of its check status and exit code.
+
+    An owed item ends once, as measured and ok, as a finding, or as unmeasured
+    with a reason. One that never ended is unmeasured, and so is a run that
+    owed nothing. Exit 0: all ok. 3: all measured, with a finding (not 1, so a
+    unit with ``SuccessExitStatus=3`` still fails on a crash). 2: something
+    owed was not measured, whatever else was found; the check is ``error``.
+    """
+
+    def __init__(self, logger: logging.Logger, run_id: str, owed: Iterable[str] = ()) -> None:
+        self.logger = logger
+        self.run_id = run_id
+        self.published = False
+        self._ends: dict[str, _End | None] = {}
+        for item in owed:
+            self.owe(item)
+
+    @classmethod
+    def refused(cls, logger: logging.Logger, run_id: str, exc: BaseException) -> Account:
+        """The account of a run whose input could not be read, so nothing else is known to be owed."""
+        account = cls(logger, run_id, ["input"])
+        account.unmeasured("input", failure(exc))
+        return account
+
+    def owe(self, item: str) -> None:
+        if item in self._ends:
+            raise ValueError(f"{item} is owed twice")
+        self._ends[item] = None
+
+    def _end(self, item: str, end: _End) -> None:
+        if self._ends[item] is not None:
+            raise ValueError(f"{item} ended twice")
+        self._ends[item] = end
+
+    def ok(self, item: str) -> None:
+        self._end(item, _End("ok"))
+
+    def find(self, item: str, detail: str, *, failing: bool = False) -> None:
+        self._end(item, _End("error" if failing else "attention", detail))
+
+    def unmeasured(self, item: str, reason: str) -> None:
+        self._end(item, _End("unmeasured", reason))
+
+    def tally(self, item: str, *, read: int, graded: int, ungraded: Mapping[str, int]) -> None:
+        """Owe and end a batch of *read* things, each graded or ungraded with a reason."""
+        self.owe(item)
+        if not read:
+            self.unmeasured(item, "none to grade")
+        elif graded + sum(ungraded.values()) != read:
+            self.unmeasured(item, f"{read} read, {graded} graded and {sum(ungraded.values())} ungraded do not add up")
+        elif ungraded:
+            self.unmeasured(item, f"{read} read, ungraded: " + ", ".join(f"{n} {why}" for why, n in sorted(ungraded.items())))
+        else:
+            self.ok(item)
+
+    def attempt(self, item: str, write: Callable[[], object]) -> None:
+        """Owe and end one write: a result that is not on record was not delivered."""
+        self.owe(item)
+        try:
+            _ = write()
+        except Exception as exc:  # noqa: BLE001 - surfaced on the check, so an outage costs one record, not the run
+            self.unmeasured(item, f"not written: {failure(exc)}")
+        else:
+            self.ok(item)
+
+    def _ended(self, *outcomes: str) -> dict[str, str]:
+        ends = {item: end or _End("unmeasured", "no outcome") for item, end in self._ends.items()}
+        if not ends:
+            ends = {"owed": _End("unmeasured", "nothing was owed")}
+        return {item: end.detail for item, end in ends.items() if end.outcome in outcomes}
+
+    def failing(self) -> set[str]:
+        return set(self._ended("error"))
+
+    @property
+    def status(self) -> str:
+        if self._ended("unmeasured", "error"):
+            return "error"
+        return "attention" if self._ended("attention") else "ok"
+
+    @property
+    def code(self) -> int:
+        return 2 if self._ended("unmeasured") else 0 if self.status == "ok" else 3
+
+    @property
+    def coverage(self) -> dict[str, object]:
+        return {"owed": len(self._ends), "ok": len(self._ended("ok")), "unmeasured": self._ended("unmeasured")}
+
+    @property
+    def summary(self) -> str:
+        parts = [f"{len(self._ended('ok'))} of {len(self._ends)} ok"]
+        for title, ends in (("NOT MEASURED", self._ended("unmeasured")), ("failing", self._ended("error")),
+                            ("attention", self._ended("attention"))):
+            named = [f"{item} ({detail})" for item, detail in ends.items()]
+            more = [f"{len(named) - SUMMARY_ITEMS} more"] if len(named) > SUMMARY_ITEMS else []
+            if named:
+                parts.append(f"{title}: " + ", ".join(named[:SUMMARY_ITEMS] + more))
+        return "; ".join(parts)
+
+    def findings(self) -> list[dict[str, object]]:
+        return [{"key": item, "detail": detail[:500]} for outcomes in (("unmeasured",), ("error",), ("attention",))
+                for item, detail in self._ended(*outcomes).items()]
+
+    def finish(self, io: HostIO | None = None, *, check_id: str = "", label: str = "", deep_link: str | None = None,
+               extra: Mapping[str, object] | None = None) -> int:
+        """Publish the check (*io* is None for a step or a dry run that has none), log the end, return the exit code."""
+        if io is not None:
+            try:
+                io.publish_check(check_id=check_id, label=label, status=self.status, summary=self.summary,
+                                 cadence_minutes=CADENCE_MINUTES, findings=self.findings(), deep_link=deep_link,
+                                 extra={"run_id": self.run_id, "coverage": self.coverage, **(extra or {})})
+                self.published = True
+            except Exception as exc:  # noqa: BLE001 - the exit code is then the only signal left
+                self.owe("check")
+                self.unmeasured("check", f"not published: {failure(exc)}")
+        log_step(self.logger, "finish", run_id=self.run_id, outcome=self.status, exit_code=self.code,
+                 check_published=self.published, summary=self.summary)
+        return self.code
 
 
 class Cursor(Protocol):
+    @property
+    def rowcount(self) -> int: ...
+
     def execute(self, sql: str, params: Sequence[object] | None = ...) -> object: ...
 
 
@@ -99,39 +284,31 @@ class Connection(Protocol):
     def close(self) -> None: ...
 
 
-class StoreOutcome(TypedDict):
-    table: str
-    rows: int
-    error: str | None
-
-
-def write_rows(connect: Callable[[], Connection], *, ddl: Sequence[str], table: str,
-               columns: Sequence[str], rows: Sequence[Sequence[object]]) -> StoreOutcome:
+def write_rows(connect: Callable[[], Connection], *, ddl: Sequence[str], table: str, columns: Sequence[str],
+               rows: Sequence[Sequence[object]]) -> int:
     """Apply the table's re-runnable DDL and insert the run's rows in one
-    transaction, keyed ``(run_id, model)``. Returns the error; never raises, so
-    a database outage costs the record its rows and never the record."""
-    conn: Connection | None = None
+    transaction, keyed ``(run_id, model)``. Returns the rows inserted and
+    raises when that is not all of them."""
+    conn = connect()
     try:
-        conn = connect()
         cur = conn.cursor()
         for statement in ddl:
             _ = cur.execute(statement)
-        if rows:
-            one = "(" + ", ".join(["%s"] * len(columns)) + ")"
-            _ = cur.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES "
-                            + ", ".join([one] * len(rows)) + " ON CONFLICT (run_id, model) DO NOTHING",
-                            [v for row in rows for v in row])
+        one = "(" + ", ".join(["%s"] * len(columns)) + ")"
+        _ = cur.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES " + ", ".join([one] * len(rows))
+                        + " ON CONFLICT (run_id, model) DO NOTHING", [v for row in rows for v in row])
+        inserted = cur.rowcount
         conn.commit()
-        return {"table": table, "rows": len(rows), "error": None}
-    except Exception as exc:  # noqa: BLE001 - returned and surfaced on the check
-        if conn is not None:
-            with suppress(Exception):
-                conn.rollback()
-        return {"table": table, "rows": len(rows), "error": failure(exc)}
+    except Exception:
+        with suppress(Exception):
+            conn.rollback()
+        raise
     finally:
-        if conn is not None:
-            with suppress(Exception):
-                conn.close()
+        with suppress(Exception):
+            conn.close()
+    if inserted != len(rows):
+        raise Unmeasured(f"{table}: {inserted} of {len(rows)} rows inserted")
+    return inserted
 
 
 class PublishCheck(Protocol):
@@ -160,18 +337,7 @@ class HostIO:
     get_secret: Callable[[str], str]
 
 
-def publish_unmeasured(io: HostIO | None, *, check_id: str, label: str, cadence_minutes: int, run_id: str,
-                       reason: str) -> tuple[dict[str, object], int]:
-    """The run examined nothing it can report: an ``error`` check and exit 2. *io* is None on a dry run."""
-    summary = f"NOT MEASURED: {reason}"
-    if io is not None:
-        io.publish_check(check_id=check_id, label=label, status="error", summary=summary,
-                         cadence_minutes=cadence_minutes, findings=[finding("not_measured", reason)],
-                         deep_link=None, extra={"run_id": run_id})
-    return {"run_id": run_id, "status": "error", "summary": summary}, EXIT_UNMEASURABLE
-
-
-def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:  # pragma: no cover - live AWS, Postgres
+def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
     from functools import partial
 
     import boto3  # pyright: ignore[reportMissingTypeStubs]
@@ -194,7 +360,8 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:  # 
             check_id=check_id, label=label, status=status, summary=summary,
             cadence_minutes=cadence_minutes, findings=findings, deep_link=deep_link))
         envelope.update(extra)
-        _ = fcr.emit(envelope)
+        if fcr.emit(envelope) is None:
+            raise Unmeasured("the check store did not confirm the write")
 
     def alert(message: str, *, severity: str, source: str, dedup_key: str, details_url: str | None) -> None:
         _ = publish(message, severity=severity, source=source, dedup_key=dedup_key,
@@ -203,6 +370,7 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:  # 
     def secret(name: str) -> str:
         return str(get_secret(name, required=True))
 
-    return HostIO(connect=partial(connect_store, settings.metrics_dsn_parameter, region=settings.region,
-                                  application_name=application_name),
+    connect = partial(connect_store, settings.metrics_dsn_parameter, region=settings.region,
+                      application_name=application_name)
+    return HostIO(connect=cast("Callable[[], Connection]", connect),
                   put_object=put_object, publish_check=publish_check, alert=alert, get_secret=secret)

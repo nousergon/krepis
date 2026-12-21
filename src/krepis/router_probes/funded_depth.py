@@ -18,17 +18,17 @@ router-served and are recorded as skipped. ``chaos_probe`` rows are probed
 and stored but kept out of the depth and alert arithmetic, because they are
 unservable by design.
 
-Per group the run reports which members serve and how many providers they
-span. A group with no servable member is ``error``; anything else wrong is
-``attention``. Each run writes one row per entry to
-``praxis.router_funded_depth``, one record to the object store, the check
-envelope, and an alert only when a human must act today (money ran out, or a
-group can serve nothing).
+A status of 0 means our own router gave no answer, so the entry is
+unmeasured, not failing. Per group the run reports which members serve and how
+many providers they span: none is ``error``, one is ``attention``, and an
+unmeasured member leaves the group unmeasured unless two providers serve
+anyway. Each run writes one row per entry to ``praxis.router_funded_depth``,
+one record to the object store, the check envelope, and an alert only when a
+human must act today (money ran out, or a group can serve nothing).
 
-Exit: 0 every owed entry measured and nothing wrong; 3 every owed entry
-measured and a finding; 2 the population could not be established (an empty,
-malformed or unreadable registry or offer list) or an owed entry was not
-measured, and the check is ``error``.
+It owes every offered and every declared entry, every production group and
+its own writes; :class:`~krepis.router_probes._common.Account` turns how each
+ended into the check status and the exit code.
 """
 from __future__ import annotations
 
@@ -46,22 +46,18 @@ from typing import Annotated, cast
 
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
-from krepis.generate_litellm_proxy_config import generate
 from krepis.model_registry import EXCLUDED_STATUSES, Registry, entry_reachable_from
 
 from ._common import (
-    EXIT_UNMEASURABLE,
+    Account,
     HostIO,
-    StoreOutcome,
     Unmeasured,
-    exit_code,
     failure,
-    finding,
     live_io,
     load_registry,
     log_step,
-    publish_unmeasured,
     run_stamp,
+    wire_routes,
     write_rows,
 )
 from .settings import RouterProbeSettings
@@ -70,7 +66,6 @@ logger = logging.getLogger("krepis.router_probes.funded_depth")
 
 COMPONENT_ID = "router-funded-depth"
 LABEL = "Router funded depth (can each model actually serve?)"
-CADENCE_MINUTES = 1440
 TABLE = "praxis.router_funded_depth"
 COLUMNS = ("run_id", "model", "ran_at", "exec_context", "population", "offered",
            "verdict", "http_status", "duration_s", "detail")
@@ -96,12 +91,6 @@ DDL = (
 )""",
     "CREATE INDEX IF NOT EXISTS router_funded_depth_model_ran_at ON praxis.router_funded_depth (model, ran_at)",
 )
-#: Verdicts meaning "a caller cannot reach this entry right now".
-NON_SERVING = frozenset({"unfunded", "unauthorized", "route_unconfigured", "wrong_path", "cooled_down",
-                         "not_served", "timeout", "unreachable", "dlp_blocked", "error", "not_probed"})
-#: Our own misconfiguration rather than a provider condition: it will not clear by waiting.
-OUR_FAULT = frozenset({"route_unconfigured", "wrong_path", "not_served"})
-
 Entry = dict[str, object]
 
 
@@ -138,17 +127,12 @@ class Population:
     offered: frozenset[str]
     skipped: list[dict[str, str]]
     chaos: frozenset[str]
-    chaos_groups: frozenset[str]
     groups: dict[str, list[str]]
     providers: dict[str, str]
 
-
-def second_addresses(registry: Registry) -> set[str]:
-    """Names the generated proxy config gives a model besides its own id."""
-    config = generate(registry.path)
-    names = {str(d["model_name"]) for d in cast("list[dict[str, object]]", config["model_list"])}
-    aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
-    return (names | set(aliases)) - set(registry.models)
+    @property
+    def production_groups(self) -> dict[str, list[str]]:
+        return {g: m for g, m in sorted(self.groups.items()) if not set(m) <= self.chaos}
 
 
 def population(registry: Registry, offered: Sequence[str], context: str) -> Population:
@@ -159,92 +143,64 @@ def population(registry: Registry, offered: Sequence[str], context: str) -> Popu
             and ("reachable_from" not in row or entry_reachable_from(row, context))}
     owed = sorted(here & set(registry.live_models))
     chaos = frozenset(mid for mid, row in registry.models.items() if row.get("chaos_probe") is True)
-    second = second_addresses(registry)
+    second = set(wire_routes(registry)) - set(registry.models)
     skipped = [{"model": mid, "reason": "native_egress: not router-served"} for mid in sorted(here)
                if registry.models[mid].get("native_egress") is True]
     skipped += [{"model": mid, "reason": "group alias or deployment name"} for mid in offered if mid in second]
     return Population(probe=list(dict.fromkeys([*(m for m in offered if m not in second), *owed])), owed=owed,
                       offered=frozenset(offered), skipped=skipped, chaos=chaos,
-                      chaos_groups=frozenset(g for g, m in registry.groups.items() if m and set(m) <= chaos),
                       groups=registry.groups,
                       providers={mid: str(row.get("provider") or "") for mid, row in registry.models.items()})
 
 
 def probe_entries(pop: Population, serve: Callable[[str], tuple[str, int]]) -> list[Entry]:
-    """One result per model in the population; a probe that raised is ``not_probed``."""
+    """One result per model in the population; ``not_probed`` when the router itself gave no answer."""
     out: list[Entry] = []
     for model in pop.probe:
         started = time.monotonic()
         try:
             verdict, status = serve(model)
+            detail = "" if status else f"no answer from the router: {verdict}"
         except Exception as exc:  # noqa: BLE001 - recorded as unmeasured, never as a verdict
-            out.append({"model": model, "verdict": "not_probed", "http_status": None,
-                        "detail": f"probe raised {failure(exc)}", "duration_s": 0.0})
-            continue
-        out.append({"model": model, "verdict": verdict, "http_status": status, "detail": "",
-                    "duration_s": round(time.monotonic() - started, 2)})
+            verdict, status, detail = "", 0, f"probe raised {failure(exc)}"
+        out.append({"model": model, "verdict": verdict if status else "not_probed", "http_status": status or None,
+                    "detail": detail, "duration_s": round(time.monotonic() - started, 2)})
     return out
 
 
-def group_depth(results: Sequence[Entry], pop: Population) -> list[dict[str, object]]:
-    by_model = {str(r["model"]): r for r in results}
-    out: list[dict[str, object]] = []
-    for group, members in sorted(pop.groups.items()):
-        if group in pop.chaos_groups:
-            continue
-        servable: list[str] = []
-        providers: set[str] = set()
-        non_serving: list[dict[str, str]] = []
-        for member in members:
-            result = by_model.get(member)
-            verdict = "not_offered_by_router" if result is None else str(result["verdict"])
-            if verdict == "servable":
-                servable.append(member)
-                if pop.providers.get(member):
-                    providers.add(pop.providers[member])
-            else:
-                non_serving.append({"model": member, "verdict": verdict})
-        out.append({"group": group, "declared_members": len(members), "servable_members": servable,
-                    "servable_providers": sorted(providers), "non_serving": non_serving})
-    return out
-
-
-def empty_groups(groups: Sequence[Mapping[str, object]]) -> list[str]:
-    """Groups no member of which serves; one with an unmeasured member is unknown, not empty."""
-    return [str(g["group"]) for g in groups if not g["servable_members"]
-            and all(m["verdict"] != "not_probed" for m in cast("list[dict[str, str]]", g["non_serving"]))]
-
-
-def _named(results: Sequence[Entry], verdicts: frozenset[str]) -> str:
-    grouped: dict[str, list[str]] = {}
+def account_entries(account: Account, results: Sequence[Entry], pop: Population) -> None:
     for r in results:
-        if r["verdict"] in verdicts:
-            grouped.setdefault(str(r["verdict"]), []).append(str(r["model"]))
-    return "; ".join(f"{v}: {', '.join(sorted(ms))}" for v, ms in sorted(grouped.items()))
+        model, verdict = str(r["model"]), r["verdict"]
+        if verdict == "not_probed":
+            account.unmeasured(model, str(r["detail"]))
+        elif model in pop.chaos:
+            account.ok(model)  # unservable by design
+        elif verdict != "servable":
+            account.find(model, f"{verdict} (HTTP {r['http_status']})")
+        elif model not in pop.owed:
+            account.find(model, "offered by the router but not declared active here")
+        else:
+            account.ok(model)
 
 
-def grade(results: Sequence[Entry], groups: Sequence[Mapping[str, object]]) -> tuple[str, str, list[dict[str, object]]]:
-    """``(status, summary, findings)``: the cause is in the summary line itself."""
-    empty = empty_groups(groups)
-    thin = [str(g["group"]) for g in groups if len(cast("list[str]", g["servable_providers"])) < 2]
-    bad = [r for r in results if r["verdict"] in NON_SERVING]
-    findings = [finding(r["model"], f"{r['verdict']} (HTTP {r['http_status']}) {r['detail']}".strip()) for r in bad]
-    findings += [finding(f"group:{g['group']}",
-                         f"{len(cast('list[str]', g['servable_members']))}/{g['declared_members']} members serve, "
-                         f"providers: {', '.join(cast('list[str]', g['servable_providers'])) or 'NONE'}")
-                 for g in groups if str(g["group"]) in thin]
-    parts: list[str] = []
-    if bad:
-        ours = sum(1 for r in bad if r["verdict"] in OUR_FAULT)
-        parts.append(f"{len(bad)} of {len(results)} entries cannot serve ({_named(results, NON_SERVING)})"
-                     + (f"; {ours} are our configuration and will not clear on their own" if ours else ""))
-    if thin:
-        parts.append(f"single-provider group(s): {', '.join(thin)} (R3 requires two)")
-    if empty:
-        return "error", f"group(s) {', '.join(empty)} have NO servable member. " + "; ".join(parts), findings
-    if parts:
-        return "attention", "; ".join(parts), findings
-    return "ok", f"all {len(results)} entries serve; every group spans two or more providers", findings
+def account_groups(account: Account, results: Sequence[Entry], pop: Population) -> list[dict[str, object]]:
+    verdicts = {str(r["model"]): str(r["verdict"]) for r in results}
+    out: list[dict[str, object]] = []
+    for group, members in pop.production_groups.items():
+        by_member = {m: verdicts.get(m, "not_offered_by_router") for m in members}
+        servable = [m for m, v in by_member.items() if v == "servable"]
+        providers = sorted({pop.providers[m] for m in servable if pop.providers[m]})
+        out.append({"group": group, "declared_members": len(members), "servable_members": servable,
+                    "servable_providers": providers,
+                    "non_serving": [{"model": m, "verdict": v} for m, v in by_member.items() if v != "servable"]})
+        item, depth = f"group:{group}", f"{len(servable)}/{len(members)} members serve, providers: {', '.join(providers) or 'NONE'}"
+        if len(providers) >= 2:
+            account.ok(item)
+        elif "not_probed" in by_member.values():
+            account.unmeasured(item, depth)
+        else:
+            account.find(item, f"{depth} (R3 requires two)", failing=not servable)
+    return out
 
 
 def check_id_for(context: str) -> str:
@@ -273,75 +229,48 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
     context = settings.exec_context
     ran_at = now or datetime.now(timezone.utc)
     run_id = f"{context}/{run_stamp(ran_at)}"
+    published = None if dry_run else io
     try:
         pop = population(load_registry(settings), offered_ids(router.list_models()), context)
     except Exception as exc:  # noqa: BLE001 - the population is unknown: unmeasurable, reported
-        problem = f"population unknown: {failure(exc)}"
-        log_step(logger, "population", run_id=run_id, outcome="unmeasurable", detail=problem)
-        return publish_unmeasured(None if dry_run else io, check_id=check_id_for(context), label=LABEL,
-                                  cadence_minutes=CADENCE_MINUTES, run_id=run_id, reason=problem)
+        account = Account.refused(logger, run_id, exc)
+        return {}, account.finish(published, check_id=check_id_for(context), label=LABEL)
     log_step(logger, "population", run_id=run_id, outcome="ok", probe=len(pop.probe), owed=len(pop.owed),
              skipped=len(pop.skipped))
-
+    account = Account(logger, run_id, [*pop.probe, *(f"group:{g}" for g in pop.production_groups)])
     results = probe_entries(pop, router.serve)
-    production = [r for r in results if r["model"] not in pop.chaos]
-    chaos = [r for r in results if r["model"] in pop.chaos]
-    unmeasured = sorted(str(r["model"]) for r in results if r["verdict"] == "not_probed")
-    log_step(logger, "probe", run_id=run_id, outcome="partial" if unmeasured else "ok",
-             probed=len(results), unmeasured=len(unmeasured))
-    groups = group_depth(results, pop)
-    status, summary, findings = grade(production, groups)
-    if unmeasured:
-        status, summary = "error", f"NOT MEASURED: {', '.join(unmeasured)}. {summary}"
-    undeclared = sorted(pop.offered & set(pop.probe) - set(pop.owed) - pop.chaos)
-    if undeclared:
-        findings.append(finding(f"offered-not-active:{context}", "the router offers " + ", ".join(undeclared)
-                                + " but the registry does not declare it active here"))
-        status = "attention" if status == "ok" else status
-
-    store: StoreOutcome = {"table": TABLE, "rows": len(results), "error": "dry run"}
+    account_entries(account, results, pop)
+    groups = account_groups(account, results, pop)
     if not dry_run:
         rows = [(run_id, r["model"], ran_at.isoformat(), context,
                  "chaos_probe" if r["model"] in pop.chaos else "production", r["model"] in pop.offered,
                  r["verdict"], r["http_status"], r["duration_s"], r["detail"]) for r in results]
-        store = write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows)
-        if store["error"]:
-            findings.append(finding(f"postgres:{context}", f"{TABLE} not written: {store['error']}"))
-            status = "attention" if status == "ok" else status
-    log_step(logger, "store", run_id=run_id, outcome="error" if store["error"] else "ok",
-             table=TABLE, rows=store["rows"])
-
+        account.attempt(TABLE, lambda: write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows))
     record: dict[str, object] = {
-        "schema_version": 2, "component": COMPONENT_ID, "exec_context": context, "ran_at": ran_at.isoformat(),
-        "run_id": run_id, "store": store, "status": status, "summary": summary, "findings": findings,
-        "entries": production, "skipped": pop.skipped, "groups": groups,
-        "coverage": {"owed": pop.owed, "unmeasured": unmeasured, "offered_but_undeclared": undeclared},
-        "chaos_probe": {"entries": chaos},
+        "schema_version": 3, "component": COMPONENT_ID, "exec_context": context, "ran_at": ran_at.isoformat(),
+        "run_id": run_id, "status": account.status, "summary": account.summary, "findings": account.findings(),
+        "coverage": account.coverage, "skipped": pop.skipped, "groups": groups,
+        "entries": [r for r in results if r["model"] not in pop.chaos],
+        "chaos_probe": {"entries": [r for r in results if r["model"] in pop.chaos]},
     }
-    location = None
+    prefix = f"{settings.funded_depth_prefix}/hosts/{context}"
+    key = f"{prefix}/runs/{run_stamp(ran_at)}.json"
+    location = f"s3://{settings.results_bucket}/{key}"
     if not dry_run:
         body = json.dumps(record, indent=2, default=str).encode()
-        prefix = f"{settings.funded_depth_prefix}/hosts/{context}"
-        key = f"{prefix}/runs/{run_stamp(ran_at)}.json"
-        io.put_object(settings.results_bucket, key, body, None)
-        io.put_object(settings.results_bucket, f"{prefix}/latest.json", body, None)
-        location = f"s3://{settings.results_bucket}/{key}"
-        io.publish_check(check_id=check_id_for(context), label=LABEL, status=status, summary=summary,
-                         cadence_minutes=CADENCE_MINUTES, findings=findings, deep_link=location,
-                         extra={"coverage": record["coverage"], "run_id": run_id})
-        unfunded = [str(r["model"]) for r in production if r["verdict"] == "unfunded"]
-        empty = empty_groups(groups)
+        for name in (key, f"{prefix}/latest.json"):
+            account.attempt(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
+        unfunded = [str(r["model"]) for r in results if r["verdict"] == "unfunded" and r["model"] not in pop.chaos]
+        empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
         if unfunded or empty:
             severity, message = alert_text(unfunded, empty, groups)
-            io.alert(message, severity=severity, source=COMPONENT_ID,
-                     dedup_key=f"{COMPONENT_ID}:{severity}:{','.join(sorted(unfunded + empty))}",
-                     details_url=settings.details_url or location)
-    log_step(logger, "publish", run_id=run_id, outcome=status, location=location)
-    record["location"] = location
-    return record, exit_code(measured_all=not unmeasured, finding=status != "ok")
+            account.attempt("alert", lambda: io.alert(
+                message, severity=severity, source=COMPONENT_ID, details_url=settings.details_url or location,
+                dedup_key=f"{COMPONENT_ID}:{severity}:{','.join(sorted(unfunded + empty))}"))
+    return record, account.finish(published, check_id=check_id_for(context), label=LABEL, deep_link=location)
 
 
-def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:  # pragma: no cover - live router edge
+def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
     import requests
 
     from krepis.http_retry import request_with_retry
@@ -375,12 +304,9 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
         settings = RouterProbeSettings.load(cast(Path, args.config))
         host = io or live_io(settings, "router_funded_depth")
         edge = router or live_router(settings, host.get_secret(settings.router_credential_secret))
-    except Exception as exc:  # noqa: BLE001 - nothing can be measured without these
-        log_step(logger, "configure", run_id="", outcome="unmeasurable", detail=failure(exc))
-        return EXIT_UNMEASURABLE
-    record, code = run(settings, host, edge, dry_run=bool(args.dry_run))
-    print(json.dumps({k: record.get(k) for k in ("run_id", "status", "summary", "location")}, default=str))
-    return code
+    except Exception as exc:  # noqa: BLE001 - nothing can be measured or published without these
+        return Account.refused(logger, "", exc).finish()
+    return run(settings, host, edge, dry_run=bool(args.dry_run))[1]
 
 
 if __name__ == "__main__":

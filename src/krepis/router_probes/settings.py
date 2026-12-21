@@ -59,7 +59,9 @@ class RouterProbeSettings(_Strict):
     results_bucket: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")]
     funded_depth_prefix: Prefix
     spend_export_prefix: Prefix
-    #: Where the model probe's lane requests and results live between units.
+    #: State kept between runs. The host provides, each owned by the user that
+    #: writes it, mode 0755: ``requests`` (prepare and publish), ``results``
+    #: (root or publish), ``results/<lane>`` (that lane) and ``spend`` (export).
     state_dir: Path
     request_timeout_s: float = Field(gt=0, le=600)
     #: Console page an alert links to; omitted means alerts carry the record URI only.
@@ -81,10 +83,14 @@ class RouterProbeSettings(_Strict):
             raise ValueError(f"exec_context must be one of {list(EXEC_CONTEXTS)}")
         return value
 
+    @property
+    def lanes(self) -> list[str]:
+        """Every lane this host runs."""
+        return [*self.cli_lanes, *([self.native_lane.agent_id] if self.native_lane else [])]
+
     @model_validator(mode="after")
     def _one_role_per_lane(self) -> RouterProbeSettings:
-        native = [self.native_lane.agent_id] if self.native_lane else []
-        lanes = [*self.cli_lanes, *self.skipped_lanes, *native]
+        lanes = [*self.lanes, *self.skipped_lanes]
         if len(set(lanes)) != len(lanes):
             raise ValueError("an agent id may be a cli lane, the native lane or skipped, not two of them")
         return self
