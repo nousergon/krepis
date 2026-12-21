@@ -1,0 +1,3 @@
+services:
+- status: active
+  port: 32100

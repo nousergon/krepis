@@ -1,0 +1,29 @@
+schema_version: 1
+model:
+  instance: example-instance
+  required_proxy_hosts:
+  - api.example.com
+  conditional_proxy_hosts:
+  - optional.example.com
+  disjoint_groups:
+  - review
+  - draft
+  api_only_groups:
+  - standard
+  minimum_capability_depth: 2
+callsite:
+  primary_repository: example-primary
+  repository_roots: {}
+  delegated_registries: {}
+  openrouter_exempt_repositories:
+  - example
+  grandfathered_ids: {}
+  extra_providers: []
+  custodial_hosts:
+  - lambda
+  proxy_reachable_hosts:
+  - ec2
+  - laptop
+  target_required_hosts:
+  - lambda
+  compelled_enabled: false

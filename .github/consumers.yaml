@@ -30,7 +30,11 @@ runtime_prerequisites:
     used_by: [krepis.session_dlp]
   git:
     preinstalled: true
-    used_by: [krepis.agent_slot.context, krepis.agent_slot.slot, krepis.generate_litellm_proxy_config]
+    used_by:
+      - krepis.agent_slot.context
+      - krepis.agent_slot.slot
+      - krepis.generate_litellm_proxy_config
+      - krepis.validate_llm_callsite_registry
   bash:
     # rss_budget runs its generated wrapper under bash. Present on every
     # runner and image the fleet builds on; declared so the guard below has
