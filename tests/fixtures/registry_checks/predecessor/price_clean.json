@@ -1,0 +1,13 @@
+{
+  "predecessor": "check_installed_price_card_drift.py",
+  "argv": [
+    "--installed",
+    "price_installed.yaml",
+    "--latest",
+    "price_latest.yaml"
+  ],
+  "changes": [],
+  "returncode": 0,
+  "stdout": "price-card drift: none (installed file, latest file)",
+  "stderr": ""
+}

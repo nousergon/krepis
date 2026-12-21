@@ -1,0 +1,46 @@
+{
+  "predecessor": "check_installed_price_card_drift.py",
+  "argv": [
+    "--installed",
+    "price_installed.yaml",
+    "--latest",
+    "price_latest.yaml"
+  ],
+  "changes": [
+    [
+      "price_latest.yaml",
+      [
+        "cards",
+        0,
+        "input_per_1m"
+      ],
+      50.0
+    ],
+    [
+      "price_latest.yaml",
+      [
+        "cards",
+        0,
+        "cache_create_1h_per_1m"
+      ]
+    ],
+    [
+      "price_latest.yaml",
+      [
+        "cards",
+        1
+      ],
+      {
+        "model_name": "delta",
+        "effective_from": "2026-02-01",
+        "input_per_1m": 1.0,
+        "output_per_1m": 1.0,
+        "cache_read_per_1m": 1.0,
+        "cache_create_per_1m": 1.0
+      }
+    ]
+  ],
+  "returncode": 1,
+  "stdout": "Installed krepis file vs latest release file:\n\n- CHANGED alpha (from 2026-01-01) cache_create_1h_per_1m: installed 80.0 vs latest None\n- CHANGED alpha (from 2026-01-01) input_per_1m: installed 41.25 vs latest 50.0\n- EXTRA beta (from 2026-01-01): installed, not in latest release\n- MISSING delta (from 2026-02-01): in latest release, not installed",
+  "stderr": ""
+}

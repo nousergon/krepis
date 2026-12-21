@@ -1,0 +1,5 @@
+schema_version: 1
+required_proxy_hosts: [api.example.com]
+conditional_proxy_hosts: [spare.example.com]
+disjoint_groups: [high, ultra]
+minimum_capability_depth: 2
