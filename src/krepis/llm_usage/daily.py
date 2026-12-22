@@ -54,10 +54,9 @@ def _span(days: Sequence[object]) -> str:
 
 def run(connection: Connection, settings: DailySettings, publish: Callable[[bytes], None], *,
         now: datetime, since: date | None = None) -> str:
-    """Recompute the last closed days, or every closed day from `since`, and export. The caller holds `lock`.
+    """Compute the last closed days, any the table has missed and all from `since`, and export. The caller holds `lock`.
 
-    Without `since`, days the table has missed since its first one are filled too. Raises Unmeasured, after
-    exporting, while one of the recomputed days, or a day just written, is partial.
+    Raises Unmeasured, after exporting, while one of them is partial, or is stored as complete and no longer covered.
     """
     cursor = connection.cursor()
     cursor.execute("SET application_name = 'krepis_llm_usage'")
@@ -74,9 +73,9 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     if too_early:
         raise Unmeasured("--since is before what the sources must still hold; nothing was written")
     cursor.execute(_sql("days.sql", settings), values)
-    last, written, gaps, older = cast(
-        "tuple[date | None, list[date], dict[str, list[str]], list[date]]", cursor.fetchall()[0])
-    if last is None:
+    last, written, kept, gaps, older = cast(
+        "tuple[date, list[date], list[date], dict[str, list[str]], list[date]]", cursor.fetchall()[0])
+    if since is not None and since > last:
         raise Unmeasured("the requested day has not closed; nothing was measured")
     cursor.execute(f"SELECT to_jsonb(t) FROM {settings.table} t WHERE day > %s::date - %s "
                    "ORDER BY day DESC, source, category, model", (last, settings.export_days))
@@ -84,7 +83,9 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     connection.commit()
     publish(json.dumps({"schema_version": 1, "generated_utc": now.isoformat(), "rows": rows}).encode())
     earlier = f"; partial since earlier: {_span(older)}" if older else ""
-    if gaps:
-        raise Unmeasured("; ".join(f"usage unknown for {_span(days)}: no complete record from {sources}"
-                                   for sources, days in gaps.items()) + earlier)
+    problems = [f"usage unknown for {_span(days)}: no complete record from {sources}" for sources, days in gaps.items()]
+    if kept:
+        problems.append(f"stored days kept, a source no longer covers them: {_span(kept)}")
+    if problems:
+        raise Unmeasured("; ".join(problems) + earlier)
     return f"wrote {_span(written)}; {len(rows)} row(s) exported{earlier}"

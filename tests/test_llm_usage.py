@@ -298,6 +298,38 @@ def test_a_stored_day_is_never_rewritten_once_a_source_may_have_dropped_a_call(c
         "usage unknown for 2030-03-10: no complete record from router, trace", day_rows(stored))
 
 
+@pytest.mark.parametrize("lost", ['"LiteLLM_SpendLogs"', "usage.traces"])
+@pytest.mark.parametrize("since", [None, DAY - timedelta(days=1)])
+def test_a_complete_day_is_kept_when_a_source_loses_its_calls(connection, settings, lost, since):
+    """Within the retention that the config promises: emptied, or being loaded again."""
+    history(connection)
+    router(connection, "a", spend=7)
+    trace(connection, "a", cost=25)
+    stored, _ = run(connection, settings)
+    connection.cursor().execute(f"DELETE FROM {lost}")
+    connection.commit()
+    for _ in range(2):
+        rows, error = run(connection, settings, since=since)
+        assert error == "stored days kept, a source no longer covers them: 2030-03-07, 2030-03-08, 2030-03-09"
+        assert rows == stored
+
+
+def test_a_run_from_a_later_day_does_not_hide_a_missed_one(connection, settings):
+    steady(connection, "trace")
+    steady(connection, "router", end=END)
+    run(connection, settings)
+    steady(connection, "router", start=END + timedelta(days=1))
+    rows, error = run(connection, settings, now=NOW + timedelta(days=2), since=DAY + timedelta(days=2))
+    assert states(rows, DAY + timedelta(days=1))[0] == "partial"
+    assert "2030-03-10" in error
+
+
+def test_a_day_that_has_not_closed_cannot_be_asked_for(connection, settings):
+    history(connection)
+    assert run(connection, settings, since=DAY + timedelta(days=1)) == (
+        {}, "the requested day has not closed; nothing was measured")
+
+
 @pytest.mark.parametrize(("after", "held"), [(timedelta(0), True), (timedelta(seconds=1), False)])
 def test_a_day_is_held_until_retention_reaches_the_24_hours_before_it(connection, settings, after, held):
     history(connection)
@@ -641,6 +673,7 @@ def test_the_billed_total_is_published_for_the_current_month_only(monkeypatch, t
     ("check-config", "other: {}", None),
     ("check-config", CONFIG.replace("day_start_hour: 19", "check_id: a/hidden-value"), None),
     ("check-config", CONFIG.replace("reviews:", "ALL:"), None),
+    ("check-config", CONFIG.replace("drafts:", "reviews:"), None),  # A repeated key would drop the first rule.
     ("check-config", CONFIG.replace("recompute_days: 3", "max_gap_hours: 23"), None),
 ])
 def test_input_that_was_not_examined_never_exits_zero(monkeypatch, tmp_path, capsys, command, config, reply):

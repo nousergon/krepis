@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
-import yaml
 from pydantic import (
     Field,
     PositiveInt,
@@ -16,6 +15,7 @@ from pydantic import (
 )
 
 from krepis.agent_slot.settings import StrictModel
+from krepis.strict_config import yaml_document
 
 Relation = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$")]
 Name = Annotated[str, StringConstraints(min_length=1)]
@@ -86,7 +86,7 @@ class Settings(StrictModel):
 
     @classmethod
     def load(cls, path: Path) -> Settings:
-        document: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+        document: object = yaml_document(path.read_text(encoding="utf-8"))
         if not isinstance(document, dict) or "llm_usage" not in document:
             raise ValueError("the config has no llm_usage section")
         return cls.model_validate(document["llm_usage"])

@@ -1,7 +1,7 @@
 -- Each pattern is tried once, so that a day is never written under a list of which only the first rules were read.
 SELECT '' ~* (rule ->> 1) FROM jsonb_array_elements(%(categories)s::jsonb) rule;
 
--- The closed days to compute: the recent ones, any the table has missed since its first day, or all from `since`.
+-- The closed days to compute: the recent ones, any the table has missed since its first day, and all from `since`.
 -- A day is `held` while both sources must still have every call that decides it: retention has not reached the
 -- 24 hours before it. Only a missed day can be computed when it is not, and it is then partial.
 CREATE TEMP TABLE usage_days ON COMMIT DROP AS
@@ -20,9 +20,8 @@ SELECT day, day_start, day_end,
        min(day_start) OVER () - interval '24 hours' AS read_from,
        least(max(day_end) OVER () + interval '24 hours', %(now)s::timestamptz) AS read_to
 FROM closed
-WHERE CASE WHEN %(since)s::date IS NOT NULL THEN day >= %(since)s::date
-           ELSE day > newest - %(recompute)s::int
-                OR (day > (SELECT min(day) FROM {table}) AND day NOT IN (SELECT day FROM {table})) END;
+WHERE day >= %(since)s::date OR day > newest - %(recompute)s::int
+      OR (day > (SELECT min(day) FROM {table}) AND day NOT IN (SELECT day FROM {table}));
 
 -- Every call that started in those days, or within 24 hours of them (`day` is then NULL). A traced call that also went
 -- through the router is seen but not counted: its router row is the call, on that row's day. LiteLLM stores UTC in
@@ -98,6 +97,12 @@ SELECT d.*, source, coalesce(seen, 0) AS seen,
 FROM usage_days d CROSS JOIN unnest(ARRAY['router', 'trace']) s (source)
 LEFT JOIN (SELECT day, source, count(*) AS seen FROM usage_calls GROUP BY day, source) c USING (day, source);
 
+-- A day stored as complete stays as it is when a source no longer covers it, and the run fails.
+CREATE TEMP TABLE usage_kept ON COMMIT DROP AS
+SELECT day FROM {table} WHERE source = 'ALL' AND state = 'complete'
+INTERSECT SELECT day FROM usage_states WHERE state = 'partial';
+DELETE FROM usage_states WHERE day IN (SELECT day FROM usage_kept);
+
 DELETE FROM {table} WHERE day IN (SELECT day FROM usage_states);
 INSERT INTO {table} (
     day, state, day_start, day_end, source, category, model, calls, calls_failed, calls_unknown, calls_unpriced,
@@ -127,16 +132,16 @@ GROUP BY GROUPING SETS ((s.day, day_start, day_end, s.source, category, model),
                         (s.day, day_start, day_end, s.source), (s.day, day_start, day_end))
 HAVING GROUPING(category) = 1 OR category IS NOT NULL;
 
--- The verdict: the newest closed day, the days written, the partial days that fail the run, by the sources that are
--- (those among the recomputed days and those just written), and the older partial days of the export.
-WITH newest AS (SELECT max(day) AS day FROM usage_days),
-partial AS (
-    SELECT p.day, string_agg(source, ', ' ORDER BY source) AS sources,
-           p.day > newest.day - %(recompute)s::int OR p.day IN (SELECT day FROM usage_days) AS failing
-    FROM {table} p, newest
-    WHERE source <> 'ALL' AND category = 'ALL' AND state = 'partial' GROUP BY p.day, newest.day
+-- The verdict: the newest closed day, the days written, the days kept, the partial days just written, by the sources
+-- that are, and the older partial days of the export.
+WITH partial AS (
+    SELECT day, string_agg(source, ', ' ORDER BY source) AS sources
+    FROM {table} WHERE source <> 'ALL' AND category = 'ALL' AND state = 'partial' GROUP BY day
 )
-SELECT (SELECT day FROM newest), ARRAY(SELECT day FROM usage_days ORDER BY day),
+SELECT (SELECT max(day) FROM usage_days), ARRAY(SELECT DISTINCT day FROM usage_states ORDER BY day),
+       ARRAY(SELECT day FROM usage_kept ORDER BY day),
        (SELECT coalesce(jsonb_object_agg(sources, days), '{}')
-        FROM (SELECT sources, array_agg(day ORDER BY day) AS days FROM partial WHERE failing GROUP BY sources) grouped),
-       ARRAY(SELECT p.day FROM partial p, newest WHERE NOT failing AND p.day > newest.day - %(export)s::int ORDER BY p.day)
+        FROM (SELECT sources, array_agg(day ORDER BY day) AS days
+              FROM partial WHERE day IN (SELECT day FROM usage_days) GROUP BY sources) grouped),
+       ARRAY(SELECT day FROM partial WHERE day NOT IN (SELECT day FROM usage_days)
+             AND day > (SELECT max(day) FROM usage_days) - %(export)s::int ORDER BY day)
