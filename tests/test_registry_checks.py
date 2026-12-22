@@ -314,6 +314,7 @@ ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
     "unregistered id": lambda root: (root / "src/extra.py").write_text("call(callsite_id='stray')"),
     "unregistered id behind a condition": lambda root: (root / "src/extra.py").write_text(
         "self.callsite_id = 'writer' if live else name or 'stray'"),
+    "id built from parts": lambda root: (root / "src/extra.py").write_text("call(callsite_id=f'writer-{arm}')"),
     "stale grandfathered id": lambda root: (root / "src/writer.py").write_text(""),
     "delegated registry missing": lambda root: (root / "callsites.yaml").unlink(),
     "delegated registry empty": lambda root: (root / "callsites.yaml").write_text("callsites: []"),
