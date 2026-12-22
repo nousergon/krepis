@@ -27,19 +27,28 @@ Run it as root from one oneshot unit, on a timer and at each deploy::
 nginx``. Keep the site's ``error_log`` at ``warn`` or above: at ``info`` nginx logs the
 values of a repeated ``Authorization`` header.
 
-All secrets are checked before a file is touched. The new generation then replaces the
-file, passes the test command (``nginx -t``), is loaded by the reload command, and is
-confirmed when nginx itself reports its id; a reload that returned 0 proves nothing.
-``confirmed.conf`` is the last confirmed generation. Nothing is written or reloaded when
-the store, the file and the served id agree.
+``previous.conf`` is a write-ahead journal: the exact file, or a marker for none, that a
+change started from. Without it, ``edge.conf`` is confirmed. A change writes the journal,
+replaces the file, runs the test command (``nginx -t``), reloads, waits until nginx
+itself reports the new id (a reload that returned 0 proves nothing) and commits by
+deleting the journal. No new file is written until config and secrets are valid, and
+nothing is reloaded when the store, the file and the served id agree.
 
-A refused run never leaves a worse file than it found. If it wrote nothing it touches
-nothing. Otherwise it puts back the confirmed generation, or without one the file it
-found. With neither, a file that nginx rejected is removed, and one that passed the test
-stays for the next run to confirm, as does whatever a killed run left.
+A run that finds a journal first commits a file that nginx already reports. A refused
+run undoes what the journal still covers, and logs how that ended as ``rollback``:
+
+- ``not_run``: refused before the files were looked at. ``none``: nothing to undo.
+- ``restored``: the earlier file, or its absence, passed the test and nginx serves it.
+- ``candidate_kept``: there was no earlier file and the site needs one, so the new file,
+  which passed the test, stays.
+- ``site_test_failed``: the earlier file is back, but the test fails with it too, so the
+  fault is elsewhere in the site.
+- ``unconfirmed``: nginx does not report the file now in place. ``failed``: a file error.
+
+Of these only ``restored`` deletes the journal; otherwise the next run settles it.
 
 Exit 2 means that the store's current secrets may not be the ones served; the unit
-fails, and its failure alarm is the signal. The log line holds a fixed code and a
+fails, and its failure alarm is the signal. The log line holds fixed codes and a
 consumer name, never exception or command output.
 """
 
@@ -54,8 +63,8 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from secrets import token_hex
@@ -73,6 +82,8 @@ from krepis.agent_slot.settings import StrictModel, UnitPath
 TOKEN = re.compile(r"(?=.{1,512}\Z)[A-Za-z0-9._~+/-]+=*")
 GENERATION = re.compile(rb'\$router_generation \{ default "([0-9a-f]{16})"; \}')
 UPSTREAM = "(upstream)"
+#: The journal of a change that started without a file.
+ABSENT = b"# krepis.edge_secrets: there was no file\n"
 #: Old workers answer for about 100 ms after the new ones start, so one answer proves
 #: nothing: this many in a row, this far apart, do.
 ANSWERS, INTERVAL = 5, 0.05
@@ -92,8 +103,8 @@ class Refused(Exception):
         super().__init__(code, consumer)
         self.code = code
         self.consumer = consumer
-        #: Whether nginx reports the generation that was good before this run.
-        self.previous_served = False
+        #: How undoing the change ended; the module docstring lists the values.
+        self.rollback = "not_run"
 
 
 class Consumer(StrictModel):
@@ -107,11 +118,11 @@ class Config(StrictModel):
     region: str
     consumers: tuple[Consumer, ...] = Field(min_length=1)
     upstream_parameter: ParameterName
-    directory: UnitPath = Field(description="Used by nothing else; created 0700.")
+    directory: UnitPath = Field(description="Used by nothing else; created 0700 in an existing directory.")
     status_url: Annotated[str, StringConstraints(pattern=r"^http://127\.0\.0\.1:[0-9]{1,5}/[A-Za-z0-9_./-]*$")]
     test_command: Command = Field(description="Validates the live nginx configuration.")
     reload_command: Command
-    confirm_seconds: Annotated[float, Field(gt=0, le=600)] = 15
+    confirm_seconds: Annotated[float, Field(ge=ANSWERS * INTERVAL, le=600)] = 15
 
     @field_validator("status_url")
     @classmethod
@@ -139,12 +150,12 @@ def _guard(code: str, action: Callable[[], T], consumer: str | None = None) -> T
     raise Refused(code, consumer)
 
 
-def resolve(config: Config, fetch: Callable[[str], str]) -> dict[str, str]:
+def resolve(config: Config) -> dict[str, str]:
     """Consumer name by token, with the upstream key last."""
     owners: dict[str, str] = {}
     sources = [(consumer.name, consumer.parameter) for consumer in config.consumers]
     for owner, parameter in [*sources, (UPSTREAM, config.upstream_parameter)]:
-        value = _guard("secret_unresolved", partial(fetch, parameter), owner)
+        value = _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner)
         if not TOKEN.fullmatch(value):
             raise Refused("secret_not_a_token", owner)
         if value in owners:
@@ -170,26 +181,41 @@ map $router_consumer $router_upstream_authorization {{
 
 
 def _write(path: Path, content: bytes) -> None:
-    # One fixed name: a killed run leaves at most one, and the next write reuses it.
+    # Never read under this name, so a half-written file is never restored.
     staged = path.with_suffix(".new")
     with open(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as output:
         _ = output.write(content)
         output.flush()
         os.fsync(output.fileno())
     os.replace(staged, path)
-    directory = os.open(path.parent, os.O_RDONLY)
+    _sync(path.parent)
+
+
+def _remove(path: Path) -> None:
+    if path.exists():
+        os.unlink(path)
+        _sync(path.parent)
+
+
+def _sync(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
     try:
-        os.fsync(directory)
+        os.fsync(fd)
     finally:
-        os.close(directory)
+        os.close(fd)
 
 
 def _read(path: Path) -> bytes | None:
     return path.read_bytes() if path.exists() else None
 
 
-def _run(command: tuple[str, ...]) -> None:
-    _ = subprocess.run(command, check=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def _run(command: tuple[str, ...]) -> bool:
+    """Whether it exited 0. Its output is dropped because nginx's errors can quote a token."""
+    quiet = subprocess.DEVNULL
+    try:
+        return subprocess.run(command, check=False, timeout=60, stdout=quiet, stderr=quiet).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _generation(content: bytes | None) -> str | None:
@@ -197,14 +223,15 @@ def _generation(content: bytes | None) -> str | None:
     return found[1].decode() if found else None
 
 
-def _served(config: Config) -> str | None:
-    """The generation nginx reports, or None. http.client because it ignores proxy variables."""
+def _served(config: Config, timeout: float) -> str | None:
+    """The generation nginx reports, None if none of ours. http.client because it ignores proxy variables."""
     url = urlsplit(config.status_url)
-    connection = http.client.HTTPConnection("127.0.0.1", url.port, timeout=2)
+    connection = http.client.HTTPConnection("127.0.0.1", url.port, timeout=timeout)
     try:
         connection.request("GET", url.path)
         response = connection.getresponse()
-        return response.read(64).decode() if response.status == 200 else None
+        body = response.read(64).decode()
+        return body if response.status == 200 and re.fullmatch("[0-9a-f]{16}", body) else None
     except Exception:  # noqa: BLE001 - unknown is never a match
         return None
     finally:
@@ -212,80 +239,101 @@ def _served(config: Config) -> str | None:
 
 
 def _settles(config: Config, generation: str | None, seconds: float) -> bool:
-    """Whether, within ``seconds``, nginx starts to answer with this generation and no other."""
+    """Whether, within ``seconds``, nginx starts to answer with this generation, or None, and no other."""
     deadline, matched = time.monotonic() + seconds, 0
-    while generation and matched < ANSWERS:
-        if _served(config) == generation:
-            matched += 1
-        elif time.monotonic() < deadline:
-            matched = 0
-        else:
-            return False
-        time.sleep(INTERVAL)
-    return generation is not None
+    while (left := deadline - time.monotonic()) > 0:
+        matched = matched + 1 if _served(config, min(left, 2)) == generation else 0
+        left = deadline - time.monotonic()
+        if left <= 0 or matched == ANSWERS:
+            return left > 0
+        time.sleep(min(left, INTERVAL))
+    return False
 
 
-def _activate(config: Config, live: Path, record: Path, wanted: bytes) -> None:
-    _guard("files_unusable", partial(_write, live, wanted))
-    _guard("nginx_test_failed", partial(_run, config.test_command))
-    _guard("nginx_reload_failed", partial(_run, config.reload_command))
-    if not _settles(config, _generation(wanted), config.confirm_seconds):
-        raise Refused("generation_not_served")
-    _guard("record_unwritable", partial(_write, record, wanted))
-
-
-def _restore(config: Config, live: Path, target: bytes | None, code: str) -> bool:
-    """Undo a refused activation; True if nginx reports the target."""
-    try:
-        if target is None:
-            if code == "nginx_test_failed":
-                live.unlink()
-            return False
-        if _read(live) != target:
-            _write(live, target)
-        told = code not in ("files_unusable", "nginx_test_failed")
-        if not told and _settles(config, _generation(target), OVERLAP_SECONDS):
-            return True
-        with suppress(Exception):  # nginx may serve the target regardless
-            _run(config.reload_command)
-        return _settles(config, _generation(target), config.confirm_seconds)
-    except Exception:  # noqa: BLE001 - the refusal being reported matters more
-        return False
-
-
-def _update(config: Config, fetch: Callable[[str], str], directory: Path) -> bool:
-    live, record = directory / "edge.conf", directory / "confirmed.conf"
-    found, confirmed = (_guard("files_unusable", partial(_read, path)) for path in (live, record))
+def _attempt(config: Config, live: Path, journal: Path) -> bool:
+    for path in (live, journal):
+        _remove(path.with_suffix(".new"))
+    found = _read(live)
     current = _generation(found)
-    try:
-        owners = resolve(config, fetch)
-        if found and current and found == render(owners, current) and _settles(config, current, OVERLAP_SECONDS):
-            if confirmed != found:  # a run ended between nginx serving it and the record
-                _guard("record_unwritable", partial(_write, record, found))
-            return False
-    except Refused as refused:
-        refused.previous_served = _settles(config, _generation(confirmed), OVERLAP_SECONDS)
-        raise
-    try:
-        _activate(config, live, record, render(owners, token_hex(8)))
-    except Refused as refused:
-        target = confirmed if _generation(confirmed) else found
-        refused.previous_served = _restore(config, live, target, refused.code)
-        raise
+    serving = current is not None and _settles(config, current, OVERLAP_SECONDS)
+    if serving:
+        _remove(journal)  # nginx confirms the file, so a killed run missed only this commit
+    owners = resolve(config)
+    if serving and current and found == render(owners, current):
+        return False
+    live.parent.mkdir(mode=0o700, exist_ok=True)
+    if not journal.exists():
+        _write(journal, ABSENT if found is None else found)
+    generation = token_hex(8)
+    _write(live, render(owners, generation))
+    if not _run(config.test_command):
+        raise Refused("nginx_test_failed")
+    if not _run(config.reload_command):
+        raise Refused("nginx_reload_failed")
+    if not _settles(config, generation, config.confirm_seconds):
+        raise Refused("generation_not_served")
+    _remove(journal)
     return True
 
 
-def apply(config: Config, fetch: Callable[[str], str]) -> bool:
-    """Make nginx serve the store's secrets. True if it was reloaded, False if it already did."""
+def _roll_back(config: Config, live: Path, journal: Path) -> str:
+    previous, candidate = _read(journal), _read(live)
+    if previous is None:
+        current = _generation(candidate)
+        return "none" if current is None or _settles(config, current, OVERLAP_SECONDS) else "unconfirmed"
+    kept = None
+    if previous == ABSENT:
+        kept = candidate if candidate and _run(config.test_command) else None
+        _remove(live)
+    else:
+        _write(live, previous)
+    if not _run(config.test_command):
+        if kept is None:
+            return "site_test_failed"
+        _write(live, kept)
+        return "candidate_kept"
+    if not (_run(config.reload_command) and _settles(config, _generation(previous), config.confirm_seconds)):
+        return "unconfirmed"
+    _remove(journal)
+    return "restored"
+
+
+def _update(config: Config) -> bool:
     directory = Path(config.directory)
-    _guard("files_unusable", partial(directory.mkdir, mode=0o700, parents=True, exist_ok=True))
-    status = _guard("files_unusable", directory.stat)
-    if status.st_mode & 0o077 or status.st_uid != os.geteuid():
-        raise Refused("directory_not_private")
-    with _guard("files_unusable", partial(open, directory / "lock", "w")) as lock:
-        # Held until the file closes, also when the process is killed.
-        _guard("files_unusable", partial(fcntl.flock, lock, fcntl.LOCK_EX))
-        return _update(config, fetch, directory)
+    if directory.exists():
+        status = directory.stat()
+        if status.st_mode & 0o077 or status.st_uid != os.geteuid():
+            raise Refused("directory_not_private")
+    live, journal = directory / "edge.conf", directory / "previous.conf"
+    try:
+        return _guard("files_unusable", partial(_attempt, config, live, journal))
+    except Refused as refused:
+        refused.rollback = "failed"
+        with suppress(Exception):  # the journal stays, and the refusal matters more
+            refused.rollback = _roll_back(config, live, journal)
+        raise
+
+
+@contextmanager
+def _locked(directory: Path) -> Generator[None]:
+    """One run at a time. A lock on a directory leaves no file behind."""
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def apply(path: Path) -> bool:
+    """Make nginx serve the store's secrets. True if it was reloaded, False if it already did."""
+    waiting = _guard("config_unusable", partial(_load, path))
+    with _locked(Path(waiting.directory).parent):
+        # The run this one waited for may have used a newer config.
+        config = _guard("config_unusable", partial(_load, path))
+        if config.directory != waiting.directory:
+            raise Refused("config_unusable")
+        return _update(config)
 
 
 def _load(path: Path) -> Config:
@@ -298,13 +346,10 @@ def main(argv: list[str] | None = None) -> int:
     path = cast(Path, parser.parse_args(argv).config)
     record: dict[str, object] = {"event": "edge_secrets", "run_id": os.environ.get("INVOCATION_ID")}
     try:
-        config = _guard("config_unusable", partial(_load, path))
-        record["consumers"] = len(config.consumers)
-        changed = _guard("internal_error", partial(apply, config, partial(ssm_secret, region=config.region)))
-        record["outcome"] = "reloaded" if changed else "unchanged"
+        record["outcome"] = "reloaded" if _guard("files_unusable", partial(apply, path)) else "unchanged"
     except Refused as refused:
         record.update(outcome="refused", code=refused.code, consumer=refused.consumer,
-                      previous_served=refused.previous_served)
+                      rollback=refused.rollback)
     print(json.dumps(record, sort_keys=True), file=sys.stderr)
     return 2 if record["outcome"] == "refused" else 0
 
