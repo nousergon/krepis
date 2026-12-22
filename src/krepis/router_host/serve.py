@@ -6,19 +6,21 @@ retries the process. A release calls these in order:
 
 - ``prepare`` (root, while its environment is built) generates litellm's Prisma client.
 - ``qualify`` (the router's user, before activation) proves what the start will need.
+- ``migrate`` (the router's user, before activation) brings the key store to this release's schema.
 - ``serve`` (the unit's process) resolves the secrets by SSM name, generates the proxy
   config into the unit's runtime directory and execs litellm with a clean environment.
 - ``ready`` (the unit's start) returns once litellm itself listens on its port.
 
-Each key step writes one JSON line to stderr: ``step``, ``target``, ``outcome`` and
-``run_id`` (systemd's ``INVOCATION_ID``). Values are never logged, nor is the output of a
-program run here, which can quote its input: run the logged ``command`` by hand to see it.
+Migrating apart from serving is litellm's own way to run several proxies on one key store. No
+start of the router migrates, so no stop, crash or rollback of it can interrupt a migration. If
+``migrate`` itself is killed, litellm refuses to migrate again until a person has checked the
+database and run ``prisma migrate resolve``. Until then no new release goes live, and the running
+one keeps serving.
 
-One thing outlives a start: the key store, which litellm migrates while it starts. A start
-killed in the middle of a migration (a stop, a crash of the host) leaves that migration marked
-unfinished, and litellm then refuses every start, because it cannot tell whether the change was
-applied. Its log names the migration and the ``prisma migrate resolve`` command to run once a
-person has checked the database.
+Each key step writes one JSON line to stderr: ``step``, ``target``, ``outcome`` and
+``run_id`` (systemd's ``INVOCATION_ID``). No secret or refused input is logged, nor the output of
+a program run here, which can quote its input. To see it, run the logged ``command`` by hand with
+the variables that this module sets for it.
 """
 from __future__ import annotations
 
@@ -28,17 +30,19 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, cast
 
 import yaml
 
 from krepis import generate_litellm_proxy_config, model_registry
 from krepis.agent_slot.secret_files import ssm_secret
+from nousergon_lib.yaml_strict import safe_load_unique
 
 from .render import PROXY_UNIT
 from .settings import Router
@@ -105,8 +109,9 @@ def prepare() -> None:
 
 def _check_groups(path: Path) -> None:
     """Refuse a registry that the generator would turn into a config with models or groups missing."""
-    registry = model_registry.load_registry(path)
-    if len(registry.models) != len(registry.doc.get("models") or []):
+    registry = model_registry.Registry(
+        path, cast("dict[str, object]", safe_load_unique(path.read_text(encoding="utf-8"))))
+    if len(registry.models) != len(registry.doc.get("models") or []) or not all(registry.models):
         raise Refused("a registry row has no id, or shares it with another row")
     if not registry.groups:
         raise Refused("the registry has no model group")
@@ -126,6 +131,10 @@ def proxy_config(router: Router, folder: Path) -> str:
     _check_groups(folder / inputs.registry)
     # A release is not a Git checkout: an empty commit id stops the generator from asking git for one.
     config = generate_litellm_proxy_config.generate(folder / inputs.registry, git_sha="", registry_source="release")
+    keys = {f"os.environ/{name}" for name in _litellm_environment(router)}
+    deployments = cast("list[dict[str, dict[str, object]]]", config["model_list"])
+    if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
+        raise Refused("a model takes its key from a variable that the router does not set")
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
@@ -164,6 +173,18 @@ def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, st
     return resolved
 
 
+def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> None:
+    """Safe to repeat: litellm takes its own lock and applies only what the key store lacks."""
+    if router.secrets.database_url is None:
+        log("migrate_key_store", PROXY_UNIT, "no_key_store")
+        return
+    secrets = resolve_secrets(router, fetch or partial(ssm_secret, region=router.region))
+    # litellm copies its migrations here: it may have to add one, and its own package is read-only.
+    with tempfile.TemporaryDirectory() as folder:
+        _run("migrate_key_store", [str(VENV / "bin" / "litellm"), "--skip_server_startup"],
+             {**_litellm_environment(router), "LITELLM_MIGRATION_DIR": folder, **secrets})
+
+
 def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = None,
           execve: Callable[[str, list[str], dict[str, str]], NoReturn] = os.execve) -> NoReturn:
     secrets = resolve_secrets(router, fetch or partial(ssm_secret, region=router.region))
@@ -173,8 +194,7 @@ def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = 
     log("generate_config", str(config), "ok")
     env = {
         **_litellm_environment(router),
-        # litellm copies its migrations here: it may have to add one, and its own package is read-only.
-        "LITELLM_MIGRATION_DIR": str(runtime / "migrations"),
+        "DISABLE_SCHEMA_UPDATE": "true",  # migrate has done it
         **secrets,
     }
     litellm = str(VENV / "bin" / "litellm")

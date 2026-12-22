@@ -13,9 +13,11 @@ from typing import NoReturn, cast
 import pytest
 import yaml
 
-from krepis.router_host import serve as host
-from krepis.router_host.__main__ import main
-from krepis.router_host.settings import Deployment, Router
+_ = pytest.importorskip("nousergon_lib.yaml_strict", reason="needs the router-tools extra")
+
+from krepis.router_host import serve as host  # noqa: E402
+from krepis.router_host.__main__ import main  # noqa: E402
+from krepis.router_host.settings import Deployment, Router  # noqa: E402
 
 UNITS = Path(__file__).with_name("fixtures") / "router_host_units"
 REGISTRY = Path(__file__).with_name("router_tools") / "fixtures" / "registry.yaml"
@@ -167,7 +169,7 @@ def test_serve_starts_litellm_on_its_own_inputs_and_logs_no_secret(
     assert env["EGRESS_PROXY_PLACEHOLDER"]  # generated egress rows name it as their key
     # No DATABASE_URL: an empty DSN crashes Prisma; unset runs keyless. Nothing of the caller's environment.
     assert set(env) == {"EGRESS_PROXY_PLACEHOLDER", "LITELLM_MASTER_KEY", "HOME", "PATH", "AWS_DEFAULT_REGION",
-                        "PRISMA_HEALTH_WATCHDOG_INTERVAL_SECONDS", "LITELLM_MIGRATION_DIR",
+                        "PRISMA_HEALTH_WATCHDOG_INTERVAL_SECONDS", "DISABLE_SCHEMA_UPDATE",
                         "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"}
     err = capsys.readouterr().err
     assert MASTER_KEY not in err
@@ -190,6 +192,11 @@ def _malformed(folder: Path) -> None:
     (folder / "proxy-settings.json").write_text('{"LEAKED": 1}')
 
 
+def _repeated_groups(folder: Path) -> None:
+    with (folder / "models.yaml").open("a") as registry:
+        registry.write("model_groups: {low: [alpha]}\n")
+
+
 def _registry(
     change: Callable[[dict[str, list[dict[str, object]]], dict[str, list[str]]], object],
 ) -> Callable[[Path], None]:
@@ -209,9 +216,12 @@ def _registry(
     _registry(lambda _, groups: groups["low"].append("LEAKED")),
     _registry(lambda _, groups: groups.update(LEAKED=["unavailable-model"])),
     _registry(lambda doc, _: doc["models"].append({"name": "LEAKED"})),
+    _registry(lambda doc, _: doc["models"].append({"id": None})),
     _registry(lambda doc, _: doc["models"].append(doc["models"][0])),
+    _registry(lambda doc, _: doc["models"][0].update(route="openrouter", provider="openrouter")),
+    _repeated_groups,
 ], ids=["missing-input", "bad-setting", "cut-off-registry", "unknown-member", "group-out-of-service", "row-without-id",
-        "repeated-id"])
+        "null-id", "repeated-id", "key-the-router-lacks", "groups-replaced-by-a-bad-merge"])
 def test_a_release_that_would_serve_fewer_models_is_not_qualified(
     tmp_path: Path, capfd: pytest.CaptureFixture[str], damage: Callable[[Path], None],
 ) -> None:
@@ -230,7 +240,7 @@ def programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., P
         (tmp_path / "bin").mkdir(exist_ok=True)
         for name, code in exits.items():
             program = tmp_path / "bin" / name
-            program.write_text(f'#!/bin/sh\necho "{name} $1 $PRISMA_BINARY_CACHE_DIR" >> {calls}\n'
+            program.write_text(f'#!/bin/sh\necho "{name} $1 $PRISMA_BINARY_CACHE_DIR$DATABASE_URL" >> {calls}\n'
                                f"exit {code}\n")
             program.chmod(0o755)
         calls.write_text("")
@@ -280,6 +290,27 @@ def test_prepare_generates_the_client_inside_the_environment_and_reports_a_failu
     assert calls.read_text() == f"prisma generate {tmp_path / 'prisma' / 'binaries'}\n"
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_only_migrate_changes_the_key_store_and_it_reports_a_failure(
+    tmp_path: Path, programs: Callable[..., Path], capfd: pytest.CaptureFixture[str], exit_code: int,
+) -> None:
+    calls = programs(litellm=exit_code)
+    router, _ = loaded(release(tmp_path, KEY_STORE))
+    if exit_code:
+        with pytest.raises(host.Refused):
+            host.migrate(router, fetch=lambda _name: "dsn-value")
+    else:
+        host.migrate(router, fetch=lambda _name: "dsn-value")
+    assert calls.read_text() == f"litellm --skip_server_startup {tmp_path / 'prisma' / 'binaries'}dsn-value\n"
+    assert "dsn-value" not in capfd.readouterr().err
+
+
+def test_a_router_without_a_key_store_has_nothing_to_migrate(tmp_path: Path, programs: Callable[..., Path]) -> None:
+    calls = programs(litellm=0)
+    assert main(["migrate", "--config", str(release(tmp_path))]) == 0
+    assert calls.read_text() == ""
+
+
 def _settings(port: int) -> Router:
     return Deployment.model_validate(_set("router", listen={"host": "127.0.0.1", "port": port})).router
 
@@ -299,7 +330,7 @@ def test_the_proxy_is_ready_only_once_it_listens_itself(monkeypatch: pytest.Monk
             host.ready(_settings(client_port), sleep=waits)  # it uses the port but does not listen on it
 
 
-@pytest.mark.parametrize("step", ["serve", "ready", "qualify"])
+@pytest.mark.parametrize("step", ["serve", "ready", "qualify", "migrate"])
 def test_a_step_that_crashes_fails_and_logs_no_exception_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], step: str,
 ) -> None:

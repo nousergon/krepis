@@ -22,9 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from krepis.router_host.__main__ import main
-
-from .test_router_host import document, release
+from .test_router_host import document, main, release
 
 pytestmark = pytest.mark.skipif(not os.environ.get("GITHUB_ACTIONS"), reason="needs a disposable host with systemd")
 

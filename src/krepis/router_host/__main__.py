@@ -8,12 +8,12 @@ from krepis import host_cli
 from krepis.safe_errors import failure, start_logging
 
 from .render import render
-from .serve import VENV, Refused, log, prepare, qualify, ready, serve
+from .serve import VENV, Refused, log, migrate, prepare, qualify, ready, serve
 from .settings import Deployment
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = host_cli.arguments("krepis.router_host", __doc__, commands=("qualify", "serve", "ready"),
+    parser = host_cli.arguments("krepis.router_host", __doc__, commands=("qualify", "migrate", "serve", "ready"),
                                 bare=("prepare",))
     args = parser.parse_args(argv)
     step = cast(str, args.command)
@@ -27,6 +27,8 @@ def main(argv: list[str] | None = None) -> int:
         router, folder = deployment.router, cast(Path, args.config).resolve().parent
         if step == "qualify":
             qualify(router, folder)
+        elif step == "migrate":
+            migrate(router)
         elif step == "serve":
             serve(router, folder)
         else:

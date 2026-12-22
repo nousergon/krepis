@@ -8,9 +8,6 @@ from .settings import Deployment
 PROXY_UNIT = "litellm-proxy.service"
 #: systemd creates it empty for each start and removes it at each stop.
 RUNTIME = "litellm-proxy"
-#: litellm limits its own database migrations: four attempts of at most 10 minutes and 10 minutes of
-#: waiting for its lock. At its limit it stops one safely and tries again; systemd would kill it halfway.
-TIMEOUT_START = "90min"
 
 
 def _restart_metric(deployment: Deployment) -> str:
@@ -47,7 +44,7 @@ ExecStart={command} serve {config}
 ExecStartPost={command} ready {config}
 Restart=always
 RestartSec={unit.restart_s}
-TimeoutStartSec={TIMEOUT_START}
+TimeoutStartSec={unit.timeout_start_s}
 TimeoutStopSec={unit.timeout_stop_s}
 {_restart_metric(deployment)}
 [Install]
