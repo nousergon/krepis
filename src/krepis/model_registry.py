@@ -556,7 +556,8 @@ def load_registry(path: Optional[Path] = None) -> Registry:
 def refused(rule: str) -> PydanticCustomError:
     """A broken rule in our own words. They are the error's type, which is what
     :func:`krepis.safe_errors.invalid_fields` prints, so they quote no input."""
-    return PydanticCustomError(cast("LiteralString", rule), "{rule}", {"rule": rule})
+    kind: LiteralString = cast("LiteralString", rule)
+    return PydanticCustomError(kind, "{rule}", {"rule": rule})
 
 
 class Strict(BaseModel):
