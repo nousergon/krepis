@@ -14,7 +14,7 @@ from typing import Annotated, List, Literal, Optional, Union
 
 from pydantic import Field, model_validator
 
-from .model_registry import Name, SchemaVersion, Strict, Text
+from .model_registry import Name, SchemaVersion, Strict, Text, refused
 
 #: The join key to the cost, trace and router rows, compared byte for byte.
 CallsiteId = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
@@ -32,7 +32,7 @@ _Rule = tuple[bool, str]
 def _enforce(rules: List[_Rule]) -> None:
     broken = [message for kept, message in rules if not kept]
     if broken:
-        raise ValueError("; ".join(broken))
+        raise refused("; ".join(broken))
 
 
 class ContextDelivery(Strict):
@@ -228,8 +228,8 @@ class CallsiteRegistryDocument(Strict):
     def _ids_are_unique(self) -> CallsiteRegistryDocument:
         for rows in (self.callsites, self.custodial_exceptions):
             seen: set[str] = set()
-            for row in rows:
+            for index, row in enumerate(rows):
                 if row.id in seen:
-                    raise ValueError(f"id {row.id!r} is declared twice")
+                    raise refused(f"row {index} repeats an id")
                 seen.add(row.id)
         return self
