@@ -14,6 +14,7 @@ from botocore.exceptions import ClientError, ConnectTimeoutError
 from moto import mock_aws
 
 from krepis import publish_llm_model_registry as mod
+from krepis.model_registry import load_agents, load_registry
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SETTINGS = FIXTURES / "publisher-settings.json"
@@ -142,6 +143,12 @@ def with_row(row: str) -> str:
     return edited("  - id: old\n", f"  - {row}\n  - id: old\n")
 
 
+def with_extra(fields: str) -> str:
+    """One more row that would be published if *fields* held."""
+    return with_row(f"{{<<: *row, id: extra, group: null, group_role: null, {fields}}}")
+
+
+VISIBILITY = "group_visibility <0> needs a known group and two active models with different providers and hosts"
 REFUSED = {  # case: (the damaged source, why the record says it was refused)
     "empty": ("", "<root>: model_type"),
     "not a mapping": ("- LEAKED\n", "<root>: model_type"),
@@ -170,7 +177,14 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
     "native_egress as text, which readers take as false": (
         with_row('{<<: *row, id: extra, native_egress: "true"}'), "native_egress: bool_type"),
     "endpoint left empty, which the resolver takes as past the proxy": (
-        with_row('{<<: *row, id: extra, endpoints: {openai: ""}}'), "endpoints.<key>: string_pattern_mismatch"),
+        with_row('{<<: *row, id: extra, endpoints: {openai: ""}}'), "expected an absolute http or https URL"),
+    "wire without an address, which readers go by": (
+        with_extra("endpoints: {openai: 'https://example.com', anthropic: null}"), "models.<key>.endpoints.<key>: string_type"),
+    "address with a blank before it": (
+        with_extra("endpoints: {openai: ' https://example.com'}"), "expected an absolute http or https URL"),
+    "host written as an address, which the direct route cannot use": (
+        with_extra("upstream_host: 'https://example.com'"), "models.<key>.upstream_host: string_pattern_mismatch"),
+    "row without any wire": (with_extra("endpoints: {}"), "models.<key>.endpoints: too_short"),
     "group with an unknown model": (
         edited("high: [alpha, beta]", "high: [alpha, beta, LEAKED]"), "model_groups <0>.2 is an unknown model"),
     "group with one model twice": (
@@ -180,8 +194,6 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         edited("high: [alpha, beta]", "high: [alpha]"), "models.1 declares a group that does not list it"),
     "row without its role": (edited("id: beta, group_role: fallback", "id: beta, group_role: null"),
                              "models.1 needs both group and group_role"),
-    "listed row without a home group": (edited("id: beta, group_role: fallback", "id: beta, group: null, group_role: null"),
-                                        "model_groups <0>.1 declares no home group"),
     "row excluded from an unknown group": (
         edited("excluded_from_group: high", "excluded_from_group: LEAKED"), "models.2 is excluded from an unknown group"),
     "row excluded without a reason": (edited("excluded_from_group_reason: |\n      Superseded.", "notes: LEAKED"),
@@ -189,12 +201,35 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
     "excluded row that is also a member": (
         edited("high: [alpha, beta]", "high: [alpha, beta, old]"), "models.2 is excluded from its group and also a member"),
     "visibility of an unknown model": (
-        edited("public: alpha", "public: LEAKED"), "group_visibility <0> names an unknown group or model"),
+        edited("public: alpha", "public: LEAKED"), VISIBILITY),
+    "visibility that sends private work to the public provider": (
+        edited("id: outside, provider: example-two", "id: outside, provider: example-one"), VISIBILITY),
+    "visibility that sends private work to the public host": (
+        edited("upstream_host: other.example.com", "upstream_host: example.com"), VISIBILITY),
+    "visibility that does not say which host private work reaches": (
+        edited("upstream_host: other.example.com", "upstream_host: null"), VISIBILITY),
+    "visibility of an unknown group": (
+        edited("group_visibility:\n  high:", "group_visibility:\n  LEAKED:"), VISIBILITY),
+    "visibility of a retired model": (edited("private: outside", "private: old"), VISIBILITY),
     "exemption for an unknown group": (
         edited("groups: [high, high]", "groups: [high, LEAKED]"), "group_disjointness_exemptions.0 names an unknown group"),
     "billing for an unknown provider": (
         edited("  example-one:\n", "  LEAKED:\n"), "provider_billing names a provider that no model row has"),
-    "no live model": (edited("alpha-model\n    status: active", "alpha-model\n    status: unavailable"), "ValueError"),
+    "price as text": (with_extra('cost_per_1m_input: "LEAKED"'), "models.<key>.cost_per_1m_input: float_type"),
+    "misspelled capability, which readers take as absent": (
+        with_extra("capabilities: {<<: *capabilities, tool_choices: true}"),
+        "models.<key>.capabilities.<key>: extra_forbidden"),
+    "token limit as text": (with_extra('params: {max_tokens: "LEAKED"}'), "models.<key>.params.max_tokens: int_type"),
+    "endpoint that is not a URL": (with_extra("endpoints: {openai: LEAKED}"), "expected an absolute http or https URL"),
+    "thinking level without its parameters": (
+        with_extra("thinking: {wire: openai, default: low, levels: [low, high], params: {low: {}}, "
+                   + "source: 'https://example.com'}"), "default, levels and params disagree"),
+    "exemption that ends before it begins": (edited("expires: 2099-01-01", "expires: 2025-01-01"), "expires precedes ruled"),
+    "native row with a misspelled contract field": (
+        edited("served_models: [native-model]", "served_model: [native-model]"), "native.served_models: missing"),
+    "no live model": (
+        edited("alpha-model\n    status: active", "alpha-model\n    status: unavailable")
+        .replace("group_visibility:\n  high: {public: alpha, private: outside}\n", ""), "ValueError"),
     "two native rows with one id": (
         edited("native_registry:  # LEAKED\n", "native_registry:\n").replace("    - id: native-one", "    - &n\n      id: native-one")
         .replace("  model_groups: {native", "    - {<<: *n}\n  model_groups: {native"), "native_registry declares an id twice"),
@@ -204,13 +239,52 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         REGISTRY.replace("native-one", "alpha"), "an API and a native name are the same"),
     "API row among the native ones": (
         edited("execution_transport: native", "execution_transport: api"), "native_registry.models.<key>.execution_transport"),
-    "invalid agents": (edited("kind: agent", "kind: LEAKED"), "ValueError"),
-    "agent name that is also an API name": (REGISTRY.replace("agent-one", "alpha"), "ValueError"),
-    "flow style, which cannot be cut": (json.dumps(yaml.safe_load(REGISTRY), default=str), "ParserError"),
+    "invalid agents": (edited("kind: agent", "kind: LEAKED"), "agent_registry.agents.<key>.kind: literal_error"),
+    "agent name that is also an API name": (
+        REGISTRY.replace("agent-one", "alpha"), "a name is also used by API models or groups"),
+    "agent name that is also a native name": (
+        REGISTRY.replace("agent-one", "native-one"), "an agent and a native name are the same"),
+    "agent name that is also a native group": (
+        REGISTRY.replace("agent-one", "native-content"), "an agent and a native name are the same"),
+    "plan for a native model, which the router cannot load": (
+        REGISTRY + "  plans: {LEAKED: native-one}\n", "plans <0> names an unknown target"),
+    "plan for a native group, which the router cannot load": (
+        REGISTRY + "  plans: {LEAKED: native-content}\n", "plans <0> names an unknown target"),
+    "plan with the name of a native model": (
+        REGISTRY + "  plans: {native-one: agent-one}\n", "an agent and a native name are the same"),
+    "flow style, which cannot be cut": (
+        json.dumps({name: value for name, value in yaml.safe_load(REGISTRY).items()
+                    if name != "group_disjointness_exemptions"}), "ParserError"),
     "explicit key, which cannot be cut": (edited("native_registry:  # LEAKED\n", "? native_registry\n:\n"), "ValueError"),
     "a private anchor used by a public section": (
         NATIVE.replace("status: active", "status: &s active") + PUBLIC.replace("Owner", "*s") + AGENT, "ComposerError"),
 }
+
+
+def test_the_row_that_the_damaged_rows_vary_is_published(world):
+    world.source.write_text(with_extra("cost_per_1m_input: 1"), encoding="utf-8")
+    assert world.run() == 0
+
+
+@pytest.mark.parametrize("target", ["agent-one", "agents", "alpha", "high"])
+def test_a_plan_that_the_router_can_load_is_published(world, target):
+    world.source.write_text(REGISTRY + f"  plans: {{plan: {target}}}\n", encoding="utf-8")
+    assert world.run() == 0
+    assert load_agents(load_registry(world.source)).plans == {"plan": target}
+
+
+def test_a_registry_without_the_fields_that_no_reader_uses_is_published(world):
+    slim = edited("    group: high\n    group_role: primary\n", "").replace(
+        "id: beta, group_role: fallback", "id: beta").replace(", group: null, group_role: null", "")
+    slim = slim[:slim.index("    excluded_from_group:")] + slim[slim.index("  # The model for private"):]
+    slim = slim[:slim.index("provider_billing:")] + slim[slim.index("native_registry:"):]
+    rows = yaml.safe_load(slim)["models"]
+    assert not {"group", "group_role", "excluded_from_group", "excluded_from_group_reason", "max_context_tokens",
+                "max_output_tokens", "api_key_env", "notes"} & {field for row in rows for field in row}
+    assert "provider_billing" not in yaml.safe_load(slim)
+    world.source.write_text(slim, encoding="utf-8")
+    assert world.run() == 0
+    assert yaml.safe_load(world.get())["model_groups"] == {"high": ["alpha", "beta"]}
 
 
 @pytest.mark.parametrize("text, reason", REFUSED.values(), ids=REFUSED)

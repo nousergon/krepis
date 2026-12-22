@@ -58,12 +58,13 @@ import sys
 import urllib.parse
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast, get_args
 
 if TYPE_CHECKING:
     from .cursor_runner import AgentResult
 
 from krepis import thinking as _th
+from krepis.model_registry import ExecContext
 
 if TYPE_CHECKING:
     from krepis.llm_config import ModelSpec
@@ -246,12 +247,7 @@ EXEC_CONTEXT_LAMBDA = "lambda"
 # litellm_proxy route carries no `reachable_from` and is offered in every
 # context.  Its unavailability from CI is an OUTAGE, not a degraded mode.
 EXEC_CONTEXT_CI = "ci"
-EXEC_CONTEXTS = (
-    EXEC_CONTEXT_LAPTOP,
-    EXEC_CONTEXT_EC2,
-    EXEC_CONTEXT_LAMBDA,
-    EXEC_CONTEXT_CI,
-)
+EXEC_CONTEXTS: tuple[str, ...] = get_args(ExecContext)
 DEFAULT_EXEC_CONTEXT = EXEC_CONTEXT_LAPTOP
 
 # ── Wire formats ─────────────────────────────────────────────────────────
@@ -3133,7 +3129,7 @@ def resolve_agent_structured(name: str) -> dict[str, object]:
     not active (R4) or not in ``agent_registry`` raises. The answer says how
     to invoke the CLI and which kind of credential it signs in with; it never
     carries a credential value or a path to one. ``prompt`` names the channel
-    (``model_registry.AGENT_PROMPT_CHANNELS``): ``stdin``, or ``arg`` for a
+    (``model_registry.AgentRunsVia``): ``stdin``, or ``arg`` for a
     prompt the caller appends as the final argv item.
     """
     from . import model_registry as _mr

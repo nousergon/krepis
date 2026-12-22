@@ -139,10 +139,10 @@ def parse(raw: object, *, owner: str = "registry entry") -> Optional[Declared]:
     levels: List[str] = []
     for item in cast("List[object]", levels_raw):
         if not isinstance(item, str) or not item or item in (DEFAULT, UNKNOWN) or item in levels:
-            raise _invalid(owner, f"level {item!r} is empty, reserved or repeated")
+            raise _invalid(owner, "a level is empty, reserved or repeated")
         levels.append(item)
     if not isinstance(default, str) or default not in levels:
-        raise _invalid(owner, f"default {default!r} is not one of its levels")
+        raise _invalid(owner, "default is not one of its levels")
     if not isinstance(params_raw, Mapping):
         raise _invalid(owner, "params must map exactly its levels")
     by_level = cast("Mapping[object, object]", params_raw)
