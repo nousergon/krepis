@@ -91,6 +91,39 @@ def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_pat
     assert envelope["findings"] == [{"key": "state", "detail": "healthy"}]
 
 
+@pytest.mark.parametrize(("body", "down"), [
+    (None, True),
+    (json.dumps({"updated": NOW.timestamp() - 301, "connected": True, "inference_available": True}), True),
+    (json.dumps({"updated": NOW.timestamp() - 120, "connected": True, "inference_available": True}), False),
+])
+def test_health_fails_unit_when_heartbeat_stale(tmp_path: Path, settings: Settings,
+                                                deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
+                                                body: str | None, down: bool) -> None:
+    doc = test_agent_slot.config_document(settings, deployment, agent="worker")
+    heartbeat = tmp_path / "heartbeat.json"
+    if body is not None:
+        heartbeat.write_text(body)
+    doc["live"]["worker"].update(health_path=str(heartbeat), health_fresh_seconds=60)
+    doc["live"]["worker"]["health_publish"].update(stale_after_s=300, metrics_outbox=str(tmp_path / "outbox"))
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(doc))
+    s3 = test_agent_slot.ObjectStore()
+
+    class Now(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return NOW
+
+    monkeypatch.setattr(publish_agens_health, "datetime", Now)
+    monkeypatch.setattr(publish_agens_health.slot, "s3_client", lambda _region: s3)
+    monkeypatch.setattr(publish_agens_health.metrics, "flush_metrics", lambda *_a, **_k: None)
+    check_id = doc["live"]["worker"]["health_publish"]["check_id"]
+    # Down fails the unit so its ExecStopPost writer pages, after the error envelope is published.
+    assert publish_agens_health.main(["--config", str(config), "--agent", "worker"]) == (1 if down else 0)
+    envelope = json.loads(s3.objects[settings.bucket, settings.check_path(f"{check_id}/latest.json")])
+    assert envelope["status"] == ("error" if down else "attention")
+
+
 def test_stop_post_reads_the_same_check_identity_and_cadence(tmp_path: Path, settings: Settings,
                                                             deployment: live.LiveSettings) -> None:
     doc = test_agent_slot.config_document(settings, deployment, agent="worker")

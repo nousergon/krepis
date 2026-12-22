@@ -10,7 +10,6 @@ import sys
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from shlex import join
 from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
@@ -55,10 +54,6 @@ def mount_ramfs(directory: Path, *, binary: str) -> None:
 
 def unmount(directory: Path, *, binary: str) -> None:
     subprocess.run([binary, str(directory)], check=True, capture_output=True, timeout=30)
-
-
-def hook_command(python: str, *args: str) -> str:
-    return join((python, "-I", "-m", "krepis.agent_slot.secret_files", *args))
 
 
 def file_bindings(targets: list[str]) -> dict[str, str]:

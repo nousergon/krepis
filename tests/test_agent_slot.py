@@ -190,6 +190,7 @@ def test_replies_are_checked_for_configured_notices_commands_and_recitals():
 def test_quadlet_uses_deployment_identity_resources_and_file_credentials(tmp_path, settings, deployment):
     unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=268435456, tasks_max=50,
                         config=tmp_path / "config.json", refs=tmp_path / "refs.json", targets=["API_KEY"],
+                        image_spec=tmp_path / "image.json",
                         deployment=deployment, umount=settings.umount, role=tmp_path / "role")
     assert "UserNS=auto:uidmapping=1000:34:1,gidmapping=1000:51:1" in unit
     assert "IPAddressDeny=127.0.0.1/32 ::1/128" in unit
@@ -202,12 +203,133 @@ def test_quadlet_uses_deployment_identity_resources_and_file_credentials(tmp_pat
 @pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/agent@latest", DIGEST])
 def test_quadlet_mounts_role_readonly_and_pins_digest(tmp_path, settings, deployment, ref):
     unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
-                        role=tmp_path / "role", deployment=deployment, umount=settings.umount)
+                        role=tmp_path / "role", deployment=deployment, umount=settings.umount,
+                        image_spec=tmp_path / "image.json")
     assert f"Image={PIN.reference}\nPull=never\n" in unit
     assert f"Volume={tmp_path / 'role'}:/etc/agent/role:ro\n" in unit
     with pytest.raises(swap.Refused, match="digest"):  # a tag would let the live unit drift from the bench
         live.quadlet(ref, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
-                     role=tmp_path / "role", deployment=deployment, umount=settings.umount)
+                     role=tmp_path / "role", deployment=deployment, umount=settings.umount,
+                     image_spec=tmp_path / "image.json")
+
+
+def test_quadlet_starts_at_boot_and_restarts_without_reaching_the_start_limit(tmp_path, settings, deployment):
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        role=tmp_path / "role", deployment=deployment, umount=settings.umount,
+                        image_spec=tmp_path / "image.json")
+    assert unit.endswith("[Install]\nWantedBy=multi-user.target\n")
+    values = dict(line.split("=", 1) for line in unit.splitlines() if "=" in line)
+    assert values["Restart"] == "always"
+    # A boot-time failure loop must never reach start-limit-hit, after which Restart= stops.
+    assert int(values["RestartSec"]) * int(values["StartLimitBurst"]) > int(values["StartLimitIntervalSec"])
+
+
+def test_live_unit_restores_a_pruned_image_before_start(tmp_path, settings, deployment):
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        role=tmp_path / "role", deployment=deployment, umount=settings.umount,
+                        refs=tmp_path / "refs.json", targets=["API_KEY"], image_spec=tmp_path / "image.json")
+    hook = f"ExecStartPre=/usr/bin/python3 -I -m krepis.agent_slot.image ensure {tmp_path / 'image.json'}\n"
+    assert f"Image={PIN.reference}\nPull=never\n" in unit and hook in unit
+    assert unit.index(hook) < unit.index("krepis.agent_slot.secret_files write")
+    values = dict(line.split("=", 1) for line in unit.splitlines() if "=" in line)
+    assert int(values["TimeoutStartSec"]) > image.PULL_TIMEOUT_S + image.VERIFY_TIMEOUT_S
+
+
+class Podman:
+    """`podman image exists` fails until `podman pull` runs; cosign answers per `verify_exit`."""
+
+    def __init__(self, *, local: bool = False, verify_exit: int = 0) -> None:
+        self.local, self.verify_exit, self.calls = local, verify_exit, []
+
+    def __call__(self, argv, *, timeout):
+        self.calls.append(argv[:2])
+        code, out = 0, ""
+        if argv[1:3] == ["image", "exists"]:
+            code = 0 if self.local else 1
+        elif argv[1] == "pull":
+            self.local = True
+        elif argv[1] == "version":
+            out = json.dumps({"gitVersion": "v3.0.1"})
+        elif argv[1].startswith("verify"):
+            code = self.verify_exit
+        return subprocess.CompletedProcess(argv, code, out, "")
+
+
+def image_spec(tmp_path, settings):
+    spec = tmp_path / "image.json"
+    spec.write_text(json.dumps(image.ensure_spec(PIN, podman=settings.podman, cosign=settings.cosign,
+                                                 cache=tmp_path / "verified")))
+    return spec
+
+
+def test_image_hook_pulls_a_pruned_image_only_after_verifying_it(tmp_path, settings, capsys):
+    podman = Podman()
+    assert image.main(["ensure", str(image_spec(tmp_path, settings))], run=podman) == 0
+    order = [call[1] for call in podman.calls]
+    assert order.index("verify-attestation") < order.index("pull") and podman.local
+    assert json.loads(capsys.readouterr().out)["outcome"] == "restored"
+
+
+def test_image_hook_fails_the_start_when_the_pruned_image_fails_verification(tmp_path, settings, capsys):
+    podman = Podman(verify_exit=1)
+    assert image.main(["ensure", str(image_spec(tmp_path, settings))], run=podman) == 1
+    assert ["podman", "pull"] not in podman.calls and not podman.local
+    assert json.loads(capsys.readouterr().err)["reason"] == image.SIGNATURE_UNVERIFIED
+
+
+class Systemd(Podman):
+    """The live unit is inactive until `systemctl start` succeeds (`start_exit` 0)."""
+
+    def __init__(self, *, start_exit: int = 0, **podman: object) -> None:
+        super().__init__(**podman)
+        self.active, self.start_exit = False, start_exit
+
+    def __call__(self, argv, *, timeout):
+        if argv[0] != "systemctl":
+            return super().__call__(argv, timeout=timeout)
+        self.calls.append(argv[:2])
+        if argv[1] == "start" and not self.start_exit:
+            self.active = True
+        code = {"is-active": 0 if self.active else 3, "is-failed": 1, "start": self.start_exit}.get(argv[1], 0)
+        return subprocess.CompletedProcess(argv, code, "", "")
+
+
+def box(tmp_path, settings, deployment, run):
+    return live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run)
+
+
+def test_swap_restarts_stopped_live_unit_when_release_unchanged(tmp_path, settings, deployment):
+    systemd = Systemd(local=True)
+    assert box(tmp_path, settings, deployment, systemd).ensure_running(PIN) == swap.LIVE_UNIT_RESTARTED
+    assert systemd.active and ["podman", "pull"] not in systemd.calls
+
+
+def test_swap_restores_a_pruned_live_image_verified_before_starting(tmp_path, settings, deployment):
+    systemd = Systemd()
+    assert box(tmp_path, settings, deployment, systemd).ensure_running(PIN) == swap.LIVE_UNIT_RESTARTED
+    order = [call[1] for call in systemd.calls]
+    assert order.index("verify-attestation") < order.index("pull") < order.index("start")
+
+
+def test_swap_reports_live_unit_not_running_when_start_fails(tmp_path, settings, deployment):
+    with pytest.raises(swap.Refused, match=f"^{swap.LIVE_UNIT_NOT_RUNNING}$"):
+        box(tmp_path, settings, deployment, Systemd(local=True, start_exit=1)).ensure_running(PIN)
+
+
+def test_swap_reports_the_image_code_when_a_pruned_image_fails_verification(tmp_path, settings, deployment):
+    systemd = Systemd(verify_exit=1)
+    with pytest.raises(swap.Refused, match=f"^{image.SIGNATURE_UNVERIFIED}$"):
+        box(tmp_path, settings, deployment, systemd).ensure_running(PIN)
+    assert ["systemctl", "start"] not in systemd.calls
+
+
+def test_swap_down_publishes_an_error_envelope(tmp_path, settings, deployment):
+    store = ObjectStore()
+    result = {"outcome": "down", "reason": swap.LIVE_UNIT_NOT_RUNNING}
+    promote.publish_result(tmp_path, {"verdict": "pass"}, result, store, 10, settings=settings,
+                           deployment=deployment, agent=AGENT, queue_metrics=lambda _: None)
+    envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+    assert envelope["status"] == "error"
 
 
 def test_ramfs_is_required_before_resolving_any_secret(tmp_path):
@@ -330,6 +452,7 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     assert role.stat().st_mode & 0o777 == 0o755 and (role / "CONTEXT.md").stat().st_mode & 0o777 == 0o644
     unit = (release / Path(deployment.quadlet_path).name).read_text()
     assert f"Image={PIN.reference}\n" in unit and f"Volume={role}:{slot.ROLE_DIR}:ro\n" in unit
+    assert json.loads((release / "image.json").read_text())["pin"] == PIN.model_dump()
     assert runtime.health(0) == "candidate unit is not running"
     runtime.activate(key)
     assert Path(deployment.quadlet_path).is_file() and not paths[2].exists()
@@ -525,6 +648,7 @@ def test_cli_slot_and_swap_share_config_and_keep_recovery_available(candidate, t
     root = Path(deployment.root)
     root.mkdir()
     swap.atomic_json(root / "pointer.json", {"current": "rel:" + record["inputs_sha256"], "pending": False})
+    monkeypatch.setattr(live.BoxRuntime, "ensure_running", lambda self, pin: None)  # unit active, image local
     assert promote.main(["run", *args]) == 0
     assert json.loads(capsys.readouterr().out)["outcome"] == "unchanged"
     assert promote.main(["recover", *args]) == 0

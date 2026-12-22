@@ -116,6 +116,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart={publish}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
 ExecStopPost=-{publish} --emit-stop-post {unit.health_failure_writer}
 TimeoutStartSec=90
 StandardOutput=journal

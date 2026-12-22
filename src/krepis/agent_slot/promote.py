@@ -50,7 +50,7 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
         error = queue_metrics(record)
         if error:
             record["store_error"] = error
-    status = "error" if result["outcome"] == "rolled_back" else (
+    status = "error" if result["outcome"] in ("rolled_back", "down") else (
         "ok" if result["outcome"] in ("kept", "unchanged") else "attention")
     if record.get("store_error"):
         status = "attention"

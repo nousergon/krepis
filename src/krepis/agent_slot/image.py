@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
 
+from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document
 
 from .settings import PLACEHOLDER_DIGEST, ImagePin, Runtime
@@ -152,6 +154,49 @@ def verify(run: Runner, pin: ImagePin, *, cosign: str, cache: Path, runner_versi
     return record
 
 
+def ensure(run: Runner, pin: ImagePin, *, podman: str, cosign: str, cache: Path, runner_version: str) -> bool:
+    """Make the pinned image local for a `Pull=never` unit; True when it was missing and is restored.
+    cosign verifies the digest before the pull, so an image that fails verification is never
+    stored where the unit could run it, and a later `present` cannot skip its verification."""
+    if present(run, podman=podman, reference=pin.reference):
+        return False
+    _ = verify(run, pin, cosign=cosign, cache=cache, runner_version=runner_version)
+    pull(run, pin, podman=podman)
+    if not present(run, podman=podman, reference=pin.reference):
+        raise ImageRefused(PULL_FAILED, "the pulled digest is not in local storage")
+    return True
+
+
+def ensure_spec(pin: ImagePin, *, podman: str, cosign: str, cache: Path) -> dict[str, object]:
+    """What the live unit's `ExecStartPre` hook (`main`) reads to restore its image."""
+    return {"pin": pin.model_dump(), "podman": podman, "cosign": cosign, "cache": str(cache)}
+
+
+def main(argv: list[str], run: Runner | None = None) -> int:
+    """`ensure SPEC`: the live unit's start hook. Exit 1 with the reason code when the image cannot
+    be restored verified, so the start fails rather than running nothing."""
+    from .slot import run_command, runner_version  # slot imports this module
+
+    parser = ArgumentParser(prog="image", description=main.__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    _ = commands.add_parser("ensure").add_argument("spec", type=Path)
+    args = parser.parse_args(argv)
+    spec = cast(dict[str, object], json_document(cast(Path, args.spec).read_text()))
+    pin = ImagePin.model_validate(spec["pin"])
+    cache = Path(str(spec["cache"]))
+    # A system unit without User= has no HOME; cosign keeps its trust root under it.
+    _ = os.environ.setdefault("HOME", str(cache.parent))
+    event: dict[str, object] = {"event": "agent_image_ensure", "image_digest": pin.digest}
+    try:
+        restored = ensure(run or run_command, pin, podman=str(spec["podman"]), cosign=str(spec["cosign"]),
+                          cache=cache, runner_version=runner_version())
+    except ImageRefused as refused:
+        print(json.dumps({**event, "outcome": "error", "reason": refused.code}), file=sys.stderr)
+        return 1
+    print(json.dumps({**event, "outcome": "restored" if restored else "present"}))
+    return 0
+
+
 @contextmanager
 def shared_deploy_lock(root: Path, *, wait: float, clock: Callable[[], float] = time.monotonic,
                        sleep: Callable[[float], None] = time.sleep) -> Generator[bool, None, None]:
@@ -196,3 +241,7 @@ def retain(run: Runner, *, podman: str, ref: str, keep: frozenset[str]) -> int:
             return False
 
     return sum(not kept(line) for line in {line.strip() for line in proc.stdout.splitlines() if line.strip()})
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
