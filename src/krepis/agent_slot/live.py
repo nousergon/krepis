@@ -7,17 +7,20 @@ import pwd
 import re
 import shutil
 import sqlite3
+import subprocess
 import time
 from contextlib import closing
 from pathlib import Path
+from shlex import join
 from typing import cast
 
 from krepis.strict_config import json_document
 
 from . import context, secret_files, slot, swap
+from . import image as signed
 from .image import Release, present
+from .settings import ImagePin, Settings
 from .settings import LiveSettings as LiveSettings
-from .settings import Settings
 
 
 def _checked(run: slot.Runner, argv: list[str], timeout: float = 60) -> str:
@@ -64,26 +67,42 @@ def process_health(path: Path, *, since: float, now: float, failed_before: int, 
     return None
 
 
+def hook_command(python: str, module: str, *args: str) -> str:
+    return join((python, "-I", "-m", f"krepis.agent_slot.{module}", *args))
+
+
+#: The image hook's worst case (verify, then pull, by their own timeouts) plus the container's start.
+# cosign version, two cosign checks, the pull, two presence checks, then the container start.
+START_TIMEOUT_S = 2 * signed.VERIFY_TIMEOUT_S + signed.PULL_TIMEOUT_S + 4 * 60
+
+
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
             tasks_max: int, config: Path, role: Path, deployment: LiveSettings, umount: str,
-            refs: Path | None = None, targets: list[str] | None = None) -> str:
-    """The live unit: the image by digest only, its config and role mounted read-only."""
+            image_spec: Path, refs: Path | None = None, targets: list[str] | None = None) -> str:
+    """The live unit: the image by digest only, its config and role mounted read-only.
+
+    It starts at boot (Quadlet's generator honours `[Install]`) and restarts after any exit.
+    RestartSec x StartLimitBurst exceeds StartLimitIntervalSec, so automatic restarts alone never
+    reach systemd's start-limit-hit, after which Restart= no longer applies. Before each start the
+    image hook restores a pruned image, verified, so `Pull=never` never runs an unverified one;
+    TimeoutStartSec covers that hook's pull and verify timeouts."""
     name, _, digest = image.rpartition("@")
     if not re.fullmatch(r"[^\s@]+", name) or not swap.DIGEST.fullmatch(digest) or memory_max <= 0 or tasks_max <= 0:
         raise swap.Refused("invalid image digest or qualified service limits")
-    bindings = stage = ""
+    bindings = ""
+    stage = f"ExecStartPre={hook_command(deployment.python, 'image', 'ensure', str(image_spec))}\n"
     if refs is not None and targets:
         bindings = f"Volume={deployment.credential_dir}:{secret_files.MOUNT}:ro\n" + "".join(
             f"Environment={k}={v}\n" for k, v in secret_files.file_bindings(targets).items())
-        start = secret_files.hook_command(deployment.python, "write", str(refs))
-        stop = secret_files.hook_command(deployment.python, "remove", deployment.credential_dir, umount)
-        stage = f"ExecStartPre={start}\nExecStopPost=-{stop}\n"
+        start = hook_command(deployment.python, "secret_files", "write", str(refs))
+        stop = hook_command(deployment.python, "secret_files", "remove", deployment.credential_dir, umount)
+        stage += f"ExecStartPre={start}\nExecStopPost=-{stop}\n"
     return f"""[Unit]
 Description={deployment.description}
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=300
-StartLimitBurst=3
+StartLimitBurst=20
 
 [Container]
 Image={image}
@@ -99,15 +118,17 @@ Volume={config}:{deployment.config_target}:ro
 Volume={role}:{slot.ROLE_DIR}:ro
 {bindings}
 [Service]
-{stage}Restart=on-failure
-RestartSec=10
-TimeoutStartSec=60
+{stage}Restart=always
+RestartSec=30
+TimeoutStartSec={START_TIMEOUT_S}
 TimeoutStopSec=5
 MemoryMax={memory_max}
 TasksMax={tasks_max}
 IPAddressDeny=127.0.0.1/32 ::1/128
 UMask=0077
 
+[Install]
+WantedBy=multi-user.target
 """
 
 
@@ -175,6 +196,8 @@ class BoxRuntime:
         self.agent, self.settings, self.deployment = agent, settings, deployment
         self.health_path = Path(deployment.state + ".health.json")
         self.failed_before = 0
+        #: The slot's verification cache: a digest it verified is not verified again.
+        self.verified = Path(settings.state_root) / agent / "verified"
 
     def prepare(self, record: dict[str, object], release: Release) -> None:
         """Stage `<root>/rel-<inputs>/`: the config, the role and the unit, from the slot's commit
@@ -224,10 +247,13 @@ class BoxRuntime:
         swap.atomic_json(refs, {"dir": self.deployment.credential_dir, "uid": identity.pw_uid, "gid": identity.pw_gid,
                                 "region": self.settings.region, "mount": self.settings.mount,
                                 "parameters": parameter_refs})
+        spec = image_dir / "image.json"
+        swap.atomic_json(spec, signed.ensure_spec(release.pin, podman=self.settings.podman,
+                                                  cosign=self.settings.cosign, cache=self.verified))
         content = quadlet(image, uid=identity.pw_uid, gid=identity.pw_gid,
                           memory_max=int(limits["MemoryMax"]), tasks_max=int(limits["TasksMax"]),
                           config=image_dir / "config.json", role=role,
-                          deployment=self.deployment, umount=self.settings.umount, refs=refs, targets=list(parameter_refs))
+                          deployment=self.deployment, umount=self.settings.umount, image_spec=spec, refs=refs, targets=list(parameter_refs))
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
         preserve_bundle(self.root, Path(self.deployment.bundle_unit))
         backup_state(Path(self.deployment.state), image_dir / "before.db",
@@ -243,11 +269,37 @@ class BoxRuntime:
             atomic_text(Path(self.deployment.quadlet_path), candidate.read_text())
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
         _checked(self.run, ["systemctl", "daemon-reload"])
+        self._start()
+
+    def _start(self) -> None:
         # daemon-reload can unload the stopped unit. ResetFailedUnit deliberately
         # does not load units, so resetting an inactive/unloaded one fails before start.
         if self.run(["systemctl", "is-failed", "--quiet", self.deployment.unit], timeout=60).returncode == 0:
             _checked(self.run, ["systemctl", "reset-failed", self.deployment.unit])
-        _checked(self.run, ["systemctl", "start", self.deployment.unit], timeout=90)
+        # `systemctl start` waits for ExecStartPre, which may restore a pruned image, so wait
+        # past the unit's own TimeoutStartSec: systemd, not this call, decides the start failed.
+        _checked(self.run, ["systemctl", "start", self.deployment.unit], timeout=START_TIMEOUT_S + 60)
+
+    def _active(self) -> bool:
+        return self.run(["systemctl", "is-active", "--quiet", self.deployment.unit], timeout=60).returncode == 0
+
+    def ensure_running(self, pin: ImagePin) -> str | None:
+        """The repair made to keep the live release running (a reason code), or None when its image
+        is local and its unit active. Refused with a reason code when it cannot be repaired."""
+        try:
+            restored = signed.ensure(self.run, pin, podman=self.settings.podman, cosign=self.settings.cosign,
+                                     cache=self.verified, runner_version=slot.runner_version())
+        except signed.ImageRefused as refused:
+            raise swap.Refused(refused.code) from None
+        if self._active():
+            return swap.LIVE_IMAGE_RESTORED if restored else None
+        try:
+            self._start()
+        except (swap.Refused, subprocess.TimeoutExpired):
+            raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING) from None
+        if not self._active():
+            raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING)
+        return swap.LIVE_UNIT_RESTARTED
 
     def health(self, since: float) -> str | None:
         status = _checked(self.run, ["systemctl", "show", self.deployment.unit,

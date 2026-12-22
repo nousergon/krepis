@@ -377,6 +377,10 @@ def check_id(agent: str) -> str:
     return f"agent-slot-{agent}"
 
 
+def label(agent: str) -> str:
+    return f"Staging slot: {agent}'s image at the latest main commit"
+
+
 IMAGE_REASONS = frozenset({signed.UNPINNED, signed.PULL_FAILED, signed.SIGNATURE_UNVERIFIED, signed.TOOL_MISSING,
                            signed.RELEASE_UNREADABLE})
 
@@ -400,7 +404,7 @@ def envelope(record: dict[str, object], cadence_minutes: int) -> dict[str, objec
         detail = "passed" if c["passed"] else "failed: " + ",".join(cast(list[str], c["failed"]))
         findings.append({"key": f"case:{c['audience']}:{c['case']}", "detail": detail})
     return {"schema_version": 1, "check_id": check_id(agent),
-            "label": f"Staging slot: {agent}'s image at the latest main commit",
+            "label": label(agent),
             "ran_at": record["ran_at"], "status": status, "summary": summary,
             "cadence_minutes": cadence_minutes, "deep_link": None, "findings": findings}
 

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import runpy
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
@@ -29,13 +28,17 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
     reasons: list[str] = []
     updated = heartbeat.get("updated")
     timestamp = now.timestamp()
+    # Down: no proof of life for longer than the published record's own stale limit. It pages.
+    down = True
     if not heartbeat:
         state = "unobserved"
         reasons.append("Agens heartbeat missing or unreadable")
     else:
-        if (isinstance(updated, bool) or not isinstance(updated, (int, float))
-                or not timestamp - freshness <= updated <= timestamp):
+        age = (timestamp - updated if not isinstance(updated, bool) and isinstance(updated, (int, float))
+               else None)
+        if age is None or not 0 <= age <= freshness:
             reasons.append("Agens heartbeat stale")
+        down = age is None or not 0 <= age <= stale_after
         if heartbeat.get("connected") is not True:
             reasons.append("agent disconnected")
         if heartbeat.get("inference_available") is not True:
@@ -59,6 +62,7 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
         "stale_after_s": stale_after,
         "state": state,
         "state_reason": "; ".join(reasons),
+        "down": down,
         details_key: {**details, "status": state, "reasons": reasons},
     }
 
@@ -70,7 +74,8 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
     state = str(record["state"])
     reason = str(record["state_reason"])
     healthy = state == "healthy"
-    envelope = build(check_id=health.check_id, label=health.label, status="ok" if healthy else "attention",
+    status = "ok" if healthy else "error" if record["down"] else "attention"
+    envelope = build(check_id=health.check_id, label=health.label, status=status,
                      summary=f"{health.label} is healthy" if healthy else reason,
                      cadence_minutes=health.cadence_minutes, findings=[{"key": "state", "detail": state}],
                      now=now)
@@ -86,7 +91,7 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
 
     s3.put_object(Bucket=settings.bucket, Key=settings.check_path(f"{health.check_id}/latest.json"),
                   Body=json.dumps(envelope, sort_keys=True).encode(), ContentType="application/json")
-    print(json.dumps({"event": "agens_health", "state": state, "reason": reason,
+    print(json.dumps({"event": "agens_health", "state": state, "status": status, "reason": reason,
                       "observed_at": record["observed_at"], "published": True}))
 
 
@@ -94,17 +99,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--emit-stop-post", type=Path, metavar="WRITER")
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
     deployment = agents.get(args.agent)
     if deployment is None or deployment.health_publish is None:
         parser.refuse("agent health publication settings are required")
     health = deployment.health_publish
-    if args.emit_stop_post:
-        writer = cast(Callable[[list[str]], int], runpy.run_path(str(args.emit_stop_post))["main"])
-        return writer([health.check_id, str(health.cadence_minutes), health.label])
-
     if not deployment.health_path:
         parser.refuse("heartbeat path is required")
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
@@ -115,7 +115,8 @@ def main(argv: list[str] | None = None) -> int:
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
             build=cast(BuildEnvelope, envelope.build), write_window=metrics.metrics_write_window,
             write_health=partial(metrics.write_health_record, connect=connect, health=health))
-    return 0
+    # A down agent fails the unit after publishing, so its ExecStopPost (failure_page) pages.
+    return 1 if record["down"] else 0
 
 
 if __name__ == "__main__":

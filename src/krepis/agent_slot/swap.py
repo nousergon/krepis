@@ -15,13 +15,18 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from .image import Release
-from .settings import PLACEHOLDER_DIGEST
+from .settings import PLACEHOLDER_DIGEST, ImagePin
 
 WINDOW_S = 15 * 60
 POLL_S = 10
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 RELEASE = re.compile(r"(?:rel|sha256):[0-9a-f]{64}")
 INPUTS = re.compile(r"[0-9a-f]{64}")
+#: Reason codes for an unchanged release found stopped or without its local image: `repaired`
+#: outcomes, then the `down` one; an image that cannot be restored is `down` with image.py's code.
+LIVE_UNIT_RESTARTED = "live_unit_restarted"
+LIVE_IMAGE_RESTORED = "live_image_restored"
+LIVE_UNIT_NOT_RUNNING = "live_unit_not_running"
 
 
 class Refused(ValueError):
@@ -32,6 +37,7 @@ class Runtime(Protocol):
     def prepare(self, record: dict[str, object], release: Release) -> None: ...
     def activate(self, release: str | None) -> None: ...
     def health(self, since: float) -> str | None: ...
+    def ensure_running(self, pin: ImagePin) -> str | None: ...
 
 
 def release_dir(root: Path, release: str) -> Path:
@@ -157,6 +163,14 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
     digest = str(gate["image_digest"])
     key = f"rel:{gate['inputs_sha256']}"
     if key == state.get("current"):
+        # A matching pointer proves only what was promoted; since then a reboot can stop the unit
+        # and an image prune can delete its image.
+        try:
+            repaired = runtime.ensure_running(deployed.pin)
+        except Refused as error:
+            return {"outcome": "down", "reason": str(error), "release": key}
+        if repaired:
+            return {"outcome": "repaired", "reason": repaired, "release": key}
         return {"outcome": "unchanged", "reason": "slot-passed release is already live"}
     if key in cast(list[str], state.get("rejected") or []):
         return {"outcome": "refused", "reason": "release previously rolled back; re-pin or change it"}

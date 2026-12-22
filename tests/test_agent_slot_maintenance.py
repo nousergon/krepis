@@ -4,12 +4,15 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from krepis.agent_slot import (
+    failure_page,
     live,
     publish_agens_health,
+    slot,
 )
 from krepis.agent_slot.publish_agens_health import HealthPublishSettings
 from krepis.agent_slot.settings import Settings
@@ -91,14 +94,100 @@ def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_pat
     assert envelope["findings"] == [{"key": "state", "detail": "healthy"}]
 
 
-def test_stop_post_reads_the_same_check_identity_and_cadence(tmp_path: Path, settings: Settings,
-                                                            deployment: live.LiveSettings) -> None:
+@pytest.mark.parametrize(("body", "down"), [
+    (None, True),
+    (json.dumps({"updated": NOW.timestamp() - 301, "connected": True, "inference_available": True}), True),
+    (json.dumps({"updated": NOW.timestamp() - 120, "connected": True, "inference_available": True}), False),
+])
+def test_health_fails_unit_when_heartbeat_stale(tmp_path: Path, settings: Settings,
+                                                deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
+                                                body: str | None, down: bool) -> None:
     doc = test_agent_slot.config_document(settings, deployment, agent="worker")
-    doc["live"]["worker"]["health_publish"].update(label="Sample worker", cadence_minutes=17)
+    heartbeat = tmp_path / "heartbeat.json"
+    if body is not None:
+        heartbeat.write_text(body)
+    doc["live"]["worker"].update(health_path=str(heartbeat), health_fresh_seconds=60)
+    doc["live"]["worker"]["health_publish"].update(stale_after_s=300, metrics_outbox=str(tmp_path / "outbox"))
     config = tmp_path / "config.json"
     config.write_text(json.dumps(doc))
-    writer = tmp_path / "writer.py"
-    writer.write_text("def main(args):\n    assert args == ['sample_check', '17', 'Sample worker']\n    return 19\n")
-    assert publish_agens_health.main(
-        ["--config", str(config), "--agent", "worker", "--emit-stop-post", str(writer)]
-    ) == 19
+    s3 = test_agent_slot.ObjectStore()
+
+    class Now(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return NOW
+
+    monkeypatch.setattr(publish_agens_health, "datetime", Now)
+    monkeypatch.setattr(publish_agens_health.slot, "s3_client", lambda _region: s3)
+    monkeypatch.setattr(publish_agens_health.metrics, "flush_metrics", lambda *_a, **_k: None)
+
+    def build(**fields: object) -> dict[str, object]:
+        return {**fields, "now": str(fields["now"])}
+
+    # nousergon_lib is a host extra, absent from some test interpreters.
+    monkeypatch.setattr(publish_agens_health, "import_module", lambda _name: SimpleNamespace(build=build))
+    check_id = doc["live"]["worker"]["health_publish"]["check_id"]
+    # Down fails the unit so its ExecStopPost writer pages, after the error envelope is published.
+    assert publish_agens_health.main(["--config", str(config), "--agent", "worker"]) == (1 if down else 0)
+    envelope = json.loads(s3.objects[settings.bucket, settings.check_path(f"{check_id}/latest.json")])
+    assert envelope["status"] == ("error" if down else "attention")
+
+
+PAGE = {"headline": "Sample worker is down.", "impact": "Replies stop.",
+        "auto_fix": "The unit retries.", "action": "Restart the worker."}
+TEXT = "Sample worker is down.\nImpact: Replies stop.\nAuto-fix: The unit retries.\nYou: Restart the worker."
+
+
+def stop_post(tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
+              unit: str, s3: test_agent_slot.ObjectStore, page_file: str | None,
+              raw: str | None = None) -> list[tuple[str, str]]:
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(test_agent_slot.config_document(settings, deployment, agent="worker")))
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    if page_file is not None:
+        (registry / f"{page_file}.yaml").write_text(
+            raw if raw is not None else json.dumps({"component_id": "x", "unit_failure_alert": PAGE}))
+    for key, value in {"SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "1",
+                       "UNIT_FAILURE_ALERT_REGISTRY": str(registry)}.items():
+        monkeypatch.setenv(key, value)
+    pages: list[tuple[str, str]] = []
+    assert failure_page.main([unit, "--config", str(config), "--agent", "worker"], s3=s3,
+                             page=lambda text, check: pages.append((text, check))) == 0
+    return pages
+
+
+def test_health_down_pages_even_after_publishing_an_error_envelope(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch) -> None:
+    s3 = test_agent_slot.ObjectStore()
+    key = settings.check_path("sample_check/latest.json")
+    published = json.dumps({"status": "error", "ran_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    s3.objects[settings.bucket, key] = published.encode()
+    assert stop_post(tmp_path, settings, deployment, monkeypatch, "health", s3, "sample_check") == [
+        (TEXT, "sample_check")]
+    assert s3.objects[settings.bucket, key] == published.encode()  # the run's own verdict stands
+
+
+def test_slot_failure_pages_with_operator_text(tmp_path: Path, settings: Settings, deployment: live.LiveSettings,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    s3 = test_agent_slot.ObjectStore()
+    assert stop_post(tmp_path, settings, deployment, monkeypatch, "slot", s3, "agent-slot-worker") == [
+        (TEXT, "agent-slot-worker")]
+    envelope = json.loads(s3.objects[settings.bucket, settings.check_path("agent-slot-worker/latest.json")])
+    assert envelope["status"] == "error" and envelope["label"] == slot.label("worker")
+
+
+def test_missing_page_file_logs_and_does_not_page(tmp_path: Path, settings: Settings, deployment: live.LiveSettings,
+                                                  monkeypatch: pytest.MonkeyPatch,
+                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    assert stop_post(tmp_path, settings, deployment, monkeypatch, "health", test_agent_slot.ObjectStore(), None) == []
+    assert json.loads(capsys.readouterr().out)["outcome"] == "no_page_file"
+
+
+def test_malformed_page_file_logs_without_crashing_or_quoting_it(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    assert stop_post(tmp_path, settings, deployment, monkeypatch, "health", test_agent_slot.ObjectStore(),
+                     "sample_check", raw="unit_failure_alert: [secret-looking-line") == []
+    out = capsys.readouterr().out
+    assert json.loads(out)["outcome"].startswith("page_file_invalid:") and "secret-looking-line" not in out
