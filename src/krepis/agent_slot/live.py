@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import pwd
 import re
@@ -12,6 +11,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 from typing import cast
+
+from krepis.strict_config import json_document
 
 from . import context, secret_files, slot, swap
 from .settings import LiveSettings as LiveSettings
@@ -27,7 +28,7 @@ def _checked(run: slot.Runner, argv: list[str], timeout: float = 60) -> str:
 
 def object_file(path: Path) -> dict[str, object]:
     try:
-        value: object = json.loads(path.read_text())
+        value: object = json_document(path.read_text())
     except (OSError, ValueError):
         return {}
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
@@ -189,7 +190,7 @@ class BoxRuntime:
         if object_file(Path(self.deployment.activation_config)).get("enabled") is not True:
             raise swap.Refused("live agent is not activated")
         manifest = slot.slot_manifest(self.repo, str(record["ops_sha"]), self.agent, self.settings.layout)
-        config = cast(dict[str, object], json.loads(context.show(self.repo, str(record["ops_sha"]), manifest.config)))
+        config = cast(dict[str, object], json_document(context.show(self.repo, str(record["ops_sha"]), manifest.config).decode()))
         if not isinstance(config.get("health_path"), str):
             raise swap.Refused("candidate config has no health_path")
         self.health_path = Path(cast(str, config["health_path"]))

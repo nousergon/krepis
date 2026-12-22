@@ -2,7 +2,9 @@
 
 from pathlib import Path, PurePosixPath
 
-from .settings import Deployment
+from nousergon_lib.host_release import BUSY, Deployer
+
+from .deployment import Deployment
 
 
 def duration(seconds: int) -> str:
@@ -27,12 +29,17 @@ def render(deployment: Deployment, directory: Path) -> None:
     health = agent.health_publish
     assert health is not None  # Deployment validates the selected agent.
     calendar = f"*-*-* *:{unit.timer_offset_minutes:02d}/{deployment.slot.slot_cadence}:00 UTC"
-    home = f"HOME={unit.home}"
+    release = deployment.deploy  # nousergon_lib.host_deploy reads the same section
+    home = f"HOME={release.home}"
     path = "PATH=" + ":".join(unit.path)
     slot_state = state_directory(deployment.slot.state_root)
     swap_state = state_directory(agent.root)
-    python = f"{agent.python} -I"
-    config = f"--config {unit.config_path}"
+    # Every unit runs the active release's own interpreter and configuration copy.
+    current = PurePosixPath(release.root) / "current"
+    interpreter = current / "venv/bin/python"
+    config_file = current / "config" / release.source.config.name
+    python = f"{interpreter} -I"
+    config = f"--config {config_file}"
     slot = f"{python} -m krepis.agent_slot.slot"
     promote = f"{python} -m krepis.agent_slot.promote"
     publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {unit.agent}"
@@ -59,7 +66,7 @@ MemoryMax=1G
 IPAddressDeny={address_deny}
 TasksMax=256
 TimeoutStartSec=50min
-ExecStopPost=-{agent.python} {unit.slot_failure_writer} agent-slot-%i {deployment.slot.slot_cadence} Staging slot - agent %i image at the latest main commit
+ExecStopPost=-{interpreter} {unit.slot_failure_writer} agent-slot-%i {deployment.slot.slot_cadence} Staging slot - agent %i image at the latest main commit
 StandardOutput=journal
 StandardError=journal
 """
@@ -127,8 +134,47 @@ Unit={health_service_name}
 [Install]
 WantedBy=timers.target
 """
+    deploy_base = f"{release.product}-deploy"
+    deploy_service = f"""[Unit]
+Description=Reconcile {release.product} with its configuration repository and pinned host release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={python} -m nousergon_lib.host_deploy --config {config_file} deploy
+SuccessExitStatus={BUSY}
+Environment=HOME=/var/cache/{deploy_base}
+Environment={path}
+CacheDirectory={deploy_base}
+TimeoutStartSec=2h
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ReadWritePaths={release.root} {Deployer.units_dir}
+StandardOutput=journal
+StandardError=journal
+"""
+    deploy_timer = f"""[Unit]
+Description=Reconcile {release.product} every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30
+Unit={deploy_base}.service
+
+[Install]
+WantedBy=timers.target
+"""
     directory.mkdir(parents=True, exist_ok=True)
     for name, body in (
+        (f"{deploy_base}.service", deploy_service),
+        (f"{deploy_base}.timer", deploy_timer),
         ("agent-slot@.service", slot_service),
         ("agent-slot@.timer", slot_timer),
         ("agent-swap@.service", swap_service),

@@ -1,7 +1,6 @@
 """Stage container build inputs from a candidate commit and hash them."""
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
@@ -11,16 +10,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-import yaml
 from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass as validated_dataclass
+
+from krepis.safe_arguments import ArgumentParser
+from krepis.strict_config import json_document, yaml_document
 
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
 MAX_SOURCE = 4 * 1024 * 1024
 
 
-@validated_dataclass(frozen=True, config=ConfigDict(extra="forbid"))
+@validated_dataclass(frozen=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
 class Layout:
     agents_dir: str
     image_prefix: str
@@ -90,7 +91,7 @@ def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tu
         raise ValueError(f"agent name {agent!r} refused")
     path = f"{layout.agents_dir}/{agent}/agent.yaml"
     raw = show(repo, commit, path)
-    doc = mapping(yaml.safe_load(raw), path)
+    doc = mapping(yaml_document(raw.decode()), path)
     if doc.get("name") != agent:
         raise ValueError(f"{path}: name must be {agent!r}")
     return raw, doc
@@ -107,7 +108,7 @@ def image_manifest(doc: dict[str, object], layout: Layout) -> Image:
 
 
 def pinned_policies(repo: Path, commit: str, pin_path: str, layout: Layout) -> bytes:
-    pin = mapping(json.loads(show(repo, commit, pin_path)), pin_path)
+    pin = mapping(json_document(show(repo, commit, pin_path).decode()), pin_path)
     row = mapping(pin.get("policies"), f"{pin_path}: policies")
     if row.get("repo") != layout.policies_repo:
         raise ValueError(f"{pin_path}: policies must name a file in the configured repository")
@@ -138,7 +139,7 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[Image
     if image.policies_pin:
         own["role/pinned-policies.md"] = pinned_policies(repo, commit, image.policies_pin, layout)
     if config_path is not None:
-        config = mapping(json.loads(own["config.json"]), config_path)
+        config = mapping(json_document(own["config.json"].decode()), config_path)
         pins = {"context_sha256": role}
         if image.policies_pin:
             pins["policy_context_sha256"] = own["role/pinned-policies.md"]
@@ -165,7 +166,7 @@ def stage(repo: Path, commit: str, agent: str, out: Path, layout: Layout) -> dic
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ArgumentParser(description=__doc__)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--out", required=True, type=Path)
@@ -173,10 +174,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", required=True, type=Path)
     args = parser.parse_args(argv)
     if args.out.exists() and any(args.out.iterdir()):
-        parser.error("--out must be absent or empty")
-    from .settings import Deployment
+        parser.refuse("--out must be absent or empty")
+    from .settings import Settings
 
-    layout = Deployment.load(args.config).layout
+    layout = Settings.load(args.config)[0].layout
     print(json.dumps(stage(args.repo, args.commit, args.agent, args.out, layout), sort_keys=True))
     return 0
 

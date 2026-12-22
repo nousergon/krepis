@@ -6,7 +6,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I -m krepis.agent_slot.slot run --agent %i --config /etc/example/agent.yaml
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.slot run --agent %i --config /srv/example/current/config/agent.yaml
 Environment=HOME=/srv/example/home
 Environment=UNIT_FAILURE_ALERT_REGISTRY=/srv/example/registry
 Environment=PATH=/usr/bin:/bin
@@ -20,6 +20,6 @@ MemoryMax=1G
 IPAddressDeny=192.0.2.0/24 2001:db8::/32
 TasksMax=256
 TimeoutStartSec=50min
-ExecStopPost=-/usr/bin/python3 /srv/example/slot-failure.py agent-slot-%i 5 Staging slot - agent %i image at the latest main commit
+ExecStopPost=-/srv/example/current/venv/bin/python /srv/example/slot-failure.py agent-slot-%i 5 Staging slot - agent %i image at the latest main commit
 StandardOutput=journal
 StandardError=journal

@@ -5,8 +5,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I -m krepis.agent_slot.publish_agens_health --config /etc/example/agent.yaml --agent assistant
-ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.publish_agens_health --config /etc/example/agent.yaml --agent assistant --emit-stop-post /srv/example/health-failure.py
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.publish_agens_health --config /srv/example/current/config/agent.yaml --agent assistant
+ExecStopPost=-/srv/example/current/venv/bin/python -I -m krepis.agent_slot.publish_agens_health --config /srv/example/current/config/agent.yaml --agent assistant --emit-stop-post /srv/example/health-failure.py
 TimeoutStartSec=90
 StandardOutput=journal
 StandardError=journal
