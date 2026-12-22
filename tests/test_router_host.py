@@ -349,6 +349,8 @@ def test_prepare_generates_the_client_inside_the_environment_and_reports_a_failu
     monkeypatch.syspath_prepend(tmp_path / "lib")
     assert main(["prepare"]) == exit_code
     assert calls.read_text() == f"prisma generate {tmp_path / 'prisma' / 'binaries'}\n"
+    # Compiled here: the router's user can't, and would do it again in memory at each start.
+    assert len(list((tmp_path / "lib" / "prisma" / "__pycache__").glob("*.pyc"))) == int(exit_code == 0)
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])
