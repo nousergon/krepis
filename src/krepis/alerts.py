@@ -2030,20 +2030,11 @@ def publish(
                     )
 
     if telegram and tier == alert_tiers.TIER_TRACKED_ONLY:
-        # TRACKED-ONLY: zero notification, full recording. The SNS leg above
-        # already wrote the durable record to the muted topic and the §7.3 bus
-        # event fires below, so the finding is readable on the console and
-        # actionable by the drain — it simply does not interrupt anyone.
+        # TRACKED-ONLY: zero notification. The SNS leg above and the §7.3 bus
+        # event below carry the record; the detail says which of them did.
         # Intentional tracked-only routing counts as reaching its declared
         # surface. A cooldown hold records that the chat send was suppressed.
-        result.telegram = ChannelResult(
-            ok=not result.chat_cooldown_held,
-            detail=(
-                f"not sent (tier={alert_tiers.TIER_TRACKED_ONLY}); recorded on "
-                f"the muted SNS topic and the overseer bus — "
-                f"{result.tier_reason}"
-            ),
-        )
+        result.telegram = ChannelResult(ok=not result.chat_cooldown_held)
     elif resolved is not None:
         result.telegram_destination = resolved
         result.destination_reason = destination_reason
@@ -2122,6 +2113,15 @@ def publish(
         registry_drift=result.registry_drift,
         registry_unreadable=result.registry_unreadable,
     )
+    if telegram and tier == alert_tiers.TIER_TRACKED_ONLY:
+        # Only now is it known who holds the record. A sender without AWS
+        # credentials reaches neither, and must not claim otherwise.
+        records = [name for name, wrote in (("SNS", result.sns.ok), ("the overseer bus", result.event_emitted)) if wrote]
+        result.telegram.detail = (
+            f"not sent (tier={alert_tiers.TIER_TRACKED_ONLY}); "
+            f"{'recorded on ' + ' and '.join(records) if records else 'NOT RECORDED: neither SNS nor the overseer bus took it'}"
+            f" — {result.tier_reason}"
+        )
 
     # ── Total non-delivery is LOUD (alpha-engine-config-I9209) ───────────
     # Reached only when channels were actually attempted: dry-run, the test
