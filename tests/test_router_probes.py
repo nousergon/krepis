@@ -1336,6 +1336,20 @@ def test_a_group_mostly_answered_by_a_fallback_is_found_under_the_name_asked_for
     assert (first["model_group_requested"], first["attempted_fallbacks"], first["model_served"]) == (name, 1, "openai/m-beta")
 
 
+def test_calls_that_have_no_price_still_count_in_their_groups_share(tmp_path):
+    """Else a few fallback answers beside many good calls read as a group that only its fallback serves."""
+    fallback = [_spend("fallback_served", meta={"original_model_group": "low"})] * 12
+    unpriced = [_spend(asked="low", model="openai/unknown-x"), _spend(asked="low", spend=float("nan"))] * 10
+    payload, code, found, rec = _export(tmp_path, fallback + unpriced)
+    assert (code, list(found), rec.alerts) == (2, ["calls:2026-12-20"], [])
+    assert payload["days"][0]["groups"] == {"low": {"calls": 32, "by_fallback": 12}}
+    # one that does not say whether a fallback answered could be either: the group is not graded
+    (tmp_path / "again").mkdir()
+    silent = _spend(asked="low", meta={"attempted_fallbacks": None})
+    _, code, found, rec = _export(tmp_path / "again", [*fallback, silent])
+    assert (code, sorted(found), rec.alerts) == (2, ["calls:2026-12-20", "traffic:low:2026-12-20"], [])
+
+
 def test_a_spend_that_is_not_a_number_leaves_the_export_valid_json(tmp_path):
     _, code, _, rec = _export(tmp_path, [_spend(), _spend(spend=float("nan")), _spend(spend=Decimal("Infinity"))])
     doc = json.loads(gzip.decompress(*rec.objects.values()), parse_constant=pytest.fail)
@@ -1812,6 +1826,15 @@ def test_a_run_whose_registry_is_not_the_deployed_one_is_not_ok(declared, last, 
     _deploys(declared, *([again, again, _with_a_new_row(declared, "newer-row")] if item == "registry" else [last]))
     code, found, rec = declared.run()
     assert (code, list(found), rec.checks[0]["status"]) == (2, [item], "error")
+
+
+def test_what_a_registry_that_is_gone_answered_is_not_alerted(declared):
+    again = _with_a_new_row(declared)
+    declared.edge.answer = lambda body: (400, {})  # every flag is refused: findings, in both attempts
+    _deploys(declared, again, again, _with_a_new_row(declared, "newer-row"))
+    code, found, rec = declared.run()
+    assert (code, list(found), rec.alerts, rec.checks[0]["extra"]["coverage"]["owed"]) == (2, ["registry"], [], 1)
+    assert rec.checks[0]["extra"]["registry_sha256"] is None
 
 
 #: What a row can say about each thing that a direct route depends on; ``DROP`` leaves the key out.

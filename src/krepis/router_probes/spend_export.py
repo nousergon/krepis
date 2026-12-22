@@ -23,8 +23,9 @@ router does not offer, is counted in ``rejected_requests``, a finding at
 :data:`TRAFFIC_MIN_CALLS` a day. Any other call is ungraded with a reason.
 The three counts must equal the rows read, and a day with no graded call is
 unmeasured. It also owes every group asked for in :data:`TRAFFIC_MIN_CALLS`
-graded calls, a finding when callers got errors or mostly a fallback's answer;
-a smaller one is listed in ``low_traffic``, neither owed nor healthy. A model
+calls, graded or not, a finding when callers got errors or mostly a fallback's
+answer, and unmeasured when a call does not say which it got; a smaller one is
+listed in ``low_traffic``, neither owed nor healthy. A model
 is a finding when calls were priced $0 against a non-zero card.
 :class:`~krepis.router_probes._common.Account` turns that into the check
 status and the exit code.
@@ -333,6 +334,9 @@ class Day:
 
     def add(self, r: Mapping[str, object], routes: Mapping[str, Route], models: ServedModels) -> None:
         self.read += 1
+        route = routes.get(str(r["model_group_requested"]))
+        if route:
+            self._traffic(route, r)
         try:
             c = Call.model_validate(r)
         except ValidationError as exc:
@@ -346,19 +350,26 @@ class Day:
             self.reasons[why] += 1
             return
         self.graded += 1
-        route = routes[c.model_group_requested]
+        if c.status == "failure":
+            return
+        card = cast(Card, models.match(c.model_served))
+        usd_in, usd_out = cast("tuple[float, float]", card.usd_per_1m)
+        if c.spend_usd == 0 and str(c.cache_hit).lower() != "true" and usd_in * c.tokens_prompt + usd_out * c.tokens_completion > 0:
+            self.zero.setdefault(card.model, Counter()).update(calls=1, tokens=c.tokens_prompt + c.tokens_completion)
+
+
+    def _traffic(self, route: Route, r: Mapping[str, object]) -> None:
+        """What its caller got, whether or not the call can be priced: a share of the priced ones alone is not true."""
         seen = self.groups.setdefault(route.group, Counter())
         seen["calls"] += 1
         if route.chaos:
             self.chaos.add(route.group)
-        if c.status == "failure":
+        if r["status"] == "failure":
             seen["failed"] += 1
-            return
-        card = cast(Card, models.match(c.model_served))
-        seen["by_fallback"] += bool(c.attempted_fallbacks)
-        usd_in, usd_out = cast("tuple[float, float]", card.usd_per_1m)
-        if c.spend_usd == 0 and str(c.cache_hit).lower() != "true" and usd_in * c.tokens_prompt + usd_out * c.tokens_completion > 0:
-            self.zero.setdefault(card.model, Counter()).update(calls=1, tokens=c.tokens_prompt + c.tokens_completion)
+        elif r["status"] == "success" and r["attempted_fallbacks"] is not None:
+            seen["by_fallback"] += bool(r["attempted_fallbacks"])
+        else:
+            seen["unknown"] += 1
 
 
 def grade_day(account: Account, d: Day) -> Record:
@@ -374,8 +385,12 @@ def grade_day(account: Account, d: Day) -> Record:
             continue
         item, served = f"traffic:{group}:{day}", seen["calls"] - seen["failed"]
         account.owe(item)
-        if group not in d.chaos and (seen["failed"] >= TRAFFIC_ERROR_SHARE * seen["calls"]
-                                   or seen["by_fallback"] > TRAFFIC_FALLBACK_SHARE * served):
+        if group in d.chaos:
+            account.ok(item)
+        elif seen["unknown"]:
+            account.unmeasured(item, f"{seen['unknown']} of {seen['calls']} calls do not say whether they failed or a fallback answered")
+        elif (seen["failed"] >= TRAFFIC_ERROR_SHARE * seen["calls"]
+              or seen["by_fallback"] > TRAFFIC_FALLBACK_SHARE * served):
             account.find(item, f"{seen['failed']} of {seen['calls']} calls failed; "
                                f"a fallback answered {seen['by_fallback']} of {served}", condition=f"traffic:{group}")
         else:
