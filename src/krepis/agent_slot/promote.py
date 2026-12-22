@@ -91,8 +91,12 @@ RECOVER_LOCK_WAIT_S = 150
 
 def retain_images(runtime: live.BoxRuntime, root: Path, release: Callable[[], Release]) -> None:
     """Keep the current, previous and pinned images of the pinned repository; remove the rest."""
-    state = read_pointer(root)
-    pin = release().pin
+    try:
+        state = read_pointer(root)
+        pin = release().pin
+    except (Refused, image.ImageRefused) as error:  # retention never changes the promotion's outcome
+        print(json.dumps({"event": "agent_swap_retain", "outcome": "error", "reason": type(error).__name__}))
+        return
     keep = frozenset(d for d in (digest_of(state, "current"), digest_of(state, "previous"), pin.digest) if d)
     failed = image.retain(runtime.run, podman=runtime.settings.podman, ref=pin.ref, keep=keep)
     print(json.dumps({"event": "agent_swap_retain", "outcome": "error" if failed else "ok", "failed": failed}))
@@ -163,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
                 repo, gate.get("ops_sha"), ref=settings.ref, path=deployment.committed_hold)))
         if not held:
             return 0
-    except (Refused, OSError, ValueError) as exc:
+    except (Refused, image.ImageRefused, OSError, ValueError) as exc:
         result = {"outcome": "refused", "reason": f"{type(exc).__name__}: {exc}"[:300]}
     assert result is not None  # promote always returns a result
     publish(gate, result, now=time.time())

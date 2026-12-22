@@ -152,7 +152,9 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     assert any(arg.endswith(f":{slot.ROLE_DIR}:ro,U") for arg in bench)
     assert first["verdict"] == "pass"
     assert {row["audience"] for row in first["cases"]} == {"dm", "mention"}
-    assert second["unchanged"] and len(commands) == count and len(metrics) == 1
+    # The rerun only checks that the benched image is still local; no pull, verify or model call.
+    assert second["unchanged"] and len(metrics) == 1
+    assert commands[count:] == [["podman", "image", "exists", PIN.reference]]
     record = json.loads(store.objects["example", "checks/agent-slot-assistant/latest.json"])
     assert record["status"] == "ok" and record["ran_at"] == "2026-01-01T00:05:00Z"
     assert "Hello there." not in json.dumps(record)

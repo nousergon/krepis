@@ -202,3 +202,75 @@ def test_retention_keeps_current_previous_and_pinned_images(settings):
 
     failed = image.retain(run, podman=settings.podman, ref=PIN.ref, keep=frozenset(kept))
     assert removed == [f"{PIN.ref}@sha256:{'d' * 64}"] and failed == 1
+
+
+def test_image_lost_after_pass_re_pulls_and_re_benches_then_swap_promotes(candidate, tmp_path, settings):
+    """A storage reset after a pass: the remembered pass must not stand, or the slot keeps
+    publishing ok while the swap (Pull=never) refuses forever."""
+    stored: set[str] = set()
+
+    class Store(Fake):
+        def __call__(self, argv, *, timeout):
+            if argv[1:3] == ["image", "exists"]:
+                self.calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0 if argv[3] in stored else 1, "", "")
+            if "pull" in argv:
+                stored.add(argv[-1])
+            return super().__call__(argv, timeout=timeout)
+
+    def steps(run):
+        return ["exists" if argv[1:3] == ["image", "exists"] else step for argv, step in zip(run.calls, run.steps())]
+
+    first = Store(settings.cosign)
+    record, _ = bench(tmp_path, settings, candidate[0], first)
+    assert record["verdict"] == "pass" and PIN.reference in stored
+    stored.clear()  # container storage reset
+    second = Store(settings.cosign)
+    record, envelope = bench(tmp_path, settings, candidate[0], second)
+    assert steps(second) == ["exists", "pull", "run"]  # verification cached per digest; image fetched again
+    assert record["verdict"] == "pass" and not record.get("unchanged") and envelope["status"] == "ok"
+    assert image.present(second, podman=settings.podman, reference=PIN.reference)
+    prepared = []
+
+    class Runtime:
+        def prepare(self, gate, release):
+            prepared.append(gate["image"])
+
+        def activate(self, release):
+            pass
+
+        def health(self, since):
+            return None
+
+    result = swap.promote(root=tmp_path / "rollout", gate=record, runtime=Runtime(), hold=tmp_path / "hold.json",
+                          agent=base.AGENT, release=lambda: base.RELEASE, sleep=lambda _: None,
+                          clock=iter(range(0, 10_000, 1000)).__next__)
+    assert result["outcome"] == "kept" and prepared == [PIN.reference]
+
+
+@pytest.mark.parametrize("error", [OSError(5, "I/O error"), subprocess.TimeoutExpired(["podman"], 120)])
+def test_retention_failure_is_counted_never_raised(settings, error):
+    def run(argv, *, timeout):
+        if argv[1] == "images":
+            return subprocess.CompletedProcess(argv, 0, "sha256:" + "d" * 64, "")
+        raise error
+
+    assert image.retain(run, podman=settings.podman, ref=PIN.ref, keep=frozenset()) == 1
+
+
+def test_unreadable_release_is_a_reason_code_without_its_text(candidate, tmp_path, settings):
+    def unreadable():
+        return image.read_release(tmp_path / "missing" / "config.yaml")
+
+    store = base.ObjectStore()
+    record = slot.slot_run(agent=base.AGENT, s3=store, repo=candidate[0], state_dir=tmp_path / "state",
+                           run=Fake(settings.cosign), settings=settings, now=NOW, cgroup="/test/containers",
+                           store_fn=lambda _: None, release_fn=unreadable, lock=base.held)
+    assert record["reason"] == "config_release_unreadable: FileNotFoundError"
+    assert "missing" not in json.dumps(record)
+
+
+@pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/Agent", "registry.example/agent@x"])
+def test_image_ref_with_a_tag_is_refused_so_only_the_digest_selects(ref):
+    with pytest.raises(ValueError):
+        PIN.model_validate({**PIN.model_dump(), "ref": ref})

@@ -377,7 +377,8 @@ def check_id(agent: str) -> str:
     return f"agent-slot-{agent}"
 
 
-IMAGE_REASONS = frozenset({signed.UNPINNED, signed.PULL_FAILED, signed.SIGNATURE_UNVERIFIED, signed.TOOL_MISSING})
+IMAGE_REASONS = frozenset({signed.UNPINNED, signed.PULL_FAILED, signed.SIGNATURE_UNVERIFIED, signed.TOOL_MISSING,
+                           signed.RELEASE_UNREADABLE})
 
 
 def envelope(record: dict[str, object], cadence_minutes: int) -> dict[str, object]:
@@ -454,7 +455,10 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
                 inputs = ctx.stage(repo, sha, agent, work / "probe", settings.layout, role=release.role,
                                    digest=release.pin.digest)["agent_inputs_sha256"]
                 record["inputs_sha256"] = inputs
-                if reusable(last, inputs, now.timestamp(), runner_version=version):
+                # A pass stands only while its exact image is still local: the live unit cannot pull.
+                if reusable(last, inputs, now.timestamp(), runner_version=version) and (
+                        last is not None and (last.get("verdict") != "pass" or signed.present(
+                            run, podman=settings.podman, reference=release.pin.reference))):
                     assert last is not None
                     record.update({k: last.get(k) for k in ("inputs_sha256", "image", "image_digest", "signature",
                                                              "verdict", "reason", "cases", "build_s", "run_s")})

@@ -24,6 +24,7 @@ UNPINNED = "image_unpinned"
 PULL_FAILED = "image_pull_failed"
 SIGNATURE_UNVERIFIED = "image_signature_unverified"
 TOOL_MISSING = "verify_tool_missing"
+RELEASE_UNREADABLE = "config_release_unreadable"
 COSIGN_MINIMUM = (3, 0, 1)
 #: cosign's name for the SLSA v1 provenance predicate type.
 PROVENANCE = "slsaprovenance1"
@@ -57,10 +58,23 @@ class Release:
 
 def read_release(config: Path) -> Release:
     """Read the pin and the role from the one release directory `config` resolves to, so a deploy
-    that moves `current` meanwhile cannot pair one release's pin with another's role."""
-    path = config.resolve(strict=True)
-    pin = Runtime.read(path).image
-    return Release(id=path.parent.parent.name, pin=pin, role=(path.parent / ROLE_BRIEF).read_bytes())
+    that moves `current` meanwhile cannot pair one release's pin with another's role. An unreadable
+    or invalid release is `config_release_unreadable` with the exception type only."""
+    try:
+        path = config.resolve(strict=True)
+        pin = Runtime.read(path).image
+        return Release(id=path.parent.parent.name, pin=pin, role=(path.parent / ROLE_BRIEF).read_bytes())
+    except (OSError, ValueError) as error:
+        raise ImageRefused(RELEASE_UNREADABLE, type(error).__name__) from None
+
+
+def present(run: Runner, *, podman: str, reference: str) -> bool:
+    """Whether `reference` (`<ref>@<digest>`) is in local storage: what a `Pull=never` unit can run.
+    The slot reuses a pass and the swap promotes only when this holds."""
+    try:
+        return run([podman, "image", "exists", reference], timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def require_pinned(pin: ImagePin) -> None:
@@ -161,14 +175,24 @@ def shared_deploy_lock(root: Path, *, wait: float, clock: Callable[[], float] = 
 
 def retain(run: Runner, *, podman: str, ref: str, keep: frozenset[str]) -> int:
     """Remove the stored images of `ref` whose digest is not in `keep`; the number that failed.
-    A listed line that is not a digest is left alone and counted as a failure."""
-    proc = run([podman, "images", "--noheading", "--format", "{{.Digest}}", f"--filter=reference={ref}"], timeout=60)
+    A listed line that is not a digest is left alone and counted as a failure; a command that
+    cannot run or times out is a failure, never raised."""
+    try:
+        proc = run([podman, "images", "--noheading", "--format", "{{.Digest}}", f"--filter=reference={ref}"],
+                   timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return 1
     if proc.returncode:
         return 1
 
     def kept(digest: str) -> bool:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             return False
-        return digest in keep or run([podman, "rmi", f"{ref}@{digest}"], timeout=120).returncode == 0
+        if digest in keep:
+            return True
+        try:
+            return run([podman, "rmi", f"{ref}@{digest}"], timeout=120).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     return sum(not kept(line) for line in {line.strip() for line in proc.stdout.splitlines() if line.strip()})

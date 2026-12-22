@@ -15,7 +15,7 @@ from typing import cast
 from krepis.strict_config import json_document
 
 from . import context, secret_files, slot, swap
-from .image import Release
+from .image import Release, present
 from .settings import LiveSettings as LiveSettings
 from .settings import Settings
 
@@ -37,7 +37,7 @@ def object_file(path: Path) -> dict[str, object]:
 
 def ensure_image(record: dict[str, object], run: slot.Runner, *, settings: Settings, ref: str) -> None:
     """Verify that the benched image is present locally at the recorded digest (`Pull=never`)."""
-    if run([settings.podman, "image", "exists", ref], timeout=60).returncode:
+    if not present(run, podman=settings.podman, reference=ref):
         raise swap.Refused("slot image is not local")
     digest = _checked(run, [settings.podman, "image", "inspect", "--format", "{{.Digest}}", ref])
     if digest != record["image_digest"]:

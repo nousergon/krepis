@@ -29,8 +29,14 @@ class ImageVerify(StrictModel):
     source_repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
 
 
+#: An OCI repository with no tag or digest (distribution reference grammar): an optional registry
+#: host with port, then lowercase path components. A tag is refused, so only the digest selects.
+Repository = Annotated[str, StringConstraints(
+    pattern=r"^(?:[A-Za-z0-9.-]+(?::[0-9]+)?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*$")]
+
+
 class ImagePin(StrictModel):
-    ref: Annotated[str, StringConstraints(pattern=r"^[^\s@]+$")]
+    ref: Repository
     digest: Digest
     verify: ImageVerify
 
