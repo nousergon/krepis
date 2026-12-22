@@ -13,6 +13,7 @@ for source in locks/*.in; do
   name=$(basename "$source" .in)
   sed "s|^krepis\(\[.*\]\)\$|krepis\1$pin|" "$source" > "$work/$name.in"
   grep -qF "]$pin" "$work/$name.in"  # an unpinned krepis would lock whatever is newest
+  rm -f "$out/$name-host.lock"  # uv keeps the hashes of a lock it finds there
   uv --no-config pip compile --quiet --universal --python-version 3.12 --generate-hashes --no-header \
     --no-annotate --refresh-package krepis --output-file "$out/$name-host.lock" "$work/$name.in"
   # As nousergon_lib.host_release installs it.
