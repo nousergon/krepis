@@ -16,6 +16,7 @@ import importlib
 import json
 import re
 import shutil
+import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, Optional, Union, get_args, get_origin
@@ -382,8 +383,13 @@ ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
     "delegated registry missing": lambda root: (root / "callsites.yaml").unlink(),
     "delegated registry empty": lambda root: (root / "callsites.yaml").write_text("callsites: []"),
     "delegated registry renamed": lambda root: (root / "callsites.yaml").write_text("sites: [{id: delegated-site}]"),
-    "not this repository's Git": lambda root: (root / ".git").mkdir(),
+    "a broken Git folder inside another repository": lambda root: (_track(root.parent), (root / ".git").mkdir()),
 }
+
+
+def _track(root: Path) -> None:
+    for command in (["init", "-q"], ["add", "-A"]):
+        subprocess.run(["git", *command], cwd=root, check=True)
 
 
 @pytest.mark.parametrize("name", ROOT_BREAKS)
@@ -397,6 +403,15 @@ def test_no_broken_repository_passes(name: str, tmp_path: Path) -> None:
     change(root)
     root.mkdir(exist_ok=True)
     assert run(cli, documents(cli), tmp_path, [f"app={root}"]) != 0
+
+
+def test_a_checkout_is_listed_by_its_own_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cli = next(cli for cli in CLIS if cli.trees)
+    root = plant(tmp_path / "app", cli.trees["app"])
+    _track(root)
+    (root / "untracked.py").write_text("def (")
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "another index"))
+    assert run(cli, documents(cli), tmp_path, [f"app={root}"]) == 0
 
 
 # ── The boundary itself ─────────────────────────────────────────────────────
