@@ -6,7 +6,6 @@ Exit status: 0 measured, 2 when any input was missing, empty or unreadable.
 from __future__ import annotations
 
 import argparse
-import logging
 import sys
 from collections.abc import Callable
 from contextlib import ExitStack, closing
@@ -15,8 +14,11 @@ from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
 
+from pydantic import ValidationError
+
 from krepis.agent_slot.metrics import connect_store
 from krepis.agent_slot.secret_files import ssm_secret
+from krepis.safe_errors import failure, invalid_fields, start_logging
 
 from . import daily, provider_spend
 from .settings import S3Object, Settings
@@ -40,25 +42,9 @@ def report(check_id: str, label: str, error: str | None, summary: str, cadence_m
         emit = cast(Callable[..., object], import_module("nousergon_lib.fleet_check_result").emit_result)
         return emit(check_id=check_id, label=label, status="error" if error else "ok", summary=summary,
                     cadence_minutes=cadence_minutes) is not None
-    except Exception:  # noqa: BLE001 - the caller reports the loss
+    except Exception as exc:  # noqa: BLE001 - the caller reports the loss in the exit status
+        print(f"check record failed: {failure(exc)}", file=sys.stderr)
         return False
-
-
-class ExceptionTypes(logging.Handler):
-    """Replaces the text of every library's log: a message or traceback can quote a secret or a resource name."""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if record.exc_info and record.exc_info[0]:
-            print(f"{record.name} failed: {record.exc_info[0].__name__}", file=sys.stderr)
-
-
-def failure(exc: BaseException) -> str:
-    """Class names and SQLSTATE only: driver and HTTP errors can quote a DSN or an Authorization header."""
-    if isinstance(exc, daily.Unmeasured):
-        return str(exc)
-    names = [type(e).__name__ for e in (exc, exc.__cause__) if e is not None]
-    state: object = getattr(exc, "pgcode", None)
-    return "failed: " + " from ".join(names) + (f", SQLSTATE {state}" if state else "")
 
 
 def measure(command: str, settings: Settings, held: ExitStack[bool | None], since: date | None) -> str:
@@ -87,8 +73,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--since applies to daily only")
     try:
         settings = Settings.load(cast(Path, args.config))
-    except Exception:  # noqa: BLE001 - YAML and validation errors quote the config
-        print("the config is unreadable or invalid", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - YAML and validation errors quote the config
+        why = invalid_fields(exc, Settings) if isinstance(exc, ValidationError) else failure(exc)
+        print(f"config refused: {why}", file=sys.stderr)
         return 2
     if command == "check-config":
         return 0
@@ -105,12 +92,12 @@ def main(argv: list[str] | None = None) -> int:
             print(exc, file=sys.stderr)
             return 2
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the check and in the exit status
-            summary = error = failure(exc)
+            summary = error = str(exc) if isinstance(exc, daily.Unmeasured) else f"{command} failed: {failure(exc)}"
         published = report(section.check_id, f"LLM usage: {command}", error, summary, section.cadence_minutes)
     print(summary if published else f"{summary}; check record not published", file=sys.stderr if error else sys.stdout)
     return 0 if error is None and published else 2
 
 
 if __name__ == "__main__":
-    logging.basicConfig(handlers=[ExceptionTypes()], force=True)
+    start_logging("krepis.llm_usage")
     raise SystemExit(main())

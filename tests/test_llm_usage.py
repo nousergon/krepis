@@ -472,7 +472,7 @@ def test_a_pattern_postgresql_refuses_fails_the_run(connection, settings):
     broken = settings.daily.model_copy(update={"categories": {"bad": "("}})
     with pytest.raises(Exception) as caught:
         daily.run(connection, broken, lambda _: None, now=NOW)
-    assert cli.failure(caught.value) == "failed: InvalidRegularExpression, SQLSTATE 2201B"
+    assert re.fullmatch(r"InvalidRegularExpression at daily\.py:\d+, SQLSTATE 2201B", cli.failure(caught.value))
 
 
 def test_a_rejected_billing_body_is_not_kept_on_the_error():
@@ -560,7 +560,8 @@ def test_the_billed_total_is_published_for_the_current_month_only(monkeypatch, t
     ("daily", "", None),
     ("daily", "llm_usage: {region: region-1}", None),
     ("daily", CONFIG.replace("daily:", "hidden-value:"), None),
-    ("daily", CONFIG.replace("New_York", "Nowhere"), None),
+    ("daily", CONFIG.replace("New_York", "hidden-value"), None),
+    ("check-config", CONFIG.replace('reviews: "^review"', "hidden-value: []"), None),
     ("daily", CONFIG.replace("usage.traces", "usage.traces; DROP TABLE x"), None),
     ("daily", CONFIG.replace("region-1", "[hidden-value"), None),
     ("check-config", "other: {}", None),
@@ -611,22 +612,26 @@ def test_a_credential_never_reaches_output_logs_or_the_check(monkeypatch, tmp_pa
     assert cli.main([command, "--config", str(path)]) == 2
     captured = capsys.readouterr()
     assert checks[0]["status"] == "error"
-    assert checks[0]["summary"].startswith("failed: ")
+    assert checks[0]["summary"].startswith(f"{command} failed: ")
     assert ("check record not published" in captured.err) == (emitter == "broken")
     assert "hidden" not in "".join([*map(str, checks), *captured, caplog.text])
 
 
-def test_a_library_log_cannot_print_what_the_stores_refused_to_do(tmp_path):
-    """The real command and the real boto3; the publisher logs its failure as nousergon-lib's does."""
-    refused = []
+@pytest.mark.parametrize(("command", "calls"), [("provider-spend", ["POST", "PUT"]), ("daily", ["POST", "PUT", "PUT"])])
+def test_a_refusing_store_is_named_by_step_and_never_quoted(connection, tmp_path, command, calls):
+    """The real command and boto3. The provider key, the daily export and both check records are refused."""
+    connection.commit()
+    seen = []
 
     class Refusing(BaseHTTPRequestHandler):
         def answer(self):
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            refused.append(self.command)
+            wants = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(self.command)
+            granted = self.command == "POST" and b"example-dsn" in wants
             body = (b"<Error><Code>AccessDenied</Code><Message>hidden-value</Message></Error>" if self.command == "PUT"
-                    else b'{"__type": "AccessDeniedException", "message": "hidden-value"}')
-            self.send_response(403)
+                    else json.dumps({"Parameter": {"Value": os.environ["KREPIS_TEST_DSN"]}} if granted else
+                                    {"__type": "AccessDeniedException", "message": "hidden-value"}).encode())
+            self.send_response(200 if granted else 403)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -641,7 +646,7 @@ def test_a_library_log_cannot_print_what_the_stores_refused_to_do(tmp_path):
     (package / "__init__.py").touch()
     (package / "fleet_check_result.py").write_text("""
 import logging
-def emit_result(**_):
+def emit_result(**_):  # Logs its failure as nousergon-lib does.
     try:
         import boto3
         boto3.client("s3").put_object(Bucket="example-bucket", Key="check.json", Body=b"{}")
@@ -650,20 +655,18 @@ def emit_result(**_):
 """)
     path = tmp_path / "config.yaml"
     path.write_text(CONFIG)
-    server = HTTPServer(("127.0.0.1", 0), Refusing)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
+    with HTTPServer(("127.0.0.1", 0), Refusing) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
         done = subprocess.run(
-            [sys.executable, "-m", "krepis.llm_usage", "provider-spend", "--config", str(path)],
+            [sys.executable, "-m", "krepis.llm_usage", command, "--config", str(path)],
             check=False, capture_output=True, text=True, timeout=60, env={
                 "PATH": os.environ["PATH"], "PYTHONPATH": os.pathsep.join([str(tmp_path), str(Path(cli.__file__).parents[2])]),
                 "AWS_ENDPOINT_URL": f"http://127.0.0.1:{server.server_port}", "AWS_DEFAULT_REGION": "us-east-1",
                 "AWS_ACCESS_KEY_ID": "example", "AWS_SECRET_ACCESS_KEY": "example", "NO_PROXY": "127.0.0.1"})
-    finally:
         server.shutdown()
-        server.server_close()
-    assert (done.returncode, refused) == (2, ["POST", "PUT"])
+    assert (done.returncode, seen) == (2, calls)
     assert "hidden-value" not in done.stdout + done.stderr
-    # boto3 names the refusal ClientError or, when newer, AccessDenied. On Python 3.9 it also prints a deprecation.
-    assert re.search(r"^nousergon_lib\.fleet_check_result failed: \w+$", done.stderr, re.MULTILINE)
-    assert re.search(r"^failed: \w+; check record not published$", done.stderr, re.MULTILINE)
+    assert '"at": "nousergon_lib.fleet_check_result:' in done.stderr
+    step = "__main__" if command == "daily" else "secret_files"
+    line = rf"^{command} failed: \w+ at {step}\.py:\d+(, HTTP 403)?; check record not published$"
+    assert re.search(line, done.stderr, re.MULTILINE)
