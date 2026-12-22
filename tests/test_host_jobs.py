@@ -137,6 +137,8 @@ INJECTED = "x\nExecStartPre=+/bin/LEAKED"
     (changed(None, "edge_secrets"), "jobs_differ_from_sections"),
     (changed(None, "systemd", "lanes", "native-one"), "lanes_differ_from_probes"),
     (changed([["/usr/bin/true"]], "deploy", "health", "commands"), "edge_not_started_at_deploy"),
+    (changed([["/usr/bin/systemctl", "--no-block", "start", "krepis-edge-secrets.service"]], "deploy", "health", "commands"),
+     "edge_not_started_at_deploy"),
 ])
 def test_a_value_that_could_change_a_unit_or_lose_a_job_is_refused_and_not_repeated(
         tmp_path: Path, capsys: pytest.CaptureFixture[str], doc: Doc, where: str) -> None:
