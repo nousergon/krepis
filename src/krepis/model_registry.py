@@ -831,7 +831,7 @@ class AgentRegistry:
         names = api_names | own_names
         for plan, target in self.plans.items():
             if target not in names:
-                raise ValueError(f"agent registry: plan {plan!r} names unknown target {target!r}")
+                raise ValueError(f"agent registry: plan {plan!r} names an unknown target")
             if plan != target and plan in names:
                 raise ValueError(f"agent registry: plan name {plan!r} is already another registry name")
 
@@ -871,10 +871,9 @@ class ModelRegistryDocument(Strict):
                 problems.append(f"group_visibility {group!r} names an unknown group or model")
         for exemption in self.group_disjointness_exemptions:
             if not set(exemption.groups) <= set(self.model_groups):
-                problems.append(f"a disjointness exemption names an unknown group: {exemption.groups}")
-        unknown = sorted(set(self.provider_billing) - {row.provider for row in self.models})
-        if unknown:
-            problems.append(f"provider_billing names providers no model row has: {unknown}")
+                problems.append("a disjointness exemption names an unknown group")
+        if not set(self.provider_billing) <= {row.provider for row in self.models}:
+            problems.append("provider_billing names a provider that no model row has")
         names = ids | set(self.model_groups)
         groups = dict(self.model_groups)
         if self.native_registry is not None:
@@ -915,13 +914,13 @@ def _membership_problems(rows: List[ModelRow], groups: Dict[str, List[str]]) -> 
     for group, members in groups.items():
         problems += [f"group {group!r} lists {mid!r} twice" for mid in _repeated(members)]
         problems += [
-            f"group {group!r} lists unknown model {mid!r}" if mid not in by_id
+            f"group {group!r} lists an unknown model at {index}" if mid not in by_id
             else f"group {group!r} lists {mid!r}, which declares no home group"
-            for mid in members if mid not in by_id or by_id[mid].group is None
+            for index, mid in enumerate(members) if mid not in by_id or by_id[mid].group is None
         ]
     for row in rows:
         if row.group is not None and row.id not in groups.get(row.group, []):
-            problems.append(f"model {row.id!r} declares group {row.group!r}, which does not list it")
+            problems.append(f"model {row.id!r} declares a group that does not list it")
         if (row.group is None) != (row.group_role is None):
             problems.append(f"model {row.id!r} needs both group and group_role, or neither")
         if (row.excluded_from_group is None) != (row.excluded_from_group_reason is None):
@@ -930,7 +929,7 @@ def _membership_problems(rows: List[ModelRow], groups: Dict[str, List[str]]) -> 
         if row.excluded_from_group is not None:
             if row.excluded_from_group not in groups:
                 problems.append(
-                    f"model {row.id!r} is excluded from unknown group {row.excluded_from_group!r}")
+                    f"model {row.id!r} is excluded from an unknown group")
             if row.group is not None or row.id in listed:
                 problems.append(f"model {row.id!r} is excluded from its group and also a member")
     return problems

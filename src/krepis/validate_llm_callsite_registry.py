@@ -25,7 +25,7 @@ import subprocess
 from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Dict, List, Optional, Union, cast
+from typing import Annotated, Dict, List, Optional, Tuple, Union, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -89,11 +89,11 @@ def _check_row(ledger: Ledger, row: CallsiteRow, registry: ModelRegistryDocument
     providers = {"litellm", "none", *policy.extra_providers, *(model.provider for model in registry.models)}
     if registry.native_registry is not None:
         providers |= {model.provider for model in registry.native_registry.models}
-    expect(row.provider in providers, f"unknown provider {row.provider!r}")
-    expect(row.model_group in ("none", *registry.model_groups), f"unknown model group {row.model_group!r}")
+    expect(row.provider in providers, "provider is neither in the model registry nor in extra_providers")
+    expect(row.model_group in ("none", *registry.model_groups), "model_group is not in the model registry")
     if row.pinned_model is not None:
         expect(row.pinned_model in {name for model in registry.models for name in (model.id, model.model)},
-               f"pinned_model {row.pinned_model!r} is not in the model registry")
+               "pinned_model is not in the model registry")
     needs_carveout = row.provider == "openrouter" and row.repo not in policy.openrouter_exempt_repositories
     expect(needs_carveout == (row.openrouter_carveout is not None),
            "openrouter_carveout belongs to a row on the openrouter provider outside the exempt repositories")
@@ -141,8 +141,8 @@ def _check_baseline(ledger: Ledger, rows: List[CallsiteRow], path: Path, registr
         _ = ledger.expect(row.id, row.id not in unrecorded or row.id in baseline.unrecorded_ids,
                           f"callsite {row.id}: a new active row needs an inference_necessity record")
     ledger.owe("necessity baseline")
-    stale = sorted(set(baseline.unrecorded_ids) - unrecorded)
-    _ = ledger.expect("necessity baseline", not stale, f"necessity baseline: delete the settled entries {stale}")
+    stale = [number for number, name in enumerate(baseline.unrecorded_ids, 1) if name not in unrecorded]
+    _ = ledger.expect("necessity baseline", not stale, f"necessity baseline: delete entries {stale}, which are settled or name no row")
 
 
 # ── The source audit ────────────────────────────────────────────────────────
@@ -151,11 +151,11 @@ def _check_baseline(ledger: Ledger, rows: List[CallsiteRow], path: Path, registr
 def repo_roots(pairs: Iterable[str]) -> Dict[str, Path]:
     """Parse repeated ``REPO=DIR`` options."""
     roots: Dict[str, Path] = {}
-    for pair in pairs:
+    for number, pair in enumerate(pairs, 1):
         repo, _, directory = pair.partition("=")
         root = Path(directory)
         if not repo or not directory or repo in roots or not root.is_dir():
-            raise InputError("--repo-root", f"{repo or pair!r} needs one existing directory, given once")
+            raise InputError("--repo-root", f"option {number} must be REPO=DIR, an existing directory, once per repository")
         roots[repo] = root.resolve()
     return roots
 
@@ -188,8 +188,12 @@ def _is_test(path: Path) -> bool:
     )
 
 
-def _emitted_ids(source: str) -> Iterator[str]:
-    """Every literal ``callsite_id`` argument, default, dict value or constant."""
+def _emitted_ids(source: str) -> Iterator[Tuple[int, Optional[str]]]:
+    """The line and text of every ``callsite_id`` the code states.
+
+    A name, attribute or call passes on an id stated elsewhere. None marks one
+    built from parts, which only a run can tell.
+    """
     for node in ast.walk(ast.parse(source)):
         values: List[Optional[ast.expr]] = []
         if isinstance(node, ast.Call):
@@ -204,11 +208,20 @@ def _emitted_ids(source: str) -> Iterator[str]:
                       if isinstance(key, ast.Constant) and key.value == "callsite_id"]
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(isinstance(target, ast.Name) and target.id.endswith("CALLSITE_ID") for target in targets):
+            names = [target.id if isinstance(target, ast.Name) else target.attr
+                     for target in targets if isinstance(target, (ast.Name, ast.Attribute))]
+            if any(name.lower().endswith("callsite_id") for name in names):
                 values = [node.value]
-        for value in values:
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                yield value.value
+        while values:
+            value = values.pop()
+            if isinstance(value, ast.IfExp):
+                values += [value.body, value.orelse]
+            elif isinstance(value, ast.BoolOp):
+                values += value.values
+            elif isinstance(value, ast.Constant) and isinstance(value.value, str):
+                yield value.lineno, value.value
+            elif isinstance(value, (ast.JoinedStr, ast.BinOp)):
+                yield value.lineno, None
 
 
 def _check_files(ledger: Ledger, row: CallsiteRow, roots: Dict[str, Path]) -> None:
@@ -219,12 +232,12 @@ def _check_files(ledger: Ledger, row: CallsiteRow, roots: Dict[str, Path]) -> No
         return
     root = roots.get(row.repo)
     if root is None:
-        ledger.leave(item, f"repository {row.repo} has no --repo-root")
+        ledger.leave(item, "its repository has no --repo-root")
         return
     present = {name: _inside(root, name) and (root / name).is_file() for name in row.paths}
     removed = row.status == "retired" and not any(present.values())
-    missing = [name for name, found in present.items() if not found]
-    _ = ledger.expect(item, removed or not missing, f"callsite {row.id}: {row.repo} has no file {missing}")
+    missing = [number for number, found in enumerate(present.values(), 1) if not found]
+    _ = ledger.expect(item, removed or not missing, f"callsite {row.id}: its repository has no file at entry {missing} of its file field")
 
 
 def _inside(root: Path, name: str) -> bool:
@@ -241,7 +254,10 @@ def _check_repository(
         manifest = policy.delegated_registries[repo]
         if not _inside(root, manifest):
             raise InputError("delegated_registries", f"{repo}: the path leaves the checkout")
-        delegated = load(root / manifest, _DelegatedRegistry.model_validate).callsites
+        try:
+            delegated = load(root / manifest, _DelegatedRegistry.model_validate).callsites
+        except InputError as exc:
+            raise InputError(f"delegated_registries.{repo}", "names no readable callsite registry") from exc
         known |= set(delegated) if isinstance(delegated, dict) else {row.id for row in delegated}
     allowed = policy.grandfathered_ids.get(repo, {})
     emitted: set[str] = set()
@@ -256,14 +272,17 @@ def _check_repository(
     for path in code:
         where = f"{repo}/{path.relative_to(root)}"
         try:
-            ids = set(_emitted_ids(read_text(path)))
+            ids = list(_emitted_ids(read_text(path)))
         except Exception as exc:  # also RecursionError and MemoryError from the parser
             ledger.leave(item, f"{where} cannot be parsed: {type(exc).__name__}")
             continue
-        emitted |= ids
-        strays = sorted(ids - known - set(allowed))
+        emitted |= {name for _, name in ids if name is not None}
+        built = sorted(line for line, name in ids if name is None)
+        if built:
+            ledger.notes.append(f"{where} builds a callsite id from parts on lines {built}: not compared")
+        strays = sorted(line for line, name in ids if name is not None and name not in known and name not in allowed)
         _ = ledger.expect(item, not strays, (
-            f"{where} emits callsite ids {strays} with no row: their spend and traces join to nothing"))
+            f"{where} emits a callsite id with no row on lines {strays}: its spend and traces join to nothing"))
     if item not in ledger.unexamined:
         stale = sorted(set(allowed) - emitted)
         _ = ledger.expect(item, not stale, f"{repo} no longer emits the grandfathered ids {stale}; delete them")

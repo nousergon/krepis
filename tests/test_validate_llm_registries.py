@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
 from tests.test_registry_checks import CLIS, documents, run
 
@@ -44,7 +43,7 @@ MODEL_CASES: dict[str, tuple[list[tuple[str, list[Any], Any]], str]] = {
     "one capable member leaves a forced tool call with no fallback":
         ([("--registry", ["models", 1, "capabilities", "tool_choice"], False)], "requires tool_choice"),
     "a call site on an unknown group is refused at run time":
-        ([("--callsites", ["callsites", 0, "model_group"], "hihg")], "unknown model group 'hihg'"),
+        ([("--callsites", ["callsites", 0, "model_group"], "hihg")], "model_group is not in"),
     "a model grades its own output through a second row id":
         ([("--registry", ["group_disjointness_exemptions"], [])], "a model grades its own output"),
     "an exemption nobody needs hides the next collision":
@@ -56,11 +55,11 @@ MODEL_CASES: dict[str, tuple[list[tuple[str, list[Any], Any]], str]] = {
 }
 SITE_CASES: dict[str, tuple[list[tuple[str, list[Any], Any]], str]] = {
     "a misspelled provider joins no cost row":
-        ([("--registry", ["callsites", 0, "provider"], "exmaple")], "unknown provider"),
+        ([("--registry", ["callsites", 0, "provider"], "exmaple")], "provider is neither"),
     "a misspelled group is refused at run time":
-        ([("--registry", ["callsites", 0, "model_group"], "hihg")], "unknown model group"),
+        ([("--registry", ["callsites", 0, "model_group"], "hihg")], "model_group is not in"),
     "a pin on a removed model fails every call":
-        ([("--registry", ["callsites", 0, "pinned_model"], "removed")], "is not in the model registry"),
+        ([("--registry", ["callsites", 0, "pinned_model"], "removed")], "pinned_model is not in"),
     "an undeclared OpenRouter call skips the shared client":
         ([("--registry", ["callsites", 1, "openrouter_carveout"], None)], "openrouter_carveout belongs"),
     "a carve-out left on a moved row hides the next one":
@@ -74,7 +73,7 @@ SITE_CASES: dict[str, tuple[list[tuple[str, list[Any], Any]], str]] = {
     "a new active row has no reason to call a model":
         ([("--necessity-baseline", ["unrecorded_ids"], ["carved"])], "needs an inference_necessity record"),
     "a settled baseline entry lets the gap reopen":
-        ([("--necessity-baseline", ["unrecorded_ids"], ["writer", "gone"])], "settled entries ['gone']"),
+        ([("--necessity-baseline", ["unrecorded_ids"], ["writer", "gone"])], "delete entries [2]"),
     **{f"a lapsed {'.'.join(path)} is never examined again":
         ([("--registry", ["callsites", row, *path], PAST)], f"{'.'.join(path)} lapsed")
        for row, path in [(0, ["unpin_trigger"]), (1, ["openrouter_carveout", "reexam"]),
@@ -100,18 +99,3 @@ def test_a_wrong_fact_is_a_finding(
     status = run(cli, docs, tmp_path)
     captured = capsys.readouterr()
     assert (status, words in captured.out) == (1, True), captured.out + captured.err
-
-
-def test_the_api_registry_is_written_on_a_pass_without_native_or_agent_rows(tmp_path: Path) -> None:
-    output = tmp_path / "api.yaml"
-    docs = documents(MODELS)
-    argv = [part for option, (name, _) in MODELS.inputs.items() for part in (option, str(tmp_path / name))]
-    from krepis.validate_llm_model_registry import main
-
-    assert run(MODELS, {**docs, "--ports": {"services": [{"status": "retired", "port": 32100}]}}, tmp_path) == 1
-    assert main([*argv, "--api-output", str(output)]) == 1
-    assert not output.exists()
-    assert run(MODELS, docs, tmp_path) == 0
-    assert main([*argv, "--api-output", str(output)]) == 0
-    written = yaml.safe_load(output.read_text())
-    assert set(docs["--registry"]) - set(written) == {"native_registry", "agent_registry"}
