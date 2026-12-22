@@ -7,6 +7,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from krepis.agent_slot.settings import UnitPath
+from krepis.unit_memory import Memory
 
 Account = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
 CONFINED = ("ProtectSystem=strict", "ProtectHome=yes")
@@ -42,7 +43,7 @@ class Units:
         self.path: tuple[str, ...] = path
 
     def service(self, name: str, description: str, module: str, *settings: str, user: str, limit_s: int,
-                after: tuple[str, ...] = (), wants: tuple[str, ...] = ()) -> None:
+                memory: Memory, after: tuple[str, ...] = (), wants: tuple[str, ...] = ()) -> None:
         """A oneshot that runs *module* (with its arguments) on the active release and its configuration."""
         current = f"{self.deploy.root}/current"
         command, _, arguments = module.partition(" ")
@@ -53,19 +54,21 @@ class Units:
             " ".join(("Wants=network-online.target", *wants)), " ".join(("After=network-online.target", *after)),
             "", "[Service]", "Type=oneshot", f"User={user}",
             " ".join(filter(None, (f"ExecStart={current}/venv/bin/python -I -m {command} {config}", arguments))),
-            f"TimeoutStartSec={limit_s}", "NoNewPrivileges=yes", "PrivateTmp=yes", *path, *settings, ""))
+            f"TimeoutStartSec={limit_s}", "NoNewPrivileges=yes", "PrivateTmp=yes", *path, *settings,
+            *memory.settings(), ""))
 
     def timer(self, name: str, description: str, *settings: str) -> None:
         self.files[f"{name}.timer"] = "\n".join((
             "[Unit]", f"Description={description}", "", "[Timer]", *settings, "",
             "[Install]", "WantedBy=timers.target", ""))
 
-    def deployer(self) -> None:
+    def deployer(self, memory: Memory) -> None:
         """What keeps the product at its configuration repository's head after the first, manual deploy."""
         name, product = f"{self.deploy.product}-deploy", self.deploy.product
         self.service(name, f"Reconcile {product} with its configuration repository", "nousergon_lib.host_deploy deploy",
                      "SuccessExitStatus=75", f"CacheDirectory={name}", f"Environment=HOME=/var/cache/{name}",
-                     *CONFINED, f"ReadWritePaths={self.deploy.root} /etc/systemd/system", user="root", limit_s=7200)
+                     *CONFINED, f"ReadWritePaths={self.deploy.root} /etc/systemd/system", user="root", limit_s=7200,
+                     memory=memory)
         self.timer(name, f"Reconcile {product} every five minutes", "OnBootSec=2min", "OnUnitInactiveSec=5min",
                    "RandomizedDelaySec=30")
 

@@ -5,13 +5,14 @@ Runs where systemd and passwordless sudo exist, which every GitHub-hosted Linux 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from .test_host_jobs import changed, render
+from .test_host_jobs import changed, memory, render
 
 pytestmark = pytest.mark.skipif(not os.environ.get("GITHUB_ACTIONS"), reason="needs a disposable host with systemd")
 
@@ -22,6 +23,7 @@ STEPS = {"prepare": "requests/prepare", "cli-one": "results/cli-one/cli-one", "n
 #: Records when it ran, and as whom, in the one folder its unit may write. Then ends as the test says.
 STUB = """#!/bin/sh
 for step in "$@"; do :; done
+: > "$TMPDIR/$step" || exit 9
 echo "$(date +%s%N) $(id -un)" > "$STATE_DIRECTORY/$step"
 sleep 0.3
 date +%s%N >> "$STATE_DIRECTORY/$step"
@@ -41,8 +43,8 @@ def installed(tmp_path: Path) -> Iterator[Path]:
     doc = changed(str(ROOT), "deploy", "root")
     doc["router_probes"]["state_dir"] = str(STATE)
     doc["systemd"]["jobs"]["model-probe"]["user"] = "nobody"
-    doc["systemd"]["lanes"] = {"cli-one": {"user": "daemon", "writable": [str(ROOT)]},
-                               "native-one": {"user": "games", "groups": ["users"]}}
+    doc["systemd"]["lanes"] = {"cli-one": {"user": "daemon", "memory": memory(70), "writable": [str(ROOT)]},
+                               "native-one": {"user": "games", "memory": memory(80), "groups": ["users"]}}
     units = render(tmp_path, doc)
     stub = ROOT / "current/venv/bin/python"
     assert sudo("install", "-D", "-m755", "/dev/stdin", str(stub), text=STUB).returncode == 0
@@ -76,6 +78,10 @@ def test_publish_runs_last_and_always_however_a_step_ends(installed: Path, step:
     begun, ended = ({name: int(times[place]) for name, times in ran.items()} for place in (0, 2))
     assert ended["prepare"] < min(begun["cli-one"], begun["native"])
     assert max(ended["cli-one"], ended["native"]) < begun["publish"]
+    # Each unit, under its own user and confinement, reads what it used.
+    sudo("journalctl", "--sync")
+    journal = sudo("journalctl", "-o", "cat", "-u", "krepis-model-probe*", "--since", f"@{begun['prepare'] / 1e9:.6f}").stdout
+    assert len(re.findall(r"^memory_peak_bytes=[1-9]\d+$", journal, re.MULTILINE)) == len(STEPS), journal
     result = sudo("systemctl", "is-failed", f"{unit}.service").returncode == 0
     assert result == failed
     sudo("systemctl", "reset-failed")

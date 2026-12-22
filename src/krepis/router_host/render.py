@@ -16,11 +16,12 @@ def _restart_metric(deployment: Deployment) -> str:
     metric = deployment.systemd.restart_metric
     if metric is None:
         return ""
-    dimensions = ",".join(["Result=${SERVICE_RESULT}", *(f"{k}={v}" for k, v in metric.dimensions.items())])
+    dimensions = ",".join(f"{k}={v}" for k, v in metric.dimensions.items())
+    stated = f" --dimensions {dimensions}" if dimensions else ""
     # `-`: a failed emit must never fail the stop transaction.
     return (
         f"ExecStopPost=-{metric.aws} cloudwatch put-metric-data --namespace {metric.namespace}"
-        f" --metric-name {metric.name} --value 1 --unit Count --dimensions {dimensions}"
+        f" --metric-name {metric.name} --value 1 --unit Count{stated}"
         f" --region {deployment.router.region}\n"
     )
 
@@ -54,5 +55,5 @@ WantedBy=multi-user.target
 """
     units = Units(deployment.deploy, router.path)
     units.files[PROXY_UNIT] = proxy
-    units.deployer()
+    units.deployer(unit.deploy_memory)
     units.write(directory)

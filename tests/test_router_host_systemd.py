@@ -173,7 +173,8 @@ def test_the_unit_starts_restarts_recovers_and_stops_cleanly(store: Store, tmp_p
     assert systemctl("stop", UNIT).returncode == 0
     assert (show("ActiveState"), show("Result")) == ("inactive", "success")
     assert not listening(port) and not Path("/run/litellm-proxy").exists()
-    results = set(re.findall(r"Result=[a-z-]+", (tmp_path / "metrics").read_text()))
-    assert {"Result=success", "Result=exit-code", "Result=signal"} <= results
+    # Sent after a clean stop, failed starts and a crash, with the configured dimensions alone.
+    sent = (tmp_path / "metrics").read_text().splitlines()
+    assert len(sent) >= 5 and all(re.search(r" --dimensions Host=example --region ", line) for line in sent)
     logged = journal()
     assert '"outcome": "failed", "reason": "AccessDeniedException at' in logged and SECRET not in logged

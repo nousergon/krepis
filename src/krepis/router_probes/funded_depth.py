@@ -52,6 +52,7 @@ from krepis.strict_config import json_document
 from ._common import (
     Account,
     HostIO,
+    Notice,
     Unmeasured,
     cause,
     live_io,
@@ -177,7 +178,7 @@ def account_entries(account: Account, results: Sequence[Entry], pop: Population)
         elif model in pop.chaos:
             account.ok(model)  # unservable by design
         elif verdict != "servable":
-            account.find(model, f"{verdict} (HTTP {r['http_status']})")
+            account.find(model, f"{verdict} (HTTP {r['http_status']})", condition=model if verdict == "unfunded" else "")
         elif model not in pop.owed:
             account.find(model, "offered by the router but not declared active here")
         else:
@@ -200,7 +201,7 @@ def account_groups(account: Account, results: Sequence[Entry], pop: Population) 
         elif "not_probed" in by_member.values():
             account.unmeasured(item, depth)
         else:
-            account.find(item, f"{depth} (R3 requires two)", failing=not servable)
+            account.find(item, f"{depth} (R3 requires two)", failing=not servable, condition="" if servable else group)
     return out
 
 
@@ -209,8 +210,8 @@ def check_id_for(context: str) -> str:
     return COMPONENT_ID if context == "ec2" else f"{COMPONENT_ID}-{context}"
 
 
-def alert_text(unfunded: Sequence[str], empty: Sequence[str], groups: Sequence[Mapping[str, object]]) -> tuple[str, str]:
-    """``(severity, message)``: issue, impact, auto-fix, action."""
+def notice(unfunded: Sequence[str], empty: Sequence[str], groups: Sequence[Mapping[str, object]]) -> Notice:
+    """What to say of the entries out of credit and the groups that serve nothing."""
     issue = f"{len(unfunded)} entr{'y is' if len(unfunded) == 1 else 'ies are'} out of credit ({', '.join(sorted(unfunded))})" if unfunded else ""
     if empty:
         causes = {str(m["verdict"]) for g in groups if g["group"] in empty
@@ -218,11 +219,11 @@ def alert_text(unfunded: Sequence[str], empty: Sequence[str], groups: Sequence[M
         action = ("fund the provider today, or rule on dropping the group" if causes == {"unfunded"}
                   else f"fix the members' cause ({', '.join(sorted(causes)) or 'not recorded'}); funding fixes only unfunded entries")
         head = f"group(s) {', '.join(empty)} can serve NOTHING" + (f"; {issue}" if issue else "")
-        return "CRITICAL", (f"router: {head}.\nImpact: every call routed to {', '.join(empty)} fails now.\n"
-                            f"Auto-fix: none.\nYou: {action}.")
-    return "WARNING", (f"router: {issue}.\nImpact: calls still serve from the group's other providers.\n"
-                       "Auto-fix: the router falls back within each group.\n"
-                       "You: top up that provider's credit, or ask to retire the entries.")
+        return Notice(severity="CRITICAL", issue=f"router: {head}", action=action,
+                      impact=f"every call routed to {', '.join(empty)} fails now")
+    return Notice(issue=f"router: {issue}", impact="calls still serve from the group's other providers",
+                  auto_fix="the router falls back within each group",
+                  action="top up that provider's credit, or ask to retire the entries")
 
 
 def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run: bool,
@@ -249,26 +250,25 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
                  "chaos_probe" if r["model"] in pop.chaos else "production", r["model"] in pop.offered,
                  r["verdict"], r["http_status"], r["duration_s"], r["detail"]) for r in results]
         account.deliver(TABLE, lambda: write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows))
-        unfunded = [str(r["model"]) for r in results if r["verdict"] == "unfunded" and r["model"] not in pop.chaos]
-        empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
-        if unfunded or empty:
-            # Before the record, which then says whether it went out.
-            severity, message = alert_text(unfunded, empty, groups)
-            account.deliver("alert", lambda: io.alert(
-                message, severity=severity, source=COMPONENT_ID, details_url=settings.details_url or location,
-                condition=f"{COMPONENT_ID}:{severity}:{','.join(sorted(unfunded + empty))}"))
-    record: dict[str, object] = {
-        "schema_version": 3, "component": COMPONENT_ID, "exec_context": context, "ran_at": ran_at.isoformat(),
-        "run_id": run_id, "status": account.status, "summary": account.summary, "findings": account.findings(),
-        "coverage": account.coverage, "skipped": pop.skipped, "groups": groups,
-        "entries": [r for r in results if r["model"] not in pop.chaos],
-        "chaos_probe": {"entries": [r for r in results if r["model"] in pop.chaos]},
-    }
-    if not dry_run:
-        body = json.dumps(record, indent=2, default=str).encode()
-        for name in (key, f"{prefix}/latest.json"):
-            account.deliver(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
-    return record, account.finish(published, check_id=check_id_for(context), label=LABEL, deep_link=location)
+    unfunded = [str(r["model"]) for r in results if r["verdict"] == "unfunded" and r["model"] not in pop.chaos]
+    empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
+    record: dict[str, object] = {}
+
+    def store() -> None:
+        record.update({
+            "schema_version": 3, "component": COMPONENT_ID, "exec_context": context, "ran_at": ran_at.isoformat(),
+            "run_id": run_id, "status": account.status, "summary": account.summary, "findings": account.findings(),
+            "coverage": account.coverage, "skipped": pop.skipped, "groups": groups,
+            "entries": [r for r in results if r["model"] not in pop.chaos],
+            "chaos_probe": {"entries": [r for r in results if r["model"] in pop.chaos]},
+        })
+        if not dry_run:
+            body = json.dumps(record, indent=2, default=str).encode()
+            for name in (key, f"{prefix}/latest.json"):
+                account.deliver(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
+
+    return record, account.finish(published, check_id=check_id_for(context), source=COMPONENT_ID, label=LABEL,
+                                  deep_link=location, notice=notice(unfunded, empty, groups), record=store)
 
 
 def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
