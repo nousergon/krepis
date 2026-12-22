@@ -391,7 +391,8 @@ def store_rows(results: object, *, run_id: str, ran_at: str, context: str) -> li
                      sum(int(cast(int, c.get("reasoning_tokens") or 0)) for c in calls),
                      sum(int(cast(int, c.get("output_tokens") or 0)) for c in calls),
                      sum(int(cast(int, c.get("elapsed_ms") or 0)) for c in calls),
-                     str(r.get("detail") or "")[:300]))
+                     # the token columns take no NULL, so a zero that nobody reported is named here
+                     str(r.get("detail") or ("usage not reported" if any(c.get("usage_unknown") for c in calls) else ""))[:300]))
     return rows
 
 

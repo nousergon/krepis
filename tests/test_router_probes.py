@@ -720,6 +720,12 @@ def test_a_cycle_runs_each_lane_once_and_publishes_it(tmp_path):
     assert rows["codex-sub"]["thinking"] == "observed"
 
 
+def test_a_zero_that_nobody_reported_is_named_in_the_stored_row():
+    stored = {unknown: host.store_rows([{"id": "m", "status": "ok", "calls": [{"output_tokens": 0, "usage_unknown": unknown}]}],
+                                       run_id="r", ran_at="t", context="ec2")[0][-1] for unknown in (True, False)}
+    assert stored == {True: "usage not reported", False: ""}
+
+
 @pytest.mark.parametrize(("stdout", "code"), [(RIGHT, 0), (NO_THINKING, EXIT_FINDING)])
 def test_a_repeated_publish_keeps_the_first_result_and_exit_code(tmp_path, stdout, code):
     lanes, probed, rec = Lanes(tmp_path), [], Recorder()
@@ -1670,7 +1676,7 @@ def test_a_run_whose_registry_is_not_the_deployed_one_is_not_ok(declared, last, 
 #: What a row can say about each thing that a direct route depends on; ``DROP`` leaves the key out.
 DROP = object()
 ROW_SAYS = {
-    "status": ["active", DROP, None, "deprecated"], "execution_transport": [DROP, "native"], "native_egress": [DROP, False, True],
+    "provider": ["openai", "anthropic", DROP], "status": ["active", DROP, None, "deprecated"], "execution_transport": [DROP, "native"], "native_egress": [DROP, False, True],
     "reachable_from": [["ec2"], [], ["laptop"], DROP],
     "endpoints": [DROP, None, {}, {"openai": ""}, {"openai": None}, {"openai": "http://127.0.0.1:1/"}, {"anthropic": "http://127.0.0.1:1"}],
     "api_base": [DROP, "", "http://127.0.0.1:1/v1/"], "route": ["direct", "openrouter"],
@@ -1679,7 +1685,7 @@ ROW_SAYS = {
 
 def test_the_registry_declares_a_direct_route_exactly_where_the_real_resolver_gives_one(declared, monkeypatch):
     """Every kind of row, alone in a group and behind a live row that is not reachable from here."""
-    rows = [{"id": f"row-{n}", "provider": "openai", "model": f"m-{n}", **{k: v for k, v in zip(ROW_SAYS, said) if v is not DROP}}
+    rows = [{"id": f"row-{n}", "model": f"m-{n}", **{k: v for k, v in zip(ROW_SAYS, said) if v is not DROP}}
             for n, said in enumerate(itertools.product(*ROW_SAYS.values()))]
     away = {"id": "away", "provider": "p1", "model": "m", "status": "active", "route": "direct", "reachable_from": [], "api_base": "http://x"}
     groups = {**{f"alone-{r['id']}": [r["id"]] for r in rows}, **{f"behind-{r['id']}": ["away", r["id"]] for r in rows}}
@@ -1690,11 +1696,22 @@ def test_the_registry_declares_a_direct_route_exactly_where_the_real_resolver_gi
     given = {}
     for group in groups:
         try:
-            given[group] = bool(dr.router.resolve_group_spec(group, exec_context="ec2", wire="openai", max_tokens=1))
+            given[group] = bool(dr.router.resolve_group_spec(group, exec_context="ec2", max_tokens=1))
         except ValueError:
             given[group] = False
     assert given == {group: dr.has_direct_route(registry, group, "ec2") for group in groups}
     assert 0 < sum(given.values()) < len(given)
+
+
+def test_an_anthropic_members_direct_route_is_asked_on_its_own_wire(declared, monkeypatch):
+    """Asked on the OpenAI wire it has no route, and a refusal was recorded as what the registry declares."""
+    del declared.json["api_base"]
+    declared.json.update(provider="anthropic", endpoints={"anthropic": declared.proxy.url})
+    asked, real = [], dr.ask  # the anthropic SDK is not a test dependency
+    monkeypatch.setattr(dr, "ask", lambda spec, *a, **kw: asked.append((spec.model, spec.base_url)) if spec.transport == "anthropic"
+                        else real(spec, *a, **kw))
+    assert declared.run()[:2] == (0, {})
+    assert asked == [("m-json", declared.proxy.url)]
 
 
 def test_a_direct_route_at_the_providers_default_endpoint_is_asked(declared, monkeypatch):

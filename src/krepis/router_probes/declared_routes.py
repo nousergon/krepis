@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Optional, cast
 from pydantic import BaseModel
 
 from krepis import router
+from krepis.llm_config import provider_transport
 from krepis.llm_errors import http_status_of
 from krepis.model_registry import (
     Registry,
@@ -60,6 +61,7 @@ from ._common import (
 from .settings import RouterProbeSettings
 
 if TYPE_CHECKING:
+    from krepis.llm import LLMResult
     from krepis.llm_config import ModelSpec
 
 logger = logging.getLogger("krepis.router_probes.declared_routes")
@@ -139,12 +141,15 @@ class Finding(Exception):
     """The deployment does not do what the registry declares. The text is ours."""
 
 
-def ask(spec: ModelSpec, prompt: str, *, timeout: float, extra: Mapping[str, object] | None = None) -> tuple[_Choice, bool]:
-    """The answer, and whether the token limit cut it off."""
+def ask(spec: ModelSpec, prompt: str, *, timeout: float, extra: Mapping[str, object] | None = None) -> LLMResult:
     from krepis.llm import LLMClient
 
     client = LLMClient(spec, callsite_id="krepis.router_probes", timeout=timeout, max_retries=0)
-    result = client.complete(system="Answer briefly.", user_content=prompt, cache_system=False, extra=dict(extra or {}))
+    return client.complete(system="Answer briefly.", user_content=prompt, cache_system=False, extra=dict(extra or {}))
+
+
+def chat_answer(spec: ModelSpec, result: LLMResult) -> tuple[_Choice, bool]:
+    """The router's answer, and whether the token limit cut it off."""
     choice = _Completion.model_validate(result.raw_response, from_attributes=True).choices[0]
     # Some routes report "stop" when thinking used up the limit.
     return choice, choice.finish_reason == "length" or (result.usage.output_tokens or 0) >= spec.max_tokens
@@ -170,7 +175,7 @@ def ask_capability(name: str, mid: str, settings: RouterProbeSettings) -> None:
     resolve = cast("Callable[..., tuple[ModelSpec, object]]", router.resolve_model_spec)
     spec = resolve(mid, exec_context=settings.exec_context, wire=router.WIRE_OPENAI, max_tokens=MAX_TOKENS, thinking="default")[0]
     try:
-        choice, cut_off = ask(spec, QUESTION, timeout=settings.request_timeout_s, extra=capability.extra)
+        choice, cut_off = chat_answer(spec, ask(spec, QUESTION, timeout=settings.request_timeout_s, extra=capability.extra))
     except Exception as exc:
         if http_status_of(exc) in (400, 422):
             raise Finding(f"declared, but refused: {cause(exc)}") from exc
@@ -182,11 +187,11 @@ def ask_capability(name: str, mid: str, settings: RouterProbeSettings) -> None:
 
 
 def endpoint(row: Mapping[str, object]) -> str | None:
-    """Where a direct route calls the row on ``LLMClient``'s wire: ``""`` is the provider's default, None is nowhere."""
+    """Where ``LLMClient`` calls the row on a direct route: ``""`` is the provider's default, None is nowhere."""
     # The rule's one home; the walk over a group's members is what this module checks.
     rule = cast("Callable[[Mapping[str, object], str], str]", router._entry_endpoint)  # pyright: ignore[reportPrivateUsage]
     try:
-        return rule(row, router.WIRE_OPENAI)
+        return rule(row, provider_transport(cast("str", row.get("provider", ""))))
     except ValueError:
         return None
 
@@ -208,7 +213,7 @@ def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbe
     """*expected*: the registry declares a direct route."""
     resolve = cast("Callable[..., tuple[ModelSpec, Mapping[str, object]]]", router.resolve_group_spec)
     try:
-        spec, route = resolve(group, exec_context=context, wire=router.WIRE_OPENAI, max_tokens=1)
+        spec, route = resolve(group, exec_context=context, max_tokens=1)
     except ValueError as exc:  # how the resolver fails closed
         if expected:
             raise Finding("refused, though the registry declares a direct route") from exc
