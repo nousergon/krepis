@@ -145,21 +145,19 @@ def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: st
 
 
 def _keep_candidate(root: Path, runtime: Runtime, state: dict[str, object], reason: str) -> dict[str, object]:
-    """The previous release kept no unit (an older layout), so a retry can never restore it and
-    stopping the candidate would leave the agent down. Close the transaction with the candidate
-    still current, then make sure it runs; the outcome is an error so its check turns red."""
+    """The previous release kept no unit (an older layout), so no retry can restore it, and
+    stopping the candidate would leave the agent down. Activate the candidate instead; only once
+    it runs is the result saved and then the transaction closed. Until then `pending` stays set,
+    so a crash or a failed start is retried by the next recover, never mistaken for a kept swap."""
     failed = str(state["current"])
-    state["pending"] = False
+    runtime.activate(failed)
     result: dict[str, object] = {
         "outcome": ROLLBACK_FAILED, "reason": reason[:300], "release": failed,
         "image_digest": digest_of(state, "current"), "previous_release": state.get("previous"),
         "previous_digest": digest_of(state, "previous"), "slot_run_id": state.get("slot_run_id")}
-    atomic_json(root / "pointer.json", state)
-    try:
-        runtime.activate(failed)
-    except Exception as exc:  # noqa: BLE001 - the transaction is closed; the live check reports a stopped unit
-        result["reason"] = f"{reason}; candidate restart: {type(exc).__name__}"[:300]
     atomic_json(root / "last-swap.json", result)
+    state["pending"] = False
+    atomic_json(root / "pointer.json", state)
     return result
 
 
