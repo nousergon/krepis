@@ -304,7 +304,7 @@ def run(settings: RouterProbeSettings, io: HostIO | None, *, now: datetime | Non
                 break
             log_step(logger, "registry", run_id=run_id, outcome="replaced during the run", attempt=attempt)
             if attempt == ATTEMPTS:
-                account.owe("registry")
+                account, elsewhere, content = Account(logger, run_id, ["registry"]), [], None
                 account.unmeasured("registry", "replaced during every attempt, so the deployed one was not asked")
                 break
     return account.finish(io, check_id=COMPONENT_ID, label=LABEL, cadence_minutes=CADENCE_MINUTES,
