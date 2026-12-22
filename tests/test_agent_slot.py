@@ -288,6 +288,8 @@ class Systemd(Podman):
         if argv[0] != "systemctl":
             return super().__call__(argv, timeout=timeout)
         self.calls.append(argv[:2])
+        if argv[1] == "start":
+            self.start_timeout = timeout
         if argv[1] == "start" and not self.start_exit:
             self.active = True
         code = {"is-active": 0 if self.active else 3, "is-failed": 1, "start": self.start_exit}.get(argv[1], 0)
@@ -309,6 +311,13 @@ def test_swap_restores_a_pruned_live_image_verified_before_starting(tmp_path, se
     assert box(tmp_path, settings, deployment, systemd).ensure_running(PIN) == swap.LIVE_UNIT_RESTARTED
     order = [call[1] for call in systemd.calls]
     assert order.index("verify-attestation") < order.index("pull") < order.index("start")
+
+
+def test_swap_waits_out_a_start_that_restores_a_pruned_image(tmp_path, settings, deployment):
+    systemd = Systemd(local=True)
+    box(tmp_path, settings, deployment, systemd).ensure_running(PIN)
+    # A shorter wait would report `down` while the image hook is still pulling.
+    assert systemd.start_timeout > live.START_TIMEOUT_S
 
 
 def test_swap_reports_live_unit_not_running_when_start_fails(tmp_path, settings, deployment):
@@ -350,11 +359,12 @@ def test_promotion_publication_retries_same_id_after_metrics_failure(tmp_path, s
     options = dict(settings=settings, deployment=deployment, agent=AGENT)
     failed = promote.publish_result(tmp_path, gate, result, store, 10, **options,
                                     queue_metrics=lambda _: "unavailable")
-    pending = json.loads((tmp_path / "publication-pending.json").read_text())
+    [path] = (tmp_path / promote.PENDING_DIR).glob("*.json")
+    pending = json.loads(path.read_text())
     retried = promote.publish_result(tmp_path, pending, result, store, 20, **options,
                                      queue_metrics=lambda _: None)
     assert failed["run_id"] == retried["run_id"] and failed["ran_at"] == retried["ran_at"]
-    assert not (tmp_path / "publication-pending.json").exists()
+    assert not list((tmp_path / promote.PENDING_DIR).glob("*.json"))
     envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
     assert envelope["status"] == "ok" and envelope["check_id"] == "agent-swap-assistant"
 
@@ -617,9 +627,8 @@ def config_document(settings, deployment, *, agent=AGENT):
     }
 
 
-def test_cli_slot_and_swap_share_config_and_keep_recovery_available(candidate, tmp_path, settings,
-                                                                   deployment, monkeypatch, capsys):
-    _ = candidate  # the ops checkout the slot reads
+def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
+    """Run the slot CLI to a stored pass and point the live pointer at it; the swap CLI's args."""
     document = config_document(settings, deployment)
     document["deploy"]["root"] = settings.deploy_root
     folder = tmp_path / "releases" / "tree-1" / "config"
@@ -646,7 +655,43 @@ def test_cli_slot_and_swap_share_config_and_keep_recovery_available(candidate, t
     root = Path(deployment.root)
     root.mkdir()
     swap.atomic_json(root / "pointer.json", {"current": "rel:" + record["inputs_sha256"], "pending": False})
+    return args, root, store
+
+
+def test_cli_slot_and_swap_share_config_and_keep_recovery_available(candidate, tmp_path, settings,
+                                                                   deployment, monkeypatch, capsys):
+    _ = candidate  # the ops checkout the slot reads
+    args, _root, _store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
     monkeypatch.setattr(live.BoxRuntime, "ensure_running", lambda self, pin: None)  # unit active, image local
     assert promote.main(["run", *args]) == 0
     assert json.loads(capsys.readouterr().out)["outcome"] == "unchanged"
     assert promote.main(["recover", *args]) == 0
+
+
+def test_pending_publication_retry_still_repairs_a_stopped_live_unit(candidate, tmp_path, settings,
+                                                                    deployment, monkeypatch, capsys):
+    _ = candidate
+    args, root, store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
+    monkeypatch.setattr(promote.metrics, "queue_metrics", lambda record, outbox: "metrics outbox unavailable")
+    older = promote.publish_result(root, {"verdict": "pass"}, {"outcome": "down", "reason": swap.LIVE_UNIT_NOT_RUNNING},
+                                   store, 10, settings=settings, deployment=deployment, agent=AGENT,
+                                   queue_metrics=lambda _: "metrics outbox unavailable")
+    capsys.readouterr()
+    monkeypatch.setattr(live.BoxRuntime, "ensure_running", lambda self, pin: swap.LIVE_UNIT_RESTARTED)
+    assert promote.main(["run", *args]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [line["outcome"] for line in lines] == ["down", "repaired"]  # retried, then repaired
+    # The older run is still pending its metrics, beside the newer one; neither replaced the other.
+    pending = {json.loads(path.read_text())["run_id"] for path in (root / promote.PENDING_DIR).glob("*.json")}
+    assert older["run_id"] in pending and len(pending) == 2
+    envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+    assert "live_unit_restarted" in envelope["summary"]
+
+
+def test_metrics_failure_keeps_the_error_status_of_a_down_unit(tmp_path, settings, deployment):
+    store = ObjectStore()
+    promote.publish_result(tmp_path, {"verdict": "pass"}, {"outcome": "down", "reason": swap.LIVE_UNIT_NOT_RUNNING},
+                           store, 10, settings=settings, deployment=deployment, agent=AGENT,
+                           queue_metrics=lambda _: "metrics outbox unavailable")
+    envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+    assert envelope["status"] == "error"

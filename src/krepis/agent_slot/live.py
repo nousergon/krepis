@@ -276,7 +276,9 @@ class BoxRuntime:
         # does not load units, so resetting an inactive/unloaded one fails before start.
         if self.run(["systemctl", "is-failed", "--quiet", self.deployment.unit], timeout=60).returncode == 0:
             _checked(self.run, ["systemctl", "reset-failed", self.deployment.unit])
-        _checked(self.run, ["systemctl", "start", self.deployment.unit], timeout=90)
+        # `systemctl start` waits for ExecStartPre, which may restore a pruned image, so wait
+        # past the unit's own TimeoutStartSec: systemd, not this call, decides the start failed.
+        _checked(self.run, ["systemctl", "start", self.deployment.unit], timeout=START_TIMEOUT_S + 60)
 
     def _active(self) -> bool:
         return self.run(["systemctl", "is-active", "--quiet", self.deployment.unit], timeout=60).returncode == 0
