@@ -720,6 +720,22 @@ def _count_attempt(resp: object, into: "Optional[LLMUsage]") -> "LLMUsage":
     return usage
 
 
+def _add_provider_cost(
+    usage: "LLMUsage", cost: "Optional[float]", *, attempts_before: int
+) -> None:
+    """Add one more part's provider-reported *cost* to *usage*.
+
+    The total is kept only while every attempt reported one. A sum over some
+    of the attempts would be recorded as ``provider_reported`` and read as the
+    price of the whole call; ``None`` sends the call to the price card, which
+    prices every attempt's tokens.
+    """
+    if cost is None or (attempts_before and usage.provider_cost_usd is None):
+        usage.provider_cost_usd = None
+    else:
+        usage.provider_cost_usd = (usage.provider_cost_usd or 0.0) + float(cost)
+
+
 def _absorb_usage(into: "LLMUsage", other: "Optional[LLMUsage]") -> None:
     """Add *other*'s counters into *into*, in place.
 
@@ -730,6 +746,11 @@ def _absorb_usage(into: "LLMUsage", other: "Optional[LLMUsage]") -> None:
     """
     if other is None:
         return
+    if other.attempts:
+        # Before the counters move: it asks how many attempts *into* had.
+        _add_provider_cost(
+            into, other.provider_cost_usd, attempts_before=into.attempts
+        )
     for name in (
         "input_tokens",
         "output_tokens",
@@ -751,8 +772,6 @@ def _absorb_usage(into: "LLMUsage", other: "Optional[LLMUsage]") -> None:
         into.reasoning_tokens_max_attempt,
         getattr(other, "reasoning_tokens_max_attempt", 0),
     )
-    if other.provider_cost_usd is not None:
-        into.provider_cost_usd = (into.provider_cost_usd or 0.0) + other.provider_cost_usd
     # OR'd, not summed — it is a boolean and it is STICKY. An exhausted
     # attempt whose usage never arrived (a streamed call on a route that
     # dropped its usage chunk) is absorbed into the escalated attempt's
@@ -2935,9 +2954,9 @@ class LLMClient:
             )
         else:
             usage.web_search_requests += int(getattr(u, "web_search_requests", 0) or 0)
-        cost = getattr(u, "cost", None)
-        if cost is not None:
-            usage.provider_cost_usd = (usage.provider_cost_usd or 0.0) + float(cost)
+        _add_provider_cost(
+            usage, getattr(u, "cost", None), attempts_before=usage.attempts - 1
+        )
         usage.reasoning_tokens_max_attempt = max(
             usage.reasoning_tokens_max_attempt,
             usage.reasoning_tokens - _reasoning_before,

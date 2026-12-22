@@ -123,6 +123,30 @@ def test_a_replaced_answer_that_reported_its_usage_is_recorded_and_priced(monkey
     assert costs[0]["cost_source"] == "price_card" and costs[0]["cost_usd"] > 0
 
 
+@pytest.mark.parametrize(
+    ("costs_reported", "source", "total"),
+    [((0.25, 0.5), "provider_reported", 0.75), ((0.25, None), "price_card", None), ((None, 0.5), "price_card", None)],
+)
+@pytest.mark.parametrize("second", ["a retry", "a larger budget"])
+def test_a_cost_some_attempts_did_not_report_is_not_the_cost_of_the_call(
+    monkeypatch, costs_reported, source, total, second
+):
+    monkeypatch.setattr("krepis.llm._retry_backoff_sleep", lambda _attempt: None)
+    first, last = (
+        _completion(usage=SimpleNamespace(prompt_tokens=9, completion_tokens=1024, cost=cost))
+        for cost in costs_reported
+    )
+    if second == "a retry":
+        first.choices[0].message.content = "not json"
+    else:
+        first.choices[0].message.content = ""
+        first.choices[0].finish_reason = "length"
+    costs, _ = _call(OPENAI, [first, last], "structured", schema=SCHEMA, schema_name="S", attempts=2)
+    assert (costs[0]["attempts"], costs[0]["budget_escalations"]) == (2, int(second != "a retry"))
+    assert costs[0]["cost_source"] == source
+    assert costs[0]["cost_usd"] == pytest.approx(total) if total else 0 < costs[0]["cost_usd"] < 0.25
+
+
 def test_a_stream_that_ends_before_its_output_count_is_unknown():
     start = SimpleNamespace(
         type="message_start",
