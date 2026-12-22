@@ -5,13 +5,16 @@ from pathlib import Path
 from typing import Annotated
 
 import yaml
-from pydantic import Field, IPvAnyNetwork, PositiveInt, StringConstraints, model_validator
-
-from krepis.host_deploy import DeploySettings, StrictModel, UnitPath
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
 
 from .context import Layout
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
+UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
 class SlotSettings(StrictModel):
@@ -37,9 +40,10 @@ class Settings(SlotSettings):
 
     @classmethod
     def load(cls, path: Path) -> tuple[Settings, dict[str, LiveSettings]]:
-        deployment = Deployment.load(path)
-        settings = cls.model_validate({**deployment.slot.model_dump(), "layout": deployment.layout})
-        return settings, deployment.live
+        """The sections the slot, swap and health commands run on. The whole file, `deploy` and
+        `systemd` included, is validated by `config check` before a release is activated."""
+        runtime = Runtime.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+        return cls.model_validate({**runtime.slot.model_dump(), "layout": runtime.layout}), runtime.live
 
     def image_repository(self, agent: str) -> str:
         return f"localhost/{self.layout.image_prefix}{agent}"
@@ -88,38 +92,11 @@ class LiveSettings(StrictModel):
     health_publish: HealthPublishSettings | None = None
 
 
-class ImagePin(StrictModel):
-    ref: Annotated[str, StringConstraints(pattern=r"^[^\s@]+$")]
-    digest: Annotated[str, StringConstraints(pattern=r"^sha256:[a-f0-9]{64}$")]
+class Runtime(BaseModel):
+    """The runtime sections of a deployment file; the others belong to `deployment.Deployment`."""
 
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
 
-class SystemdSettings(StrictModel):
-    agent: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,30}$")]
-    home: UnitPath
-    path: tuple[UnitPath, ...] = Field(min_length=1)
-    failure_registry: UnitPath
-    slot_failure_writer: UnitPath
-    health_failure_writer: UnitPath
-    ip_address_deny: tuple[IPvAnyNetwork, ...] = ()
-    timer_offset_minutes: Annotated[int, Field(strict=True, ge=0, le=4)]
-    slot_dead_man_minutes: PositiveInt
-
-
-class Deployment(StrictModel):
     layout: Layout
     slot: SlotSettings
     live: dict[str, LiveSettings]
-    deploy: DeploySettings
-    image: ImagePin = Field(description="The pinned deployment image, used from the image cutover.")
-    systemd: SystemdSettings
-
-    @model_validator(mode="after")
-    def check_systemd_inputs(self) -> Deployment:
-        agent = self.live.get(self.systemd.agent)
-        if agent is None or agent.health_publish is None or not agent.health_path:
-            raise ValueError("systemd.agent requires live heartbeat and publication settings")
-        return self
-
-    @classmethod
-    def load(cls, path: Path) -> Deployment:
-        return cls.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))

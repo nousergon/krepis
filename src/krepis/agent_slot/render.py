@@ -2,7 +2,7 @@
 
 from pathlib import Path, PurePosixPath
 
-from .settings import Deployment
+from .deployment import Deployment
 
 
 def duration(seconds: int) -> str:
@@ -27,15 +27,17 @@ def render(deployment: Deployment, directory: Path) -> None:
     health = agent.health_publish
     assert health is not None  # Deployment validates the selected agent.
     calendar = f"*-*-* *:{unit.timer_offset_minutes:02d}/{deployment.slot.slot_cadence}:00 UTC"
-    home = f"HOME={unit.home}"
+    release = deployment.deploy  # nousergon_lib.host_deploy reads the same section
+    home = f"HOME={release.home}"
     path = "PATH=" + ":".join(unit.path)
     slot_state = state_directory(deployment.slot.state_root)
     swap_state = state_directory(agent.root)
     # Every unit runs the active release's own interpreter and configuration copy.
-    release = deployment.deploy
-    interpreter = release.current("venv", "bin", "python")
+    current = PurePosixPath(release.root) / "current"
+    interpreter = current / "venv/bin/python"
+    config_file = current / "config" / release.source.config.name
     python = f"{interpreter} -I"
-    config = f"--config {release.current('config', release.config_name)}"
+    config = f"--config {config_file}"
     slot = f"{python} -m krepis.agent_slot.slot"
     promote = f"{python} -m krepis.agent_slot.promote"
     publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {unit.agent}"
@@ -78,7 +80,6 @@ AccuracySec=30s
 
 [Install]
 WantedBy=timers.target
-DefaultInstance={unit.agent}
 """
     swap_service = f"""[Unit]
 Description=Promote agent %i only to its slot-passed image and recover failed health
@@ -131,15 +132,16 @@ Unit={health_service_name}
 [Install]
 WantedBy=timers.target
 """
-    deploy_base = f"{unit.agent}-deploy"
+    deploy_base = f"{release.product}-deploy"
     deploy_service = f"""[Unit]
-Description=Reconcile agent {unit.agent} with its configuration repository and pinned host release
+Description=Reconcile {release.product} with its configuration repository and pinned host release
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart={python} -m krepis.agent_slot deploy {config}
+ExecStart={python} -m nousergon_lib.host_deploy --config {config_file} deploy
+SuccessExitStatus=75
 Environment=HOME=/var/cache/{deploy_base}
 Environment={path}
 CacheDirectory={deploy_base}
@@ -151,12 +153,12 @@ ProtectHome=yes
 ProtectKernelModules=yes
 LockPersonality=yes
 RestrictRealtime=yes
-ReadWritePaths={release.root} {release.source.checkout} /etc/systemd/system
+ReadWritePaths={release.root} /etc/systemd/system
 StandardOutput=journal
 StandardError=journal
 """
     deploy_timer = f"""[Unit]
-Description=Reconcile agent {unit.agent} every five minutes
+Description=Reconcile {release.product} every five minutes
 
 [Timer]
 OnBootSec=2min

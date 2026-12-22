@@ -1458,7 +1458,7 @@ wheels = [
 
 [[package]]
 name = "krepis"
-version = "0.59.168"
+version = "0.59.170"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [package.optional-dependencies]
 agent-slot-host = [
-    { name = "nousergon-lib" },
+    { name = "nousergon-lib", extra = ["github-app"] },
     { name = "psycopg2-binary" },
 ]
 anthropic = [
@@ -1480,6 +1480,7 @@ dev = [
     { name = "jsonschema" },
     { name = "litellm" },
     { name = "moto" },
+    { name = "nousergon-lib", extra = ["github-app"] },
     { name = "pytest" },
     { name = "pytest-cov" },
 ]
@@ -1508,8 +1509,9 @@ requires-dist = [
     { name = "litellm", marker = "python_full_version >= '3.11' and extra == 'dev'", specifier = ">=1.0,<1.109" },
     { name = "litellm", marker = "python_full_version < '3.11' and extra == 'dev'", specifier = ">=1.0,<1.97" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
-    { name = "nousergon-lib", marker = "extra == 'agent-slot-host'", specifier = ">=0.124.150" },
     { name = "nousergon-lib", marker = "extra == 'router-tools'", specifier = ">=0.124.150" },
+    { name = "nousergon-lib", extras = ["github-app"], marker = "python_full_version >= '3.10' and extra == 'dev'", specifier = ">=0.124.150" },
+    { name = "nousergon-lib", extras = ["github-app"], marker = "extra == 'agent-slot-host'", specifier = ">=0.124.150" },
     { name = "openai", marker = "extra == 'openai'", specifier = "==3.51.0" },
     { name = "psutil", marker = "extra == 'router-tools'", specifier = ">=5.9" },
     { name = "psycopg2-binary", marker = "extra == 'agent-slot-host'", specifier = ">=2.9.10" },
@@ -1866,6 +1868,11 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ef/44/2847bfdbfe2de4ec3f275b40d7fdbaf04bdf5033892ad9a2de8393b98445/nousergon_lib-0.124.270.tar.gz", hash = "sha256:0a9e78380c598ee8131425151ea525745eaaca9b617bbf8718ca94d2e5ae1f56", size = 1309060, upload-time = "2026-12-19T15:50:40.153Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a6/bb/3f481c718c25bcc3f88066068b0361a3f8955140aaa086655169336e99bd/nousergon_lib-0.124.270-py3-none-any.whl", hash = "sha256:7035c8778f270a5c42bce50045c7db4beb8c12081afa46a39d62fec5807edc8a", size = 873930, upload-time = "2026-12-19T15:50:38.132Z" },
+]
+
+[package.optional-dependencies]
+github-app = [
+    { name = "pyjwt", extra = ["crypto"] },
 ]
 
 [[package]]
@@ -2579,6 +2586,20 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/c3/b2/bc9c9196916376152d655522fdcebac55e66de6603a76a02bca1b6414f6c/pygments-2.20.0.tar.gz", hash = "sha256:6757cd03768053ff99f3039c1a36d6c0aa0b263438fcab17520b30a303a82b5f", size = 4955991, upload-time = "2026-03-29T13:29:33.898Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f4/7e/a72dd26f3b0f4f2bf1dd8923c85f7ceb43172af56d63c7383eb62b332364/pygments-2.20.0-py3-none-any.whl", hash = "sha256:81a9e26dd42fd28a23a2d169d86d7ac03b46e2f8b59ed4698fb4785f946d0176", size = 1231151, upload-time = "2026-03-29T13:29:30.038Z" },
+]
+
+[[package]]
+name = "pyjwt"
+version = "2.15.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/43/ea/5194e52748b0da83d71e082d75496eaec6e58f419f5e184786ded517e6a9/pyjwt-2.15.1.tar.gz", hash = "sha256:4f259e80cdfb6b3fc18a7de51fd1ef9ec79652f25019bae68975ca2468a34df8", size = 121252, upload-time = "2026-09-28T18:40:42.598Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/50/ca/44de4e75f8aadc457f0634be3b542815078ded46dca30efb960edeecad6e/pyjwt-2.15.1-py3-none-any.whl", hash = "sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193", size = 33860, upload-time = "2026-09-28T18:40:41.429Z" },
+]
+
+[package.optional-dependencies]
+crypto = [
+    { name = "cryptography" },
 ]
 
 [[package]]

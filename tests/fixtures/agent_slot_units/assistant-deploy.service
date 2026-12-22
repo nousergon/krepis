@@ -1,11 +1,12 @@
 [Unit]
-Description=Reconcile agent assistant with its configuration repository and pinned host release
+Description=Reconcile assistant with its configuration repository and pinned host release
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot deploy --config /srv/example/current/config/agent.yaml
+ExecStart=/srv/example/current/venv/bin/python -I -m nousergon_lib.host_deploy --config /srv/example/current/config/agent.yaml deploy
+SuccessExitStatus=75
 Environment=HOME=/var/cache/assistant-deploy
 Environment=PATH=/usr/bin:/bin
 CacheDirectory=assistant-deploy
@@ -17,6 +18,6 @@ ProtectHome=yes
 ProtectKernelModules=yes
 LockPersonality=yes
 RestrictRealtime=yes
-ReadWritePaths=/srv/example /srv/example/source /etc/systemd/system
+ReadWritePaths=/srv/example /etc/systemd/system
 StandardOutput=journal
 StandardError=journal

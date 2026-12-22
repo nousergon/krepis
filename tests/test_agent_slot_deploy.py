@@ -8,10 +8,14 @@ from pathlib import Path
 import pytest
 import yaml
 
+# The deployment file's deploy section is nousergon_lib.host_deploy's (agent-slot-host extra).
+pytest.importorskip("nousergon_lib.host_deploy")
+
 from krepis.agent_slot.__main__ import main
+from krepis.agent_slot.deployment import Deployment
 from krepis.agent_slot.metrics import HEALTH_COLUMNS, write_health_record
 from krepis.agent_slot.render import render
-from krepis.agent_slot.settings import Deployment, LiveSettings, Settings
+from krepis.agent_slot.settings import LiveSettings, Settings
 from tests import test_agent_slot
 
 deployment = test_agent_slot.deployment
@@ -24,13 +28,13 @@ def test_config_check_rejects_a_misspelled_host_setting(
     tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
 ) -> None:
     document = test_agent_slot.config_document(settings, deployment)
-    document["systemd"]["hom"] = document["systemd"].pop("home")
+    document["systemd"]["pth"] = document["systemd"].pop("path")
     config = tmp_path / "agent.yaml"
     config.write_text(yaml.safe_dump(document))
     with pytest.raises(SystemExit) as error:
         main(["config", "check", "--config", str(config)])
     assert error.value.code == 2
-    assert "systemd.hom" in capsys.readouterr().err
+    assert "systemd.pth" in capsys.readouterr().err
 
 
 def test_render_keeps_the_committed_systemd_directives(

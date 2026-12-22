@@ -10,4 +10,3 @@ AccuracySec=30s
 
 [Install]
 WantedBy=timers.target
-DefaultInstance=assistant

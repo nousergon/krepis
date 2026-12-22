@@ -174,9 +174,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.out.exists() and any(args.out.iterdir()):
         parser.error("--out must be absent or empty")
-    from .settings import Deployment
+    from .settings import Settings
 
-    layout = Deployment.load(args.config).layout
+    layout = Settings.load(args.config)[0].layout
     print(json.dumps(stage(args.repo, args.commit, args.agent, args.out, layout), sort_keys=True))
     return 0
 

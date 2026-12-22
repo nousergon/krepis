@@ -1,5 +1,5 @@
 [Unit]
-Description=Reconcile agent assistant every five minutes
+Description=Reconcile assistant every five minutes
 
 [Timer]
 OnBootSec=2min
