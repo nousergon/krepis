@@ -188,7 +188,8 @@ def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, st
 
 
 def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> None:
-    """litellm takes its own lock and applies only what the key store lacks."""
+    """litellm takes its own lock and applies only what the key store lacks. Its older resolver also
+    drops every table of the schema that litellm doesn't know, so a shared key store needs the newer one."""
     if router.secrets.database_url is None:
         log("migrate_key_store", PROXY_UNIT, "no_key_store")
         return
@@ -196,7 +197,8 @@ def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> Non
     # litellm copies its migrations here: it may have to add one, and its own package is read-only.
     with tempfile.TemporaryDirectory() as folder:
         _run("migrate_key_store", [str(VENV / "bin" / "litellm"), "--skip_server_startup"],
-             {**_litellm_environment(router), "LITELLM_MIGRATION_DIR": folder, **secrets})
+             {**_litellm_environment(router), "LITELLM_MIGRATION_DIR": folder,
+              "USE_V2_MIGRATION_RESOLVER": "true", **secrets})
 
 
 def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = None,
