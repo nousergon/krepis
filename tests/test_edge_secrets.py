@@ -75,11 +75,13 @@ class Edge:
     nginx reports nothing until the next reload; ``dark-once`` ignores that next one. ``test`` fails
     if a documented site finds no $router_generation, ``picky`` also for any candidate, and
     ``false`` always fails.
+    A reload loads the site file too, if there is one.
     """
 
     def __init__(self, root):
         self.root, self.directory = root, root / "secrets"
         self.live, self.journal = self.directory / "edge.conf", self.directory / "previous.conf"
+        self.site, self.loaded_site = root / "site.conf", root / "loaded_site"
         self.loaded, self.calls, self.now, self.request_seconds = root / "loaded", [], 0.0, 0.0
         self.documented, self.dark = True, False
         self.path = root / "config.yaml"
@@ -109,6 +111,8 @@ class Edge:
         again = self.calls.count(command[0]) > 1
         self.dark = command[0].startswith("dark") and not again
         if command[0] in ("reload", "dark") or self.dark:
+            if self.site.exists():
+                self.loaded_site.write_bytes(self.site.read_bytes())
             if content is not None:
                 self.loaded.write_bytes(content)
             elif self.loaded.exists():
@@ -161,13 +165,14 @@ def test_real_nginx_admits_only_exact_tokens_and_confirms_each_change(tmp_path, 
     seen = []
     upstream = serve(lambda headers: seen.append((headers["Authorization"], headers["X-Consumer"])) or b"")
     ports = []
-    for _ in range(2):
+    for _ in range(3):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             ports.append(s.getsockname()[1])
-    port, status_port = ports
+    port, status_port, site_port = ports
     conf, broken = tmp_path / "nginx.conf", tmp_path / "broken"
     broken.write_text("")
+    edge.site.write_text("")
     temp = "\n".join(f"{kind}_temp_path {tmp_path}/{kind};"
                      for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
     conf.write_text(f"""
@@ -179,6 +184,7 @@ http {{
   {temp}
   include {edge.live};
   include {broken};
+  include {edge.site};
   server {{
     listen 127.0.0.1:{status_port};
     location = /generation {{ return 200 $router_generation; }}
@@ -195,7 +201,7 @@ http {{
 }}""")
     base = [NGINX, "-p", str(tmp_path), "-c", str(conf)]
     settings = {"status_url": f"http://127.0.0.1:{status_port}/generation", "test_command": [*base, "-t"],
-                "reload_command": [*base, "-s", "reload"], "confirm_seconds": 10}
+                "reload_command": [*base, "-s", "reload"], "confirm_seconds": 10, "site_files": [str(edge.site)]}
 
     def status(authorization):
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -254,6 +260,25 @@ http {{
         broken.write_text("")
         assert edge(**settings) == 0
         always("Bearer alpha-third", 200)
+
+        # A release with a new site file, then one whose site nginx refuses, then the release before it again.
+        def says():
+            connection = http.client.HTTPConnection("127.0.0.1", site_port, timeout=5)
+            connection.request("GET", "/")
+            return connection.getresponse().read()
+
+        good = f"server {{ listen 127.0.0.1:{site_port}; location / {{ return 200 one; }} }}\n"
+        edge.site.write_text(good)
+        assert edge(**settings) == 0 and says() == b"one"
+        assert edge(**{**settings, "reload_command": ["false"]}) == 0, "an unchanged site needs no reload"
+        edge.site.write_text("no_such_directive;")
+        capfd.readouterr()
+        assert edge(**settings) == 2
+        record = refusal(capfd, store)
+        assert (record["code"], record["rollback"]) == ("nginx_test_failed", "site_test_failed")
+        assert says() == b"one" and status("Bearer alpha-third") == 200
+        edge.site.write_text(good)
+        assert edge(**settings) == 0 and says() == b"one" and not edge.journal.exists()
         log = (tmp_path / "error.log").read_text()
         assert "no_such_directive" in log
         assert not [value for value in [*STORE.values(), "alpha-rotated", "alpha-third"] if value in log]
@@ -667,6 +692,59 @@ class Fault:
         return call
 
 
+def test_a_site_file_is_loaded_when_it_changes_and_only_then(edge, store, capfd):
+    """A deployed site file that nginx never loads, or a reload on every deploy run."""
+    edge.document["site_files"] = [str(edge.site)]
+    edge.site.write_bytes(b"one")
+    assert edge() == 0
+    before = edge.settled()
+    assert edge() == 0 and edge.calls == []
+    edge.site.write_bytes(b"two")
+    assert edge() == 0 and edge.calls == ["test", "reload"]
+    assert edge.loaded_site.read_bytes() == b"two" and edge.settled() != before
+    assert edge() == 0 and edge.calls == []
+
+
+@pytest.mark.parametrize("site", [None, "directory", "dangling"])
+def test_a_site_file_that_cannot_be_read_changes_nothing(edge, store, capfd, site):
+    """A site that is not deployed taken for an unchanged one."""
+    edge.document["site_files"] = [str(edge.site)]
+    edge.site.write_bytes(b"one")
+    assert edge() == 0
+    before = edge.settled()
+    edge.site.unlink()
+    if site == "directory":
+        edge.site.mkdir()
+    elif site == "dangling":
+        edge.site.symlink_to(edge.root / "absent")
+    capfd.readouterr()
+    assert edge() == 2
+    record = refusal(capfd, store)
+    assert (record["code"], record["rollback"]) == ("site_file_unreadable", "served")
+    assert edge.calls == [] and edge.settled() == before
+
+
+def test_a_site_file_that_changes_during_a_run_is_loaded_by_that_run(edge, store, monkeypatch):
+    """A deploy that swaps the site under a run of the timer, then puts it back: nginx keeps the one in between."""
+    edge.document["site_files"] = [str(edge.site)]
+    edge.site.write_bytes(b"one")
+    assert edge() == 0
+    run = edge.run
+
+    def swapping(command):
+        if len(edge.calls) < 2:
+            edge.site.write_bytes(b"two")
+        return run(command)
+
+    monkeypatch.setattr(edge_secrets, "_run", swapping)
+    store["/example/alpha"] = "fresh"
+    assert edge() == 0
+    monkeypatch.setattr(edge_secrets, "_run", run)
+    edge.site.write_bytes(b"one")
+    assert edge() == 0
+    assert edge.loaded_site.read_bytes() == b"one"
+
+
 def faulted(edge, point, kind, when, **changes):
     """Run with one fault. False if the run ended before reaching it."""
     if kind == "error":
@@ -724,4 +802,36 @@ def test_faulted_run_then_refused_run_then_healthy_run(
         assert edge() == 0
         assert b"fresh\\-3" in edge.settled()
         assert os.listdir(edge.directory) == ["edge.conf"]
+    assert point > 4
+
+
+@pytest.mark.parametrize("next_release", [b"one", b"two"], ids=["put-back", "tried-again"])
+@pytest.mark.parametrize("kind, when", [("kill", "before"), ("kill", "after"), ("error", "before"), ("error", "after")])
+@pytest.mark.parametrize("changes, rollback", [
+    ({}, None), ({"test_command": ["false"]}, "site_test_failed"), ({"reload_command": ["false"]}, "unconfirmed"),
+    ({"reload_command": ["ignored"]}, "unconfirmed"), ({"reload_command": ["dark-once"]}, "unconfirmed"),
+    ({"reload_command": ["dark"]}, "unconfirmed"),
+], ids=["loads", "refused-by-the-test", "reload-fails", "not-loaded", "loaded-unseen", "loaded-unseen-then-seen"])
+def test_nginx_ends_on_the_deployed_site_however_a_site_change_failed(
+        edge, store, capfd, changes, rollback, kind, when, next_release):
+    """A site put back by the deployer while nginx goes on with the refused one, with exit 0 on every run."""
+    edge.document["site_files"] = [str(edge.site)]
+    point, reached = 0, True
+    while reached:
+        point += 1
+        edge.site.write_bytes(b"one")
+        original = begin(edge, store, "confirmed")
+        store["/example/alpha"] = "alpha-old"  # only the site changes
+        edge.site.write_bytes(b"two")
+        capfd.readouterr()
+        reached = faulted(edge, point, kind, when, **changes)
+        if not reached and rollback and kind == "error":
+            assert refusal(capfd, store)["rollback"] == rollback
+            assert edge.live.read_bytes() == original
+
+        edge.site.write_bytes(next_release)
+        assert edge() == 0
+        assert edge.loaded_site.read_bytes() == next_release
+        edge.settled()
+        assert edge() == 0 and edge.calls == []
     assert point > 4
