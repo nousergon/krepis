@@ -137,6 +137,12 @@ PROVIDER_REGISTRY: dict = {
 }
 
 
+def provider_transport(provider: str) -> str:
+    """Which SDK drives *provider*; an unknown one is a custom OpenAI-compatible endpoint."""
+    defaults = cast("dict[str, ProviderDefaults]", PROVIDER_REGISTRY).get(provider)
+    return TRANSPORT_OPENAI if defaults is None else defaults.transport
+
+
 # ── Model spec ────────────────────────────────────────────────────────────
 
 
@@ -360,7 +366,7 @@ class ModelSpec:
                 "To address a model GROUP, resolve it instead:\n"
                 "    from krepis.router import resolve_group_spec\n"
                 "    spec, route = resolve_group_spec("
-                f"{self.model!r}, exec_context=..., wire='openai')\n\n"
+                f"{self.model!r}, exec_context=...)\n\n"
                 "That returns a spec pointing at the router edge, with the "
                 "model, endpoint and credential decided by the registry. To "
                 "call one provider directly and deliberately, name that "
@@ -393,11 +399,7 @@ class ModelSpec:
     @property
     def transport(self) -> str:
         """``"anthropic"`` or ``"openai"`` — which SDK drives this spec."""
-        defaults = self._registry_defaults()
-        if defaults is not None:
-            return defaults.transport
-        # Unknown provider = custom OpenAI-compatible endpoint.
-        return TRANSPORT_OPENAI
+        return provider_transport(self.provider)
 
     def resolved_base_url(self) -> Optional[str]:
         if self.base_url is not None:

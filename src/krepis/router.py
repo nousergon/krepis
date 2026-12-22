@@ -1621,7 +1621,7 @@ def _resolve_group_json(
     group: str,
     *,
     exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
+    wire: str | None = DEFAULT_WIRE,
     requires: tuple[str, ...] = (),
 ) -> dict:
     """Return full routing info for *group* as a JSON-ready dict.
@@ -1648,7 +1648,9 @@ def _resolve_group_json(
         The wire format the caller speaks: :data:`WIRE_ANTHROPIC` (the
         Claude CLI's Messages format, the default) or :data:`WIRE_OPENAI`.
         An entry that declares no endpoint for this format is skipped with
-        that as the stated reason.
+        that as the stated reason. ``None`` is a caller that hands the answer
+        to :class:`krepis.llm.LLMClient`: each entry is then asked for the
+        format that client speaks to its provider.
     requires
         Capabilities the caller's REQUEST SHAPE needs, from
         :data:`krepis.model_registry.ROUTABLE_CAPABILITIES`. A group is a cost
@@ -1691,7 +1693,7 @@ def _resolve_group_json(
     # that lets a consumer route around an unreachable control is a control the
     # consumer can turn off.
     exec_context = _resolve_exec_context(exec_context)
-    if wire not in WIRE_FORMATS:
+    if wire is not None and wire not in WIRE_FORMATS:
         raise ValueError(
             f"Unknown wire format {wire!r}; declared formats are "
             f"{list(WIRE_FORMATS)}"
@@ -1706,6 +1708,7 @@ def _resolve_group_json(
         )
 
     from . import model_registry as _mr
+    from .llm_config import provider_transport
 
     registry = _mr.load_registry(reg_path)
     models_by_id: dict[str, RegistryMapping] = registry.models
@@ -1902,7 +1905,7 @@ def _resolve_group_json(
             "supports_prompt_caching": _group_pc,
             "automatic_prefix_caching": _group_apc,
             "exec_context": exec_context,
-            "wire": wire,
+            "wire": wire or WIRE_OPENAI,
             "skipped_entries": [],
         })
 
@@ -2014,13 +2017,14 @@ def _resolve_group_json(
         # table in this module — so an entry was dropped because krepis had no
         # row for its provider, which is a routing fact invented at layer 3
         # (R7/R29).  It is now the registry's statement about itself.
+        _wire = wire or provider_transport(cast("str", entry.get("provider", "")))
         try:
-            api_base_url = _entry_endpoint(entry, wire)
+            api_base_url = _entry_endpoint(entry, _wire)
         except ValueError as exc:
             skips.append({
                 "registry_id": mid,
                 "provider": entry.get("provider", ""),
-                "reason": f"No {wire!r}-wire endpoint declared: {exc}",
+                "reason": f"No {_wire!r}-wire endpoint declared: {exc}",
             })
             continue
 
@@ -2037,6 +2041,7 @@ def _resolve_group_json(
                 })
                 continue
 
+        wire = _wire  # this row is the answer
         model_str = entry.get("model", "")
         route = entry.get("route", "")
         provider = entry.get("provider", "")
@@ -2114,7 +2119,7 @@ def _resolve_group_json(
     ) or "no entries examined"
     raise ValueError(
         f"No model in group {group!r} is reachable from execution context "
-        f"{exec_context!r} in the {wire!r} wire format. "
+        f"{exec_context!r} in the {wire or 'client'!r} wire format. "
         f"Chain: {group_ids}. Skipped — {_detail}. "
         f"LiteLLM proxy skipped: {'; '.join(_litellm_skip_reasons) or 'no'}."
     )
@@ -2124,7 +2129,7 @@ def resolve_group_structured(
     group: str,
     *,
     exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
+    wire: str | None = DEFAULT_WIRE,
     requires: tuple[str, ...] = (),
 ) -> dict:
     """Resolve *group* to a full routing decision — the PUBLIC contract.
@@ -2575,7 +2580,7 @@ def resolve_group_spec(
     group: str,
     *,
     exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
+    wire: str | None = None,
     max_tokens: int | None = None,
     structured_outputs: bool | None = None,
     requires: tuple[str, ...] = (),
@@ -2584,7 +2589,8 @@ def resolve_group_spec(
 
     The supported way for a consumer to go from "I want the ``med`` tier,
     and I am running in a Lambda" to a client it can call.  The consumer
-    states its capability tier, where it runs and what wire format it speaks;
+    states its capability tier, where it runs and, only if it is not
+    :class:`krepis.llm.LLMClient`, what wire format it speaks;
     everything else — model, endpoint, credential, params — is a registry
     decision resolved above it (model-router-policy §2 layer 5).
 
@@ -2728,7 +2734,7 @@ def resolve_tier_spec(
     tier: str,
     *,
     exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
+    wire: str | None = None,
     max_tokens: int | None = None,
     structured_outputs: bool | None = None,
     requires: tuple[str, ...] = (),
@@ -3261,7 +3267,7 @@ def resolve_model_spec(
     model_id: str,
     *,
     exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
+    wire: str | None = None,
     max_tokens: int | None = None,
     structured_outputs: bool | None = None,
     thinking: str | None = None,
@@ -3271,7 +3277,8 @@ def resolve_model_spec(
     The pinned-model sibling of :func:`resolve_group_spec`, for the call sites
     whose subject is a named model — a concordance or replay harness, a
     champion/challenger arm — rather than a capability tier.  The consumer
-    states a REGISTRY ENTRY ID, where it runs and what wire format it speaks;
+    states a REGISTRY ENTRY ID, where it runs and, only if it is not
+    :class:`krepis.llm.LLMClient`, what wire format it speaks;
     provider, upstream slug, endpoint, credential and params all remain
     registry decisions resolved above it.
 
@@ -3287,7 +3294,7 @@ def resolve_model_spec(
     route = resolve_model_structured(
         model_id,
         exec_context=exec_context,
-        wire=wire,
+        wire=WIRE_OPENAI if wire is None else wire,  # a pinned model is always served by the router
         thinking=thinking,
     )
     spec = _route_to_spec(

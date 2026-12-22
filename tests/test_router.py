@@ -3052,6 +3052,50 @@ def pinned_registry(tmp_path):
     return p
 
 
+class TestASpecSpeaksTheClientsWire:
+    """With the router down, a caller that named no wire got the Anthropic port, whatever client it was given."""
+
+    def _resolve(self, monkeypatch, tmp_path, endpoints, resolve=_router.resolve_group_spec, provider="deepseek", **kw):
+        path = tmp_path / "registry.yaml"
+        row = _PINNED_REGISTRY.replace("provider: deepseek", f"provider: {provider}", 1)
+        path.write_text(row.replace("endpoints:\n      openai: http://127.0.0.1:8990", f"endpoints: {endpoints}", 1))
+        monkeypatch.setattr(_router, "_router", None)
+        monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(path))
+        monkeypatch.setattr(_router, "_litellm_edge_admission", lambda: (False, "", []))
+        spec, route = resolve("low", exec_context="ec2", **kw)
+        assert route["registry_id"] == "in-a-group"
+        return spec.transport, spec.base_url, route["wire"]
+
+    @pytest.mark.parametrize("resolve", [_router.resolve_group_spec, _router.resolve_tier_spec])
+    @pytest.mark.parametrize(("provider", "wire", "url"), [
+        ("deepseek", "openai", "http://127.0.0.1:8990"), ("anthropic", "anthropic", "http://127.0.0.1:8971")])
+    def test_each_provider_is_called_on_the_port_its_client_speaks(
+            self, monkeypatch, tmp_path, resolve, provider, wire, url):
+        both = '{anthropic: "http://127.0.0.1:8971", openai: "http://127.0.0.1:8990"}'
+        assert self._resolve(monkeypatch, tmp_path, both, resolve, provider) == (wire, url, wire)
+
+    def test_an_anthropic_row_with_one_port_is_still_served(self, monkeypatch, tmp_path):
+        only = '{anthropic: "http://127.0.0.1:8971"}'
+        assert self._resolve(monkeypatch, tmp_path, only, provider="anthropic")[1] == "http://127.0.0.1:8971"
+
+    @pytest.mark.parametrize("wire", [None, "anthropic", "openai"])
+    def test_a_row_with_one_url_for_both_wires_is_served_whatever_is_named(self, monkeypatch, tmp_path, wire):
+        same = '{anthropic: "http://127.0.0.1:8990", openai: "http://127.0.0.1:8990"}'
+        assert self._resolve(monkeypatch, tmp_path, same, wire=wire)[:2] == ("openai", "http://127.0.0.1:8990")
+
+    @pytest.mark.parametrize("resolve", [_router.resolve_group_spec, _router.resolve_model_spec])
+    def test_an_empty_wire_is_refused_not_read_as_none(self, monkeypatch, pinned_registry, resolve):
+        monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(pinned_registry))
+        with pytest.raises(ValueError, match="Unknown wire format"):
+            resolve("low", exec_context="ec2", wire="")
+
+    def test_a_router_route_states_the_routers_wire(self, monkeypatch, pinned_registry):
+        monkeypatch.setattr(_router, "_router", None)
+        monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(pinned_registry))
+        monkeypatch.setattr(_router, "_litellm_edge_admission", lambda: (True, "https://router.example:8443", []))
+        assert _router.resolve_group_spec("low", exec_context="ec2")[1]["wire"] == "openai"
+
+
 class TestResolveModel:
     """`resolve_model_structured` / `resolve_model_spec` — the pinned-model
     path (alpha-engine-config-I7878).
