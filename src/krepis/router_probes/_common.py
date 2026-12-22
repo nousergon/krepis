@@ -391,11 +391,12 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
                        dedup_key=f"{condition}:{tier}:{datetime.now(timezone.utc):%Y-%m-%d}",
                        dedup_window_min=CADENCE_MINUTES, details_url=details_url)
         # With this key the library calls a repeat a duplicate only once the chat has the message, or
-        # when it was tracked-only, which reports telegram.ok but sends none. Cooldown: the chat has it,
-        # or another run is sending it. Taken down: a person closed this kind while its incident is open.
+        # when it was tracked-only, which reports telegram.ok but sends none. A held chat claim proves
+        # nothing: a run killed while sending leaves one behind for a few minutes. Taken down: a person
+        # closed this kind while its incident is open.
         # Below the page tier the topic has no reader.
         chat = sent.tier != alert_tiers.TIER_TRACKED_ONLY and (sent.telegram.ok or sent.dedup_skipped)
-        if not (chat or sent.chat_cooldown_held or sent.taken_down
+        if not (chat or sent.taken_down
                 or (sent.digest is not None and sent.digest.ok)
                 or (sent.sns.ok and sent.tier == alert_tiers.TIER_PAGE)):
             raise Unmeasured("no channel a person reads accepted the alert")

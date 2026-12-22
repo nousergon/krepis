@@ -391,7 +391,7 @@ def test_a_check_the_store_did_not_confirm_is_not_published(tmp_path, monkeypatc
     ({"telegram": True, "tier": "tracked-only", "taken_down": True}, True),  # a person closed this kind
     ({"dedup_skipped": True, "tier": "page"}, True),
     ({"dedup_skipped": True, "tier": "tracked-only"}, False),
-    ({"sns": True, "chat_cooldown_held": True}, True),  # a repeat of what a person already has
+    ({"sns": True, "chat_cooldown_held": True}, False),  # a claim, maybe of a run that died sending
     ({"event_emitted": True}, False),
 ])
 def test_an_alert_no_person_can_read_is_not_delivered(tmp_path, monkeypatch, sent, delivered):
@@ -457,6 +457,53 @@ def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_nex
         return
     monkeypatch.setattr(_common, "datetime", _Tomorrow)
     assert (run(), seen[-1], paged()) == (codes[-1], 2 * chats[-1], 2 * pages)
+
+
+@pytest.mark.chat_cooldown
+@pytest.mark.no_action_gate
+def test_an_alert_whose_run_was_killed_while_sending_is_not_delivered_until_a_later_run_sends_it(
+        tmp_path, monkeypatch, fake_boto3_with_s3):  # noqa: F811
+    """Through the real publisher. A kill runs no cleanup, so the dead run's claim on the chat stays."""
+    now, dead, sent = [datetime(2026, 12, 21, 20, tzinfo=timezone.utc)], [True], []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0].astimezone(tz) if tz else now[0].replace(tzinfo=None)
+
+    def chat(text, **_):
+        if dead[0]:
+            raise KeyboardInterrupt
+        sent.append(text)
+        return alerts.ChannelResult(ok=True, detail="x")
+
+    def claim(*a, **k):
+        *lease, release = real_claim(*a, **k)
+        return (*lease, (lambda ok: None) if dead[0] else release)
+    real_claim = alerts._dedup.claim_chat_marker
+    monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3_with_s3[0])
+    monkeypatch.setattr(alerts, "_publish_telegram", chat)
+    monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
+    monkeypatch.setattr(alerts, "_muted_topic_arn", lambda arn: "muted")
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+    monkeypatch.setattr(alerts._dedup, "claim_chat_marker", claim)
+    monkeypatch.setattr(alerts._dedup, "datetime", Clock)
+    monkeypatch.setattr(_common, "datetime", Clock)
+    monkeypatch.setattr(alerts.alert_tiers, "resolve_tier",
+                        lambda *a, **k: alerts.alert_tiers.TierDecision(tier="notify-silent", reason="r"))
+    settings = RouterProbeSettings.load(_settings(tmp_path))
+    io = dataclasses.replace(Recorder().io(), alert=live_io(settings, "x").alert)
+
+    def run():
+        return fd.run(settings, io, _router(["alpha", "beta"], {"beta": "unfunded"}), dry_run=False)[1]
+    with pytest.raises(KeyboardInterrupt):
+        run()
+    dead[0] = False
+    now[0] += timedelta(minutes=1)
+    assert (run(), sent) == (2, [])
+    now[0] += timedelta(minutes=6)
+    assert (run(), len(sent)) == (EXIT_FINDING, 1)
 
 
 @pytest.mark.parametrize("cli", ["funded_depth", "spend_export"])
