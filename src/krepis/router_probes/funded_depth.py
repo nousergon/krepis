@@ -31,7 +31,6 @@ ended into the check status and the exit code.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import sys
@@ -46,7 +45,9 @@ from typing import Annotated, cast
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from krepis.model_registry import EXCLUDED_STATUSES, Registry, entry_reachable_from
+from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
+from krepis.strict_config import json_document
 
 from ._common import (
     Account,
@@ -282,7 +283,7 @@ def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
     def list_models() -> object:
         resp = request_with_retry(f"{settings.router_url}/v1/models", session=session, timeout=30, label="router /v1/models")
         resp.raise_for_status()
-        return cast(object, resp.json())
+        return json_document(resp.content.decode())
 
     def serve(model: str) -> tuple[str, int]:
         status, body = cast("tuple[int, str]", probe_lib.request(
@@ -295,7 +296,7 @@ def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
 
 def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
          router: RouterIO | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Router funded-depth probe.")
+    parser = ArgumentParser(description="Router funded-depth probe.")
     _ = parser.add_argument("--config", type=Path, required=True)
     _ = parser.add_argument("--dry-run", action="store_true", help="ask the models, but do not write, publish or alert")
     args = parser.parse_args(argv)

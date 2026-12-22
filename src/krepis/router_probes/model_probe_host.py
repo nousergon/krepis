@@ -26,8 +26,10 @@ not measure or deliver everything, is done again under the same cycle id. That
 costs a few small API calls per model and never asks a lane. One that refuses
 its input forgets that the cycle was published, so the next one measures again
 (unless it refused the ``requests`` directory itself, where it touches nothing).
-A lane step claims its cycle with an exclusive file before it sends anything,
-so a second run, a crash or a restart never sends twice. With no cycle, or one older than :data:`CYCLE_MAX_AGE`,
+A lane step holds its own lane's lock from reading the request to writing the
+result, and records the cycle as asked before it sends anything. So a second
+run, a crash or a restart never sends a cycle twice, and an older cycle's result
+never replaces a newer one. With no cycle, or one older than :data:`CYCLE_MAX_AGE`,
 nothing is sent and the check is an error. Each state file is a typed
 document bound to its cycle and lane, in a directory the host gives to that
 lane's user alone.
@@ -40,8 +42,6 @@ check status and every step's exit code.
 """
 from __future__ import annotations
 
-import argparse
-import json
 import logging
 import os
 import sys
@@ -66,7 +66,9 @@ from pydantic import (
 from krepis import model_probe as mp
 from krepis import model_registry as mr
 from krepis.agent_slot.live import atomic_text
+from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
+from krepis.strict_config import json_document
 
 from ._common import (
     Account,
@@ -149,6 +151,12 @@ class LaneRequest(State):
     argv: tuple[str, ...] = ()
 
 
+class Asked(State):
+    """The last cycle this lane was asked in, written before the prompt is sent."""
+
+    cycle: str
+
+
 class LaneResult(State):
     """What one lane answered. No free text: it comes from another user and is published."""
 
@@ -206,7 +214,7 @@ def grade_codex_events(stdout: bytes) -> Doc:
         for line in stdout.decode("utf-8").split("\n"):
             if not line.strip():
                 continue
-            event: object = json.loads(line)
+            event = json_document(line)
             if not isinstance(event, dict):
                 return broken
             ev = cast(Doc, event)
@@ -258,23 +266,26 @@ def prepare(settings: RouterProbeSettings, *, resolve: Callable[[str], Mapping[s
 
 def run_lane(settings: RouterProbeSettings, lane: str, ask: Callable[[LaneRequest], Doc], *,
              now: datetime | None = None) -> LaneResult:
-    """Claim the lane's request, ask once, and write the graded result."""
-    request = read_state(_requests(settings) / f"{lane}.json", LaneRequest)
-    if request.lane != lane or not request.cycle.fresh(now or datetime.now(timezone.utc)):
-        raise Unmeasured("the lane's request is not for this lane or its cycle is too old")
+    """Ask the lane's request of the current cycle, once, and write the graded result."""
     own = checked_dir(settings.state_dir / "results" / lane, {os.geteuid()})
-    claim = own / f"{request.cycle.id}.claim"
-    try:
-        claim.touch(exist_ok=False)
-    except FileExistsError:
-        raise Unmeasured("the lane was already asked this cycle") from None
-    for old in own.glob("*.claim"):  # of earlier cycles only: a newer one may already be claimed
-        if old.name.partition("-")[0] < claim.name.partition("-")[0]:
-            old.unlink(missing_ok=True)
+    with exclusive(own):  # a run that waited here reads what is current now, not what was when it started
+        return _ask_once(settings, lane, own, ask, now or datetime.now(timezone.utc))
+
+
+def _ask_once(settings: RouterProbeSettings, lane: str, own: Path, ask: Callable[[LaneRequest], Doc],
+              now: datetime) -> LaneResult:
+    requests = _requests(settings)
+    request, cycle = read_state(requests / f"{lane}.json", LaneRequest), read_state(requests / "cycle", Cycle)
+    if request.lane != lane or request.cycle != cycle or not cycle.fresh(now):
+        raise Unmeasured("the lane's request is not for this lane and the current cycle, or the cycle is too old")
+    asked = own / "asked"
+    if asked.exists() and read_state(asked, Asked).cycle == cycle.id:
+        raise Unmeasured("the lane was already asked this cycle")
+    atomic_text(asked, Asked(cycle=cycle.id).model_dump_json())
     started = time.monotonic()
 
     def result(outcome: Doc) -> LaneResult:
-        return LaneResult.model_validate({**outcome, "cycle": request.cycle.id, "lane": lane,
+        return LaneResult.model_validate({**outcome, "cycle": cycle.id, "lane": lane,
                                           "elapsed_ms": int((time.monotonic() - started) * 1000)})
 
     try:
@@ -323,7 +334,7 @@ def lane_result(settings: RouterProbeSettings, lane: str, cycle: Cycle) -> mp.Pr
     try:
         own = checked_dir(checked_dir(settings.state_dir / "results", {0, os.geteuid()}) / lane)
         path = own / "result.json"
-        result = LaneResult.model_validate_json(path.read_text())
+        result = LaneResult.parse(path.read_text())
         if result.lane != lane or path.lstat().st_uid != own.lstat().st_uid:
             reason = "lane_result_invalid"
         elif result.cycle != cycle.id:
@@ -447,7 +458,7 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
          resolve: Callable[[str], Mapping[str, object]] | None = None,
          run_cli: Callable[[list[str], bytes], bytes] | None = None,
          native: NativeClient | None = None, api: Callable[..., mp.ProbeResult] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Router model probe (host steps).")
+    parser = ArgumentParser(description="Router model probe (host steps).")
     _ = parser.add_argument("--config", type=Path, required=True)
     _ = parser.add_argument("step", choices=("prepare", "agent", "native", "publish"))
     _ = parser.add_argument("agent_id", nargs="?")

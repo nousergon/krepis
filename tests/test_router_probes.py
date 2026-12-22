@@ -206,8 +206,9 @@ class Cur:
 
 
 #: Rows the deployed LiteLLM built for real requests; see the file for how they were captured.
-CAPTURED = json.loads((Path(__file__).parent / "fixtures" / "litellm_spend_rows.json").read_text())["rows"]
-COLUMNS = {se.SPEND_TABLE: {*se.SPEND_FIELDS, *se.ATTRIBUTION_COLUMNS, "api_key"},
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "litellm_spend_rows.json").read_text())
+CAPTURED, CALLER_TEXT = FIXTURE["rows"], FIXTURE["caller_text"]
+COLUMNS = {se.SPEND_TABLE: {*se.SPEND_FIELDS, *se.ATTRIBUTION_COLUMNS, "api_key", "end_user"},
            se.TOKEN_TABLE: {*se.TOKEN_FIELDS, "token", "key_name"}}
 
 
@@ -646,6 +647,8 @@ NO_THINKING = _events(_message("391"), {"type": "turn.completed", "usage": {}})
     (_events({"type": "turn.failed"}), True, "agent_failed"),
     (_events({"type": "error", "message": "Reconnecting... 1/5"}, _message("391"), {"type": "turn.completed"}), True, None),
     (_events({"type": "error", "message": "gave up"}), False, "stream_broken"),
+    # json keeps the last of two equal keys, which would read a failed turn as a completed one
+    (_events(_message("391")) + b'\n{"type": "turn.failed", "type": "turn.completed", "usage": {}}', False, "stream_broken"),
     (RIGHT, True, None),
     (RIGHT.replace(b"391", "391\u2028".encode()), True, None),  # JSON may hold it unescaped; it ends no line
 ])
@@ -921,8 +924,21 @@ def test_a_result_not_bound_to_this_lane_and_cycle_is_unmeasured(tmp_path, damag
     assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
     path = lanes.state / "results" / "codex-sub" / "result.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), **damage}))
+    _codex_unmeasured(lanes)
+
+
+def _codex_unmeasured(lanes):
     code, status, rows = lanes.publish()
     assert (code, status, rows["codex-sub"]["status"]) == (2, "error", "unavailable")
+
+
+def test_a_result_that_says_two_things_is_unmeasured(tmp_path):
+    lanes = Lanes(tmp_path)
+    assert (lanes.prepare(), lanes.agent(_events(_message("392"), {"type": "turn.completed"})), lanes.native()) == (0, EXIT_FINDING, 0)
+    path = lanes.state / "results" / "codex-sub" / "result.json"
+    path.write_text(path.read_text().replace("{", '{"reason":"wrong_answer",', 1).replace('"reason":"wrong_answer","thinking"', '"reason":null,"thinking"'))
+    assert json.loads(path.read_text())["reason"] is None
+    _codex_unmeasured(lanes)
 
 
 @pytest.mark.parametrize(("client", "first"), [
@@ -930,15 +946,11 @@ def test_a_result_not_bound_to_this_lane_and_cycle_is_unmeasured(tmp_path, damag
 def test_a_native_cycle_is_submitted_once_whatever_the_first_run_did(tmp_path, client, first):
     lanes = Lanes(tmp_path)
     assert lanes.prepare() == 0
-    claims = lanes.state / "results" / "claude-sub"
-    for stamp in ("20200101T000000Z", "20990101T000000Z"):  # the last by an overlapping run of a later cycle
-        (claims / f"{stamp}-{'0' * 32}.claim").touch()
     assert lanes.native(client) == first
     assert lanes.native(client) == 2 and len(client.sent) == 1
     lanes.agent()
     assert lanes.publish()[0] == first  # the first run's result stands
     assert lanes.prepare() == 0 and lanes.native(client) == first and len(client.sent) == 2
-    assert {p.name[:4] for p in claims.glob("*.claim")} == {"2099", f"{datetime.now(timezone.utc):%Y}"}
 
 
 def test_a_submit_killed_before_it_wrote_a_result_is_not_repeated(tmp_path):
@@ -947,6 +959,96 @@ def test_a_submit_killed_before_it_wrote_a_result_is_not_repeated(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         lanes.native(client)
     assert lanes.native(client) == 2 and len(client.sent) == 1
+
+
+@pytest.mark.parametrize("paused_at", ["request read", "asked", "sent"])
+def test_a_run_paused_across_a_cycle_change_never_sends_twice_or_replaces_a_newer_result(tmp_path, monkeypatch, paused_at):
+    """One run of cycle A stops at that point; another run of A, then cycle B's prepare and run, start meanwhile."""
+    lanes, sent, codes, results = Lanes(tmp_path), [], {}, []
+    result_file = lanes.state / "results" / "claude-sub" / "result.json"
+    paused, go, first = threading.Event(), threading.Event(), threading.get_ident()
+
+    def pause(where):
+        if where == paused_at and threading.get_ident() == first:
+            paused.set()
+            assert go.wait(20)
+
+    class Client(Native):
+        def submit(self, request_id, content):
+            sent.append(request_id)
+            pause("sent")
+            return super().submit(request_id, content)
+
+    def after(real, where, name):
+        def call(path, arg):
+            out = real(path, arg)
+            pause(where) if path.name == name else None
+            results.append(json.loads(arg)["cycle"]) if path == result_file else None
+            return out
+        return call
+    monkeypatch.setattr(host, "read_state", after(host.read_state, "request read", "claude-sub.json"))
+    monkeypatch.setattr(host, "atomic_text", after(host.atomic_text, "asked", "asked"))
+
+    def start(name):
+        def run():
+            nonlocal first
+            first = threading.get_ident() if name == "A" else first
+            codes[name] = lanes.native(Client())
+        thread = threading.Thread(target=run)
+        thread.start()
+        return thread
+    cycle = lambda: json.loads((lanes.state / "requests" / "cycle").read_text())["id"]
+    assert lanes.prepare() == 0
+    a = cycle()
+    threads = [start("A")]
+    assert paused.wait(20)
+    threads.append(start("A again"))
+    threads[1].join(0.2)
+    assert lanes.prepare() == 0
+    b = cycle()
+    threads.append(start("B"))
+    threads[2].join(0.2)
+    assert codes == {}  # both wait for the lane
+    go.set()
+    for thread in threads:
+        thread.join(20)
+    # Whichever of the two waiting runs is first asks B; the other finds it asked.
+    assert sorted([codes["A again"], codes["B"]]) == [0, 2]
+    done = [b] if paused_at == "request read" else [a, b]  # A's cycle was replaced before it asked: it does not
+    assert (codes["A"], sent, results) == (2 if done == [b] else 0, [f"model-probe-{c}" for c in done], done)
+    assert (lanes.agent(), lanes.publish()[0]) == (0, 0)
+
+
+@pytest.mark.parametrize("text", ["", "{}", "[]", '{"cycle": "x", "cycle": "y"}'])
+def test_a_lane_that_cannot_tell_what_it_was_asked_sends_nothing(tmp_path, text):
+    lanes, client = Lanes(tmp_path), Native()
+    assert lanes.prepare() == 0
+    (lanes.state / "results" / "claude-sub" / "asked").write_text(text)
+    assert lanes.native(client) == 2 and client.sent == []
+
+
+@pytest.mark.parametrize("killed_at", ["claude-sub", "codex-sub", "cycle"])
+def test_a_lane_is_not_asked_for_a_cycle_that_prepare_did_not_finish(tmp_path, monkeypatch, killed_at):
+    """Such a cycle is never published, and a request the kill left behind may be an older cycle's."""
+    lanes, client, real = Lanes(tmp_path), Native(), host.atomic_text
+    assert lanes.prepare() == 0  # an earlier cycle, whose lane never ran
+
+    def write(path, text):
+        if path.stem == killed_at:
+            raise KeyboardInterrupt
+        real(path, text)
+    with monkeypatch.context() as broken, pytest.raises(KeyboardInterrupt):
+        broken.setattr(host, "atomic_text", write)
+        lanes.prepare()
+    assert lanes.native(client) == 2 and client.sent == []
+    assert (lanes.prepare(), lanes.native(client), len(client.sent)) == (0, 0, 1)
+
+
+def test_a_lane_whose_request_failed_is_not_asked_an_older_one(tmp_path):
+    lanes, ran = Lanes(tmp_path), []
+    assert lanes.prepare() == 0
+    assert lanes.step("prepare", resolve=_raise) == 2
+    assert lanes.step("agent", "codex-sub", run_cli=lambda a, s: ran.append(a) or RIGHT) == 2 and ran == []
 
 
 @pytest.mark.parametrize("lane", ["no lane", "empty stream", "native refusal", "client preflight"])
@@ -1005,7 +1107,10 @@ def _leak_model_probe(tmp_path, rec):
 def _leak_export(tmp_path, rec):
     key = hashlib.sha256(SENTINEL.encode()).hexdigest()
     meta = {"user_api_key_alias": "probe", "user_api_key": key}
-    rows = [_spend(api_key=key, meta=meta)]
+    rows = [_spend(api_key=key, meta=meta), *({**row, "api_key": key, "startTime": YESTERDAY} for row in CALLER_TEXT.values())]
+    # LiteLLM keeps the caller's text in all of these, so none of them may pass unchecked.
+    assert {c for row in CALLER_TEXT.values() for c, v in row.items() if SENTINEL in str(v)} == {
+        "request_id", "call_type", "model", "model_group", "custom_llm_provider", "cache_hit", "end_user", "request_tags", "metadata"}
     keys = [{**KEYS[0], "token": key, "key_name": f"sk-...{SENTINEL[-4:]}", "key_alias": "probe"}]
     payload, code, _, ok = _export(tmp_path, rows, keys)
     assert code == 0 and payload["spend_records"][0]["consumer"] == payload["consumer_records"][0]["consumer"] == "probe"
@@ -1060,6 +1165,32 @@ def test_calls_for_a_name_the_router_lacks_are_counted_and_the_callers_text_is_n
     assert "gone-group" not in out and "please answer" not in out
 
 
+@pytest.mark.parametrize(("field", "kept", "refused"), [
+    ("callsite_id", ["krepis.model_probe", "research.rank.v1", "a-b/c:d_e"],
+     ["jane.doe@example.net", "Prose with spaces", "sk-a1b2c3d4e5f6a7b8", "0af76519-16cd-43dd-8448-eb211c80319c",
+      "averyveryverylongword", "a.b\n", "a..b", "-".join(["word"] * 14), "", 7]),
+    ("trace_id", ["0af7651916cd43dd8448eb211c80319c"], ["0AF7651916CD43DD8448EB211C80319C", "0af7651916cd43dd8448eb211c80319c\n", "t1"]),
+    ("span_id", ["00f067aa0ba902b7"], ["00f067aa0ba902b", "a span"]),
+    ("run_id", [], ["run-1"]),
+])
+def test_what_a_request_declares_is_kept_only_in_its_shape(tmp_path, field, kept, refused):
+    rows = [_spend(meta={"spend_logs_metadata": {field: value}}) for value in [*kept, *refused]]
+    if field == "callsite_id":
+        rows += [_spend(request_tags=[f"callsite:{value}"]) for value in [*kept, *refused]]
+        kept, refused = kept * 2, refused * 2
+    payload, _, _, _ = _export(tmp_path, rows)
+    got = [r.get(field) for r in payload["spend_records"] if r.get(field) is not None]
+    assert (got, len(payload["spend_records"])) == (kept, len(kept) + len(refused))
+
+
+def test_a_failed_call_whose_caller_named_its_own_group_counts_for_the_name_it_asked_for(tmp_path):
+    """LiteLLM lets a refused request's own metadata replace the group; the name it asked for still counts."""
+    refused = {**CALLER_TEXT["budget_refused_name_not_offered"], "model": "low", "api_key": None, "startTime": YESTERDAY}
+    payload, code, found, _ = _export(tmp_path, [refused] * 10)
+    assert (code, list(found)) == (EXIT_FINDING, ["traffic:low:2026-12-20"])
+    assert len({r["request_id_sha256"] for r in payload["spend_records"]}) == 1
+
+
 @pytest.mark.parametrize("calls", [1, 10])
 def test_a_day_whose_calls_were_all_refused_is_unmeasured(tmp_path, calls):
     _, code, found, rec = _export(tmp_path, [_spend("name_not_offered")] * calls)
@@ -1104,13 +1235,14 @@ def test_a_chaos_target_fails_by_design(tmp_path):
 
 @pytest.mark.parametrize("served", ["openai/m-alpha", "m-alpha", "openai/M-Alpha"])
 def test_a_zero_priced_call_is_found_beside_paid_ones_however_the_model_is_spelled(tmp_path, served):
-    zero = _spend(spend=0, model=served, request_tags=["callsite:cs-1"],
-                  meta={"spend_logs_metadata": {"trace_id": "t1"}})
+    zero = _spend(spend=0, model=served, request_tags=["callsite:research.rank-v1"],
+                  meta={"spend_logs_metadata": {"trace_id": "0af7651916cd43dd8448eb211c80319c"}})
     payload, code, found, _ = _export(tmp_path, [zero, _spend(), _spend(spend=0, cache_hit="True")])
     assert (code, list(found)) == (EXIT_FINDING, ["zero_priced:openai/m-alpha:2026-12-20"])
     assert payload["days"][0]["zero_priced"]["openai/m-alpha"]["calls"] == 1
     row = payload["spend_records"][0]
-    assert "metadata" not in row and (row["callsite_id"], row["trace_id"]) == ("cs-1", "t1")
+    assert "metadata" not in row and (row["callsite_id"], row["trace_id"]) == (
+        "research.rank-v1", "0af7651916cd43dd8448eb211c80319c")
 
 
 def _alpha(**over):
@@ -1216,6 +1348,50 @@ def test_an_unusable_covered_through_is_named_and_kept(tmp_path, text):
     _, code, found, rec = _export(tmp_path, [_spend()])
     assert (code, rec.checks[0]["status"], path.read_text()) == (2, "error", text)
     assert "state file covered_through" in found["input"]
+
+
+@pytest.mark.parametrize("cli", CLIS)
+@pytest.mark.parametrize("file", ["settings", "registry"])
+def test_a_config_that_repeats_a_key_is_refused(tmp_path, monkeypatch, cli, file):
+    """PyYAML keeps the last one, so a second ``models`` or ``skipped_lanes`` would quietly shrink what is owed."""
+    real = _settings
+
+    def doubled(*args, **kw):
+        path = real(*args, **kw)
+        target = path if file == "settings" else tmp_path / "registry.yaml"
+        key, _, value = target.read_text().partition(":")
+        target.write_text(f"{key}: {SENTINEL}\n{key}:{value}")
+        return path
+    if cli == "model_probe":
+        assert host.main(["--config", str(real(tmp_path)), "prepare"]) == 0
+    monkeypatch.setattr(sys.modules[__name__], "_settings", doubled)
+    rec, cfg = Recorder(), str(doubled(tmp_path))
+    argv = ["--config", cfg] + (["publish"] if cli == "model_probe" else [])
+    module = {"funded_depth": fd, "model_probe": host, "spend_export": se}[cli]
+    more = {"funded_depth": {"router": _router(["alpha", "beta"], {})}, "model_probe": {"api": _answers()}}.get(cli, {})
+    assert module.main(argv, io=rec.io(), **more) == 2
+    assert SENTINEL not in repr(rec.checks) and [c["status"] for c in rec.checks] == ["error"] * (file == "registry")
+    assert rec.sql == []  # refused before anything was read or written
+
+
+@pytest.mark.parametrize("argv", [["--SENT"], ["--config"], ["--config", "x", "SENT"], ["--config", "x", "agent", "a", "SENT"]])
+@pytest.mark.parametrize("module", [fd, host, se])
+def test_a_refused_command_line_is_not_repeated(module, argv, capsys):
+    with pytest.raises(SystemExit) as refused:
+        module.main([a.replace("SENT", SENTINEL) for a in argv])
+    assert refused.value.code == 2 and SENTINEL not in "".join(capsys.readouterr())
+
+
+def test_an_offer_that_repeats_its_list_is_refused(tmp_path, monkeypatch):
+    """The second list would hide a model that the router offers and nobody declared."""
+    import krepis.http_retry
+    monkeypatch.setitem(sys.modules, "nousergon_lib.llm_endpoint_probe", SimpleNamespace())
+    body = b'{"data": [{"id": "alpha"}, {"id": "rogue"}], "data": [{"id": "alpha"}]}'
+    monkeypatch.setattr(krepis.http_retry, "request_with_retry",
+                        lambda *a, **k: SimpleNamespace(content=body, raise_for_status=lambda: None))
+    settings = RouterProbeSettings.load(_settings(tmp_path))
+    with pytest.raises(ValueError):
+        fd.live_router(settings, "k").list_models()
 
 
 def test_settings_are_the_one_home_of_router_env(tmp_path):
