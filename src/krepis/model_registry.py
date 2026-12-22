@@ -909,12 +909,12 @@ def _repeated(values: Iterable[str]) -> List[str]:
 
 
 def _membership_problems(rows: List[ModelRow], groups: Dict[str, List[str]]) -> List[str]:
-    """Row declarations and member lists must agree in both directions.
+    """``model_groups`` alone says which rows a group has, in fallback order.
 
-    A row may serve several groups, so ``group`` names its home group: the home
-    group lists the row, and every listed row has a home. A row left out on
-    purpose names the group and the reason instead, and is in no list. Problems
-    name places only: ``<n>`` is the nth key of a mapping, counted from 0.
+    What a row repeats of it is read by nothing and optional, but must agree: a
+    group the row names lists it, and a row that says it was left out is in no
+    list. Problems name places only: ``<n>`` is the nth key of a mapping,
+    counted from 0.
     """
     by_id = {row.id: row for row in rows}
     listed = {mid for members in groups.values() for mid in members}
@@ -925,9 +925,7 @@ def _membership_problems(rows: List[ModelRow], groups: Dict[str, List[str]]) -> 
         if _repeated(members):
             problems.append(f"{where} lists a model twice")
         problems += [
-            f"{where}.{index} is an unknown model" if mid not in by_id
-            else f"{where}.{index} declares no home group"
-            for index, mid in enumerate(members) if mid not in by_id or by_id[mid].group is None
+            f"{where}.{index} is an unknown model" for index, mid in enumerate(members) if mid not in by_id
         ]
     for index, row in enumerate(rows):
         if row.group is not None and row.id not in groups.get(row.group, []):

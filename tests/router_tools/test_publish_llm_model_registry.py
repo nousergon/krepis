@@ -186,8 +186,6 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         edited("high: [alpha, beta]", "high: [alpha]"), "models.1 declares a group that does not list it"),
     "row without its role": (edited("id: beta, group_role: fallback", "id: beta, group_role: null"),
                              "models.1 needs both group and group_role"),
-    "listed row without a home group": (edited("id: beta, group_role: fallback", "id: beta, group: null, group_role: null"),
-                                        "model_groups <0>.1 declares no home group"),
     "row excluded from an unknown group": (
         edited("excluded_from_group: high", "excluded_from_group: LEAKED"), "models.2 is excluded from an unknown group"),
     "row excluded without a reason": (edited("excluded_from_group_reason: |\n      Superseded.", "notes: LEAKED"),
@@ -250,6 +248,20 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
 def test_the_row_that_the_damaged_rows_vary_is_published(world):
     world.source.write_text(with_extra("cost_per_1m_input: 1"), encoding="utf-8")
     assert world.run() == 0
+
+
+def test_a_registry_without_the_fields_that_no_reader_uses_is_published(world):
+    slim = edited("    group: high\n    group_role: primary\n", "").replace(
+        "id: beta, group_role: fallback", "id: beta").replace(", group: null, group_role: null", "")
+    slim = slim[:slim.index("    excluded_from_group:")] + slim[slim.index("  # The model for private"):]
+    slim = slim[:slim.index("provider_billing:")] + slim[slim.index("native_registry:"):]
+    rows = yaml.safe_load(slim)["models"]
+    assert not {"group", "group_role", "excluded_from_group", "excluded_from_group_reason", "max_context_tokens",
+                "max_output_tokens", "api_key_env", "notes"} & {field for row in rows for field in row}
+    assert "provider_billing" not in yaml.safe_load(slim)
+    world.source.write_text(slim, encoding="utf-8")
+    assert world.run() == 0
+    assert yaml.safe_load(world.get())["model_groups"] == {"high": ["alpha", "beta"]}
 
 
 @pytest.mark.parametrize("text, reason", REFUSED.values(), ids=REFUSED)
