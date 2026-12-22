@@ -58,6 +58,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import (
     TYPE_CHECKING, Annotated, Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast, get_args,
@@ -571,7 +572,7 @@ class Strict(BaseModel):
 def _url(value: str) -> str:
     try:
         parts = urlsplit(value)
-        valid = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+        valid = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0 and not re.search(r"\s", value)
     except ValueError:  # its text quotes the URL
         valid = False
     if not valid:
@@ -627,19 +628,6 @@ class RequestParams(Strict):
     cache_control: Optional[bool] = None
 
 
-class Endpoints(Strict):
-    """Base URL per wire format."""
-
-    openai: Optional[Url] = None
-    anthropic: Optional[Url] = None
-
-    @model_validator(mode="after")
-    def _one_wire(self) -> "Endpoints":
-        if self.openai is None and self.anthropic is None:
-            raise refused("declare the base URL of at least one wire")
-        return self
-
-
 class ThinkingLevels(Strict):
     wire: Literal["openai", "anthropic"]
     default: Name
@@ -666,7 +654,9 @@ class ModelRow(Strict):
     model: Name
     status: Status
     reachable_from: List[ExecContext] = Field(min_length=1)
-    endpoints: Endpoints
+    #: Base URL per wire. Never blank: readers go by the key, and a client given
+    #: an empty URL calls its default address, past the egress proxy.
+    endpoints: Dict[Literal["openai", "anthropic"], Url] = Field(min_length=1)
     params: RequestParams
     capabilities: Capabilities
     execution_transport: Optional[Literal["api"]] = None
@@ -879,7 +869,8 @@ class ModelRegistryDocument(Strict):
             public, private = by_id.get(visibility.public), by_id.get(visibility.private)
             if (group not in self.model_groups or public is None or private is None
                     or not public.status == private.status == "active" or public.provider == private.provider
-                    or (public.upstream_host is not None and public.upstream_host == private.upstream_host)):
+                    or None in (public.upstream_host, private.upstream_host)
+                    or public.upstream_host == private.upstream_host):
                 problems.append(f"group_visibility <{index}> needs a known group and two active models "
                                 + "with different providers and hosts")
         for index, exemption in enumerate(self.group_disjointness_exemptions):

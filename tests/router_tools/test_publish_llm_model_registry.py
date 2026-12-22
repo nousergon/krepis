@@ -177,6 +177,11 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         with_row('{<<: *row, id: extra, native_egress: "true"}'), "native_egress: bool_type"),
     "endpoint left empty, which the resolver takes as past the proxy": (
         with_row('{<<: *row, id: extra, endpoints: {openai: ""}}'), "expected an absolute http or https URL"),
+    "wire without an address, which readers go by": (
+        with_extra("endpoints: {openai: 'https://example.com', anthropic: null}"), "models.<key>.endpoints.<key>: string_type"),
+    "address with a blank before it": (
+        with_extra("endpoints: {openai: ' https://example.com'}"), "expected an absolute http or https URL"),
+    "row without any wire": (with_extra("endpoints: {}"), "models.<key>.endpoints: too_short"),
     "group with an unknown model": (
         edited("high: [alpha, beta]", "high: [alpha, beta, LEAKED]"), "model_groups <0>.2 is an unknown model"),
     "group with one model twice": (
@@ -198,6 +203,8 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         edited("id: outside, provider: example-two", "id: outside, provider: example-one"), VISIBILITY),
     "visibility that sends private work to the public host": (
         edited("upstream_host: other.example.com", "upstream_host: example.com"), VISIBILITY),
+    "visibility that does not say which host private work reaches": (
+        edited("upstream_host: other.example.com", "upstream_host: null"), VISIBILITY),
     "visibility of an unknown group": (
         edited("group_visibility:\n  high:", "group_visibility:\n  LEAKED:"), VISIBILITY),
     "visibility of a retired model": (edited("private: outside", "private: old"), VISIBILITY),
