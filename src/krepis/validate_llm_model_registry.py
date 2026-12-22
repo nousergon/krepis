@@ -9,8 +9,7 @@ row, group and policy name is an owed item.
 ``--inputs`` is the operator's policy, a :class:`ModelInputs` document.
 ``--ports`` is a mapping whose ``services`` list gives each listener's
 ``status`` and ``port``; its other fields belong to that file's own validator.
-``--api-output`` writes the registry without its native and agent sections, on
-a pass only. Exit status follows :mod:`krepis._registry_check`.
+Exit status follows :mod:`krepis._registry_check`.
 """
 
 from __future__ import annotations
@@ -22,7 +21,6 @@ from pathlib import Path
 from typing import Annotated, List, Optional, cast, get_args
 from urllib.parse import urlsplit
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ._registry_check import InputError, Ledger, load, run_check
@@ -199,7 +197,7 @@ def _check_disjoint(ledger: Ledger, registry: ModelRegistryDocument, pair: List[
         _ = ledger.expect(item, expires is not None and today <= expires, (
             f"{item}: both reach {'/'.join(route)}, so a model grades its own output; "
             + ("its exemption expired" if expires else "separate the groups or add a dated exemption")))
-    _ = ledger.expect(item, not exempt, f"{item}: exemptions no longer needed: {sorted(exempt)}")
+    _ = ledger.expect(item, not exempt, f"{item}: {len(exempt)} exemption(s) no longer needed")
     names = [{row.model.rsplit("/", 1)[-1].lower() for row in rows} for rows in (first, second)]
     alike = names[0] & names[1] - {model.rsplit("/", 1)[-1].lower() for _, model in routes}
     if alike:
@@ -212,9 +210,8 @@ def check(ledger: Ledger, registry_path: Path, inputs_path: Path, callsites_path
     callsites = load(callsites_path, CallsiteRegistryDocument.model_validate).callsites
     services = load(ports_path, _Ports.model_validate).services
     groups, by_id = registry.model_groups, {row.id: row for row in registry.models}
-    unknown = sorted(set(inputs.disjoint_groups) - set(groups))
-    if unknown:
-        raise InputError(inputs_path, f"names groups the registry does not declare: {unknown}")
+    if not set(inputs.disjoint_groups) <= set(groups):
+        raise InputError(inputs_path, "disjoint_groups names a group the registry does not declare")
     ports = {service.port for service in services if service.status == "active"}
 
     for row in registry.models:
@@ -230,7 +227,7 @@ def check(ledger: Ledger, registry_path: Path, inputs_path: Path, callsites_path
             continue
         item = f"callsite {site.id}"
         ledger.owe(item)
-        if ledger.expect(item, site.model_group in groups, f"{item}: unknown model group {site.model_group!r}"):
+        if ledger.expect(item, site.model_group in groups, f"{item}: model_group is not in the model registry"):
             required[site.model_group] |= {
                 capability for capability in ROUTABLE_CAPABILITIES if getattr(site, _CONSUMER_FLAG[capability])}
     routable = {
@@ -255,38 +252,16 @@ def check(ledger: Ledger, registry_path: Path, inputs_path: Path, callsites_path
             _ = ledger.expect(f"group {group}", not active.isdisjoint(members), f"agent group {group!r} has no active member")
 
 
-def write_api_registry(source: Path, destination: Path) -> None:
-    """Write the registry an API-only reader gets: no native or agent section."""
-    def raw(value: object) -> dict[str, object]:
-        _ = ModelRegistryDocument.model_validate(value)
-        return cast("dict[str, object]", value)
-
-    sections = {
-        key: value for key, value in load(source, raw).items()
-        if key not in ("native_registry", "agent_registry")
-    }
-    text = yaml.safe_dump(sections, sort_keys=False, allow_unicode=True)
-    try:
-        _ = destination.write_text(text, encoding="utf-8")
-    except OSError as exc:
-        raise InputError(destination, exc.strerror or type(exc).__name__) from exc
-
-
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Validate a model registry.")
     parser.add_argument("--registry", type=Path, required=True)
     parser.add_argument("--callsites", type=Path, required=True)
     parser.add_argument("--ports", type=Path, required=True)
     parser.add_argument("--inputs", type=Path, required=True)
-    parser.add_argument("--api-output", type=Path)
     args = parser.parse_args(argv)
-    registry, output = cast(Path, args.registry), cast("Optional[Path]", args.api_output)
-    return run_check(
-        "registry entries",
-        lambda ledger: check(
-            ledger, registry, cast(Path, args.inputs), cast(Path, args.callsites), cast(Path, args.ports)),
-        (lambda: write_api_registry(registry, output)) if output is not None else None,
-    )
+    return run_check("registry entries", lambda ledger: check(
+        ledger, cast(Path, args.registry), cast(Path, args.inputs), cast(Path, args.callsites),
+        cast(Path, args.ports)))
 
 
 if __name__ == "__main__":
