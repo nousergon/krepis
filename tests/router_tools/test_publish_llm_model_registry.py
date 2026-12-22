@@ -43,6 +43,8 @@ DENIED = ClientError({"Error": {"Code": "AccessDenied", "Message": "LEAKED"},
 class Publisher:
     """``nousergon_lib.fleet_check_result``'s contract: a failed write is swallowed and gives None."""
 
+    CHECKS_PREFIX = "checks/"
+
     def __init__(self, s3):
         self.s3 = s3
         self.written = []
@@ -169,6 +171,8 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         edited("deprecated\n    reachable_from", "deprecated\n    reachable_form"), "models.<key>.reachable_from: missing"),
     "native_egress as text, which readers take as false": (
         with_row('{<<: *row, id: extra, native_egress: "true"}'), "native_egress: bool_type"),
+    "endpoint left empty, which the resolver takes as past the proxy": (
+        with_row('{<<: *row, id: extra, endpoints: {openai: ""}}'), "endpoints.<key>: string_pattern_mismatch"),
     "group with an unknown model": (
         edited("high: [alpha, beta]", "high: [alpha, beta, LEAKED]"), "model_groups <0>.2 is an unknown model"),
     "group with one model twice": (
@@ -357,9 +361,10 @@ VALID = json.loads(SETTINGS.read_text())
     json.dumps({**VALID, "check_id": "LEAKED/check"}), json.dumps({**VALID, "registry_uri": "s3://LEAKED/key/"}),
     json.dumps({**VALID, "cadence_minutes": 0}), json.dumps({**VALID, "label": ""}),
     json.dumps({**VALID, "failure_impact": ""}),
+    json.dumps({**VALID, "registry_uri": f"s3://{BUCKET}/{CHECK_KEY}"}),
     json.dumps(VALID)[:-1] + ', "label": "LEAKED"}',
 ], ids=["empty", "list", "cut off", "unknown field", "no readers", "nested check id", "prefix",
-        "no cadence", "no label", "no impact", "repeated key"])
+        "no cadence", "no label", "no impact", "where the check record goes", "repeated key"])
 def test_unusable_settings_stop_the_run_before_it_publishes(world, tmp_path, capfd, text):
     settings = tmp_path / "settings.json"
     settings.write_text(text)

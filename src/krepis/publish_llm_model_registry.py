@@ -64,6 +64,8 @@ class Envelope(TypedDict):
 
 
 class EnvelopePublisher(Protocol):
+    CHECKS_PREFIX: str
+
     def build(self, *, check_id: str, label: str, cadence_minutes: int, status: str, summary: str,
               findings: list[Finding]) -> Envelope: ...
 
@@ -214,7 +216,11 @@ def main(argv: list[str] | None = None) -> int:
 
     dry_run = cast(bool, args.dry_run)
     try:
-        check = Check(settings, _publisher(), dry_run=dry_run)
+        publisher = _publisher()
+        # In any bucket: a check record would replace the registry, after it was read back as right.
+        if publisher.CHECKS_PREFIX in parse_s3_uri(settings.registry_uri)[1]:
+            parser.refuse("the settings were refused: registry_uri is among the check records")
+        check = Check(settings, publisher, dry_run=dry_run)
         try:
             body = api_projection(cast(Path, args.registry))
         except Exception as error:  # Whatever was wrong with the source, it is not published.

@@ -46,6 +46,7 @@ class ModelRow(Strict):
     model: Name
     status: Status
     reachable_from: List[Literal["laptop", "ec2", "lambda", "ci"]] = Field(min_length=1)
+    # Never "": the resolver reads that as the SDK's default address, past the egress proxy.
     endpoints: Dict[Literal["openai", "anthropic"], Name] = Field(min_length=1)
     params: Dict[str, object]
     capabilities: Dict[str, object]
