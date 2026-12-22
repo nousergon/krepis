@@ -61,6 +61,9 @@ CASES: dict[str, tuple[list[Any], int, str]] = {
     "a later page is refused": ([GOOD[0], "AccessDeniedException"], 2, "stopped the check"),
     "the first page is refused": (["AccessDeniedException"], 2, "stopped the check"),
     "a page has no function list": ([GOOD[0], {}], 2, "stopped the check"),
+    "a clean version comes back without its number":
+        ([*GOOD, [{key: value for key, value in function("late").items() if key != "Version"}]], 2, "stopped the check"),
+    "a page repeats a version, so another may be missing": ([*GOOD, GOOD[1]], 2, "a function version came back twice"),
     "no function came back": ([[]], 2, "no function came back"),
     "an environment cannot be decrypted": ([*GOOD, [function("sealed", **ERROR)]], 2, "function sealed in us-east-1: Lambda could not"),
     "an old version's environment cannot be decrypted":

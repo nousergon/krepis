@@ -10,7 +10,7 @@ under another name, or one read from a secret store at run time, is not seen.
 
 ``--inputs`` is the operator's policy, a :class:`CustodyInputs` document. Exit
 status follows :mod:`krepis._registry_check`: a failed page, a region with no
-function, another account or an environment that Lambda could not read is 2.
+function, a repeated version, another account or an unreadable environment is 2.
 """
 
 from __future__ import annotations
@@ -68,12 +68,16 @@ def _check_region(ledger: Ledger, region: str, inputs: CustodyInputs) -> Set[Tup
     client = cast(_Lambda, boto3.client("lambda", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # untyped SDK
     allowed = {(entry.function, entry.variable) for entry in inputs.allowed if entry.region == region}
     held: Dict[str, Dict[str, List[str]]] = {}
+    listed: Set[Tuple[str, str]] = set()
     for page in client.get_paginator("list_functions").paginate(FunctionVersion="ALL"):
         for function in cast("List[Mapping[str, object]]", page["Functions"]):
-            name = cast(str, function["FunctionName"])
+            name, version = cast(str, function["FunctionName"]), cast(str, function["Version"])
             item = f"function {name} in {region}"
             if cast(str, function["FunctionArn"]).split(":")[4] != inputs.account_id:
                 raise InputError("account_id", "these AWS credentials belong to another account")
+            if (name, version) in listed:
+                raise InputError(region, "a function version came back twice, so another may be missing")
+            listed.add((name, version))
             if name not in held:
                 ledger.owe(item)
                 held[name] = {}
@@ -82,7 +86,7 @@ def _check_region(ledger: Ledger, region: str, inputs: CustodyInputs) -> Set[Tup
                 ledger.leave(item, "Lambda could not read the environment of one of its versions")
                 continue
             for variable in set(environment["Variables"]).intersection(inputs.credential_names):
-                held[name].setdefault(variable, []).append(cast(str, function["Version"]))
+                held[name].setdefault(variable, []).append(version)
     if not held:
         raise InputError(region, "no function came back")
     for name, variables in held.items():
