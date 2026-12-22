@@ -211,7 +211,7 @@ def test_main_refuses_without_live(tmp_path):
     assert not (tmp_path / "r.json").exists()
 
 
-def test_local_egress_400_message_is_redacted_and_bounded(monkeypatch):
+def test_a_refused_call_records_its_status_and_no_provider_text(monkeypatch):
     from krepis.llm_errors import PermanentContractError
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
     secret = "sk-" + "a" * 40
@@ -221,9 +221,8 @@ def test_local_egress_400_message_is_redacted_and_bounded(monkeypatch):
                              client_factory=lambda s: FakeClient([exc]))
     call = got.calls[0]
     assert call["http_status"] == 400
-    assert len(call["error_message"]) <= 200
-    assert secret not in str(mp.build_record([got]))
-    assert "missing" in got.detail and "header" in got.detail
+    record = str(mp.build_record([got]))
+    assert secret not in record and "upstream header" not in record
     assert "HTTP 400" in got.detail
 
 

@@ -190,7 +190,7 @@ jobs:
             fi
           fi
 
-      - name: Smoke-test the installed registry publisher
+      - name: Smoke-test the installed router tools
         if: matrix.python-version == '3.9' || matrix.python-version == '3.12'
         env:
           AWS_EC2_METADATA_DISABLED: "true"
@@ -207,6 +207,12 @@ jobs:
               --dry-run > "$RUNNER_TEMP/router-tools-smoke.log" 2>&1; then
             echo "::error::Installed registry publisher dry run failed"
             exit 1
+          fi
+          # The extras the router probes' host installs, and nothing the test environment adds.
+          # The pinned openai SDK needs Python 3.10, so that host does too.
+          if [ "${{ matrix.python-version }}" = 3.12 ]; then
+            "$smoke_python" -m pip install --quiet "$GITHUB_WORKSPACE[router-tools,agent-slot-host,openai,anthropic]"
+            "$smoke_python" -I "$GITHUB_WORKSPACE/tests/router_tools/router_probes_smoke.py"
           fi
 
       - name: Run pytest

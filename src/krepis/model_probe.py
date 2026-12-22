@@ -47,7 +47,6 @@ import argparse
 import datetime as _dt
 import json
 import os
-import re
 import sys
 import tempfile
 import time
@@ -106,15 +105,14 @@ REASONS = (
     "no_qualified_route", "capacity_unavailable", "native_socket_unavailable",
     "native_response_unavailable", "readiness_invalid", "readiness_stale",
     "readiness_observation_failed", "readiness_reason_unavailable",
-    "cycle_missing", "lane_result_missing", "lane_result_invalid", "lane_not_run_this_cycle",
+    "lane_result_missing", "lane_result_invalid", "lane_not_run_this_cycle",
     "unsupported_probe_transport", "agent_lane_unavailable", "native_lane_unavailable",
-    "duplicate_probe_result",
 )
 
 
 @dataclass
 class ProbeResult:
-    """One model's outcome. HTTP error details are masked and bounded."""
+    """One model's outcome: reason codes, exception class names and HTTP status, never a provider body."""
 
     id: str
     kind: str  # "api" | "agent" | "native"
@@ -125,6 +123,11 @@ class ProbeResult:
     thinking: str = "not_declared"  # "observed" | "not_observed" | "not_declared" | "cli_internal"
     thinking_level: Optional[str] = None
     calls: List[Dict[str, object]] = field(default_factory=list)
+
+    @property
+    def measured(self) -> bool:
+        """Every call got an answer that could be graded. Anything less is unknown, not failed."""
+        return bool(self.calls) and all(call.get("measured") is True for call in self.calls)
 
 
 def grade_text(text: str, *, finish_reason: Optional[str] = None) -> Tuple[str, Optional[str]]:
@@ -197,17 +200,10 @@ def _error_reason(exc: BaseException) -> Tuple[str, str]:
     return "call_failed", type(exc).__name__
 
 
-def mask_secrets(text: str) -> str:
-    """Mask credential-length tokens before bounding diagnostic messages.
-
-    Matches the egress proxy's conservative forensic format; arbitrary provider
-    bodies may contain credentials that a known-secret pattern would miss.
-    """
-    return re.sub(r"\S{8,}", lambda m: f"{m[0][:4]}…{m[0][-2:]}[len={len(m[0])}]", text)
-
-
 def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, object]:
     """One completion; a dict describing it, with ``status``/``reason``."""
+    from .llm import BudgetExhaustedError, NullChoicesError, StreamIdleTimeoutError, StreamTotalTimeoutError
+
     started = time.monotonic()
     try:
         result = client.complete(
@@ -218,17 +214,16 @@ def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, 
         if stream and reason == "call_failed":
             reason = "stream_broken"
         status = getattr(exc, "status_code", None)
-        diagnostic: Dict[str, object] = {}
-        if isinstance(status, int):
-            message = str(getattr(exc, "cause_message", str(exc)))
-            diagnostic = {"http_status": status,
-                          "error_message": mask_secrets(message).replace("\n", " ")[:200]}
-        return {**diagnostic, "stream": stream, "status": "fail", "reason": reason, "error": name,
-                "elapsed_ms": int((time.monotonic() - started) * 1000)}
+        diagnostic: Dict[str, object] = {"http_status": status} if isinstance(status, int) else {}
+        # A status or a judged stream is an answer; an import, configuration or connection error is not.
+        measured = isinstance(status, int) or isinstance(
+            exc, (BudgetExhaustedError, NullChoicesError, StreamIdleTimeoutError, StreamTotalTimeoutError))
+        return {**diagnostic, "measured": measured, "stream": stream, "status": "fail", "reason": reason,
+                "error": name, "elapsed_ms": int((time.monotonic() - started) * 1000)}
     usage = result.usage
     status, reason = grade_text(result.text)
-    return {"stream": stream, "status": status, "reason": reason,
-            "served_model": result.model, "thinking_level": result.thinking_level,
+    return {"measured": True, "stream": stream, "status": status, "reason": reason,
+            "thinking_level": result.thinking_level,
             "output_tokens": int(usage.output_tokens or 0),
             "reasoning_tokens": int(usage.reasoning_tokens or 0),
             "elapsed_ms": int((time.monotonic() - started) * 1000)}
@@ -285,20 +280,18 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
 
 
 def _call_detail(call: Mapping[str, object]) -> str:
-    """``buffered: call_failed (ModuleNotFoundError)``: the mode, the reason
-    and, for a raised call, the exception's class name and masked HTTP cause.
+    """``buffered: call_failed (ModuleNotFoundError)``: the mode, the reason and,
+    for a raised call, the exception's class name and HTTP status.
 
-    The class name is what tells one shared cause from many: a run where every
-    model fails ``call_failed`` reads the same whether a provider is down or
-    the client could not import its transport SDK, and only the class says
-    which. HTTP failures also carry their status and masked, bounded cause;
-    masking happens before truncation so a clipped credential cannot escape.
+    The class name tells one shared cause from many: a run where every model
+    fails ``call_failed`` reads the same whether a provider is down or the
+    client could not import its transport SDK, and only the class says which.
     """
     mode = "stream" if call["stream"] else "buffered"
     error = call.get("error")
     detail = f"{mode}: {call['reason']}" + (f" ({error})" if error else "")
     if call.get("http_status") is not None:
-        detail += f" HTTP {call['http_status']}: {call['error_message']}"
+        detail += f" HTTP {call['http_status']}"
     return detail
 
 
@@ -322,7 +315,7 @@ def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, floa
         out.status, out.reason = result.status, result.reason
         if result.status == "ok":
             out.status, out.reason = grade_text(result.text)
-        out.calls = [{"stream": False, "status": out.status, "reason": out.reason,
+        out.calls = [{"measured": result.status == "ok", "stream": False, "status": out.status, "reason": out.reason,
                       "elapsed_ms": result.elapsed_ms, "usage_unknown": result.usage_unknown,
                       **result.usage}]
         return out
@@ -339,7 +332,7 @@ def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, floa
         out.status, out.reason, out.detail = "unavailable", "cli_not_installed", "cli not installed on this host"
         return out
     except Exception as exc:  # noqa: BLE001 - bounded: run_supervised never reports output
-        out.status, out.reason, out.detail = "fail", "agent_failed", str(exc)[:200]
+        out.status, out.reason, out.detail = "fail", "agent_failed", type(exc).__name__
         return out
     text = agent_answer_text(argv, stdout)
     elapsed = int((time.monotonic() - started) * 1000)
@@ -348,7 +341,7 @@ def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, floa
     else:
         out.status, reason = grade_text(text)
         out.reason = reason
-    out.calls = [{"stream": False, "status": out.status, "reason": out.reason, "elapsed_ms": elapsed}]
+    out.calls = [{"measured": text is not None, "stream": False, "status": out.status, "reason": out.reason, "elapsed_ms": elapsed}]
     return out
 
 
