@@ -35,14 +35,14 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from functools import partial
+from importlib import import_module
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import NoReturn, Protocol, cast
 
 import yaml
 
 from krepis import generate_litellm_proxy_config, model_registry
 from krepis.agent_slot.secret_files import ssm_secret
-from nousergon_lib.yaml_strict import safe_load_unique
 
 from .render import PROXY_UNIT
 from .settings import Router
@@ -60,6 +60,10 @@ PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.uti
 LITELLM_LOADS = ("import sys, yaml; from litellm import Router; config = yaml.safe_load(sys.stdin);"
                  " Router(model_list=config['model_list'], ignore_invalid_deployments=False,"
                  " **config['router_settings'])")
+
+
+class _StrictYaml(Protocol):
+    def safe_load_unique(self, text: str) -> object: ...
 
 
 class Refused(Exception):
@@ -109,8 +113,10 @@ def prepare() -> None:
 
 def _check_groups(path: Path) -> None:
     """Refuse a registry that the generator would turn into a config with models or groups missing."""
-    registry = model_registry.Registry(
-        path, cast("dict[str, object]", safe_load_unique(path.read_text(encoding="utf-8"))))
+    # The router-tools extra: krepis itself cannot depend on nousergon-lib, which depends on it.
+    strict_yaml = cast(_StrictYaml, import_module("nousergon_lib.yaml_strict"))
+    document = strict_yaml.safe_load_unique(path.read_text(encoding="utf-8"))
+    registry = model_registry.Registry(path, cast("dict[str, object]", document))
     if len(registry.models) != len(registry.doc.get("models") or []) or not all(registry.models):
         raise Refused("a registry row has no id, or shares it with another row")
     if not registry.groups:
