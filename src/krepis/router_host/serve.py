@@ -11,7 +11,7 @@ retries the process. A release calls these in order:
   config into the unit's runtime directory and execs litellm with a clean environment.
 - ``ready`` (the unit's start) returns once litellm itself listens on its port.
 
-Migrating apart from serving is litellm's own way to run several proxies on one key store. No
+Migrating apart from serving is what litellm's own deployment does in production. No
 start of the router migrates, so no stop, crash or rollback of it can interrupt a migration. If
 ``migrate`` is killed, or a migration fails in its SQL, litellm refuses to migrate again until a
 person has checked the database and run ``prisma migrate resolve``. Until then no new release
