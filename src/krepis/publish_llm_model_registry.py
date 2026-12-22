@@ -20,7 +20,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from yaml.nodes import MappingNode, ScalarNode
 
 from krepis import s3_surface
-from krepis.model_registry import Registry, entry_transport, load_agents
+from krepis._registry_gate import ModelRegistryDocument
+from krepis.model_registry import Registry, load_agents
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields, start_logging
 from krepis.spot_evidence import parse_s3_uri
@@ -96,15 +97,10 @@ def api_projection(path: Path) -> bytes:
     """The registry's own bytes without its private sections, or an error if that is not proven."""
     text = path.read_bytes().decode("utf-8")
     document = yaml_document(text)
-    if not isinstance(document, dict):
-        raise ValueError("the registry is not a mapping")
+    _ = ModelRegistryDocument.model_validate(document)
     sections = cast("dict[str, object]", document)
-    if any(not isinstance(sections.get(name), dict) for name in PRIVATE_SECTIONS):
-        raise ValueError("a private section is missing, so it may stand under another name")
-    registry = Registry(path, sections)
+    registry = Registry(path, sections)  # Safe to index now: every row has its own id.
     _ = load_agents(registry)
-    if any(entry_transport(row) != "api" for row in registry.models.values()):
-        raise ValueError("a native route stands among the API models")
     if not any(registry.iter_live_groups()):
         raise ValueError("no API group has a live model")
 
@@ -174,8 +170,9 @@ def publish(settings: PublishSettings, check: Check, body: bytes, event_name: st
     # The push run keeps the copy current. A scheduled run that finds another one has found a fault.
     drift = f"{uri} could not be shown to match the source when the scheduled run began" if (
         event_name == SCHEDULE and before != source) else None
-    if drift:  # Recorded first: once the copy is repaired, no later run could see the fault.
-        _ = check.record("error", f"{drift}; replacing it.", f"source {source}, before {before}")
+    # Recorded first: once the copy is repaired, no later run could see the fault.
+    if drift and not check.record("error", f"{drift}; replacing it.", f"source {source}, before {before}"):
+        return 1
 
     upload_error = None
     bucket, key = parse_s3_uri(uri)
@@ -221,8 +218,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             body = api_projection(cast(Path, args.registry))
         except Exception as error:  # Whatever was wrong with the source, it is not published.
+            reason = invalid_fields(error, ModelRegistryDocument) if isinstance(error, ValidationError) else failure(error)
             _ = check.record("error", f"the source registry was refused, so {settings.registry_uri} was left as it was.",
-                             f"not measured: {failure(error)}")
+                             f"not measured: {reason}")
             return 2
         if dry_run:
             _ = check.record("ok", "dry run: the source can be published.", "not measured")

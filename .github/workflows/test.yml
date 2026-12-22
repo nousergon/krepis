@@ -193,9 +193,9 @@ jobs:
           "$smoke_python" -m pip install --quiet '.[router-tools]'
           cd "$RUNNER_TEMP"
           fixtures="$GITHUB_WORKSPACE/tests/router_tools/fixtures"
-          cat "$fixtures/registry.yaml" "$fixtures/private-sections.yaml" > registry.yaml
           "$smoke_python" -I -m krepis.publish_llm_model_registry \
-            --settings "$fixtures/publisher-settings.json" --registry registry.yaml --event-name push --dry-run
+            --settings "$fixtures/publisher-settings.json" --registry "$fixtures/publishable-registry.yaml" \
+            --event-name push --dry-run
 
       - name: Run pytest
         env:

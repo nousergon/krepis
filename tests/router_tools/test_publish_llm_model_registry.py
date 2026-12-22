@@ -18,9 +18,9 @@ from krepis import publish_llm_model_registry as mod
 FIXTURES = Path(__file__).parent / "fixtures"
 SETTINGS = FIXTURES / "publisher-settings.json"
 BUCKET, KEY, CHECK_KEY = "fixture-bucket", "registry.yaml", "checks/latest.json"
-PUBLIC = "# kept: \u00e9\n" + (FIXTURES / "registry.yaml").read_text()
-PRIVATE = (FIXTURES / "private-sections.yaml").read_text()
-NATIVE, AGENT = PRIVATE[:PRIVATE.index("agent_registry")], PRIVATE[PRIVATE.index("agent_registry"):]
+REGISTRY = (FIXTURES / "publishable-registry.yaml").read_text(encoding="utf-8")
+CUTS = REGISTRY.index("native_registry:"), REGISTRY.index("agent_registry:")
+PUBLIC, NATIVE, AGENT = REGISTRY[:CUTS[0]], REGISTRY[CUTS[0]:CUTS[1]], REGISTRY[CUTS[1]:]
 
 
 class Killed(BaseException):
@@ -133,32 +133,93 @@ def test_the_published_bytes_are_the_sources_own_so_a_yaml_release_cannot_look_l
     assert world.get() == PUBLIC.encode()
 
 
-NATIVE_ROW = "models:\n  - {id: native-row, execution_transport: native}\n"
-REFUSED = {
-    "empty": "",
-    "not a mapping": "- LEAKED\n",
-    "not YAML": PUBLIC + "LEAKED: [\n" + NATIVE + AGENT,
-    "truncated": PUBLIC,
-    "misspelled private section": PUBLIC + NATIVE.replace("native_registry", "native_registy") + AGENT,
-    "invalid agents": PUBLIC + NATIVE + AGENT.replace("kind: agent", "kind: LEAKED"),
-    "repeated key": PUBLIC + "schema_version: 2\n" + NATIVE + AGENT,
-    "no API models": "schema_version: 1\n" + NATIVE + AGENT,
-    "models of the wrong type": "models: 7\n" + NATIVE + AGENT,
-    "native row among the API models": PUBLIC.replace("models:\n", NATIVE_ROW, 1) + NATIVE + AGENT,
-    "flow style, which cannot be cut": json.dumps(yaml.safe_load(PUBLIC + NATIVE + AGENT)),
-    "explicit key, which cannot be cut": PUBLIC + "? native_registry\n: {schema_version: 1}\n" + AGENT,
-    "a private anchor used by a public section": "native_registry: {models: &m []}\nextra: *m\n" + PUBLIC + AGENT,
+def edited(old: str, new: str) -> str:
+    assert REGISTRY.count(old) == 1, old
+    return REGISTRY.replace(old, new)
+
+
+def with_row(row: str) -> str:
+    return edited("  - id: old\n", f"  - {row}\n  - id: old\n")
+
+
+REFUSED = {  # case: (the damaged source, why the record says it was refused)
+    "empty": ("", "<root>: model_type"),
+    "not a mapping": ("- LEAKED\n", "<root>: model_type"),
+    "not YAML": (PUBLIC + "LEAKED: [\n" + NATIVE + AGENT, "ParserError"),
+    "truncated": (PUBLIC, "native_registry: missing; agent_registry: missing"),
+    "misspelled private section": (edited("native_registry:", "native_registy:"), "native_registry: missing"),
+    "unknown section": (REGISTRY + "LEAKED: 1\n", "<key>: extra_forbidden"),
+    "repeated key": (PUBLIC + "schema_version: 1\n" + NATIVE + AGENT, "ConstructorError"),
+    "no API models": ("models: []\n" + NATIVE + AGENT, "models: too_short"),
+    "models of the wrong type": ("models: 7\n" + NATIVE + AGENT, "models: list_type"),
+    "row that is not a mapping": (with_row("LEAKED"), "models.<key>: model_type"),
+    "misspelled id": (edited("id: old", "idd: old"), "models.<key>.id: missing"),
+    "id that is not text": (edited("id: old", "id: 7"), "models.<key>.id: string_type"),
+    "blank id": (edited("id: old", 'id: " "'), "models.<key>.id: string_pattern_mismatch"),
+    "two rows with one id": (with_row("{<<: *row, id: alpha}"), "models.0 repeats an id"),
+    "native row": (with_row("{<<: *row, id: extra, execution_transport: native}"), "execution_transport: literal_error"),
+    "native row without an id": (
+        with_row("{name: LEAKED, execution_transport: native}"), "execution_transport: literal_error"),
+    "native row that hides behind an API row's id": (
+        with_row("{<<: *row, id: old, execution_transport: native}"), "execution_transport: literal_error"),
+    "retired row with a misspelled status, which readers would call": (
+        edited("status: deprecated", "statuss: deprecated"), "models.<key>.status: missing"),
+    "unknown status": (edited("status: deprecated", "status: LEAKED"), "models.<key>.status: literal_error"),
+    "misspelled reachable_from, which readers take as everywhere": (
+        edited("deprecated\n    reachable_from", "deprecated\n    reachable_form"), "models.<key>.reachable_from: missing"),
+    "native_egress as text, which readers take as false": (
+        with_row('{<<: *row, id: extra, native_egress: "true"}'), "native_egress: bool_type"),
+    "group with an unknown model": (
+        edited("high: [alpha, beta]", "high: [alpha, beta, LEAKED]"), "model_groups <0>.2 is an unknown model"),
+    "group with one model twice": (
+        edited("high: [alpha, beta]", "high: [alpha, beta, beta]"), "model_groups <0> lists a model twice"),
+    "empty group": (edited("high: [alpha, beta]", "high: [alpha, beta]\n  LEAKED: []"), "model_groups.<key>: too_short"),
+    "row that its group does not list": (
+        edited("high: [alpha, beta]", "high: [alpha]"), "models.1 declares a group that does not list it"),
+    "row without its role": (edited("id: beta, group_role: fallback", "id: beta, group_role: null"),
+                             "models.1 needs both group and group_role"),
+    "listed row without a home group": (edited("id: beta, group_role: fallback", "id: beta, group: null, group_role: null"),
+                                        "model_groups <0>.1 declares no home group"),
+    "row excluded from an unknown group": (
+        edited("excluded_from_group: high", "excluded_from_group: LEAKED"), "models.2 is excluded from an unknown group"),
+    "row excluded without a reason": (edited("excluded_from_group_reason: Superseded.", "notes: LEAKED"),
+                                      "models.2 needs both excluded_from_group and its reason"),
+    "excluded row that is also a member": (
+        edited("high: [alpha, beta]", "high: [alpha, beta, old]"), "models.2 is excluded from its group and also a member"),
+    "visibility of an unknown model": (
+        edited("public: alpha", "public: LEAKED"), "group_visibility <0> names an unknown group or model"),
+    "exemption for an unknown group": (
+        edited("groups: [high, high]", "groups: [high, LEAKED]"), "group_disjointness_exemptions.0 names an unknown group"),
+    "billing for an unknown provider": (
+        edited("  example-one:\n", "  LEAKED:\n"), "provider_billing names a provider that no model row has"),
+    "no live model": (edited("alpha-model\n    status: active", "alpha-model\n    status: unavailable"), "ValueError"),
+    "two native rows with one id": (
+        edited("native_registry:  # LEAKED\n", "native_registry:\n").replace("    - id: native-one", "    - &n\n      id: native-one")
+        .replace("  model_groups: {native", "    - {<<: *n}\n  model_groups: {native"), "native_registry declares an id twice"),
+    "native group with an unknown row": (
+        edited("[native-one]", "[LEAKED]"), "native_registry.model_groups <0> needs unique members from its own rows"),
+    "native name that is also an API name": (
+        REGISTRY.replace("native-one", "alpha"), "an API and a native name are the same"),
+    "API row among the native ones": (
+        edited("execution_transport: native", "execution_transport: api"), "native_registry.models.<key>.execution_transport"),
+    "invalid agents": (edited("kind: agent", "kind: LEAKED"), "ValueError"),
+    "agent name that is also an API name": (REGISTRY.replace("agent-one", "alpha"), "ValueError"),
+    "flow style, which cannot be cut": (json.dumps(yaml.safe_load(REGISTRY), default=str), "ParserError"),
+    "explicit key, which cannot be cut": (edited("native_registry:  # LEAKED\n", "? native_registry\n:\n"), "ValueError"),
+    "a private anchor used by a public section": (
+        NATIVE.replace("status: active", "status: &s active") + PUBLIC.replace("Owner", "*s") + AGENT, "ComposerError"),
 }
 
 
-@pytest.mark.parametrize("text", REFUSED.values(), ids=REFUSED)
-def test_a_refused_source_leaves_the_old_copy_and_turns_the_check_red(world, capfd, text):
+@pytest.mark.parametrize("text, reason", REFUSED.values(), ids=REFUSED)
+def test_a_refused_source_leaves_the_old_copy_and_turns_the_check_red(world, capfd, text, reason):
     assert world.run() == 0
     world.source.write_text(text, encoding="utf-8")
     assert world.run() == 2
     assert world.get() == PUBLIC.encode()
     assert world.check()["status"] == "error"
     assert "left as it was" in world.check()["summary"]
+    assert reason in world.check()["findings"][0]["detail"]
     assert "LEAKED" not in json.dumps(world.check()) + "".join(capfd.readouterr())
 
 
@@ -214,6 +275,16 @@ def test_a_scheduled_run_killed_after_its_repair_has_already_reported_the_fault(
         world.run("schedule")
     assert world.get() == PUBLIC.encode()
     assert world.check()["status"] == "error"
+
+
+def test_a_scheduled_run_that_cannot_store_the_fault_leaves_it_for_the_next_run_to_find(world):
+    world.put(b"edited by hand")
+    world.faults = {("PutObject", CHECK_KEY, 1): DENIED}
+    assert world.run("schedule") == 1
+    assert world.get() == b"edited by hand"
+    world.faults = {}
+    assert world.run("schedule") == 1
+    assert (world.get(), world.check()["status"]) == (PUBLIC.encode(), "error")
 
 
 @pytest.mark.parametrize("step", [("PutObject", KEY, 1), ("GetObject", KEY, 2), ("PutObject", CHECK_KEY, 1)],
@@ -284,8 +355,11 @@ VALID = json.loads(SETTINGS.read_text())
 @pytest.mark.parametrize("text", [
     "", "[]", "{", json.dumps({**VALID, "LEAKED": 1}), json.dumps({**VALID, "consumers": {}}),
     json.dumps({**VALID, "check_id": "LEAKED/check"}), json.dumps({**VALID, "registry_uri": "s3://LEAKED/key/"}),
+    json.dumps({**VALID, "cadence_minutes": 0}), json.dumps({**VALID, "label": ""}),
+    json.dumps({**VALID, "failure_impact": ""}),
     json.dumps(VALID)[:-1] + ', "label": "LEAKED"}',
-], ids=["empty", "list", "cut off", "unknown field", "no readers", "nested check id", "prefix", "repeated key"])
+], ids=["empty", "list", "cut off", "unknown field", "no readers", "nested check id", "prefix",
+        "no cadence", "no label", "no impact", "repeated key"])
 def test_unusable_settings_stop_the_run_before_it_publishes(world, tmp_path, capfd, text):
     settings = tmp_path / "settings.json"
     settings.write_text(text)

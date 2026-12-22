@@ -1,0 +1,73 @@
+# Synthetic and complete: every rule that gates a publish passes. é
+schema_version: 1
+models:
+  - &row
+    id: alpha
+    name: Alpha
+    provider: example-one
+    route: direct
+    model: alpha-model
+    status: active
+    reachable_from: [ec2]
+    endpoints: {openai: "https://example.com/api"}
+    params: {max_tokens: 1000}
+    capabilities: &capabilities
+      {web_search: false, tool_choice: true, prompt_caching: false, automatic_prefix_caching: false, batches: false}
+    group: high
+    group_role: primary
+  - {<<: *row, id: beta, group_role: fallback}
+  - id: old
+    name: Old
+    provider: example-two
+    route: direct
+    model: old-model
+    status: deprecated
+    reachable_from: [ec2]
+    endpoints: {openai: "https://example.com/api"}
+    params: {max_tokens: 1000}
+    capabilities: *capabilities
+    excluded_from_group: high
+    excluded_from_group_reason: Superseded.
+model_groups:
+  high: [alpha, beta]
+group_visibility:
+  high: {public: alpha, private: beta}
+group_disjointness_exemptions:
+  - groups: [high, high]
+    provider: example-one
+    model: alpha-model
+    ruled_by: Owner
+    ruled: 2026-01-01
+    expires: 2099-01-01
+    reason: Synthetic exception.
+provider_billing:
+  example-one:
+    billing_model: prepaid
+    ssm_key: example-key
+    dashboard: https://example.com/billing
+    balance_api: {available: false}
+native_registry:  # LEAKED
+  schema_version: 1
+  models:
+    - id: native-one
+      name: Native one
+      provider: example-one
+      model: native-model
+      status: active
+      execution_transport: native
+      native: {schema_version: 1, adapter_id: example, processors: [example], execution_class: content,
+               billing: subscription, deployment_ref: example, qualification_ref: example, served_models: [native-model]}
+  model_groups: {native-content: [native-one]}
+agent_registry:
+  schema_version: 1
+  agents:
+    - id: agent-one
+      name: LEAKED
+      kind: agent
+      family: example
+      provider: example-one
+      status: active
+      billing: subscription
+      credential_type: example_login
+      runs_via: {argv: [agent], prompt: stdin}
+  agent_groups: {agents: [agent-one]}
