@@ -307,6 +307,19 @@
       "description": "Registry id of the group's declared primary; on a single-model resolution, the pinned entry's own id.",
       "title": "Primary Registry Id"
     },
+    "upstream_host": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Host a multi-tenant egress proxy forwards to, sent as X-Upstream-Host. Present on a direct route only.",
+      "title": "Upstream Host"
+    },
     "capabilities": {
       "$ref": "#/$defs/ResolveCapabilities"
     },
