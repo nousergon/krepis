@@ -43,10 +43,18 @@ The first writer's ``put_object`` with ``IfNoneMatch="*"`` succeeds and
 creates ``s3://{bucket}/{lock_key}``. Subsequent writers get
 ``ClientError`` with code ``PreconditionFailed`` (HTTP 412) and this
 module translates that into :exc:`LockHeldByAnotherWriterError`. On
-normal exit (success OR exception), the context manager
-``delete_object``-s the lock — best-effort; never raises, never masks
-the inner exception. The S3 lifecycle rule on the ``locks/`` prefix
-is the hard backstop (TTL purge for processes that died uncleanly).
+normal exit (success OR exception), the context manager releases the
+lock with a **conditional** ``delete_object(..., IfMatch=<etag>)``
+using the ETag returned by its own successful acquiring write — S3
+refuses the delete if the object has since been replaced (e.g. a
+writer whose TTL elapsed and whose lock was recovered by the next
+writer), so a stale holder cannot delete its successor's lock. The
+release never rereads the object to discover the ETag: a successful
+write that carries no ETag skips the delete entirely (with a warning),
+leaving expiry to the lifecycle TTL. Release is best-effort; never
+raises, never masks the inner exception. The S3 lifecycle rule on the
+``locks/`` prefix is the hard backstop (TTL purge for processes that
+died uncleanly).
 
 **Soft TTL self-recovery.** If a lock is present but its ``ttl_epoch``
 has elapsed, :func:`universe_writer_lock` treats it as abandoned:
@@ -216,28 +224,37 @@ def _read_existing_holder(
 
 def _try_conditional_put(
     s3_client, bucket: str, key: str, holder: LockHolder
-) -> bool:
-    """Attempt ``put_object(IfNoneMatch='*')``. Return True on acquired,
-    False on PreconditionFailed (lock now held by someone else).
+) -> str | None:
+    """Attempt ``put_object(IfNoneMatch='*')``.
+
+    Returns the ETag of the successful write, an empty string when the
+    response carries no ETag, or ``None`` on PreconditionFailed (lock
+    now held by someone else). The ETag is what the matching release
+    passes to ``delete_object(IfMatch=...)`` so a writer can only ever
+    delete the exact object version it created.
     """
     from botocore.exceptions import ClientError
 
     try:
-        s3_client.put_object(
+        response = s3_client.put_object(
             Bucket=bucket,
             Key=key,
             Body=holder.to_json().encode("utf-8"),
             IfNoneMatch="*",
             ContentType="application/json",
         )
-        return True
+        if isinstance(response, dict):
+            etag = response.get("ETag")
+            if isinstance(etag, str):
+                return etag
+        return ""
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code")
         # S3 returns "PreconditionFailed" on If-None-Match conflict;
         # legacy mocks / older boto3 surface "412" as the bare HTTP
         # status — accept both.
         if code in ("PreconditionFailed", "412"):
-            return False
+            return None
         raise
 
 
@@ -253,6 +270,16 @@ def universe_writer_lock(
     """Acquire the universe-writer lock; release on context exit.
 
     Yields the :class:`LockHolder` so the caller can log it / surface it.
+
+    Release is a conditional ``delete_object(IfMatch=<etag>)`` using the
+    ETag returned by this writer's own successful ``put_object`` — never
+    a re-read of the object. If the lock was already replaced (a writer
+    past its soft TTL whose lock was recovered by a successor), S3
+    refuses the conditional delete with ``PreconditionFailed``; the
+    refusal is logged at WARN and swallowed, so the successor's lock
+    stays intact and the block's own outcome (success or exception) is
+    preserved. If the acquiring write returned no ETag, release is
+    skipped with a WARN and expiry is left to the S3 lifecycle TTL.
 
     :param writer_id: Logical name of the writer attempting acquisition
         (e.g. ``"daily_append-prod"``, ``"backfill-260530"``). Carried
@@ -276,8 +303,10 @@ def universe_writer_lock(
     lock_uri = f"s3://{bucket}/{lock_key}"
     holder = _build_holder(writer_id=writer_id, ttl_seconds=ttl_seconds)
 
-    # First attempt — conditional PUT.
-    if not _try_conditional_put(s3_client, bucket, lock_key, holder):
+    # First attempt — conditional PUT. Retain the ETag of our own
+    # successful write so release can delete exactly that object.
+    etag = _try_conditional_put(s3_client, bucket, lock_key, holder)
+    if etag is None:
         # Lock is held. Inspect it; if soft TTL has elapsed, treat as
         # abandoned and self-recover. Otherwise raise.
         existing = _read_existing_holder(s3_client, bucket, lock_key)
@@ -299,7 +328,8 @@ def universe_writer_lock(
                 lock_uri,
                 exc,
             )
-        if not _try_conditional_put(s3_client, bucket, lock_key, holder):
+        etag = _try_conditional_put(s3_client, bucket, lock_key, holder)
+        if etag is None:
             # Someone else raced us to the delete-and-recover. Re-read
             # and raise with the new holder. Do NOT loop — caller
             # should retry deliberately with backoff if they want.
@@ -324,13 +354,32 @@ def universe_writer_lock(
         # Release is best-effort. Never raises, never masks the inner
         # exception. The hard S3-lifecycle TTL is the authoritative
         # purger if this delete misses.
-        try:
-            s3_client.delete_object(Bucket=bucket, Key=lock_key)
-            logger.info("Released universe-writer lock at %s", lock_uri)
-        except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+        if etag:
+            # Conditional delete: only the exact object this writer
+            # created may be removed. If a successor replaced the lock
+            # (stale-TTL recovery), S3 refuses with PreconditionFailed
+            # and the successor's lock survives. Never re-read the
+            # object to discover the ETag — the acquiring put's ETag is
+            # the only one this writer may use.
+            try:
+                s3_client.delete_object(
+                    Bucket=bucket, Key=lock_key, IfMatch=etag
+                )
+                logger.info("Released universe-writer lock at %s", lock_uri)
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                logger.warning(
+                    "Failed to release lock at %s — relying on S3 lifecycle "
+                    "TTL: %s",
+                    lock_uri,
+                    exc,
+                )
+        else:
+            # No ETag from the acquiring write: a conditional delete is
+            # impossible and an unconditional one could delete a
+            # successor's lock, so skip deletion and let the lifecycle
+            # TTL purge the object.
             logger.warning(
-                "Failed to release lock at %s — relying on S3 lifecycle "
-                "TTL: %s",
+                "Lock at %s acquired without an ETag — skipping "
+                "conditional release, relying on S3 lifecycle TTL",
                 lock_uri,
-                exc,
             )
