@@ -56,7 +56,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
         now: datetime, since: date | None = None) -> str:
     """Compute the last closed days, any the table has missed and all from `since`, and export. The caller holds `lock`.
 
-    Raises Unmeasured, after exporting, while one of them is partial, or is stored as complete and no longer covered.
+    Raises Unmeasured, after exporting, while one of them is partial, or a source holds fewer calls for it than were stored.
     """
     cursor = connection.cursor()
     cursor.execute("SET application_name = 'krepis_llm_usage'")
@@ -85,7 +85,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     earlier = f"; partial since earlier: {_span(older)}" if older else ""
     problems = [f"usage unknown for {_span(days)}: no complete record from {sources}" for sources, days in gaps.items()]
     if kept:
-        problems.append(f"stored days kept, a source no longer covers them: {_span(kept)}")
+        problems.append(f"stored days kept, a source has fewer calls for them than before: {_span(kept)}")
     if problems:
         raise Unmeasured("; ".join(problems) + earlier)
     return f"wrote {_span(written)}; {len(rows)} row(s) exported{earlier}"

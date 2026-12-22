@@ -298,20 +298,50 @@ def test_a_stored_day_is_never_rewritten_once_a_source_may_have_dropped_a_call(c
         "usage unknown for 2030-03-10: no complete record from router, trace", day_rows(stored))
 
 
-@pytest.mark.parametrize("lost", ['"LiteLLM_SpendLogs"', "usage.traces"])
+@pytest.mark.parametrize("lost", ['"LiteLLM_SpendLogs"', "usage.traces", "\"LiteLLM_SpendLogs\" WHERE request_id = 'a'",
+                                  "usage.traces WHERE span_id = 'a'"])
 @pytest.mark.parametrize("since", [None, DAY - timedelta(days=1)])
-def test_a_complete_day_is_kept_when_a_source_loses_its_calls(connection, settings, lost, since):
-    """Within the retention that the config promises: emptied, or being loaded again."""
+def test_a_stored_day_is_kept_when_a_source_loses_calls(connection, settings, lost, since):
+    """Within the retention that the config promises: emptied, or one call that leaves no gap."""
     history(connection)
-    router(connection, "a", spend=7)
+    router(connection, "a", spend=7, caller={"trace_id": "t", "span_id": "a"})
     trace(connection, "a", cost=25)
     stored, _ = run(connection, settings)
     connection.cursor().execute(f"DELETE FROM {lost}")
     connection.commit()
+    days = "2030-03-09" if "WHERE" in lost else "2030-03-07, 2030-03-08, 2030-03-09"
     for _ in range(2):
         rows, error = run(connection, settings, since=since)
-        assert error == "stored days kept, a source no longer covers them: 2030-03-07, 2030-03-08, 2030-03-09"
-        assert rows == stored
+        assert error == f"stored days kept, a source has fewer calls for them than before: {days}"
+        assert day_rows(rows) == day_rows(stored)
+
+
+def test_a_partial_day_is_kept_too_when_a_source_loses_its_calls(connection, settings):
+    steady(connection, "router")
+    router(connection, "a", spend=7)
+    stored, error = run(connection, settings)
+    unknown = "usage unknown for 2030-03-07, 2030-03-08, 2030-03-09: no complete record from trace"
+    assert (error, states(stored), total(stored)["spend_usd"]) == (unknown, ["complete", "partial", "partial"], 7)
+    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"')
+    rows, error = run(connection, settings)
+    assert rows == stored
+    assert error == (f"{unknown}; stored days kept, a source has fewer calls for them than before: "
+                     "2030-03-07, 2030-03-08, 2030-03-09")
+
+
+@pytest.mark.parametrize("source", ["router", "trace"])
+def test_a_day_stored_before_its_outage_was_long_enough_to_see_becomes_partial(connection, settings, source):
+    steady(connection, "trace" if source == "router" else "router")
+    steady(connection, source, end=END - timedelta(hours=2))
+    add = router if source == "router" else trace
+    add(connection, "last", at=END - timedelta(hours=2))
+    rows, error = run(connection, settings, now=END + timedelta(minutes=30))
+    assert (error, states(rows)[2]) == (None, "complete")
+    connection.commit()
+    steady(connection, source, start=END + timedelta(hours=20))
+    rows, error = run(connection, settings, now=END + timedelta(days=1, minutes=30))
+    assert error == f"usage unknown for 2030-03-09, 2030-03-10: no complete record from {source}"
+    assert [states(rows, day)[2] for day in (DAY, DAY + timedelta(days=1))] == ["partial"] * 2
 
 
 def test_a_run_from_a_later_day_does_not_hide_a_missed_one(connection, settings):

@@ -97,15 +97,16 @@ SELECT d.*, source, coalesce(seen, 0) AS seen,
 FROM usage_days d CROSS JOIN unnest(ARRAY['router', 'trace']) s (source)
 LEFT JOIN (SELECT day, source, count(*) AS seen FROM usage_calls GROUP BY day, source) c USING (day, source);
 
--- A day stored as complete stays as it is when a source no longer covers it, and the run fails.
+-- A source never holds fewer calls for a closed day than it did, unless it lost some. Such a day keeps its stored rows,
+-- and the run fails. An outage loses none: its day is written again, now as partial.
 CREATE TEMP TABLE usage_kept ON COMMIT DROP AS
-SELECT day FROM {table} WHERE source = 'ALL' AND state = 'complete'
-INTERSECT SELECT day FROM usage_states WHERE state = 'partial';
+SELECT DISTINCT day FROM usage_states s JOIN {table} t USING (day, source)
+WHERE t.category = 'ALL' AND s.seen < t.calls_seen;
 DELETE FROM usage_states WHERE day IN (SELECT day FROM usage_kept);
 
 DELETE FROM {table} WHERE day IN (SELECT day FROM usage_states);
 INSERT INTO {table} (
-    day, state, day_start, day_end, source, category, model, calls, calls_failed, calls_unknown, calls_unpriced,
+    day, state, day_start, day_end, source, category, model, calls_seen, calls, calls_failed, calls_unknown, calls_unpriced,
     calls_fallback, runs, input_tokens, output_tokens, cached_tokens, input_tokens_p50, input_tokens_p95,
     input_tokens_max, output_tokens_p95, latency_ms_p50, latency_ms_p95, spend_usd)
 -- Three levels: each category and model, each source's total (always written: it carries the source's state), the day.
@@ -113,6 +114,7 @@ SELECT s.day, CASE WHEN bool_and(s.state = 'complete') THEN 'complete' ELSE 'par
        coalesce(s.source, 'ALL'),
        CASE GROUPING(category) WHEN 1 THEN 'ALL' ELSE category END,
        CASE GROUPING(model) WHEN 1 THEN 'ALL' ELSE model END,
+       CASE WHEN GROUPING(s.source) = 0 AND GROUPING(category) = 1 THEN max(seen) END,
        CASE WHEN max(seen) > 0 THEN count(c.source) END,
        CASE WHEN max(seen) > 0 THEN count(*) FILTER (WHERE NOT ok) END,
        CASE WHEN max(seen) > 0 THEN count(c.source) FILTER (WHERE ok IS NULL) END,

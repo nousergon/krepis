@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS {table} (
     day_start timestamptz NOT NULL,
     day_end timestamptz NOT NULL,
     written_at timestamptz NOT NULL DEFAULT now(),
+    calls_seen bigint,                -- on a source's total only: its calls of the day, those counted elsewhere too
     calls bigint,                     -- NULL: the source held no call, so its usage is unknown
     calls_failed bigint,
     calls_unknown bigint,             -- no outcome, or one that is not known here
