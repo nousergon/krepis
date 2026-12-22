@@ -158,7 +158,7 @@ def _keep_candidate(root: Path, runtime: Runtime, state: dict[str, object], reas
     try:
         runtime.activate(failed)
     except Exception as exc:  # noqa: BLE001 - the transaction is closed; the live check reports a stopped unit
-        result["reason"] = f"{reason}; candidate restart: {type(exc).__name__}: {exc}"[:300]
+        result["reason"] = f"{reason}; candidate restart: {type(exc).__name__}"[:300]
     atomic_json(root / "last-swap.json", result)
     return result
 
