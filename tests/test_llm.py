@@ -186,17 +186,6 @@ class FakeOpenAI:
         return SimpleNamespace(headers=response.test_headers, parse=lambda: response)
 
 
-@pytest.fixture
-def fallback_marker(monkeypatch):
-    from tests.test_dedup_claim_marker import _FakeS3
-
-    marker = _FakeS3()
-    monkeypatch.setattr("boto3.client", lambda name: marker)
-    monkeypatch.setattr("krepis.alerts.publish", lambda *args, **kwargs: SimpleNamespace(any_ok=True))
-    monkeypatch.setattr("krepis.alerts.publish_clear", lambda *args, **kwargs: SimpleNamespace(any_ok=True))
-    return marker
-
-
 _PRIMARY_HEADERS = {"x-litellm-attempted-fallbacks": "0"}
 _FALLBACK_HEADERS = {"x-litellm-attempted-fallbacks": "1"}
 
