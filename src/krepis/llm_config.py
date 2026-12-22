@@ -366,7 +366,7 @@ class ModelSpec:
                 "To address a model GROUP, resolve it instead:\n"
                 "    from krepis.router import resolve_group_spec\n"
                 "    spec, route = resolve_group_spec("
-                f"{self.model!r}, exec_context=..., wire='openai')\n\n"
+                f"{self.model!r}, exec_context=...)\n\n"
                 "That returns a spec pointing at the router edge, with the "
                 "model, endpoint and credential decided by the registry. To "
                 "call one provider directly and deliberately, name that "

@@ -3083,6 +3083,12 @@ class TestASpecSpeaksTheClientsWire:
         same = '{anthropic: "http://127.0.0.1:8990", openai: "http://127.0.0.1:8990"}'
         assert self._resolve(monkeypatch, tmp_path, same, wire=wire)[:2] == ("openai", "http://127.0.0.1:8990")
 
+    @pytest.mark.parametrize("resolve", [_router.resolve_group_spec, _router.resolve_model_spec])
+    def test_an_empty_wire_is_refused_not_read_as_none(self, monkeypatch, pinned_registry, resolve):
+        monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(pinned_registry))
+        with pytest.raises(ValueError, match="Unknown wire format"):
+            resolve("low", exec_context="ec2", wire="")
+
     def test_a_router_route_states_the_routers_wire(self, monkeypatch, pinned_registry):
         monkeypatch.setattr(_router, "_router", None)
         monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(pinned_registry))

@@ -3284,7 +3284,7 @@ def resolve_model_spec(
     route = resolve_model_structured(
         model_id,
         exec_context=exec_context,
-        wire=wire or WIRE_OPENAI,  # a pinned model is always served by the router
+        wire=WIRE_OPENAI if wire is None else wire,  # a pinned model is always served by the router
         thinking=thinking,
     )
     spec = _route_to_spec(
