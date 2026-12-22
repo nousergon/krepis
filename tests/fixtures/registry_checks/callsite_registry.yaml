@@ -22,9 +22,6 @@ callsites:
       execution_host_established: Synthetic.
       proxy_port: 32100
       upstream_host: api.example.com
-    pinned_model: alpha
-    pin_reason: Synthetic.
-    unpin_trigger: '2099-01-01'
     addressing: pinned_registry_entry
     trace_capture: full
     grounded_output: required
@@ -40,7 +37,7 @@ callsites:
     repo: app
     file: src/carved.py
     function: carve
-    provider: openrouter
+    provider: example-one
     model: example/carved
     transport: openai_sdk
     model_group: none
@@ -49,11 +46,9 @@ callsites:
     dlp_coverage:
       mechanism: none
       tier: voluntary
-      execution_host: unknown
-      establish_by: 2099-01-01
+      execution_host: laptop
       exempt_reason: Synthetic.
       reexam: 2099-01-01
-    openrouter_carveout: {reason: Synthetic., tracking_issue: example-I1, reexam: 2099-01-01}
     inference_necessity:
       status: justified
       reason: Synthetic.
