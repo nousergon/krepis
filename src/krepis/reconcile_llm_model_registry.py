@@ -1,9 +1,10 @@
 """Reconcile a model registry against upstream prices and context limits.
 
 LiteLLM supplies metadata for direct and egress proxy routes, OpenRouter for
-its own. Every price and limit a row declares, or its upstream card publishes,
-is one owed item, and it is compared or the run is unmeasured: a renamed
-upstream field, an empty card or a model absent from LiteLLM is never a pass.
+its own. Every price and limit a row declares is one owed item, and it is
+compared or the run is unmeasured: for a declared value, a renamed upstream
+field, an empty card or a model absent from LiteLLM is never a pass. A value the
+row does not declare is owed only while the upstream card publishes it.
 A row's ``pricing_overrides`` reason accepts a different value, or the absence
 of an upstream one. An OpenRouter slug missing from its catalogue is a finding,
 because the route cannot serve. Deprecated and ``chaos_probe`` rows owe nothing.

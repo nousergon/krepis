@@ -8,11 +8,15 @@ today's date.
 
 ``--repo-root REPO=DIR``, once per repository, turns on the source audit. Every
 row that names a file must then have its repository's checkout and every file
-it names, and every literal ``callsite_id`` in that repository's Python code
-must have a row. A repository without a checkout, a checkout without Python
-source, a file that cannot be parsed and an id built from parts are unexamined, never clean. Without
-``--repo-root`` the run says that no source was audited. Exit status follows
-:mod:`krepis._registry_check`.
+it names, and every ``callsite_id`` that repository's ``.py`` files state must
+have a row. Test files are skipped: a ``test``, ``tests`` or ``testing``
+folder, ``test_*.py``, ``*_test.py`` and ``conftest.py``. An id is read where
+the code states it, as :func:`_emitted_ids` lists. One that arrives through a
+bare parameter, an import, an attribute, a positional argument or a call that
+is given no text is not followed. A repository without a checkout, a checkout
+without Python source, a file that cannot be parsed and an id computed from
+text are unexamined, never clean. Without ``--repo-root`` the run says that no
+source was audited. Exit status follows :mod:`krepis._registry_check`.
 """
 
 from __future__ import annotations
@@ -20,8 +24,10 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import re
 import shutil
 import subprocess
+from collections import ChainMap
 from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -36,6 +42,12 @@ from .safe_errors import failure, start_logging
 
 #: Emitted when the caller names no call site; it is not one.
 _UNNAMED_CALLSITE = "unknown"
+#: What each name of a function or module is bound to, innermost scope first.
+_Scope = ChainMap[str, List[ast.expr]]
+#: A name, the expression that gives it a value, and the scope to read that in.
+_Given = Tuple[object, ast.expr, _Scope]
+#: A year, or two numbers around a third: text that may be a date.
+_DATE_LIKE = re.compile(r"(?<!\d)(?:19|20)\d\d(?:\d{4})?(?!\d)|\d[-/]\d+[-/]\d")
 
 
 class CallsiteInputs(Strict):
@@ -114,7 +126,7 @@ def _check_row(ledger: Ledger, row: CallsiteRow, registry: ModelRegistryDocument
     deadlines = {
         "openrouter_carveout.reexam": row.openrouter_carveout and row.openrouter_carveout.reexam,
         "inference_necessity.reexam": row.inference_necessity and row.inference_necessity.reexam,
-        "unpin_trigger": _as_date(row.unpin_trigger),
+        "unpin_trigger": _as_date(ledger, row),
         "dlp_coverage.establish_by": dlp.establish_by if live and dlp.execution_host == "unknown" else None,
         "dlp_coverage.reexam": dlp.reexam if live and dlp.exempt else None,
     }
@@ -123,13 +135,16 @@ def _check_row(ledger: Ledger, row: CallsiteRow, registry: ModelRegistryDocument
             expect(due >= today, f"{name} lapsed on {due}; measure again before setting a new date")
 
 
-def _as_date(value: Union[date, str, None]) -> Optional[date]:
-    if isinstance(value, str):
+def _as_date(ledger: Ledger, row: CallsiteRow) -> Optional[date]:
+    trigger = row.unpin_trigger
+    if isinstance(trigger, str):
         try:
-            return date.fromisoformat(value.strip())
+            return date.fromisoformat(trigger.strip())
         except ValueError:
-            return None  # a condition in words, not a date
-    return value
+            if _DATE_LIKE.search(trigger):
+                ledger.leave(row.id, "unpin_trigger seems to hold a date; write only YYYY-MM-DD, or a condition without one")
+            return None
+    return trigger
 
 
 def _check_baseline(ledger: Ledger, rows: List[CallsiteRow], path: Path, registry: Path) -> None:
@@ -189,40 +204,98 @@ def _is_test(path: Path) -> bool:
     )
 
 
-def _emitted_ids(source: str) -> Iterator[Tuple[int, Optional[str]]]:
-    """The line and text of every ``callsite_id`` the code states.
+def _is_id(name: object) -> bool:
+    return isinstance(name, str) and name.lower().replace("-", "_").endswith("callsite_id")
 
-    A name, attribute or call passes on an id stated elsewhere. None marks one
-    built from parts, which only a run can tell.
+
+def _target_name(target: ast.AST) -> object:
+    """What an assignment sets: a name, an attribute, or the key in ``x["key"]``."""
+    if isinstance(target, ast.Subscript):
+        return target.slice.value if isinstance(target.slice, ast.Constant) else None
+    return getattr(target, "id", getattr(target, "attr", None))
+
+
+def _bind(target: ast.expr, value: ast.expr, scope: _Scope, given: List[_Given]) -> None:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        paired = isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
+        for index, part in enumerate(target.elts):
+            _bind(part, cast(ast.Tuple, value).elts[index] if paired else value, scope, given)
+        return
+    if isinstance(target, ast.Name):
+        scope.maps[0].setdefault(target.id, []).append(value)
+    given.append((_target_name(target), value, scope))
+
+
+def _collect(node: ast.AST, scope: _Scope, given: List[_Given]) -> None:
+    """Every value the code gives to a name, with the scope that value is read in."""
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            _bind(target, node.value, scope, given)
+    elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+        if node.value is not None:
+            _bind(node.target, node.value, scope, given)
+    elif isinstance(node, ast.AugAssign):
+        _bind(node.target, ast.copy_location(ast.JoinedStr([]), node), scope, given)
+    elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+        _bind(node.target, node.iter, scope, given)
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        scope, args = scope.new_child(), node.args
+        named = [*args.posonlyargs, *args.args]
+        missing: List[Optional[ast.expr]] = [None] * (len(named) - len(args.defaults))
+        for arg, default in zip([*named, *args.kwonlyargs], [*missing, *args.defaults, *args.kw_defaults]):
+            _bind(ast.Name(arg.arg), default or ast.Constant(None), scope, given)
+    elif isinstance(node, ast.Dict):
+        given += [(key.value, value, scope) for key, value in zip(node.keys, node.values)
+                  if isinstance(key, ast.Constant)]
+    elif isinstance(node, ast.Call):
+        given += [(keyword.arg, keyword.value, scope) for keyword in node.keywords]
+        # setdefault("callsite_id", value), add_argument("--callsite-id", default=value)
+        defaults = [keyword.value for keyword in node.keywords if keyword.arg == "default"]
+        given += [(key.value, value, scope) for index, key in enumerate(node.args) if isinstance(key, ast.Constant)
+                  for value in (*node.args[index + 1:index + 2], *defaults)]
+    for child in ast.iter_child_nodes(node):
+        _collect(child, scope, given)
+
+
+def _stated(value: ast.AST, scope: _Scope, seen: Tuple[str, ...] = ()) -> Iterator[Tuple[int, Optional[str]]]:
+    """The line and text of each id an expression states, None where only a run can tell."""
+    parts: List[ast.AST] = []
+    if isinstance(value, ast.IfExp):
+        parts = [value.body, value.orelse]
+    elif isinstance(value, ast.BoolOp):
+        parts = [*value.values]
+    elif isinstance(value, ast.Name) and value.id not in seen:
+        parts, seen = [*scope.get(value.id, [])], (*seen, value.id)
+    elif isinstance(value, ast.Constant):
+        if value.value and isinstance(value.value, (str, bytes)):
+            yield value.lineno, value.value if isinstance(value.value, str) else None
+    else:
+        inner = [*ast.iter_child_nodes(value)]
+        if isinstance(value, ast.Subscript):
+            inner = [] if _is_id(_target_name(value)) else [value.value]
+        elif isinstance(value, ast.Call) and _target_name(value.func) == "get" and value.args:
+            key, *rest = value.args
+            inner = rest if isinstance(key, ast.Constant) and _is_id(key.value) else [value.func, *rest]
+        elif isinstance(value, ast.keyword) and value.arg == "description":
+            inner = []
+        built = isinstance(value, (ast.JoinedStr, ast.BinOp))
+        if built or any(True for part in inner for _ in _stated(part, scope, seen)):
+            yield getattr(value, "lineno", 0), None
+    for part in parts:
+        yield from _stated(part, scope, seen)
+
+
+def _emitted_ids(source: str) -> List[Tuple[int, Optional[str]]]:
+    """The line and text of every id the code gives to a name ending in ``callsite_id``.
+
+    The name may be a keyword, a parameter with a default, a dict key, an option
+    or an assignment's target. A plain name stands for whatever its function or
+    module binds it to. Any other expression that holds text is marked None,
+    except for text that is a key (``row["id"]``) or a field's description.
     """
-    for node in ast.walk(ast.parse(source)):
-        values: List[Optional[ast.expr]] = []
-        if isinstance(node, ast.Call):
-            values = [keyword.value for keyword in node.keywords if keyword.arg == "callsite_id"]
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            args = node.args
-            named = [*args.posonlyargs, *args.args]
-            defaults = [*zip(reversed(named), reversed(args.defaults)), *zip(args.kwonlyargs, args.kw_defaults)]
-            values = [default for arg, default in defaults if arg.arg == "callsite_id"]
-        elif isinstance(node, ast.Dict):
-            values = [value for key, value in zip(node.keys, node.values)
-                      if isinstance(key, ast.Constant) and key.value == "callsite_id"]
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            names = [target.id if isinstance(target, ast.Name) else target.attr
-                     for target in targets if isinstance(target, (ast.Name, ast.Attribute))]
-            if any(name.lower().endswith("callsite_id") for name in names):
-                values = [node.value]
-        while values:
-            value = values.pop()
-            if isinstance(value, ast.IfExp):
-                values += [value.body, value.orelse]
-            elif isinstance(value, ast.BoolOp):
-                values += value.values
-            elif isinstance(value, ast.Constant) and isinstance(value.value, str):
-                yield value.lineno, value.value
-            elif isinstance(value, (ast.JoinedStr, ast.BinOp)):
-                yield value.lineno, None
+    given: List[_Given] = []
+    _collect(ast.parse(source), ChainMap(), given)
+    return sorted({found for name, value, scope in given if _is_id(name) for found in _stated(value, scope)}, key=str)
 
 
 def _check_files(ledger: Ledger, row: CallsiteRow, roots: Dict[str, Path]) -> None:
@@ -273,14 +346,14 @@ def _check_repository(
     for path in code:
         where = f"{repo}/{path.relative_to(root)}"
         try:
-            ids = list(_emitted_ids(read_text(path)))
+            ids = _emitted_ids(read_text(path))
         except Exception as exc:  # also RecursionError and MemoryError from the parser
             ledger.leave(item, f"{where} cannot be parsed: {failure(exc)}")
             continue
         emitted |= {name for _, name in ids if name is not None}
         built = sorted(line for line, name in ids if name is None)
         if built:
-            ledger.leave(item, f"{where} builds a callsite id from parts on lines {built}; state it whole")
+            ledger.leave(item, f"{where} computes a callsite id from text on lines {built}; state it whole")
         strays = sorted(line for line, name in ids if name is not None and name not in known and name not in allowed)
         _ = ledger.expect(item, not strays, (
             f"{where} emits a callsite id with no row on lines {strays}: its spend and traces join to nothing"))

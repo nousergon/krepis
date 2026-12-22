@@ -29,11 +29,12 @@ class Outer(BaseModel):
 
 
 @pytest.mark.parametrize("inner, expected", [
-    ({"port": "LEAKED"}, "inner.0.port: int_parsing"),
-    ({"port": 13}, "inner.0.port: value_error"),
-    ({"port": 1, "LEAKED": 2}, "inner.0.<key>: extra_forbidden"),
-    ({"port": 1, "environment": {"LEAKED": "x"}}, "inner.0.environment.<key>: int_parsing"),
-    ({}, "inner.0.port: missing"),
+    ({"port": "LEAKED"}, "inner.<key>.port: int_parsing"),
+    ({"port": 13}, "inner.<key>.port: value_error"),
+    ({"port": 1, "LEAKED": 2}, "inner.<key>.<key>: extra_forbidden"),
+    ({"port": 1, "environment": {"LEAKED": "x"}}, "inner.<key>.environment.<key>: int_parsing"),
+    ({"port": 1, "environment": {123456789012: 1}}, "inner.<key>.environment.<key>.<key>: string_type"),
+    ({}, "inner.<key>.port: missing"),
 ])
 def test_a_refused_config_is_described_without_its_values_or_unknown_keys(inner: dict[str, object], expected: str) -> None:
     with pytest.raises(ValidationError) as refused:
