@@ -408,7 +408,8 @@ def test_an_alert_no_person_can_read_is_not_delivered(tmp_path, monkeypatch, sen
     monkeypatch.setattr(alerts.alert_tiers, "resolve_tier", lambda *a: alerts.alert_tiers.TierDecision(tier="page", reason="r"))
     account = Account(logging.getLogger("t"), "r")
     live = live_io(RouterProbeSettings.load(_settings(tmp_path)), "x")
-    account.deliver("alert", lambda: live.alert("m", severity="warning", source="s", condition="k", details_url=None))
+    account.deliver("alert", lambda: live.alert("m", impact="i", auto_fix="f", action="a", severity="warning",
+                                                source="s", condition="k", details_url=None))
     assert account.coverage["unmeasured"].get("delivery of alert") == (
         None if delivered else "no channel a person reads accepted the alert")
 
@@ -417,6 +418,34 @@ class _Tomorrow(datetime):
     @classmethod
     def now(cls, tz=None):
         return datetime.now(tz) + timedelta(days=1)
+
+
+def _real_publisher(monkeypatch, boto3, chat, tier):
+    monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
+    monkeypatch.setitem(sys.modules, "boto3", boto3)
+    monkeypatch.setattr(alerts, "_publish_telegram", chat)
+    monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
+    monkeypatch.setattr(alerts, "_muted_topic_arn", lambda arn: "muted")
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+    monkeypatch.setattr(alerts.alert_tiers, "resolve_tier",
+                        lambda *a, **k: alerts.alert_tiers.TierDecision(tier=tier(), reason="r"))
+
+
+@pytest.mark.no_action_gate
+def test_a_long_alert_still_tells_its_reader_what_to_do(tmp_path, monkeypatch, fake_boto3_with_s3):  # noqa: F811
+    """Through the real publisher, which cuts a chat message that links to a page."""
+    sent = []
+    _real_publisher(monkeypatch, fake_boto3_with_s3[0],
+                    lambda text, **_: sent.append(text) or alerts.ChannelResult(ok=True, detail="x"), lambda: "page")
+    settings = RouterProbeSettings.load(_settings(tmp_path, details_url="https://example.net/router"))
+    account = Account(logging.getLogger("t"), "r", ["x", "y"])
+    for item in ("x", "y"):
+        account.find(item, "d" * 200, failing=True)
+    io = dataclasses.replace(Recorder().io(), alert=live_io(settings, "x").alert)
+    assert account.finish(io, check_id="p", label="Probe", notice=_common.Notice("i", "a", "f")) == EXIT_FINDING
+    headline, *lines = sent[0].splitlines()
+    assert headline.startswith("[WARNING] p: Probe: x (ddd") and headline.endswith("\u2026")
+    assert lines == ["*Impact:* i", "*Auto-fix:* f", "*You:* a", "Details on console: https://example.net/router"]
 
 
 @pytest.mark.chat_cooldown
@@ -436,15 +465,9 @@ def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_nex
     def chat(text, **_):
         sent.extend([text] * chat_up[0])
         return alerts.ChannelResult(ok=chat_up[0], detail="x")
-    monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
-    monkeypatch.setitem(sys.modules, "boto3", fake)
-    monkeypatch.setattr(alerts, "_publish_telegram", chat)
-    monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
-    monkeypatch.setattr(alerts, "_muted_topic_arn", lambda arn: "muted")
-    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: chat_up[0])
     declared = [tier]
-    monkeypatch.setattr(alerts.alert_tiers, "resolve_tier",
-                        lambda *a, **k: alerts.alert_tiers.TierDecision(tier=declared[0], reason="r"))
+    _real_publisher(monkeypatch, fake, chat, lambda: declared[0])
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: chat_up[0])
     if not topic_up:
         sns.publish.side_effect = RuntimeError("down")
     settings = RouterProbeSettings.load(_settings(tmp_path))
@@ -488,17 +511,10 @@ def test_an_alert_whose_run_was_killed_while_sending_is_not_delivered_until_a_la
         *lease, release = real_claim(*a, **k)
         return (*lease, (lambda ok: None) if dead[0] else release)
     real_claim = alerts._dedup.claim_chat_marker
-    monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
-    monkeypatch.setitem(sys.modules, "boto3", fake_boto3_with_s3[0])
-    monkeypatch.setattr(alerts, "_publish_telegram", chat)
-    monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
-    monkeypatch.setattr(alerts, "_muted_topic_arn", lambda arn: "muted")
-    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+    _real_publisher(monkeypatch, fake_boto3_with_s3[0], chat, lambda: "notify-silent")
     monkeypatch.setattr(alerts._dedup, "claim_chat_marker", claim)
     monkeypatch.setattr(alerts._dedup, "datetime", Clock)
     monkeypatch.setattr(_common, "datetime", Clock)
-    monkeypatch.setattr(alerts.alert_tiers, "resolve_tier",
-                        lambda *a, **k: alerts.alert_tiers.TierDecision(tier="notify-silent", reason="r"))
     settings = RouterProbeSettings.load(_settings(tmp_path))
     io = dataclasses.replace(Recorder().io(), alert=live_io(settings, "x").alert)
 
@@ -560,17 +576,17 @@ def test_only_what_every_owed_item_came_to_decides_status_and_exit(owed, act, ex
     (lambda a: (a.find("x", "d", failing=True), a.ok("y")), 3, "p:WARNING:x"),
     (lambda a: (a.find("x", "d", condition="lasting"), a.find("y", "d")), 3, "p:WARNING:lasting"),
     (lambda a: (a.find("x", "d"), a.ok("y")), 3, None),
-    (lambda a: a.find("x", "d", failing=True), 2, None),  # y was not measured: the unit fails, and that is reported
+    (lambda a: a.find("x", "d", failing=True), 2, "p:WARNING:x"),  # y was not measured: the failed unit does not name x
+    (lambda a: a.find("x", "d"), 2, None),
 ])
-def test_a_failure_in_a_run_its_unit_counts_as_success_is_told_to_a_person(act, code, alerted):
+def test_a_failure_is_told_to_a_person_whatever_its_unit_makes_of_the_exit_code(act, code, alerted):
     rec, account = Recorder(), Account(logging.getLogger("t"), "r", ["x", "y"])
     act(account)
     assert account.finish(rec.io(), check_id="p", label="Probe") == code
     assert [kw["condition"] for _, kw in rec.alerts] == ([alerted] if alerted else [])
-    for text, _ in rec.alerts:
-        lines = text.splitlines()
-        assert lines[0] == "Probe: x (d)." and [line.partition(":")[0] for line in lines[1:]] == ["Impact", "Auto-fix", "You"]
-        assert alerts.declares_operator_action(text, None)  # the library keeps an alert without one off the chat
+    for text, kw in rec.alerts:
+        assert text == "Probe: x (d)." and kw["impact"]
+        assert alerts.declares_operator_action(text, kw["action"])  # the library keeps an alert without one off the chat
 
 
 def test_an_alert_that_was_not_delivered_fails_the_run_and_shows_on_its_check():
@@ -614,12 +630,13 @@ def test_group_with_no_servable_member_is_critical(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta"], {"alpha": "unauthorized", "beta": "unfunded"})
     assert (record["status"], code) == ("error", EXIT_FINDING)
     [(text, sent)] = rec.alerts
-    assert sent["condition"] == "router-funded-depth:CRITICAL:beta,low" and "funding fixes only" in text
+    assert sent["condition"] == "router-funded-depth:CRITICAL:beta,low" and "can serve NOTHING" in text and "funding fixes only" in sent["action"]
 
 
-def test_money_that_ran_out_is_alerted_though_another_model_was_not_measured(tmp_path):
-    _, code, rec = _funded(tmp_path, ["alpha", "beta"], {"alpha": RuntimeError("no answer"), "beta": "unfunded"})
-    assert code == 2 and [kw["severity"] for _, kw in rec.alerts] == ["WARNING"]
+def test_an_alert_from_another_host_keeps_the_components_name_which_its_tier_is_declared_for(tmp_path):
+    _, _, rec = _funded(tmp_path, ["laptop-only"], {"laptop-only": "unfunded"}, exec_context="laptop")
+    assert rec.checks[0]["check_id"] == "router-funded-depth-laptop"
+    assert [(kw["source"], kw["condition"].partition(":")[0]) for _, kw in rec.alerts] == [("router-funded-depth",) * 2]
 
 
 def test_a_failed_alert_is_on_the_record_as_well_as_the_check(tmp_path):
@@ -1418,6 +1435,16 @@ def test_an_unmeasured_day_is_retried_for_a_week_then_reported_once_as_given_up(
     assert _export(tmp_path / "again", rows)[1] == 2
     payload, code, _, _ = _export(tmp_path / "again", rows[:-1], now=NOW + DAY)
     assert (_days(payload), code) == ({"2026-12-20": 1, "2026-12-21": 1}, 0)
+
+
+def test_a_finding_whose_alert_was_lost_is_alerted_though_the_next_day_is_unmeasured(tmp_path):
+    rows = [_spend(spend=0), _spend(model="openai/unknown-x", startTime=YESTERDAY + DAY)]
+    lost = dataclasses.replace(_store(rows, Recorder()), alert=_raise)
+    settings = RouterProbeSettings.load(_settings(tmp_path))
+    assert se.run(settings, lost, dry_run=False, now=NOW)[1] == 2
+    for n, alerted in ((1, ["router-spend-export:WARNING:zero_priced:openai/m-alpha"]), (2, [])):
+        _, code, _, rec = _export(tmp_path, rows, now=NOW + n * DAY)
+        assert (code, [kw["condition"] for _, kw in rec.alerts]) == (2, alerted)  # then the settled day is not read again
 
 
 @pytest.mark.parametrize("text", ["", "2026-12-19", "{}", '{"since": "2026-12-19", "through": "2026-12-18", "closed": "2026-12-19"}',

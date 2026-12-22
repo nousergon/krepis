@@ -174,8 +174,6 @@ class Notice(NamedTuple):
     severity: str = "WARNING"
     #: Empty lists the findings themselves.
     issue: str = ""
-    #: Also send it when something else was not measured. Without this, only the failed unit reports such a run.
-    whatever_else: bool = False
 
 
 DEFAULT_NOTICE = Notice(impact="calls that depend on these are refused or answered wrongly",
@@ -192,8 +190,8 @@ class Account:
     unit with ``SuccessExitStatus=3`` still fails on a crash). 2: something
     owed was not measured, whatever else was found; the check is ``error``.
 
-    A unit that counts 3 as success tells nobody, so :meth:`finish` does: one alert for
-    the findings that are failing or that name a condition. 2 fails the unit, which reports it.
+    A unit that counts 3 as success tells nobody, so :meth:`finish` does: one alert for the findings that
+    are failing or that name a condition. It goes out on 2 as well: the failed unit does not name them.
     """
 
     def __init__(self, logger: logging.Logger, run_id: str, owed: Iterable[str] = ()) -> None:
@@ -305,24 +303,25 @@ class Account:
 
     def _alert(self, io: HostIO, notice: Notice, *, source: str, label: str, details_url: str | None) -> None:
         told = {item: end for item, end in self._ends.items() if end and end.condition}
-        if not told or (self.code != 3 and not notice.whatever_else):
+        if not told:
             return
         named = [f"{item} ({' '.join(end.detail.split())[:200]})" for item, end in told.items()]
         more = [f"{len(named) - SUMMARY_ITEMS} more"] if len(named) > SUMMARY_ITEMS else []
         issue = notice.issue or f"{label}: {', '.join(named[:SUMMARY_ITEMS] + more)}"
         conditions = sorted({end.condition for end in told.values()})
         self.deliver("alert", lambda: io.alert(
-            f"{issue}.\nImpact: {notice.impact}.\nAuto-fix: {notice.auto_fix}.\nYou: {notice.action}.",
+            f"{issue}.", impact=notice.impact, auto_fix=notice.auto_fix, action=notice.action,
             severity=notice.severity, source=source, condition=f"{source}:{notice.severity}:{','.join(conditions)}",
             details_url=details_url))
 
-    def finish(self, io: HostIO | None = None, *, check_id: str = "", label: str = "", deep_link: str | None = None,
-               extra: Mapping[str, object] | None = None, cadence_minutes: int = CADENCE_MINUTES,
-               notice: Notice = DEFAULT_NOTICE, record: Callable[[], None] | None = None) -> int:
+    def finish(self, io: HostIO | None = None, *, check_id: str = "", source: str = "", label: str = "",
+               deep_link: str | None = None, extra: Mapping[str, object] | None = None,
+               cadence_minutes: int = CADENCE_MINUTES, notice: Notice = DEFAULT_NOTICE, record: Callable[[], None] | None = None) -> int:
         """Send the alert, if one is due, and publish the check (*io* is None for a step or a dry run that has
-        neither), log the end, return the exit code. *record* makes the writes that say whether the alert went out."""
+        neither), log the end, return the exit code. *source* is the alert's, if not *check_id*. *record* makes
+        the writes that say whether the alert went out."""
         if io is not None:
-            self._alert(io, notice, source=check_id, label=label, details_url=deep_link)
+            self._alert(io, notice, source=source or check_id, label=label, details_url=deep_link)
         if record is not None:
             record()
         if io is not None:
@@ -389,8 +388,8 @@ class PublishCheck(Protocol):
 
 
 class Alert(Protocol):
-    def __call__(self, message: str, *, severity: str, source: str, condition: str,
-                 details_url: str | None) -> None: ...
+    def __call__(self, message: str, *, impact: str, auto_fix: str, action: str, severity: str, source: str,
+                 condition: str, details_url: str | None) -> None: ...
 
 
 class _ObjectStore(Protocol):
@@ -435,14 +434,17 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
         if fcr.emit(envelope) is None:
             raise Unmeasured("the check store did not confirm the write")
 
-    def alert(message: str, *, severity: str, source: str, condition: str, details_url: str | None) -> None:
+    def alert(message: str, *, impact: str, auto_fix: str, action: str, severity: str, source: str,
+              condition: str, details_url: str | None) -> None:
         # The console page is the same for every probe; without one the alert links to the run's record.
         # A lasting condition is told once each UTC day, and again when its declared tier changes.
         # A source declared tracked-only asked for the record and no message. It has no key: the library
         # would call a repeat a duplicate though the record of the first was lost.
         tier = alert_tiers.resolve_tier(source, severity).tier
         record_only = tier == alert_tiers.TIER_TRACKED_ONLY
-        sent = publish(message, severity=severity, source=source, identity_key=condition,
+        # The library cuts a long message in the chat, but never these three lines.
+        sent = publish(message, impact=impact, auto_fix=auto_fix, action=action,
+                       severity=severity, source=source, identity_key=condition,
                        chat_cooldown="message" if record_only else "key",
                        dedup_key=None if record_only else f"{condition}:{tier}:{datetime.now(timezone.utc):%Y-%m-%d}",
                        dedup_window_min=CADENCE_MINUTES, details_url=settings.details_url or details_url)

@@ -211,8 +211,7 @@ def check_id_for(context: str) -> str:
 
 
 def notice(unfunded: Sequence[str], empty: Sequence[str], groups: Sequence[Mapping[str, object]]) -> Notice:
-    """What to say of the entries out of credit and the groups that serve nothing. It goes out whatever
-    else was not measured: money that ran out does not wait for a complete run."""
+    """What to say of the entries out of credit and the groups that serve nothing."""
     issue = f"{len(unfunded)} entr{'y is' if len(unfunded) == 1 else 'ies are'} out of credit ({', '.join(sorted(unfunded))})" if unfunded else ""
     if empty:
         causes = {str(m["verdict"]) for g in groups if g["group"] in empty
@@ -220,9 +219,9 @@ def notice(unfunded: Sequence[str], empty: Sequence[str], groups: Sequence[Mappi
         action = ("fund the provider today, or rule on dropping the group" if causes == {"unfunded"}
                   else f"fix the members' cause ({', '.join(sorted(causes)) or 'not recorded'}); funding fixes only unfunded entries")
         head = f"group(s) {', '.join(empty)} can serve NOTHING" + (f"; {issue}" if issue else "")
-        return Notice(severity="CRITICAL", issue=f"router: {head}", action=action, whatever_else=True,
+        return Notice(severity="CRITICAL", issue=f"router: {head}", action=action,
                       impact=f"every call routed to {', '.join(empty)} fails now")
-    return Notice(issue=f"router: {issue}", impact="calls still serve from the group's other providers", whatever_else=True,
+    return Notice(issue=f"router: {issue}", impact="calls still serve from the group's other providers",
                   auto_fix="the router falls back within each group",
                   action="top up that provider's credit, or ask to retire the entries")
 
@@ -268,8 +267,8 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
             for name in (key, f"{prefix}/latest.json"):
                 account.deliver(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
 
-    return record, account.finish(published, check_id=check_id_for(context), label=LABEL, deep_link=location,
-                                  notice=notice(unfunded, empty, groups), record=store)
+    return record, account.finish(published, check_id=check_id_for(context), source=COMPONENT_ID, label=LABEL,
+                                  deep_link=location, notice=notice(unfunded, empty, groups), record=store)
 
 
 def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
