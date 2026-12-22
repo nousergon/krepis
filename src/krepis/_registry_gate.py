@@ -26,7 +26,7 @@ SchemaVersion = Annotated[int, Field(ge=1, le=1)]
 
 def refused(rule: str) -> PydanticCustomError:
     """A broken rule in our own words, which ``safe_errors.invalid_fields`` prints as the type."""
-    return PydanticCustomError(cast("LiteralString", rule), "{rule}", {"rule": rule})
+    return PydanticCustomError(cast(LiteralString, rule), "{rule}", {"rule": rule})
 
 
 class Strict(BaseModel):
