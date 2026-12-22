@@ -112,7 +112,6 @@ class LiveSettings(StrictModel):
     bundle_unit: str
     quadlet_path: str
     generator: str
-    activation_config: str
     state: str
     root: UnitPath
     credential_dir: str

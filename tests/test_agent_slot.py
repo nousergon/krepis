@@ -63,7 +63,7 @@ def deployment(tmp_path):
     return live.LiveSettings(
         unit="assistant.service", bundle_unit=str(tmp_path / "assistant.service"),
         quadlet_path=str(tmp_path / "assistant.container"), generator=str(tmp_path / "generator"),
-        activation_config=str(tmp_path / "enabled.json"), state=str(tmp_path / "state.db"),
+        state=str(tmp_path / "state.db"),
         root=str(tmp_path / "rollouts"), credential_dir=str(tmp_path / "credentials"), python="/usr/bin/python3",
         image_uid=1000, account="assistant", container_name="assistant",
         config_target="/etc/agent/config.json", description="Example assistant",
@@ -420,10 +420,9 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     from types import SimpleNamespace
 
     repo, sha = candidate
-    paths = (Path(deployment.generator), Path(deployment.activation_config), Path(deployment.bundle_unit))
+    paths = (Path(deployment.generator), Path(deployment.bundle_unit))
     paths[0].touch()
-    paths[1].write_text('{"enabled": true}')
-    paths[2].write_text("[Service]\nExecStart=/usr/bin/python3\n")
+    paths[1].write_text("[Service]\nExecStart=/usr/bin/python3\n")
     with closing(sqlite3.connect(deployment.state)) as db:
         db.execute("create table jobs (run text)")
         db.commit()
@@ -465,9 +464,9 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     assert json.loads((release / "image.json").read_text())["pin"] == PIN.model_dump()
     assert runtime.health(0) == "candidate unit is not running"
     runtime.activate(key)
-    assert Path(deployment.quadlet_path).is_file() and not paths[2].exists()
+    assert Path(deployment.quadlet_path).is_file() and not paths[1].exists()
     runtime.activate(None)
-    assert paths[2].read_text().startswith("[Service]") and not Path(deployment.quadlet_path).exists()
+    assert paths[1].read_text().startswith("[Service]") and not Path(deployment.quadlet_path).exists()
     assert sum("start" in argv for argv in calls) == 2
 
 
