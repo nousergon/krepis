@@ -14,6 +14,7 @@ from botocore.exceptions import ClientError, ConnectTimeoutError
 from moto import mock_aws
 
 from krepis import publish_llm_model_registry as mod
+from krepis.model_registry import load_agents, load_registry
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SETTINGS = FIXTURES / "publisher-settings.json"
@@ -240,9 +241,15 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
     "agent name that is also an API name": (
         REGISTRY.replace("agent-one", "alpha"), "a name is also used by API models or groups"),
     "agent name that is also a native name": (
-        REGISTRY.replace("agent-one", "native-one"), "a name is also used by API models or groups"),
+        REGISTRY.replace("agent-one", "native-one"), "an agent and a native name are the same"),
     "agent name that is also a native group": (
-        REGISTRY.replace("agent-one", "native-content"), "a name is also used by API models or groups"),
+        REGISTRY.replace("agent-one", "native-content"), "an agent and a native name are the same"),
+    "plan for a native model, which the router cannot load": (
+        REGISTRY + "  plans: {LEAKED: native-one}\n", "plans <0> names an unknown target"),
+    "plan for a native group, which the router cannot load": (
+        REGISTRY + "  plans: {LEAKED: native-content}\n", "plans <0> names an unknown target"),
+    "plan with the name of a native model": (
+        REGISTRY + "  plans: {native-one: agent-one}\n", "an agent and a native name are the same"),
     "flow style, which cannot be cut": (
         json.dumps({name: value for name, value in yaml.safe_load(REGISTRY).items()
                     if name != "group_disjointness_exemptions"}), "ParserError"),
@@ -255,6 +262,13 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
 def test_the_row_that_the_damaged_rows_vary_is_published(world):
     world.source.write_text(with_extra("cost_per_1m_input: 1"), encoding="utf-8")
     assert world.run() == 0
+
+
+@pytest.mark.parametrize("target", ["agent-one", "agents", "alpha", "high"])
+def test_a_plan_that_the_router_can_load_is_published(world, target):
+    world.source.write_text(REGISTRY + f"  plans: {{plan: {target}}}\n", encoding="utf-8")
+    assert world.run() == 0
+    assert load_agents(load_registry(world.source)).plans == {"plan": target}
 
 
 def test_a_registry_without_the_fields_that_no_reader_uses_is_published(world):

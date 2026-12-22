@@ -887,10 +887,12 @@ class ModelRegistryDocument(Strict):
         for index, members in enumerate(native_groups.values()):
             if _repeated(members) or not set(members) <= set(native_ids):
                 problems.append(f"native_registry.model_groups <{index}> needs unique members from its own rows")
-        _ = AgentRegistry(self.agent_registry, Registry(Path(), {
-            "models": [{"id": name} for name in [*by_id, *native_ids]],
-            "model_groups": {**self.model_groups, **native_groups},
+        # Against the API names alone, as the router loads it: a plan cannot reach a native name.
+        agents = AgentRegistry(self.agent_registry, Registry(Path(), {
+            "models": [{"id": name} for name in by_id], "model_groups": self.model_groups,
         }))
+        if {*agents.agents, *agents.groups, *agents.plans} & {*native_ids, *native_groups}:
+            problems.append("an agent and a native name are the same")
         if problems:
             raise refused("; ".join(problems))
         return self
