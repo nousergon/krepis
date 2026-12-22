@@ -509,12 +509,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("run",))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--repo", type=Path)
     args = parser.parse_args(argv)
     if not ctx.AGENT.fullmatch(args.agent):
         parser.refuse("agent name refused")
     settings, _ = Settings.load(args.config)
-    repo = args.repo or Path(settings.repo)
+    repo = Path(settings.repo)
     state_dir = Path(settings.state_root) / args.agent
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
     store = partial(metrics.store, connect=connect)
