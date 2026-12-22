@@ -12,3 +12,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 SuccessExitStatus=3
+MemoryHigh=20M
+MemoryMax=25M
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'g=$$(cut -d: -f3 /proc/self/cgroup); echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"'

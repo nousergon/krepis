@@ -16,6 +16,7 @@ from pydantic import (
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.host_units import Deploy
 from krepis.strict_config import yaml_document
+from krepis.unit_memory import Memory
 
 #: An SSM parameter NAME. The value is resolved at start and never stored.
 ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$")]
@@ -90,18 +91,13 @@ class RestartMetric(StrictModel):
     aws: UnitPath
     namespace: AwsName
     name: AwsName
-    dimensions: dict[AwsName, AwsName] = Field(default_factory=dict)
-
-    @field_validator("dimensions")
-    @classmethod
-    def _no_result(cls, value: dict[str, str]) -> dict[str, str]:
-        if "Result" in value:
-            raise ValueError("the unit sets the Result dimension itself")
-        return value
+    dimensions: dict[AwsName, AwsName] = Field(
+        default_factory=dict, description="All that the metric is sent with: an alarm matches the exact set.")
 
 
 class Systemd(StrictModel):
     config_path: UnitPath = Field(description="This file in the active release.")
+    deploy_memory: Memory
     restart_s: Seconds = 10
     timeout_start_s: Seconds = Field(default=600, description="Until litellm listens.")
     timeout_stop_s: Seconds = Field(default=300, description="How long a stop may drain before litellm is killed.")

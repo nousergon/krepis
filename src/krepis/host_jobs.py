@@ -30,6 +30,7 @@ from krepis.router_probes.model_probe_host import lane_difference
 from krepis.router_probes.settings import RouterProbeSettings
 from krepis.safe_errors import start_logging
 from krepis.strict_config import yaml_document
+from krepis.unit_memory import Memory
 
 JobName = Literal["llm-usage-daily", "funded-depth", "model-probe", "spend-export", "declared-routes", "edge-secrets"]
 #: systemd.time(7), with no line break and no specifier. systemd refuses to start a timer it cannot parse.
@@ -44,18 +45,21 @@ METADATA_SERVICE = "169.254.169.254 fd00:ec2::254"
 class Job(StrictModel):
     user: Account
     on_calendar: Calendar
+    memory: Memory
 
 
 class Lane(StrictModel):
     """The identity that holds one subscription's sign-in."""
 
     user: Account
+    memory: Memory
     groups: tuple[Account, ...] = ()
     writable: tuple[UnitPath, ...] = Field(default=(), description="Such as the home where its CLI renews its sign-in; not below /home.")
 
 
 class Systemd(StrictModel):
     path: tuple[UnitPath, ...] = Field(default=(), description="PATH of every unit; empty keeps systemd's own.")
+    deploy_memory: Memory
     jobs: dict[JobName, Job]
     lanes: dict[str, Lane] = Field(default_factory=dict, description="By agent id, one for each lane of the probes.")
 
@@ -108,22 +112,22 @@ class _Units(Units):
             after: tuple[str, ...] = (), wants: tuple[str, ...] = ()) -> None:
         stated = self.systemd.jobs[job]
         self.service(f"krepis-{job}", description, module, *settings, user=stated.user, limit_s=limit_s,
-                     after=after, wants=wants)
+                     memory=stated.memory, after=after, wants=wants)
         self.timer(f"krepis-{job}", description, f"OnCalendar={stated.on_calendar}", "Persistent=true",
                    "RandomizedDelaySec=90")
 
 
 def _probes(units: _Units, probes: RouterProbeSettings) -> None:
     host, found = "krepis.router_probes.model_probe_host", "SuccessExitStatus=3"  # 3: measured, with a finding
-    state, user = state_directory(probes.state_dir), units.systemd.jobs["model-probe"].user
+    state, job = state_directory(probes.state_dir), units.systemd.jobs["model-probe"]
 
     def owns(folder: str) -> tuple[str, ...]:
         # A later step reads what this one writes, under another user.
         return found, f"StateDirectory={state}/{folder}", "StateDirectoryMode=0755"
 
     prepare = "krepis-model-probe-prepare"
-    units.service(prepare, "Router model probe: open a cycle", f"{host} prepare", *owns("requests"), user=user,
-                  limit_s=300, after=(PROXY_UNIT,))
+    units.service(prepare, "Router model probe: open a cycle", f"{host} prepare", *owns("requests"),
+                  user=job.user, memory=job.memory, limit_s=300, after=(PROXY_UNIT,))
     steps = [f"{prepare}.service"]
     for lane, identity in units.systemd.lanes.items():
         cli = lane in probes.cli_lanes
@@ -132,7 +136,8 @@ def _probes(units: _Units, probes: RouterProbeSettings) -> None:
         writable = (f"ReadWritePaths={' '.join(identity.writable)}",) if identity.writable else ()
         units.service(f"krepis-model-probe-lane-{lane}", f"Router model probe: ask lane {lane}",
                       f"{host} agent {lane}" if cli else f"{host} native", *owns(f"results/{lane}"), *CONFINED,
-                      *network, *groups, *writable, user=identity.user, limit_s=600, after=(f"{prepare}.service",))
+                      *network, *groups, *writable, user=identity.user, memory=identity.memory,
+                      limit_s=600, after=(f"{prepare}.service",))
         steps.append(f"krepis-model-probe-lane-{lane}.service")
     # Wants, not Requires: publish reports a step that failed, so it runs after one too.
     units.job("model-probe", "Router model probe: ask the API models and publish the cycle", f"{host} publish",
@@ -154,7 +159,7 @@ def render(deployment: Deployment, directory: Path) -> None:
         # A refused change runs the 60 s commands five times and confirms twice; the rest is for the secret store.
         units.job("edge-secrets", "Edge bearer tokens from the secret store", "krepis.edge_secrets",
                   limit_s=390 + 2 * math.ceil(deployment.edge_secrets.confirm_seconds))
-    units.deployer()
+    units.deployer(deployment.systemd.deploy_memory)
     units.write(directory)
 
 

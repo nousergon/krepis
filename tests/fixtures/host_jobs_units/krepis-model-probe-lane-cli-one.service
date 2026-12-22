@@ -18,3 +18,7 @@ ProtectSystem=strict
 ProtectHome=yes
 IPAddressDeny=169.254.169.254 fd00:ec2::254
 ReadWritePaths=/var/lib/lane-one
+MemoryHigh=70M
+MemoryMax=75M
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'g=$$(cut -d: -f3 /proc/self/cgroup); echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"'
