@@ -58,6 +58,35 @@ def _objects():
     }
 
 
+class _RefusingS3(FakeS3):
+    """Deletes every key but one, which S3 reports in the response's Errors.
+
+    S3 answers a batch delete with HTTP 200 even when it refuses single keys;
+    the refusals come back in ``Errors``, not as an exception.
+    """
+
+    def delete_objects(self, Bucket, Delete):
+        keys = [obj["Key"] for obj in Delete["Objects"]]
+        refused = keys[-1]
+        for key in keys:
+            if key == refused:
+                continue
+            self.objects.pop(key, None)
+            self.deleted.append(key)
+        return {"Errors": [{"Key": refused, "Code": "AccessDenied"}]}
+
+
+def test_a_key_s3_refuses_to_delete_is_not_reported_as_deleted():
+    objects = _objects()
+    refused = sorted(objects)[-1]
+    s3 = _RefusingS3(objects)
+    bucket, prefix = spot_evidence.parse_s3_uri(STAGING)
+    ok, detail = spot_evidence._delete_prefix(s3, bucket, prefix)
+    assert ok is False
+    assert "AccessDenied" in detail
+    assert refused in s3.objects
+
+
 class TestParseS3Uri:
     def test_splits_bucket_and_prefix(self):
         assert spot_evidence.parse_s3_uri("s3://b/p/q") == ("b", "p/q")

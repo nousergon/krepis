@@ -113,7 +113,7 @@ class _S3Client(Protocol):
 
     def delete_objects(
         self, *, Bucket: str, Delete: Mapping[str, object]
-    ) -> object: ...
+    ) -> Mapping[str, object]: ...
 
 
 class StagingUriError(ValueError):
@@ -240,15 +240,24 @@ def _delete_prefix(s3: _S3Client, bucket: str, prefix: str) -> tuple[bool, str]:
     for chunk_start in range(0, len(keys), 1000):
         chunk = keys[chunk_start : chunk_start + 1000]
         try:
-            s3.delete_objects(
+            response = s3.delete_objects(
                 Bucket=bucket,
                 Delete={"Objects": [{"Key": k} for k in chunk], "Quiet": True},
             )
-            deleted += len(chunk)
         except Exception as exc:
             return False, "delete failed after {}/{} objects: {}: {}".format(
                 deleted, len(keys), type(exc).__name__, exc
             )
+        # S3 answers a batch delete with HTTP 200 even when it refuses single
+        # keys; the refusals arrive in ``Errors``, not as an exception. Counting
+        # the whole chunk as deleted would report objects that are still there.
+        errors = cast("list[Mapping[str, object]]", response.get("Errors") or [])
+        if errors:
+            deleted += len(chunk) - len(errors)
+            return False, "delete refused for {}/{} objects: {}".format(
+                deleted, len(keys), errors[0].get("Code")
+            )
+        deleted += len(chunk)
     return True, "deleted {} object(s)".format(deleted)
 
 
