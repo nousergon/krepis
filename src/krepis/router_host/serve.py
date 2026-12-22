@@ -37,6 +37,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from functools import partial
+from ipaddress import ip_address
 from pathlib import Path
 from typing import NoReturn, cast
 
@@ -229,30 +230,30 @@ def ready(router: Router, *, sleep: Callable[[float], None] = time.sleep) -> Non
 
 
 def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = None) -> dict[str, object]:
-    """What ``nousergon_lib.host_deploy`` asks of ``health.report``: the unit's main process and the
-    config file *name* in the release folder that process was started from. Refused unless that process
-    listens and lists its models for the stored master key. litellm answers this from its key store,
-    if it has one, so a store that was never migrated, or cannot be reached, fails too."""
+    """What ``nousergon_lib.host_deploy`` asks of ``health.report``: the process that serves the port and
+    the config file *name* in the release folder that process was started from. The deployer compares the
+    process with systemd's. Refused unless it lists its models for the stored master key. litellm answers
+    this from its key store, if it has one, so a store that was never migrated, or cannot be reached,
+    fails too."""
     import psutil
     import requests
 
-    shown = subprocess.run(["systemctl", "show", "--property=MainPID", "--value", PROXY_UNIT], check=True,
-                           capture_output=True, text=True, timeout=REPORT_TIMEOUT_S)
-    pid = int(shown.stdout)
-    if not pid:
-        raise Refused("the router is not running")
+    port, address = router.listen.port, router.listen.host
+    pids = {c.pid for c in psutil.net_connections(kind="tcp")
+            if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port}
+    if len(pids) != 1 or None in pids:  # None: another user's process, seen without root
+        raise Refused(f"{len(pids)} known processes listen on the router's port")
+    [pid] = pids
     folder = psutil.Process(pid).environ().get(FOLDER)
     if not folder:
-        raise Refused("the running router was not started by serve")
-    if not _listens(pid, router.listen.port):
-        raise Refused("the router does not listen yet")
+        raise Refused("the process on the router's port was not started by serve")
     key = (fetch or partial(ssm_secret, region=router.region))(router.secrets.master_key).strip()
-    address = router.listen.host
-    host = ("[::1]" if address.version == 6 else "127.0.0.1") if address.is_unspecified else (
-        f"[{address}]" if address.version == 6 else str(address))
+    if address.is_unspecified:
+        address = ip_address("::1" if address.version == 6 else "127.0.0.1")
+    host = f"[{address}]" if address.version == 6 else str(address)
     with requests.Session() as session:
         session.trust_env = False  # no proxy for a local address, and no netrc in place of the key
-        answer = session.get(f"http://{host}:{router.listen.port}/v1/models", allow_redirects=False,
+        answer = session.get(f"http://{host}:{port}/v1/models", allow_redirects=False,
                              headers={"Authorization": f"Bearer {key}"}, timeout=REPORT_TIMEOUT_S)
     if answer.status_code != requests.codes.ok:
         raise Refused(f"the router refused the master key's request: HTTP {answer.status_code}")

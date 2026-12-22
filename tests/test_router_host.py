@@ -401,12 +401,9 @@ MODELS = '{"data": [{"id": "m"}]}'
 
 @pytest.fixture
 def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., tuple[int, Path]]]:
-    """A router as systemd's main process, and the config of the current release. Returns both."""
+    """A router's process id, and the config of the current release."""
     with socket.create_server(("127.0.0.1", 0)) as server:
         port = cast(int, server.getsockname()[1])
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     # What would send the request, or another credential, elsewhere if the report read it.
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
     monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
@@ -414,14 +411,11 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
     started: list[subprocess.Popen[bytes]] = []
 
     def start(*, delay: float = 0, started_from: str = "old", key: str = MASTER_KEY, stored: str = MASTER_KEY,
-              status: int = 200, answer: str = MODELS, main_pid: str = "{pid}", listens: bool = True) -> tuple[int, Path]:
+              status: int = 200, answer: str = MODELS, listens: bool = True) -> tuple[int, Path]:
         env = {"KEY": key, "STATUS": str(status), "ANSWER": answer,
                **({host.FOLDER: f"/srv/example/releases/{started_from}/config"} if started_from else {})}
         proxy = subprocess.Popen([sys.executable, "-c", PROXY, str(delay), str(port)], env=env, stderr=subprocess.DEVNULL)
         started.append(proxy)
-        systemctl = bin_dir / "systemctl"
-        systemctl.write_text(f"#!/bin/sh\necho {main_pid.format(pid=proxy.pid)}\n")
-        systemctl.chmod(0o755)
         monkeypatch.setattr(host, "ssm_secret", lambda _name, region: stored)
         while listens and not host._listens(proxy.pid, port):
             time.sleep(0.05)
@@ -445,7 +439,7 @@ def test_the_report_names_the_release_the_process_runs_not_the_current_one(
 
 
 @pytest.mark.parametrize("router, reason", [
-    ({"delay": 60, "listens": False}, "does not listen"),
+    ({"delay": 60, "listens": False}, "0 known processes"),
     ({"stored": "sk-LEAKED"}, "HTTP 401"),
     ({"stored": ""}, "HTTP 401"),
     ({"status": 500}, "HTTP 500"),
@@ -454,11 +448,9 @@ def test_the_report_names_the_release_the_process_runs_not_the_current_one(
     ({"answer": "LEAKED"}, "JSONDecodeError"),
     ({"answer": '{"data": []}'}, "no model"),
     ({"stored": "sk-LEAKED\nX: y"}, "InvalidHeader"),
-    ({"main_pid": "0"}, "not running"),
-    ({"main_pid": "; exit 1"}, "CalledProcessError"),
     ({"started_from": ""}, "not started by serve"),
 ], ids=["dead-port", "wrong-key", "empty-key", "broken-key-store", "redirect", "no-answer", "not-json", "no-models",
-        "key-that-breaks-the-header", "stopped", "systemd-does-not-answer", "started-by-hand"])
+        "key-that-breaks-the-header", "another-program-on-the-port"])
 def test_a_router_that_could_not_be_asked_is_never_reported(
     running: Callable[..., tuple[int, Path]], capsys: pytest.CaptureFixture[str], router: dict[str, Any], reason: str,
 ) -> None:
