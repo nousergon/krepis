@@ -47,7 +47,11 @@ MODEL_CASES: dict[str, tuple[list[tuple[str, list[Any], Any]], str]] = {
     "a model grades its own output through a second row id":
         ([("--registry", ["group_disjointness_exemptions"], [])], "a model grades its own output"),
     "an exemption nobody needs hides the next collision":
-        ([("--registry", ["models", 2, "model"], "gamma-model")], "no longer needed"),
+        ([("--registry", ["models", 2, "model"], "gamma-model")], "waive nothing"),
+    "an exemption for other groups waives nothing and says nothing":
+        ([("--registry", ["group_disjointness_exemptions", 0, "groups"], ["high", "high"])], "waive nothing"),
+    "a member that only its own name reaches is no fallback":
+        ([("--registry", ["models", 1, "native_egress"], True)], "never through a group"),
     "a deprecated native member still gets content":
         ([("--registry", ["native_registry", "models", 0, "status"], "deprecated")], "lists deprecated"),
     "an agent group with nobody active starts nothing":

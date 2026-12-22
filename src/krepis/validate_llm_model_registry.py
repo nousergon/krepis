@@ -147,10 +147,12 @@ def _check_group(
            f"model_groups routes to {members[0].id!r} first but {primaries} claim group_role primary")
     dead = [row.id for row in members if row.status == "deprecated"]
     expect(not dead, f"lists deprecated {dead}; remove a model from its group when it is deprecated")
+    by_name = [row.id for row in members if row.native_egress]
+    expect(not by_name, f"lists {by_name}, which native_egress serves by name only, never through a group")
     expect(len({bool(row.chaos_probe) for row in members}) == 1,
            "mixes chaos_probe members, which always fail, with members that serve")
 
-    candidates = [row for row in members if row.status == "active" and not row.native_egress]
+    candidates = [row for row in members if row.status == "active"]
     conditional = [row for row in candidates if row.upstream_host in inputs.conditional_proxy_hosts]
     unknown = [row for row in candidates if row.route == "egress_proxy" and row.upstream_host not in (
         *inputs.required_proxy_hosts, *inputs.conditional_proxy_hosts)]
@@ -187,18 +189,18 @@ def _check_disjoint(ledger: Ledger, registry: ModelRegistryDocument, pair: List[
     first, second = ([by_id[mid] for mid in registry.model_groups[group]] for group in pair)
     today = datetime.now(timezone.utc).date()
     exempt = {
-        (entry.provider, entry.model): entry.expires
-        for entry in registry.group_disjointness_exemptions if set(entry.groups) == set(pair)
+        (frozenset(entry.groups), entry.provider, entry.model): entry.expires
+        for entry in registry.group_disjointness_exemptions
     }
     shared = {row.id for row in first} & {row.id for row in second}
     _ = ledger.expect(item, not shared, f"{item}: both list {sorted(shared)}")
     routes = {(row.provider, row.model) for row in first} & {(row.provider, row.model) for row in second}
     for route in sorted(routes):
-        expires = exempt.pop(route, None)
+        expires = exempt.pop((frozenset(pair), *route), None)
         _ = ledger.expect(item, expires is not None and today <= expires, (
             f"{item}: both reach {'/'.join(route)}, so a model grades its own output; "
             + ("its exemption expired" if expires else "separate the groups or add a dated exemption")))
-    _ = ledger.expect(item, not exempt, f"{item}: {len(exempt)} exemption(s) no longer needed")
+    _ = ledger.expect(item, not exempt, f"{item}: {len(exempt)} exemption(s) waive nothing here; remove them")
     names = [{row.model.rsplit("/", 1)[-1].lower() for row in rows} for rows in (first, second)]
     alike = names[0] & names[1] - {model.rsplit("/", 1)[-1].lower() for _, model in routes}
     if alike:
