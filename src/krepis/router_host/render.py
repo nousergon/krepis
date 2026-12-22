@@ -1,7 +1,9 @@
-"""Render the router host's systemd unit to a directory."""
+"""Render the router host's systemd units to a directory."""
 from __future__ import annotations
 
 from pathlib import Path
+
+from krepis.host_units import Units
 
 from .settings import Deployment
 
@@ -50,5 +52,7 @@ TimeoutStopSec={unit.timeout_stop_s}
 [Install]
 WantedBy=multi-user.target
 """
-    directory.mkdir(parents=True, exist_ok=True)
-    _ = (directory / PROXY_UNIT).write_text(proxy, encoding="utf-8")
+    units = Units(deployment.deploy, router.path)
+    units.files[PROXY_UNIT] = proxy
+    units.deployer()
+    units.write(directory)

@@ -14,6 +14,7 @@ from pydantic import (
 )
 
 from krepis.agent_slot.settings import StrictModel, UnitPath
+from krepis.host_units import Deploy
 from krepis.strict_config import yaml_document
 
 #: An SSM parameter NAME. The value is resolved at start and never stored.
@@ -108,7 +109,7 @@ class Systemd(StrictModel):
 
 
 class Deployment(StrictModel):
-    deploy: object = Field(description="Read and validated by nousergon_lib.host_deploy, which owns it.")
+    deploy: Deploy
     router: Router
     systemd: Systemd
 

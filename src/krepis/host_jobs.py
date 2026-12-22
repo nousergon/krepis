@@ -13,15 +13,16 @@ from __future__ import annotations
 
 import math
 import re
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from krepis import host_cli
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.edge_secrets import Config as EdgeSettings
+from krepis.host_units import CONFINED, Account, Deploy, Units
 from krepis.llm_usage.settings import Settings as UsageSettings
 from krepis.router_host.render import PROXY_UNIT
 from krepis.router_probes.settings import RouterProbeSettings
@@ -29,7 +30,6 @@ from krepis.safe_errors import start_logging
 from krepis.strict_config import yaml_document
 
 JobName = Literal["llm-usage-daily", "provider-spend", "funded-depth", "model-probe", "spend-export", "edge-secrets"]
-Account = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
 #: systemd.time(7), with no line break and no specifier. systemd refuses to start a timer it cannot parse.
 Calendar = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9*][A-Za-z0-9*:/,.~ _+-]*$")]
 #: A directory that systemd can create for a unit.
@@ -37,28 +37,6 @@ STATE = re.compile(r"/var/lib/([A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-
 EDGE_UNIT = "krepis-edge-secrets.service"
 #: The instance role's credentials. A lane acts for a subscription, never for the host.
 METADATA_SERVICE = "169.254.169.254 fd00:ec2::254"
-CONFINED = ("ProtectSystem=strict", "ProtectHome=yes")
-
-
-class _Deploy(BaseModel):
-    """What the units need of the section. ``nousergon_lib.host_deploy`` owns and validates the whole."""
-
-    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
-
-
-class Source(_Deploy):
-    config: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_./-]*$")]
-
-
-class Health(_Deploy):
-    commands: tuple[tuple[str, ...], ...] = ()
-
-
-class Deploy(_Deploy):
-    product: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]
-    root: UnitPath
-    source: Source
-    health: Health = Health()
 
 
 class Job(StrictModel):
@@ -121,30 +99,10 @@ class Deployment(StrictModel):
         return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))
 
 
-class _Units:
+class _Units(Units):
     def __init__(self, deployment: Deployment) -> None:
-        self.files: dict[str, str] = {}
-        self.deploy: Deploy = deployment.deploy
+        super().__init__(deployment.deploy, deployment.systemd.path)
         self.systemd: Systemd = deployment.systemd
-
-    def service(self, name: str, description: str, module: str, *settings: str, user: str, limit_s: int,
-                after: tuple[str, ...] = (), wants: tuple[str, ...] = ()) -> None:
-        """A oneshot that runs *module* (with its arguments) on the active release and its configuration."""
-        current = f"{self.deploy.root}/current"
-        command, _, arguments = module.partition(" ")
-        config = f"--config {current}/config/{PurePosixPath(self.deploy.source.config).name}"
-        path = (f"Environment=PATH={':'.join(self.systemd.path)}",) if self.systemd.path else ()
-        self.files[f"{name}.service"] = "\n".join((
-            "[Unit]", f"Description={description}",
-            " ".join(("Wants=network-online.target", *wants)), " ".join(("After=network-online.target", *after)),
-            "", "[Service]", "Type=oneshot", f"User={user}",
-            " ".join(filter(None, (f"ExecStart={current}/venv/bin/python -I -m {command} {config}", arguments))),
-            f"TimeoutStartSec={limit_s}", "NoNewPrivileges=yes", "PrivateTmp=yes", *path, *settings, ""))
-
-    def timer(self, name: str, description: str, *settings: str) -> None:
-        self.files[f"{name}.timer"] = "\n".join((
-            "[Unit]", f"Description={description}", "", "[Timer]", *settings, "",
-            "[Install]", "WantedBy=timers.target", ""))
 
     def job(self, job: JobName, description: str, module: str, *settings: str, limit_s: int,
             after: tuple[str, ...] = (), wants: tuple[str, ...] = ()) -> None:
@@ -186,7 +144,6 @@ def _probes(units: _Units, probes: RouterProbeSettings) -> None:
 
 def render(deployment: Deployment, directory: Path) -> None:
     units, usage = _Units(deployment), deployment.llm_usage
-    product, root = deployment.deploy.product, deployment.deploy.root
     if usage and usage.daily:
         units.job("llm-usage-daily", "Daily LLM usage table", "krepis.llm_usage daily", limit_s=600)
     if usage and usage.provider_spend:
@@ -199,15 +156,8 @@ def render(deployment: Deployment, directory: Path) -> None:
         # A refused change runs the 60 s commands five times and confirms twice; the rest is for the secret store.
         units.job("edge-secrets", "Edge bearer tokens from the secret store", "krepis.edge_secrets",
                   limit_s=390 + 2 * math.ceil(deployment.edge_secrets.confirm_seconds))
-    deployer = f"{product}-deploy"
-    units.service(deployer, f"Reconcile {product} with its configuration repository", "nousergon_lib.host_deploy deploy",
-                  "SuccessExitStatus=75", f"CacheDirectory={deployer}", f"Environment=HOME=/var/cache/{deployer}",
-                  *CONFINED, f"ReadWritePaths={root} /etc/systemd/system", user="root", limit_s=7200)
-    units.timer(deployer, f"Reconcile {product} every five minutes", "OnBootSec=2min", "OnUnitInactiveSec=5min",
-                "RandomizedDelaySec=30")
-    directory.mkdir(parents=True, exist_ok=True)
-    for name, text in units.files.items():
-        _ = (directory / name).write_text(text, encoding="utf-8")
+    units.deployer()
+    units.write(directory)
 
 
 def main(argv: list[str] | None = None) -> int:

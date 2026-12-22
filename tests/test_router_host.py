@@ -32,7 +32,8 @@ def restore_input_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def document() -> dict[str, object]:
     return {
-        "deploy": {"release": {"version": "1.2.3", "lock_sha256": "0" * 64}},
+        "deploy": {"product": "example-router", "root": "/srv/example", "source": {"config": "router/config.yaml"},
+                   "release": {"version": "1.2.3", "lock_sha256": "0" * 64}},
         "router": {
             "user": "router",
             "path": ["/usr/local/bin", "/usr/bin", "/bin"],
@@ -80,7 +81,7 @@ def release(root: Path, doc: dict[str, object] | None = None) -> Path:
     return config
 
 
-def test_render_writes_exactly_the_reviewed_unit(tmp_path: Path) -> None:
+def test_render_writes_exactly_the_reviewed_units(tmp_path: Path) -> None:
     config = release(tmp_path)
     assert main(["deploy", "--config", str(config), "--render", str(tmp_path / "units")]) == 0
     assert {p.name: p.read_text() for p in (tmp_path / "units").iterdir()} == {

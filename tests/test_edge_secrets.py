@@ -314,12 +314,12 @@ def test_unusable_config_exits_2_before_any_write(edge, store, capfd, changes):
     assert os.listdir(edge.root) == ["config.yaml"]
 
 
-@pytest.mark.parametrize("again", ["upstream_parameter: /example/beta\n", "- {name: gamma, name: delta, parameter: /example/up}\n"])
+@pytest.mark.parametrize("again", ["  upstream_parameter: /example/beta\n", "  - {name: gamma, name: delta, parameter: /example/up}\n"])
 def test_a_config_that_gives_a_setting_twice_is_refused(edge, store, capfd, again):
     """The other of two credentials served, with exit 0 on every run."""
     edge.configure()
     text = edge.path.read_text()
-    edge.path.write_text(text + again if again[0] != "-" else text.replace("consumers:\n", "consumers:\n" + again))
+    edge.path.write_text(text + again if "- " not in again else text.replace("consumers:\n", "consumers:\n" + again))
     assert edge_secrets.main(["--config", str(edge.path)]) == 2
     assert refusal(capfd, store)["code"] == "config_unusable"
     assert os.listdir(edge.root) == ["config.yaml"]
