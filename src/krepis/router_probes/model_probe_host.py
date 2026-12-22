@@ -97,8 +97,9 @@ COLUMNS = ("run_id", "model", "ran_at", "exec_context", "status", "reason", "thi
 #: The table's schema: the store it continues, plus usage_unknown. Keys (run_id,
 #: model). Units: elapsed_ms milliseconds, tokens provider-reported, both
 #: summed over the model's calls (2 for a model that declares thinking).
-#: usage_unknown: a call reported no tokens, so the sums are too low; NULL when
-#: the row has no call, or is older than the column.
+#: usage_unknown: a call reported no usage, so the sums are too low; NULL when
+#: the row has no call, or is older than the column. reasoning_tokens is a share
+#: of output_tokens, and 0 also when the provider reports usage without the split.
 DDL = (
     "CREATE SCHEMA IF NOT EXISTS praxis",
     """CREATE TABLE IF NOT EXISTS praxis.router_model_probe (
@@ -242,7 +243,8 @@ def grade_codex_events(stdout: bytes) -> Doc:
     reasoning = usage.get("reasoning_output_tokens")
     return {"measured": True, "reason": mp.grade_text("\n".join(messages))[1],
             "thinking": "observed" if reasoning_items or reasoning else "not_observed",
-            "reasoning_tokens": reasoning, "output_tokens": usage.get("output_tokens")}
+            # A turn always has input: without any, the CLI filled in zeros for usage that its provider did not report.
+            "reasoning_tokens": reasoning, "output_tokens": usage.get("output_tokens") if usage.get("input_tokens") else None}
 
 
 def prepare(settings: RouterProbeSettings, *, resolve: Callable[[str], Mapping[str, object]],

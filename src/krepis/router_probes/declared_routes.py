@@ -70,7 +70,7 @@ logger = logging.getLogger("krepis.router_probes.declared_routes")
 COMPONENT_ID = "router-declared-routes"
 LABEL = "Router declared routes (capabilities and fallbacks do what the registry says)"
 CADENCE_MINUTES = 7 * 1440
-#: Room for a short answer after some thinking; an answer cut off here is unmeasured.
+#: Room for a capability's short answer after some thinking; one cut off here is unmeasured.
 MAX_TOKENS = 4096
 #: One deploy during the run is ordinary and must not leave a weekly check red.
 ATTEMPTS = 2
@@ -214,7 +214,7 @@ def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbe
     """*expected*: the registry declares a direct route."""
     resolve = cast("Callable[..., tuple[ModelSpec, Mapping[str, object]]]", router.resolve_group_spec)
     try:
-        spec, route = resolve(group, exec_context=context, max_tokens=MAX_TOKENS)
+        spec, route = resolve(group, exec_context=context)  # with the limits a consumer gets
     except ValueError as exc:  # how the resolver fails closed
         if expected:
             raise Finding("refused, though the registry declares a direct route") from exc

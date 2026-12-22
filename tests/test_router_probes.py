@@ -733,10 +733,16 @@ def test_a_stored_row_says_whether_its_token_sums_are_complete(calls, unknown):
     assert dict(zip(host.COLUMNS, row))["detail"] == "stream: stream_broken"
 
 
+def _turn(**usage):
+    return host.grade_codex_events(_events(_message("391"), {"type": "turn.completed", "usage": usage}))
+
+
 @pytest.mark.parametrize(("given", "unknown"), [
-    ({"thinking": "cli_internal"}, True), ({"thinking": "observed", "output_tokens": 0}, False)])
+    ({"measured": True, "reason": None, "thinking": "cli_internal"}, True), (_turn(), True),
+    # what the CLI prints when its provider reports nothing
+    (_turn(input_tokens=0, output_tokens=0, reasoning_output_tokens=0), True), (_turn(input_tokens=7, output_tokens=0), False)])
 def test_a_lane_that_reports_no_tokens_is_stored_as_unknown_usage(given, unknown):
-    lane = host.LaneResult(cycle="c", lane="a", measured=True, reason=None, elapsed_ms=1, **given)
+    lane = host.LaneResult(cycle="c", lane="a", elapsed_ms=1, **given)
     published = mp.build_record([host.LaneResult.parse(lane.model_dump_json()).probe_result()])["results"]
     row = host.store_rows(published, run_id="r", ran_at="t", context="ec2")[0]
     assert dict(zip(host.COLUMNS, row))["usage_unknown"] is unknown
@@ -1518,7 +1524,7 @@ class Declared:
                "upstream_host": "up.example.com", "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}
         self.tool = {**row, "id": "tool-row", "provider": "p1", "model": "m-tool", "capabilities": {"tool_choice": True},
                      "reachable_from": ["ec2", "laptop"]}
-        self.json = {**row, "id": "json-row", "provider": "p2", "model": "m-json", "params": {"structured_outputs": True}}
+        self.json = {**row, "id": "json-row", "provider": "p2", "model": "m-json", "params": {"structured_outputs": True, "max_tokens": 1024}}
         self.chaos = {**row, "id": "chaos", "provider": "p1", "model": "m-chaos", "route": "direct",
                       "api_base": self.failing.url, "chaos_probe": True}
         self.groups = {"low": ["tool-row", "json-row"], "med": ["tool-row"], "high": ["json-row"], "chaos_probe": ["chaos"]}
@@ -1546,7 +1552,7 @@ def test_each_declared_flag_and_each_direct_route_is_asked_once(declared):
     assert (code, found, rec.checks[0]["status"]) == (0, {}, "ok")
     assert [body["model"] for body in declared.edge.asked] == ["tool-row", "json-row"]
     # one call for each group, though low and med share a model; the endpoint that fails is only asked for its health
-    assert sorted((b["model"], b["max_tokens"]) for b in declared.proxy.asked) == [(m, dr.MAX_TOKENS) for m in ("m-json", "m-tool", "m-tool")]
+    assert sorted((b["model"], b["max_tokens"]) for b in declared.proxy.asked) == [("m-json", 1024), ("m-tool", 4096), ("m-tool", 4096)]
     assert declared.failing.asked == [] and rec.alerts == rec.sql == [] and rec.checks[0]["cadence_minutes"] == 10080
     # tool_choice, structured_outputs; 3 fallbacks; low, med, high refused in lambda and ci, and high on the laptop
     assert rec.checks[0]["extra"]["coverage"]["owed"] == 12
