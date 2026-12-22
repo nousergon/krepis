@@ -284,7 +284,8 @@ def _attempt(config: Config, live: Path, journal: Path) -> bool:
 def _roll_back(config: Config, live: Path, journal: Path) -> str:
     previous, candidate = _read(journal), _read(live)
     serving = _serves(config, candidate)
-    if serving or previous is None:
+    foreign = candidate is not None and _generation(candidate) is None and candidate != previous
+    if serving or previous is None or foreign:  # a person's file is not ours to undo
         return "served" if serving else "unconfirmed"
     kept = candidate if candidate and _run(config.test_command) else None
     if previous == ABSENT:

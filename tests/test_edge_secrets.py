@@ -421,7 +421,7 @@ def test_confirmation_never_outlasts_its_window(edge, store, window):
     assert edge() == 0
     config = edge_secrets.Config.model_validate(edge.document)
     generation = edge_secrets._generation(edge.settled())
-    for request_seconds in (0.0, 0.05, 0.15, 0.2, 5.0):
+    for request_seconds in (0.0, 0.05, 0.15, 0.18, 0.2, 5.0):  # 0.18: the last answer is late
         edge.request_seconds, start = request_seconds, edge.now
         confirmed = edge_secrets._settles(config, generation, window)
         assert confirmed is (window == 1 and request_seconds <= 0.15)
@@ -495,6 +495,38 @@ def test_a_status_page_that_does_not_answer_never_ends_a_rollback(edge, store, c
     store["/example/alpha"] = "fresh-2"
     assert edge() == 0
     assert b"fresh\\-2" in edge.settled()
+
+
+@pytest.mark.parametrize("start", ["confirmed", "foreign", "absent"])
+def test_a_file_that_a_person_put_there_is_not_undone(edge, store, capfd, start):
+    """A repair made by hand after a refused run, deleted by the next refused run."""
+    begin(edge, store, start, documented=False)
+    assert edge(reload_command=["false"]) == 2 and edge.journal.exists()
+    repair = b"# a repair by hand\n"
+    edge.live.write_bytes(repair)
+    store["/example/alpha"] = ""
+    capfd.readouterr()
+    assert edge() == 2
+    assert refusal(capfd, store)["rollback"] == "unconfirmed"
+    assert edge.live.read_bytes() == repair
+    store["/example/alpha"] = "fresh-2"
+    assert edge() == 0
+    assert b"fresh\\-2" in edge.settled()
+
+
+def test_a_library_log_line_never_reaches_the_journal_of_the_unit(tmp_path):
+    """The SDK logs the request it sent, secret names and all, in a real process."""
+    edge = Edge(tmp_path)
+    edge.configure()
+    code = ("import logging, sys; from krepis import edge_secrets\n"
+            "def fetch(parameter, *, region):\n"
+            "    logging.getLogger('sdk').error('request text')\n"
+            "    raise LookupError('request text')\n"
+            "edge_secrets.ssm_secret = fetch\n"
+            "sys.exit(edge_secrets.main(['--config', sys.argv[1]]))")
+    done = subprocess.run([sys.executable, "-c", code, str(edge.path)], capture_output=True, text=True, check=False)
+    assert (done.returncode, "secret_unresolved" in done.stderr) == (2, True)
+    assert "request text" not in done.stdout + done.stderr
 
 
 @pytest.mark.parametrize("start", ["confirmed", "foreign", "absent"])
