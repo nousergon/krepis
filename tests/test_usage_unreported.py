@@ -9,7 +9,7 @@ import pytest
 
 from krepis import model_probe
 from krepis.cost import record_llm_call
-from krepis.llm import LLMClient, LLMError, LLMResult, LLMUsage
+from krepis.llm import LLMClient, LLMError, LLMResult, LLMUsage, SearchOptions
 from krepis.llm_config import ModelSpec
 from krepis.thinking import ThinkingLevelError
 
@@ -86,22 +86,52 @@ def test_a_failed_call_is_not_traced_as_a_measured_zero():
         (ANTHROPIC, _message(usage=SimpleNamespace(input_tokens=9, output_tokens=None))),
     ],
 )
-def test_a_provider_that_reports_no_complete_usage_is_unknown_and_unpriced(spec, answer):
+def test_a_provider_that_reports_no_complete_usage_is_unknown_and_unpriced(spec, answer, caplog):
     costs, row = _call(spec, [answer])
     assert _unknown(row) is True
+    assert [r.levelname for r in caplog.records if "no complete usage arrived" in r.message] == ["ERROR"]
     assert (costs[0]["cost_source"], costs[0]["cost_usd"]) == ("usage_unreported", None)
 
 
-def test_an_unreadable_answer_is_not_forgotten_when_its_retry_reports(monkeypatch):
+@pytest.mark.parametrize(
+    ("method", "kwargs"),
+    [
+        ("structured", {"schema": SCHEMA, "schema_name": "S"}),
+        ("complete_grounded", {"search": SearchOptions()}),
+    ],
+)
+def test_an_unreadable_answer_is_not_forgotten_when_its_retry_reports(monkeypatch, method, kwargs):
     monkeypatch.setattr("krepis.llm._retry_backoff_sleep", lambda _attempt: None)
     good = _completion(usage=SimpleNamespace(prompt_tokens=9, completion_tokens=3))
-    costs, row = _call(
-        OPENAI, [json.JSONDecodeError("bad", "x", 0), good], "structured",
-        schema=SCHEMA, schema_name="S", attempts=2,
-    )
+    costs, row = _call(OPENAI, [json.JSONDecodeError("bad", "x", 0), good], method, attempts=2, **kwargs)
     assert _unknown(row) is True
     assert row["krepis"]["usage"]["attempts"] == 2
     assert row["gen_ai"]["usage.input_tokens"] == 9
+    assert costs[0]["cost_source"] == "usage_unreported"
+
+
+@pytest.mark.parametrize("fault", ["content is not JSON", "null choices"])
+def test_a_replaced_answer_that_reported_its_usage_is_recorded_and_priced(monkeypatch, fault):
+    monkeypatch.setattr("krepis.llm._retry_backoff_sleep", lambda _attempt: None)
+    bad = _completion("not json", usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2))
+    if fault == "null choices":
+        bad.choices = None
+    good = _completion(usage=SimpleNamespace(prompt_tokens=9, completion_tokens=3))
+    costs, row = _call(OPENAI, [bad, good], "structured", schema=SCHEMA, schema_name="S", attempts=2)
+    assert _unknown(row) is False
+    assert (costs[0]["input_tokens"], costs[0]["output_tokens"], costs[0]["attempts"]) == (14, 5, 2)
+    assert costs[0]["cost_source"] == "price_card" and costs[0]["cost_usd"] > 0
+
+
+def test_a_stream_that_ends_before_its_output_count_is_unknown():
+    start = SimpleNamespace(
+        type="message_start",
+        message=SimpleNamespace(
+            id="m", model=ANTHROPIC.model, usage=SimpleNamespace(input_tokens=9, output_tokens=1),
+        ),
+    )
+    costs, row = _call(ANTHROPIC, [iter([start, SimpleNamespace(type="message_stop")])], stream=True)
+    assert _unknown(row) is True
     assert costs[0]["cost_source"] == "usage_unreported"
 
 
