@@ -56,6 +56,8 @@ jobs:
     # identity (project + repo + workflow filename + environment).
     permissions:
       id-token: write
+    outputs:
+      version: ${{ steps.precheck.outputs.version }}
     environment:
       name: pypi
       url: https://pypi.org/project/krepis/
@@ -95,6 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
           if curl -sf "https://pypi.org/pypi/krepis/${version}/json" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "krepis ${version} is already on PyPI — this run's publish step will no-op (skip-existing); nothing new to verify."
@@ -163,6 +166,72 @@ jobs:
           fi
           echo "OK: PyPI v${version} sdist sha256 matches this build (${local_sha})."
 
+  # Attaches the hash locks that hosts install from (`nousergon_lib.host_deploy`, lock_asset) to the
+  # version's GitHub release. A lock that is published is never replaced: a host pins its digest.
+  # A run that fails or is killed publishes nothing, and the next push to main tries again while the
+  # version is still the newest.
+  locks:
+    name: Attach host locks to the release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency: host-locks-${{ needs.publish.outputs.version }}
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.publish.outputs.version }}
+    steps:
+      - name: Check whether this release already has its locks
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select((.draft | not) and any(.assets[]; .name | endswith("-host.lock"))) | .tag_name')
+          if grep -qxF "v$VERSION" <<< "$tags"; then echo "exists=true"; else echo "exists=false"; fi | tee -a "$GITHUB_OUTPUT"
+      - name: Wait for the version's tag
+        if: steps.release.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 40); do  # auto-tag.yml makes the tag on its own time
+            if gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then break; fi
+            sleep 15
+          done
+      # The tag and not the commit that was pushed: a push that has not bumped the version yet can
+      # hold newer lock inputs than the version they would be released under.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: steps.release.outputs.exists == 'false'
+        with:
+          ref: refs/tags/v${{ needs.publish.outputs.version }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        if: steps.release.outputs.exists == 'false'
+        with:
+          python-version: "3.12"
+      # This step runs what the locks install, so it gets no token.
+      - name: Compile and install the locks
+        if: steps.release.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          if [ ! -d locks ]; then echo "::notice::v$VERSION is older than the host locks and gets none"; exit 0; fi
+          python -m pip install --quiet uv==0.11.32
+          for _ in $(seq 40); do  # PyPI's index follows the upload on its own time
+            if curl -sf https://pypi.org/simple/krepis/ | grep -F "krepis-$VERSION-" >/dev/null; then break; fi
+            sleep 15
+          done
+          scripts/host_locks.sh "==$VERSION" dist
+          (cd dist && sha256sum -- *-host.lock) | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Release the locks
+        if: steps.release.outputs.exists == 'false' && hashFiles('dist/*-host.lock') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # With its assets, a release is created as a draft and shown only once they are all uploaded.
+          gh release create "v$VERSION" dist/*-host.lock --verify-tag --title "v$VERSION" --generate-notes
+
   # A failed publish leaves main and PyPI DIVERGED, and says so only in a red
   # workflow run — a surface nobody watches. Measured 2026-08-13
   # (alpha-engine-config-I7197): #141 and #142 merged five seconds apart both
@@ -176,7 +245,7 @@ jobs:
   # the next author. TELEGRAM_* are org secrets at ALL visibility, so
   # `secrets: inherit` needs nothing new.
   notify-main-failure:
-    needs: [build, publish]
+    needs: [build, publish, locks]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
     secrets: inherit

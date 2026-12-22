@@ -66,7 +66,7 @@ jobs:
           fetch-depth: 0
           ssh-key: ${{ secrets.AUTOBUMP_DEPLOY_KEY }}
 
-      - name: Bump patch version if src/ or pyproject.toml changed since last release
+      - name: Bump patch version if src/, pyproject.toml or locks/ changed since last release
         run: |
           set -euo pipefail
           git fetch --tags --quiet origin
@@ -75,8 +75,8 @@ jobs:
             echo "version ${VERSION} has no tag yet — a bump (manual or auto) is already in flight; auto-tag.yml owns it. No-op."
             exit 0
           fi
-          if git diff --quiet "v${VERSION}..HEAD" -- src/ pyproject.toml; then
-            echo "no src/ or pyproject.toml changes since v${VERSION} — nothing to release. No-op."
+          if git diff --quiet "v${VERSION}..HEAD" -- src/ pyproject.toml locks/; then
+            echo "no src/, pyproject.toml or locks/ changes since v${VERSION} — nothing to release. No-op."
             exit 0
           fi
           NEW="$(python3 scripts/autobump.py)"

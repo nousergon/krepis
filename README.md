@@ -56,6 +56,12 @@ python -m pytest -q
 A healthy result is all tests passing with coverage ≥ 90%. The CI matrix
 tests Python 3.9 through 3.13 on every PR and push to `main`.
 
+## Host locks
+
+Each release carries two hash locks for Python 3.12 hosts, compiled from `locks/*.in`:
+`router-host.lock` (the LiteLLM router) and `jobs-host.lock` (the scheduled host jobs). Install one with
+`pip install --no-deps --require-hashes -r <lock>`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Contributions accepted
