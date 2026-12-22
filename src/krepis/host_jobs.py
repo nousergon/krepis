@@ -29,7 +29,7 @@ from krepis.router_probes.settings import RouterProbeSettings
 from krepis.safe_errors import start_logging
 from krepis.strict_config import yaml_document
 
-JobName = Literal["llm-usage-daily", "provider-spend", "funded-depth", "model-probe", "spend-export", "edge-secrets"]
+JobName = Literal["llm-usage-daily", "funded-depth", "model-probe", "spend-export", "edge-secrets"]
 #: systemd.time(7), with no line break and no specifier. systemd refuses to start a timer it cannot parse.
 Calendar = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9*][A-Za-z0-9*:/,.~ _+-]*$")]
 #: A directory that systemd can create for a unit.
@@ -74,13 +74,10 @@ class Deployment(StrictModel):
 
     @model_validator(mode="after")
     def _every_job_has_its_unit(self) -> Deployment:
-        usage, probes = self.llm_usage, self.router_probes
+        probes = self.router_probes
         jobs: set[str] = set()
-        if usage and usage.daily:
+        if self.llm_usage:
             jobs.add("llm-usage-daily")
-        if usage and usage.provider_spend:
-            jobs.add("provider-spend")
-            _ = state_directory(usage.provider_spend.lock_file.parent)
         if probes:
             jobs |= {"funded-depth", "model-probe", "spend-export"}
             _ = state_directory(probes.state_dir)
@@ -143,13 +140,9 @@ def _probes(units: _Units, probes: RouterProbeSettings) -> None:
 
 
 def render(deployment: Deployment, directory: Path) -> None:
-    units, usage = _Units(deployment), deployment.llm_usage
-    if usage and usage.daily:
+    units = _Units(deployment)
+    if deployment.llm_usage:
         units.job("llm-usage-daily", "Daily LLM usage table", "krepis.llm_usage daily", limit_s=600)
-    if usage and usage.provider_spend:
-        units.job("provider-spend", "LLM provider's billed month", "krepis.llm_usage provider-spend",
-                  f"StateDirectory={state_directory(usage.provider_spend.lock_file.parent)}", "StateDirectoryMode=0700",
-                  limit_s=300)
     if deployment.router_probes:
         _probes(units, deployment.router_probes)
     if deployment.edge_secrets:

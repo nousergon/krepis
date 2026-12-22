@@ -1,7 +1,8 @@
 -- Each pattern is tried once, so that a day is never written under a list of which only the first rules were read.
 SELECT '' ~* (rule ->> 1) FROM jsonb_array_elements(%(categories)s::jsonb) rule;
 
--- The closed days to compute: the recent ones, any the table has missed since its first day, and all from `since`.
+-- The closed days to compute: the recent ones, any the table has missed since its first day, all from `since`, and,
+-- however old, each stored day for which a source now has more calls than were stored, with the day on either side of it.
 -- A day is `held` while both sources must still have every call that decides it: retention has not reached the
 -- 24 hours before it. Only a missed day can be computed when it is not, and it is then partial.
 CREATE TEMP TABLE usage_days ON COMMIT DROP AS
@@ -14,18 +15,29 @@ WITH closed AS (
                                      %(now)s::timestamptz::date - %(recompute)s::int - 2)::timestamp,
                                %(now)s::timestamptz::date + 1, '1 day') day) days
     WHERE day_end <= %(now)s::timestamptz
+), seen AS (
+    SELECT source, width_bucket(at, (SELECT array_agg(day_start ORDER BY day) FROM closed)) AS nth, count(*) AS seen
+    FROM (SELECT 'router' AS source, "startTime" AT TIME ZONE 'UTC' AS at FROM "LiteLLM_SpendLogs"
+          UNION ALL SELECT 'trace', started_at FROM {trace_table}) starts
+    GROUP BY 1, 2
+), grown AS MATERIALIZED (
+    SELECT day FROM (SELECT day, row_number() OVER (ORDER BY day) AS nth FROM closed) days
+    JOIN seen USING (nth) JOIN {table} t USING (day, source)
+    WHERE category = 'ALL' AND seen > coalesce(calls, 0) + calls_elsewhere
 )
-SELECT day, day_start, day_end,
-       day_start - interval '24 hours' >= %(now)s::timestamptz - %(retention)s::int * interval '24 hours' AS held,
+SELECT day, day_start, day_end, day > newest - %(recompute)s::int AS recent, held,
        min(day_start) OVER () - interval '24 hours' AS read_from,
        least(max(day_end) OVER () + interval '24 hours', %(now)s::timestamptz) AS read_to
-FROM closed
+FROM closed CROSS JOIN LATERAL (
+    SELECT day_start - interval '24 hours' >= %(now)s::timestamptz - %(retention)s::int * interval '24 hours' AS held) h
 WHERE day >= %(since)s::date OR day > newest - %(recompute)s::int
-      OR (day > (SELECT min(day) FROM {table}) AND day NOT IN (SELECT day FROM {table}));
+      OR (day > (SELECT min(day) FROM {table}) AND day NOT IN (SELECT day FROM {table}))
+      OR (held AND EXISTS (SELECT 1 FROM grown WHERE abs(grown.day - closed.day) <= 1));
 
--- Every call that started in those days, or within 24 hours of them (`day` is then NULL). A traced call that also went
--- through the router is seen but not counted: its router row is the call, on that row's day. LiteLLM stores UTC in
--- columns without a zone. Both sources store 0 for a figure they lack, so tokens count as reported only when some are
+-- Every call that started in those days, or within 24 hours of them (`day` is then NULL). A traced call that went through
+-- the router never counts, whether its router row is there yet or not: that row is the call, on that row's own day. One
+-- with fewer router rows than answers is `unrecorded`: each of its attempts that was answered has a row of its own, and
+-- one that did not fail was answered at least once. LiteLLM stores UTC in columns without a zone. Both sources store 0 for a figure they lack, so tokens count as reported only when some are
 -- not zero, and a zero price only on a cache hit or beside reported tokens in a trace.
 CREATE TEMP TABLE usage_calls ON COMMIT DROP AS
 WITH router AS MATERIALIZED (
@@ -35,7 +47,7 @@ WITH router AS MATERIALIZED (
     WHERE "startTime" >= (SELECT min(read_from) FROM usage_days) AT TIME ZONE 'UTC'
       AND "startTime" < (SELECT max(read_to) FROM usage_days) AT TIME ZONE 'UTC'
 ), calls AS (
-    SELECT 'router' AS source, started_at, true AS counted,
+    SELECT 'router' AS source, started_at, true AS counted, false AS unrecorded,
            coalesce(caller ->> 'callsite_id', (
                SELECT substr(tag, 10) FROM jsonb_array_elements_text(
                    CASE jsonb_typeof(request_tags) WHEN 'array' THEN request_tags ELSE '[]' END) tag
@@ -51,22 +63,26 @@ WITH router AS MATERIALIZED (
            spend::double precision AS spend_usd, lower(cache_hit) = 'true' AS free
     FROM router
     UNION ALL
-    SELECT 'trace', started_at,
-           NOT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogs" r
-                       WHERE r.request_id = t.record #>> '{krepis,route,edge_request_id}')
-           AND routed.span IS NULL,
-           callsite, coalesce(nullif(response_model, ''), nullif(request_model, '')),
-           CASE WHEN status IN ('success', 'completed', 'settled', 'overrun') THEN true  -- An overrun was answered, above its quote.
-                WHEN status IN ('failed', 'failure', 'error') THEN false END,
-           run_id, (record #>> '{krepis,route,fallback_used}')::boolean,
+    SELECT 'trace', started_at, provider IS DISTINCT FROM %(edge)s AND routed.span IS NULL AND NOT identified,
+           provider = %(edge)s AND greatest(answered, identified::int)
+               < greatest((record #>> '{krepis,usage,attempts}')::int, (ok IS NOT false)::int),
+           callsite, coalesce(nullif(response_model, ''), nullif(request_model, '')), ok, run_id,
+           (record #>> '{krepis,route,fallback_used}')::boolean,
            coalesce((record #>> '{krepis,usage,usage_unknown}')::boolean, false), tokens_in, tokens_out, tokens_cached,
            duration_ms, cost_usd_estimate, true
     FROM {trace_table} t
-    LEFT JOIN (SELECT DISTINCT caller ->> 'trace_id' AS trace, caller ->> 'span_id' AS span FROM router) routed
-           ON routed.trace = trace_id AND routed.span = span_id
+    CROSS JOIN LATERAL (SELECT CASE
+        WHEN status IN ('success', 'completed', 'settled', 'overrun') THEN true  -- An overrun was answered, above its quote.
+        WHEN status IN ('failed', 'failure', 'error') THEN false END AS ok) answer
+    CROSS JOIN LATERAL (SELECT EXISTS (
+        SELECT 1 FROM "LiteLLM_SpendLogs" r
+        WHERE r.request_id = t.record #>> '{krepis,route,edge_request_id}') AS identified) by_id
+    LEFT JOIN (SELECT caller ->> 'trace_id' AS trace, caller ->> 'span_id' AS span,
+                      count(*) FILTER (WHERE status IS DISTINCT FROM 'failure') AS answered
+               FROM router GROUP BY 1, 2) routed ON routed.trace = trace_id AND routed.span = span_id
     WHERE started_at >= (SELECT min(read_from) FROM usage_days) AND started_at < (SELECT max(read_to) FROM usage_days)
 )
-SELECT day, source, started_at, counted, coalesce(nullif(model, ''), 'unknown') AS model, ok, run_id, fell_back,
+SELECT day, source, started_at, counted, unrecorded, coalesce(nullif(model, ''), 'unknown') AS model, ok, run_id, fell_back,
        CASE WHEN reported THEN input_tokens END AS input_tokens,
        CASE WHEN reported THEN output_tokens END AS output_tokens,
        CASE WHEN reported THEN cached_tokens END AS cached_tokens, latency_ms,
@@ -80,7 +96,8 @@ LEFT JOIN usage_days ON started_at >= day_start AND started_at < day_end;
 
 -- The one definition of a day's state: a source is partial for a day that any longer gap between two of its
 -- neighbouring calls touches. The time after its last call so far is a gap too, and so is the time before its first.
--- An outage no longer than that limit looks like a quiet spell and cannot be told apart from one.
+-- The router is partial too for a day with an unrecorded call: its row may be on that day or the next, or lost.
+-- Another outage no longer than that limit looks like a quiet spell and cannot be told apart from one.
 CREATE TEMP TABLE usage_states ON COMMIT DROP AS
 WITH gaps AS MATERIALIZED (
     SELECT * FROM (
@@ -93,18 +110,18 @@ WITH gaps AS MATERIALIZED (
 SELECT d.*, source, coalesce(seen, 0) AS seen, coalesce(elsewhere, 0) AS elsewhere,
        CASE WHEN NOT held
               OR EXISTS (SELECT 1 FROM gaps WHERE gaps.source = s.source AND since < day_end AND until > day_start)
+              OR (s.source = 'router' AND EXISTS (SELECT 1 FROM usage_calls c WHERE c.day = d.day AND unrecorded))
             THEN 'partial' ELSE 'complete' END AS state
 FROM usage_days d CROSS JOIN unnest(ARRAY['router', 'trace']) s (source)
 LEFT JOIN (SELECT day, source, count(*) AS seen, count(*) FILTER (WHERE NOT counted) AS elsewhere
            FROM usage_calls GROUP BY day, source) c USING (day, source);
 
--- A closed day's calls, and those of them that count elsewhere, only become more, unless a source lost some: its own, or
--- the router row that such a call counts as, which may lie in the day before. Such a day keeps its stored rows, and the
--- run fails. An outage loses none: its day is written again, now as partial.
+-- A source never holds fewer calls for a closed day than it did, unless it lost some. Such a day keeps its stored rows,
+-- and the run fails. An outage loses none: its day is written again, now as partial.
 CREATE TEMP TABLE usage_kept ON COMMIT DROP AS
 SELECT DISTINCT day FROM usage_states s JOIN {table} t USING (day, source)
 WHERE t.category = 'ALL'
-  AND (s.seen < coalesce(t.calls, 0) + t.calls_elsewhere OR s.elsewhere < t.calls_elsewhere);
+  AND s.seen < coalesce(t.calls, 0) + t.calls_elsewhere;
 DELETE FROM usage_states WHERE day IN (SELECT day FROM usage_kept);
 
 DELETE FROM {table} WHERE day IN (SELECT day FROM usage_states);
@@ -137,14 +154,15 @@ GROUP BY GROUPING SETS ((s.day, day_start, day_end, s.source, category, model),
                         (s.day, day_start, day_end, s.source), (s.day, day_start, day_end))
 HAVING GROUPING(category) = 1 OR category IS NOT NULL;
 
--- The verdict: the newest closed day, the days written, the days kept, the partial days just written, by the sources
--- that are, and the older partial days of the export.
+-- The verdict: the newest closed day, the days written, the recent days kept, the older ones, the partial days just
+-- written, by the sources that are, and the older partial days of the export.
 WITH partial AS (
     SELECT day, string_agg(source, ', ' ORDER BY source) AS sources
     FROM {table} WHERE source <> 'ALL' AND category = 'ALL' AND state = 'partial' GROUP BY day
 )
 SELECT (SELECT max(day) FROM usage_days), ARRAY(SELECT DISTINCT day FROM usage_states ORDER BY day),
-       ARRAY(SELECT day FROM usage_kept ORDER BY day),
+       ARRAY(SELECT day FROM usage_kept JOIN usage_days USING (day) WHERE recent ORDER BY day),
+       ARRAY(SELECT day FROM usage_kept JOIN usage_days USING (day) WHERE NOT recent ORDER BY day),
        (SELECT coalesce(jsonb_object_agg(sources, days), '{}')
         FROM (SELECT sources, array_agg(day ORDER BY day) AS days
               FROM partial WHERE day IN (SELECT day FROM usage_days) GROUP BY sources) grouped),

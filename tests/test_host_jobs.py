@@ -17,7 +17,7 @@ UNITS = Path(__file__).with_name("fixtures") / "host_jobs_units"
 Doc = dict[str, Any]
 DEPLOY = {"example-deploy.service", "example-deploy.timer"}
 JOBS = {
-    "llm_usage": {"llm-usage-daily", "provider-spend"},
+    "llm_usage": {"llm-usage-daily"},
     "router_probes": {"funded-depth", "model-probe", "spend-export"},
     "edge_secrets": {"edge-secrets"},
 }
@@ -32,7 +32,6 @@ def document() -> Doc:
             "path": ["/usr/local/bin", "/usr/bin", "/bin"],
             "jobs": {
                 "llm-usage-daily": {"user": "metrics", "on_calendar": "*-*-* 01:15:00 Europe/Paris"},
-                "provider-spend": {"user": "billing", "on_calendar": "hourly"},
                 "funded-depth": {"user": "probe", "on_calendar": "*-*-* 11:30:00 UTC"},
                 "model-probe": {"user": "probe", "on_calendar": "*-*-* 12:00:00 UTC"},
                 "spend-export": {"user": "export", "on_calendar": "*-*-* 06:20:00 UTC"},
@@ -45,8 +44,6 @@ def document() -> Doc:
             "region": "example-region-1",
             "daily": {"dsn_parameter": "/example/dsn", "table": "x.day", "trace_table": "x.trace", "timezone": "UTC",
                       "retention_days": 30, "export": {"bucket": "example", "key": "table.json"}},
-            "provider_spend": {"key_parameter": "/example/key", "reading": {"bucket": "example", "key": "spend.json"},
-                               "lock_file": "/var/lib/provider-spend/lock"},
         },
         "router_probes": {
             "region": "us-east-1", "exec_context": "ec2", "registry_path": "/srv/example/current/config/models.yaml",
@@ -132,8 +129,7 @@ INJECTED = "x\nExecStartPre=+/bin/LEAKED"
     (changed({"user": "a", "writable": ["/LEAKED /etc"]}, "systemd", "lanes", "cli-one"), "writable"),
     (changed(f"/var/lib/{INJECTED}", "router_probes", "state_dir"), "state_directory"),
     (changed("/var/lib/LEAKED/../../etc", "router_probes", "state_dir"), "state_directory"),
-    (changed("/tmp/LEAKED", "llm_usage", "provider_spend", "lock_file"), "state_directory"),
-    (changed("/var/lib/LEAKED", "llm_usage", "provider_spend", "lock_file"), "state_directory"),
+    (changed("/tmp/LEAKED", "router_probes", "state_dir"), "state_directory"),
     (changed({INJECTED: ["--json"]}, "router_probes", "cli_lanes"), "string_pattern_mismatch"),
     (changed("LEAKED", "systemd", "user"), "extra_forbidden"),
     (changed(None, "systemd", "jobs", "spend-export"), "jobs_differ_from_sections"),

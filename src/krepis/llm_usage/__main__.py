@@ -1,4 +1,4 @@
-"""Record daily LLM usage or the provider's billed month. Install the agent-slot-host extra.
+"""Record daily LLM usage. Install the agent-slot-host extra.
 
 Each run publishes a check record with its cadence, so a failed or stopped timer turns red.
 Exit status: 0 measured, 2 when any input was missing, empty or unreadable.
@@ -17,11 +17,10 @@ from typing import Protocol, cast
 from pydantic import ValidationError
 
 from krepis.agent_slot.metrics import connect_store
-from krepis.agent_slot.secret_files import ssm_secret
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields, start_logging
 
-from . import daily, provider_spend
+from . import daily
 from .settings import S3Object, Settings
 
 
@@ -48,55 +47,42 @@ def report(check_id: str, label: str, error: str | None, summary: str, cadence_m
         return False
 
 
-def measure(command: str, settings: Settings, held: ExitStack[bool | None], since: date | None) -> str:
-    """Run the command. `held` keeps its lock until the check record is out. The clock is read under the lock."""
-    if command == "daily":
-        assert settings.daily is not None
-        connection = cast(daily.Connection, held.enter_context(
-            closing(connect_store(settings.daily.dsn_parameter, region=settings.region))))
-        daily.lock(connection, settings.daily)
-        return daily.run(connection, settings.daily, publisher(settings.daily.export, settings.region),
-                         now=datetime.now(timezone.utc), since=since)
-    assert settings.provider_spend is not None
-    _ = held.enter_context(provider_spend.lock(settings.provider_spend.lock_file))
-    return provider_spend.run(ssm_secret(settings.provider_spend.key_parameter, region=settings.region),
-                              publisher(settings.provider_spend.reading, settings.region), now=datetime.now(timezone.utc))
+def measure(settings: Settings, held: ExitStack[bool | None], since: date | None) -> str:
+    """Run the day's computation. `held` keeps its lock until the check record is out. The clock is read under the lock."""
+    connection = cast(daily.Connection, held.enter_context(
+        closing(connect_store(settings.daily.dsn_parameter, region=settings.region))))
+    daily.lock(connection, settings.daily)
+    return daily.run(connection, settings.daily, publisher(settings.daily.export, settings.region),
+                     now=datetime.now(timezone.utc), since=since)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    _ = parser.add_argument("command", choices=("daily", "provider-spend", "check-config"))
+    _ = parser.add_argument("command", choices=("daily", "check-config"))
     _ = parser.add_argument("--config", type=Path, required=True)
-    _ = parser.add_argument("--since", type=date.fromisoformat, help="daily: recompute every closed day from this one")
+    _ = parser.add_argument("--since", type=date.fromisoformat, help="recompute every closed day from this one")
     args = parser.parse_args(argv)
-    command = cast(str, args.command)
-    if command != "daily" and args.since is not None:
-        parser.refuse("--since applies to daily only")
     try:
         settings = Settings.load(cast(Path, args.config))
     except Exception as exc:  # noqa: BLE001 - YAML and validation errors quote the config
         why = invalid_fields(exc, Settings) if isinstance(exc, ValidationError) else failure(exc)
         print(f"config refused: {why}", file=sys.stderr)
         return 2
-    if command == "check-config":
+    if args.command == "check-config":
         return 0
-    section = settings.daily if command == "daily" else settings.provider_spend
-    if section is None:
-        print("the config has no section for this command", file=sys.stderr)
-        return 2
 
     error: str | None = None
     with ExitStack() as held:
         try:
-            summary = measure(command, settings, held, cast("date | None", args.since))
+            summary = measure(settings, held, cast("date | None", args.since))
         except daily.Busy as exc:
             print(exc, file=sys.stderr)
             return 2
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the check and in the exit status
-            summary = error = f"{command} failed: {failure(exc)}"
+            summary = error = f"daily failed: {failure(exc)}"
             if isinstance(exc, daily.Unmeasured):
                 summary = error = str(exc)
-        published = report(section.check_id, f"LLM usage: {command}", error, summary, section.cadence_minutes)
+        published = report(settings.daily.check_id, "LLM usage: daily", error, summary, settings.daily.cadence_minutes)
     print(summary if published else f"{summary}; check record not published", file=sys.stderr if error else sys.stdout)
     return 0 if error is None and published else 2
 

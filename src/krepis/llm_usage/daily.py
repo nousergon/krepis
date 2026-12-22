@@ -7,6 +7,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Protocol, cast
 
+from krepis.llm_config import ROUTER_EDGE_PROVIDER
+
 from .settings import DailySettings
 
 
@@ -54,9 +56,10 @@ def _span(days: Sequence[object]) -> str:
 
 def run(connection: Connection, settings: DailySettings, publish: Callable[[bytes], None], *,
         now: datetime, since: date | None = None) -> str:
-    """Compute the last closed days, any the table has missed and all from `since`, and export. The caller holds `lock`.
+    """Compute the days that `days.sql` picks, and export. The caller holds `lock`.
 
-    Raises Unmeasured, after exporting, while one of them is partial, or a source holds fewer calls for it than were stored.
+    Raises Unmeasured, after exporting, while one of them is partial, or a source holds fewer calls for a recent one than
+    were stored.
     """
     cursor = connection.cursor()
     cursor.execute("SET application_name = 'krepis_llm_usage'")
@@ -65,7 +68,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
     values = {"now": now, "since": since, "recompute": settings.recompute_days, "gap": settings.max_gap_hours,
               "zone": settings.timezone, "hour": settings.day_start_hour, "retention": settings.retention_days,
-              "export": settings.export_days, "categories": json.dumps(list(settings.categories.items()))}
+              "export": settings.export_days, "edge": ROUTER_EDGE_PROVIDER, "categories": json.dumps(list(settings.categories.items()))}
     cursor.execute(_sql("refusals.sql", settings), values)
     other_hours, too_early = cursor.fetchall()[0]
     if other_hours:
@@ -73,8 +76,8 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     if too_early:
         raise Unmeasured("--since is before what the sources must still hold; nothing was written")
     cursor.execute(_sql("days.sql", settings), values)
-    last, written, kept, gaps, older = cast(
-        "tuple[date, list[date], list[date], dict[str, list[str]], list[date]]", cursor.fetchall()[0])
+    last, written, kept, kept_older, gaps, older = cast(
+        "tuple[date, list[date], list[date], list[date], dict[str, list[str]], list[date]]", cursor.fetchall()[0])
     if since is not None and since > last:
         raise Unmeasured("the requested day has not closed; nothing was measured")
     cursor.execute(f"SELECT to_jsonb(t) FROM {settings.table} t WHERE day > %s::date - %s "
@@ -83,6 +86,8 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     connection.commit()
     publish(json.dumps({"schema_version": 1, "generated_utc": now.isoformat(), "rows": rows}).encode())
     earlier = f"; partial since earlier: {_span(older)}" if older else ""
+    if kept_older:
+        earlier += f"; earlier days kept, a source has fewer calls for them than before: {_span(kept_older)}"
     problems = [f"usage unknown for {_span(days)}: no complete record from {sources}" for sources, days in gaps.items()]
     if kept:
         problems.append(f"stored days kept, a source has fewer calls for them than before: {_span(kept)}")
