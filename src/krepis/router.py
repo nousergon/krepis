@@ -2032,6 +2032,7 @@ def _resolve_group_json(
                 })
                 continue
 
+        wire = _wire  # this row is the answer
         model_str = entry.get("model", "")
         route = entry.get("route", "")
         provider = entry.get("provider", "")
@@ -2094,7 +2095,7 @@ def _resolve_group_json(
             "cache_pricing": cache_pricing,
             "supports_prompt_caching": _entry_pc,
             "exec_context": exec_context,
-            "wire": _wire,
+            "wire": wire,
             "skipped_entries": skips if skips else [],
         })
 
