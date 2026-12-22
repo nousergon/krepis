@@ -217,11 +217,13 @@ jobs:
           set -euo pipefail
           if [ ! -d locks ]; then echo "::notice::v$VERSION is older than the host locks and gets none"; exit 0; fi
           python -m pip install --quiet uv==0.11.32
-          for _ in $(seq 40); do  # PyPI's index follows the upload on its own time
-            if curl -sf https://pypi.org/simple/krepis/ | grep -F "krepis-$VERSION-" >/dev/null; then break; fi
-            sleep 15
+          # PyPI's servers show a new version at different times, so one that has it proves nothing
+          # about the next. Only a whole run that worked does.
+          for try in $(seq 8); do
+            if scripts/host_locks.sh "==$VERSION" dist; then break; fi
+            if [ "$try" = 8 ]; then exit 1; fi
+            sleep 45
           done
-          scripts/host_locks.sh "==$VERSION" dist
           (cd dist && sha256sum -- *-host.lock) | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Release the locks
         if: steps.release.outputs.exists == 'false' && hashFiles('dist/*-host.lock') != ''
