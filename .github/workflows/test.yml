@@ -132,6 +132,16 @@ jobs:
           echo "$dlp_preflight"
           grep -qx 'ruleset_matches_packaged: True' <<<"$dlp_preflight"
 
+      # publish.yml attaches these locks to every release. A requirement that cannot resolve, or
+      # install by hash, fails here instead of after the version is out.
+      - name: Host locks compile and install
+        if: matrix.python-version == '3.12'
+        run: |
+          set -euo pipefail
+          pip install --quiet uv==0.11.32
+          pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
+          scripts/host_locks.sh " @ file://$(echo "$RUNNER_TEMP"/wheel/*.whl)" "$RUNNER_TEMP/locks"
+
       # Strict typing, BLOCKING (alpha-engine-config-I12607). Errors recorded in
       # `.basedpyright/baseline.json` are tolerated; any new one fails. On a PR the
       # baseline may only shrink: a count that grew for any (file, rule) pair means the baseline was
