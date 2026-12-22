@@ -7,7 +7,7 @@ import pytest
 
 from krepis import llm, router
 from krepis.llm import LLMClient
-from tests.test_llm import FakeOpenAI, _openai_resp, fallback_marker  # noqa: F401
+from tests.test_llm import FakeOpenAI, _openai_resp
 
 
 @pytest.fixture
