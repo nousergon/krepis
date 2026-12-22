@@ -1,0 +1,97 @@
+"""Typed inputs for rendering and running the LiteLLM router host."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+from pydantic import (
+    Field,
+    IPvAnyAddress,
+    PositiveInt,
+    StringConstraints,
+    field_validator,
+)
+
+from krepis.agent_slot.settings import StrictModel, UnitPath
+from krepis.strict_config import yaml_document
+
+#: An SSM parameter NAME. The value is resolved at start and never stored.
+ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$")]
+AwsName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")]
+EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")]
+FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")]
+#: Names serve sets itself; a static entry must not shadow them.
+RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
+                          "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE",
+                          "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
+
+
+class Secrets(StrictModel):
+    master_key: ParameterName = Field(description="SSM name of LITELLM_MASTER_KEY.")
+    database_url: ParameterName | None = Field(
+        default=None, description="SSM name of the virtual-key store DSN; unset runs keyless."
+    )
+
+
+class Inputs(StrictModel):
+    """Files beside this one that the proxy config is generated from. A release owns its own copies."""
+
+    registry: FileName
+    provider_rpm: FileName
+    proxy_settings: FileName
+
+
+class Listen(StrictModel):
+    host: IPvAnyAddress
+    port: Annotated[int, Field(strict=True, ge=1, le=65535)]
+
+
+class Router(StrictModel):
+    user: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
+    path: tuple[UnitPath, ...] = Field(min_length=1, description="PATH after the release's own bin.")
+    venv: UnitPath = Field(description="The active release's environment, which holds krepis and litellm.")
+    region: Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]+$")]
+    listen: Listen
+    secrets: Secrets
+    inputs: Inputs
+    environment: dict[EnvName, str] = Field(default_factory=dict, description="Static env for litellm.")
+
+    @field_validator("environment")
+    @classmethod
+    def _no_reserved(cls, value: dict[str, str]) -> dict[str, str]:
+        shadowed = sorted(RESERVED_ENV & value.keys())
+        if shadowed:
+            raise ValueError(f"environment may not set {', '.join(shadowed)}; serve sets them")
+        return value
+
+
+class RestartMetric(StrictModel):
+    aws: UnitPath
+    namespace: AwsName
+    name: AwsName
+    dimensions: dict[AwsName, AwsName] = Field(default_factory=dict)
+
+    @field_validator("dimensions")
+    @classmethod
+    def _no_result(cls, value: dict[str, str]) -> dict[str, str]:
+        if "Result" in value:
+            raise ValueError("the unit sets the Result dimension itself")
+        return value
+
+
+class Systemd(StrictModel):
+    config_path: UnitPath = Field(description="This file in the active release.")
+    restart_s: PositiveInt = 10
+    timeout_start_s: PositiveInt = Field(default=600, description="Until litellm listens.")
+    timeout_stop_s: PositiveInt = Field(default=300, description="How long a stop may drain before litellm is killed.")
+    restart_metric: RestartMetric | None = None
+
+
+class Deployment(StrictModel):
+    deploy: object = Field(description="Read and validated by nousergon_lib.host_deploy, which owns it.")
+    router: Router
+    systemd: Systemd
+
+    @classmethod
+    def load(cls, path: Path) -> Deployment:
+        return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))

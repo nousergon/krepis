@@ -1,0 +1,221 @@
+"""Prepare, qualify and start the LiteLLM proxy from the router host config.
+
+Nothing here keeps state. ``nousergon_lib.host_release`` installs a release when its
+inputs change, restarts the proxy, proves it and rolls back. systemd starts, stops and
+retries the process. A release calls these in order:
+
+- ``prepare`` (root, while its environment is built) generates litellm's Prisma client.
+- ``qualify`` (the router's user, before activation) proves what the start will need.
+- ``migrate`` (the router's user, before activation) brings the key store to this release's schema.
+- ``serve`` (the unit's process) resolves the secrets by SSM name, generates the proxy
+  config into the unit's runtime directory and execs litellm with a clean environment.
+- ``ready`` (the unit's start) returns once litellm itself listens on its port.
+
+Migrating apart from serving is what litellm's own deployment does in production. No
+start of the router migrates, so no stop, crash or rollback of it can interrupt a migration. If
+``migrate`` is killed, or a migration fails in its SQL, litellm refuses to migrate again until a
+person has checked the database and run ``prisma migrate resolve``. Until then no new release
+goes live, and the running one keeps serving, on a key store that may be partly newer.
+
+Each key step writes one JSON line to stderr: ``step``, ``target``, ``outcome`` and
+``run_id`` (systemd's ``INVOCATION_ID``). No secret or refused input is logged, nor the output of
+a program run here, which can quote its input. To see it, run the logged ``command`` by hand with
+the variables that this module sets for it.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from collections.abc import Callable, Mapping
+from functools import partial
+from pathlib import Path
+from typing import NoReturn, cast
+
+import yaml
+
+from krepis import generate_litellm_proxy_config, model_registry
+from krepis.agent_slot.secret_files import ssm_secret
+from krepis.strict_config import json_document, yaml_document
+
+from .render import PROXY_UNIT
+from .settings import Router
+
+RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
+#: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move
+#: the link in the path while this process runs.
+VENV = Path(sys.prefix).resolve()
+READY_POLL_S = 1.0
+#: Fails unless the generated client loads and its engine runs. An import alone passes with no engine.
+PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.utils import ensure;"
+                 " ensure(BINARY_PATHS.query_engine)")
+#: Fails on a deployment litellm refuses. The proxy itself drops such a deployment, and every alias
+#: that points at it, and starts without them.
+LITELLM_LOADS = ("import sys, yaml; from litellm import Router; config = yaml.safe_load(sys.stdin);"
+                 " Router(model_list=config['model_list'], ignore_invalid_deployments=False,"
+                 " **config['router_settings'])")
+
+
+class Refused(Exception):
+    """The step cannot be done safely; the message never carries a value."""
+
+
+def log(step: str, target: str, outcome: str, **detail: object) -> None:
+    record = {"step": step, "target": target, "outcome": outcome, "run_id": RUN_ID, **detail}
+    print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
+
+
+def prisma_environment() -> dict[str, str]:
+    """Prisma downloads its engines and CLI into the caller's home by default, which the router's
+    user could not read. The generated client records the engine's path, so all steps share this."""
+    return {"PRISMA_BINARY_CACHE_DIR": str(VENV / "prisma" / "binaries"),
+            "PRISMA_NODEENV_CACHE_DIR": str(VENV / "prisma" / "nodeenv")}
+
+
+def base_environment(path: tuple[str, ...]) -> dict[str, str]:
+    """litellm and Prisma run the release's own programs by name, so its bin comes first."""
+    return {"HOME": os.path.expanduser("~"), "PATH": ":".join((str(VENV / "bin"), *path)), **prisma_environment()}
+
+
+def _run(step: str, argv: list[str], env: Mapping[str, str], *, given: str = "") -> None:
+    done = subprocess.run(argv, check=False, input=given.encode(), stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, env=env)
+    detail = {} if done.returncode == 0 else {"command": shlex.join(argv)}
+    log(step, Path(argv[0]).name, "failed" if detail else "ok", exit=done.returncode, **detail)
+    if detail:
+        raise Refused(f"{step} failed")
+
+
+def prepare() -> None:
+    """Generate litellm's Prisma client if this environment holds Prisma, whatever the config says:
+    a key store can be configured later without a new environment. Safe to repeat."""
+    if importlib.util.find_spec("prisma") is None:
+        log("generate_prisma_client", str(VENV), "not_installed")
+        return
+    litellm = importlib.util.find_spec("litellm")
+    if litellm is None or not litellm.submodule_search_locations:
+        raise Refused("the environment holds Prisma but not litellm")
+    schema = Path(litellm.submodule_search_locations[0]) / "proxy" / "schema.prisma"
+    _ = os.umask(0o022)  # the router's user reads what root writes here
+    _run("generate_prisma_client", [str(VENV / "bin" / "prisma"), "generate", "--schema", str(schema)],
+         {**os.environ, **base_environment(tuple(os.environ.get("PATH", os.defpath).split(":")))})
+
+
+def _check_groups(path: Path) -> None:
+    """Refuse a registry that the generator would turn into a config with models or groups missing."""
+    document = yaml_document(path.read_text(encoding="utf-8"))
+    registry = model_registry.Registry(path, cast("dict[str, object]", document))
+    if len(registry.models) != len(registry.doc.get("models") or []) or not all(registry.models):
+        raise Refused("a registry row has no id, or shares it with another row")
+    if not registry.groups:
+        raise Refused("the registry has no model group")
+    live = registry.live_models_for("api")
+    for number, members in enumerate(registry.groups.values(), 1):
+        if not all(member in registry.models for member in members):
+            raise Refused(f"model group {number} names a model that the registry does not have")
+        if not any(member in live for member in members):
+            raise Refused(f"model group {number} has no model that is in service")
+
+
+def proxy_config(router: Router, folder: Path) -> str:
+    """The proxy config that the files in *folder* generate."""
+    inputs = router.inputs
+    os.environ.update({"LITELLM_PROVIDER_RPM_PATH": str(folder / inputs.provider_rpm),
+                       "LITELLM_PROXY_SETTINGS_PATH": str(folder / inputs.proxy_settings)})
+    _check_groups(folder / inputs.registry)
+    for name in (inputs.provider_rpm, inputs.proxy_settings):
+        _ = json_document((folder / name).read_text(encoding="utf-8"))  # The generator would take a repeated key.
+    # A release is not a Git checkout: an empty commit id stops the generator from asking git for one.
+    config = generate_litellm_proxy_config.generate(folder / inputs.registry, git_sha="", registry_source="release")
+    keys = {f"os.environ/{name}" for name in _litellm_environment(router)}
+    deployments = cast("list[dict[str, dict[str, object]]]", config["model_list"])
+    if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
+        raise Refused("a model takes its key from a variable that the router does not set")
+    return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
+
+
+def _litellm_environment(router: Router) -> dict[str, str]:
+    """litellm's environment, apart from its secrets."""
+    return {
+        model_registry.EGRESS_PLACEHOLDER_ENV: model_registry.EGRESS_PLACEHOLDER_DEFAULT,
+        **router.environment,
+        **base_environment(router.path),
+        "AWS_DEFAULT_REGION": router.region,
+    }
+
+
+def qualify(router: Router, folder: Path) -> None:
+    config = proxy_config(router, folder)
+    log("generate_config", router.inputs.registry, "ok")
+    env, python = _litellm_environment(router), str(VENV / "bin" / "python")
+    _run("check_litellm", [str(VENV / "bin" / "litellm"), "--version"], env)
+    _run("check_litellm_config", [python, "-I", "-c", LITELLM_LOADS], env, given=config)
+    if router.secrets.database_url is not None:
+        _run("check_prisma_engine", [python, "-I", "-c", PRISMA_ENGINE], env)
+        _run("check_prisma_cli", [str(VENV / "bin" / "prisma"), "--version"], env)
+
+
+def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, str]:
+    names = {"LITELLM_MASTER_KEY": router.secrets.master_key, "DATABASE_URL": router.secrets.database_url}
+    resolved: dict[str, str] = {}
+    for env, parameter in names.items():
+        if parameter is None:
+            continue
+        value = fetch(parameter).strip()
+        if not value:
+            raise Refused(f"{env} resolved to an empty value")
+        log("resolve_secret", env, "ok")
+        resolved[env] = value
+    return resolved
+
+
+def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> None:
+    """litellm takes its own lock and applies only what the key store lacks."""
+    if router.secrets.database_url is None:
+        log("migrate_key_store", PROXY_UNIT, "no_key_store")
+        return
+    secrets = resolve_secrets(router, fetch or partial(ssm_secret, region=router.region))
+    # litellm copies its migrations here: it may have to add one, and its own package is read-only.
+    with tempfile.TemporaryDirectory() as folder:
+        _run("migrate_key_store", [str(VENV / "bin" / "litellm"), "--skip_server_startup"],
+             {**_litellm_environment(router), "LITELLM_MIGRATION_DIR": folder, **secrets})
+
+
+def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = None,
+          execve: Callable[[str, list[str], dict[str, str]], NoReturn] = os.execve) -> NoReturn:
+    secrets = resolve_secrets(router, fetch or partial(ssm_secret, region=router.region))
+    runtime = Path(os.environ["RUNTIME_DIRECTORY"])
+    config = runtime / "litellm_config.yaml"
+    _ = config.write_text(proxy_config(router, folder), encoding="utf-8")
+    log("generate_config", str(config), "ok")
+    env = {
+        **_litellm_environment(router),
+        "DISABLE_SCHEMA_UPDATE": "true",  # migrate has done it
+        **secrets,
+    }
+    litellm = str(VENV / "bin" / "litellm")
+    log("exec_litellm", litellm, "starting", config=str(config))
+    execve(litellm, [litellm, "--config", str(config), "--port", str(router.listen.port),
+                     "--host", str(router.listen.host)], env)
+
+
+def _listens(pid: int, port: int) -> bool:
+    """Whether *pid* itself listens on *port*; another process holding the port does not count."""
+    import psutil  # the router-tools extra, which only a host installs
+
+    return any(c.status == psutil.CONN_LISTEN and c.laddr.port == port
+               for c in psutil.Process(pid).net_connections(kind="tcp"))
+
+
+def ready(router: Router, *, sleep: Callable[[float], None] = time.sleep) -> None:
+    """Return once litellm listens; fail once it exits. systemd's TimeoutStartSec is the only time limit."""
+    pid = int(os.environ["MAINPID"])
+    while not _listens(pid, router.listen.port):
+        sleep(READY_POLL_S)
+    log("ready", PROXY_UNIT, "ok", pid=pid)
