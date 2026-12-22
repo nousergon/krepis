@@ -1,0 +1,275 @@
+"""Does the live deployment do what the registry declares, where no other probe asks?
+
+Weekly, and stateless. Two questions, both asked by the client that consumers use:
+
+* **Capabilities.** Every live model that the router serves from here and whose row declares
+  ``capabilities.tool_choice`` or ``params.structured_outputs`` is sent one forced tool call or
+  one strict JSON request. The router narrows a group by the first flag and
+  :meth:`krepis.llm.LLMClient.structured` builds its request from the second, so a wrong flag
+  fails, or quietly degrades, every such call. Streaming is asked daily by
+  :mod:`krepis.model_probe`. The other flags are not asked: the edge serves no web search or
+  batch, and caching changes a price, not an answer.
+* **Fallbacks.** When the router fails its health check, :mod:`krepis.router` answers a group with
+  its first member the registry declares reachable from here, or refuses. This process takes the
+  registry's always-failing endpoint (a ``chaos_probe`` row's) for the router, resolves every
+  production group and sends one token to the direct route it is given: once per route, however
+  many groups share it. For every other context where the registry declares no direct member,
+  resolving must refuse. The router keeps running.
+
+An answer without the declared shape, a refusal (400 or 422) of a capability, any refusal by a
+fallback and a wrong resolution are findings. Whatever else stops an answer leaves its item
+unmeasured: a lost connection or a busy provider says nothing about a declaration.
+"""
+from __future__ import annotations
+
+import logging
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Optional, cast
+
+from pydantic import BaseModel
+
+from krepis import router
+from krepis.llm_errors import http_status_of
+from krepis.model_registry import (
+    Registry,
+    entry_declares_capability,
+    entry_reachable_from,
+    entry_transport,
+)
+from krepis.safe_arguments import ArgumentParser
+from krepis.safe_errors import start_logging
+from krepis.strict_config import json_document
+
+from ._common import (
+    Account,
+    HostIO,
+    Unmeasured,
+    cause,
+    live_io,
+    load_registry,
+    run_stamp,
+)
+from .settings import RouterProbeSettings
+
+if TYPE_CHECKING:
+    from krepis.llm_config import ModelSpec
+
+logger = logging.getLogger("krepis.router_probes.declared_routes")
+
+COMPONENT_ID = "router-declared-routes"
+LABEL = "Router declared routes (capabilities and fallbacks do what the registry says)"
+CADENCE_MINUTES = 7 * 1440
+#: Room for a short answer after some thinking; an answer cut off here is unmeasured.
+MAX_TOKENS = 1024
+TOOL = "record_value"
+
+
+class _Function(BaseModel):
+    name: str
+
+
+class _ToolCall(BaseModel):
+    function: _Function
+
+
+class _Message(BaseModel):
+    content: Optional[str] = None
+    tool_calls: Optional[list[_ToolCall]] = None
+
+
+class _Choice(BaseModel):
+    message: _Message
+    finish_reason: Optional[str] = None
+
+
+class _Completion(BaseModel):
+    choices: list[_Choice]
+
+
+def _called(message: _Message) -> bool:
+    return any(call.function.name == TOOL for call in message.tool_calls or [])
+
+
+def _fits(message: _Message) -> bool:
+    try:
+        document = json_document(message.content or "")
+    except ValueError:
+        return False
+    if not isinstance(document, dict):
+        return False
+    fields = cast("dict[str, object]", document)
+    return list(fields) == ["answer"] and isinstance(fields["answer"], str)
+
+
+@dataclass(frozen=True)
+class Capability:
+    prompt: str
+    extra: Mapping[str, object]
+    shown: Callable[[_Message], bool]
+
+
+def _object(field: str) -> dict[str, object]:
+    return {"type": "object", "properties": {field: {"type": "string"}}, "required": [field], "additionalProperties": False}
+
+
+FLAGS = {
+    "tool_choice": Capability(f'Call {TOOL} with value "ok".', {
+        "tools": [{"type": "function", "function": {"name": TOOL, "description": "Record a value.", "parameters": _object("value")}}],
+        "tool_choice": {"type": "function", "function": {"name": TOOL}}}, _called),
+    "structured_outputs": Capability('Answer with a JSON object whose only field, "answer", is "ok".', {
+        "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": _object("answer")}}}, _fits),
+}
+
+
+class Finding(Exception):
+    """The deployment does not do what the registry declares. The text is ours."""
+
+
+def ask(spec: ModelSpec, prompt: str, *, timeout: float, extra: Mapping[str, object] | None = None) -> _Choice:
+    from krepis.llm import LLMClient
+
+    client = LLMClient(spec, callsite_id="krepis.router_probes", timeout=timeout, max_retries=0)
+    result = client.complete(system="Answer briefly.", user_content=prompt, cache_system=False, extra=dict(extra or {}))
+    return _Completion.model_validate(result.raw_response, from_attributes=True).choices[0]
+
+
+def declared(registry: Registry, context: str) -> list[tuple[str, str]]:
+    """Every ``(capability, model)`` the registry declares of a model the router serves from here."""
+    out: list[tuple[str, str]] = []
+    for mid, row in registry.live_models.items():
+        if (row.get("chaos_probe") is True or row.get("native_egress") is True or entry_transport(row) != "api"
+                or not entry_reachable_from(row, context)):
+            continue
+        params = cast("Mapping[str, object]", row.get("params") or {})
+        flags = {"tool_choice": entry_declares_capability(row, "tool_choice"),
+                 "structured_outputs": params.get("structured_outputs") is True}
+        out += [(name, mid) for name in FLAGS if flags[name]]
+    return out
+
+
+def ask_capability(name: str, mid: str, settings: RouterProbeSettings) -> None:
+    capability = FLAGS[name]
+    # A group route sends no thinking level, so neither does this.
+    resolve = cast("Callable[..., tuple[ModelSpec, object]]", router.resolve_model_spec)
+    spec = resolve(mid, exec_context=settings.exec_context, wire=router.WIRE_OPENAI, max_tokens=MAX_TOKENS, thinking="default")[0]
+    try:
+        choice = ask(spec, capability.prompt, timeout=settings.request_timeout_s, extra=capability.extra)
+    except Exception as exc:
+        if http_status_of(exc) in (400, 422):
+            raise Finding(f"declared, but refused: {cause(exc)}") from exc
+        raise
+    if not capability.shown(choice.message):
+        if choice.finish_reason == "length":
+            raise Unmeasured("the answer was cut off at the token limit")
+        raise Finding("declared, but the answer does not have it")
+
+
+def endpoint(row: Mapping[str, object]) -> object:
+    """The row's own endpoint for the wire that ``LLMClient`` speaks to a direct route."""
+    endpoints = row.get("endpoints") or {router.WIRE_OPENAI: row.get("api_base")}
+    return cast("Mapping[str, object]", endpoints).get(router.WIRE_OPENAI)
+
+
+def failing_endpoint(registry: Registry, context: str) -> str:
+    for row in registry.live_models.values():
+        if row.get("chaos_probe") is True and entry_reachable_from(row, context) and isinstance(url := endpoint(row), str) and url:
+            return url
+    raise Unmeasured("the registry declares no always-failing endpoint (chaos_probe) reachable from here")
+
+
+def has_direct_route(registry: Registry, group: str, context: str) -> bool:
+    """Whether the registry lets a client in *context* reach a member of *group* without the router."""
+    return any(entry_reachable_from(registry.models[mid], context) and endpoint(registry.models[mid])
+               for mid in registry.live_group_ids(group))
+
+
+def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbeSettings,
+                 asked: dict[tuple[object, ...], Exception | None]) -> None:
+    """*expected*: the registry declares a direct route. *asked*: how each route already asked ended."""
+    resolve = cast("Callable[..., tuple[ModelSpec, Mapping[str, object]]]", router.resolve_group_spec)
+    try:
+        spec, route = resolve(group, exec_context=context, wire=router.WIRE_OPENAI, max_tokens=1)
+    except ValueError as exc:  # how the resolver fails closed
+        if expected:
+            raise Finding("refused, though the registry declares a direct route") from exc
+        return
+    if route["route"] == "litellm_proxy":
+        raise Unmeasured("the endpoint that must fail passed for a healthy router")
+    if not expected:
+        raise Finding("given a direct route that the registry does not declare")
+    path = (spec.base_url, spec.upstream_host, spec.model)
+    if path not in asked:
+        try:
+            _ = ask(spec, "ok", timeout=settings.request_timeout_s)
+            asked[path] = None
+        except Exception as exc:  # noqa: BLE001 - raised below, for each group that shares the route
+            asked[path] = exc
+    if error := asked[path]:
+        if http_status_of(error):
+            raise Finding(f"the direct route did not answer: {cause(error)}")
+        raise error
+
+
+def run(settings: RouterProbeSettings, io: HostIO | None, *, now: datetime | None = None) -> int:
+    """One run; *io* is None for a dry run, which asks everything and publishes nothing."""
+    here = settings.exec_context
+    run_id = f"{here}/{run_stamp(now or datetime.now(timezone.utc))}"
+    capabilities: dict[str, tuple[str, str]] = {}
+    fallbacks: dict[str, tuple[str, str, bool]] = {}
+    failing, elsewhere = "", list[str]()
+    try:
+        registry = load_registry(settings)
+        failing = failing_endpoint(registry, here)
+        capabilities = {f"{name}:{mid}": (name, mid) for name, mid in declared(registry, here)}
+        chaos = {mid for mid, row in registry.models.items() if row.get("chaos_probe") is True}
+        for group in (g for g, members in registry.groups.items() if not set(members) <= chaos):
+            for context in router.EXEC_CONTEXTS:
+                expected = has_direct_route(registry, group, context)
+                if expected and context != here:
+                    elsewhere.append(f"{group}:{context}")
+                else:
+                    fallbacks[f"{'fallback' if expected else 'refusal'}:{group}:{context}"] = (group, context, expected)
+        account = Account(logger, run_id, [*capabilities, *fallbacks])
+    except Exception as exc:  # noqa: BLE001 - what is owed is unknown: unmeasurable, reported
+        account, capabilities, fallbacks = Account.refused(logger, run_id, exc), {}, {}
+
+    def end(item: str, step: Callable[[], None]) -> None:
+        try:
+            step()
+        except Finding as exc:
+            account.find(item, str(exc), failing=True)
+        except Exception as exc:  # noqa: BLE001 - no answer to grade: recorded as unmeasured
+            account.unmeasured(item, cause(exc))
+        else:
+            account.ok(item)
+
+    settings.export_router_env()
+    for item, (name, mid) in capabilities.items():
+        end(item, lambda name=name, mid=mid: ask_capability(name, mid, settings))
+    settings.model_copy(update={"router_url": failing}).export_router_env()
+    asked: dict[tuple[object, ...], Exception | None] = {}
+    for item, (group, context, expected) in fallbacks.items():
+        end(item, lambda group=group, context=context, expected=expected: ask_fallback(group, context, expected, settings, asked))
+    return account.finish(io, check_id=COMPONENT_ID, label=LABEL, cadence_minutes=CADENCE_MINUTES,
+                          extra={"direct_routes_not_reachable_from_here": elsewhere})
+
+
+def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None) -> int:
+    parser = ArgumentParser(description="Weekly probe of what the registry declares and no other probe asks.")
+    _ = parser.add_argument("--config", type=Path, required=True)
+    _ = parser.add_argument("--dry-run", action="store_true", help="ask the models, but publish nothing")
+    args = parser.parse_args(argv)
+    start_logging("krepis.router_probes")
+    try:
+        settings = RouterProbeSettings.load(cast(Path, args.config))
+        return run(settings, None if args.dry_run else io or live_io(settings, "router_declared_routes"))
+    except Exception as exc:  # noqa: BLE001 - nothing can be measured without these
+        return Account.refused(logger, "", exc).finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

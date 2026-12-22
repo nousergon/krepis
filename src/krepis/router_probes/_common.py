@@ -30,7 +30,7 @@ from krepis.strict_config import json_document
 
 from .settings import RouterProbeSettings
 
-#: Every probe runs daily.
+#: How often a probe runs, unless it says otherwise.
 CADENCE_MINUTES = 1440
 #: Findings and reasons named in one summary line; the check carries them all.
 SUMMARY_ITEMS = 12
@@ -280,12 +280,12 @@ class Account:
                 for item, detail in self._ended(*outcomes).items()]
 
     def finish(self, io: HostIO | None = None, *, check_id: str = "", label: str = "", deep_link: str | None = None,
-               extra: Mapping[str, object] | None = None) -> int:
+               extra: Mapping[str, object] | None = None, cadence_minutes: int = CADENCE_MINUTES) -> int:
         """Publish the check (*io* is None for a step or a dry run that has none), log the end, return the exit code."""
         if io is not None:
             def publish() -> None:
                 io.publish_check(check_id=check_id, label=label, status=self.status, summary=self.summary,
-                                 cadence_minutes=CADENCE_MINUTES, findings=self.findings(), deep_link=deep_link,
+                                 cadence_minutes=cadence_minutes, findings=self.findings(), deep_link=deep_link,
                                  extra={"run_id": self.run_id, "coverage": self.coverage, **(extra or {})})
                 self.published = True
             self.deliver("check", publish)

@@ -18,7 +18,7 @@ Doc = dict[str, Any]
 DEPLOY = {"example-deploy.service", "example-deploy.timer"}
 JOBS = {
     "llm_usage": {"llm-usage-daily"},
-    "router_probes": {"funded-depth", "model-probe", "spend-export"},
+    "router_probes": {"funded-depth", "model-probe", "spend-export", "declared-routes"},
     "edge_secrets": {"edge-secrets"},
 }
 
@@ -35,6 +35,7 @@ def document() -> Doc:
                 "funded-depth": {"user": "probe", "on_calendar": "*-*-* 11:30:00 UTC"},
                 "model-probe": {"user": "probe", "on_calendar": "*-*-* 12:00:00 UTC"},
                 "spend-export": {"user": "export", "on_calendar": "*-*-* 06:20:00 UTC"},
+                "declared-routes": {"user": "probe", "on_calendar": "Mon *-*-* 07:00:00 UTC"},
                 "edge-secrets": {"user": "root", "on_calendar": "daily"},
             },
             "lanes": {"cli-one": {"user": "lane-one", "writable": ["/var/lib/lane-one"]},

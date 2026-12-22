@@ -1,7 +1,8 @@
-"""krepis.router_probes: the three host CLIs, offline.
+"""krepis.router_probes: the host CLIs, offline.
 
 Every external system is a fake injected through ``HostIO``/``RouterIO``; no
-test reaches a network, a database or a bucket.
+test reaches a network, a database or a bucket. ``declared_routes`` runs the real
+router client and SDK against servers on this host.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import threading
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +27,7 @@ import yaml
 from krepis import alerts
 from krepis import model_probe as mp
 from krepis.router_probes import _common
+from krepis.router_probes import declared_routes as dr
 from krepis.router_probes import funded_depth as fd
 from krepis.router_probes import model_probe_host as host
 from krepis.router_probes import spend_export as se
@@ -58,7 +61,7 @@ REGISTRY = {
 def _isolated_environ(monkeypatch):
     """``export_router_env`` writes the process environment; keep it per test."""
     monkeypatch.setattr(os, "environ", os.environ.copy())
-    for module in (fd, host, se):  # it replaces every handler, pytest's included
+    for module in (dr, fd, host, se):  # it replaces every handler, pytest's included
         monkeypatch.setattr(module, "start_logging", lambda own: None)
 
 
@@ -1121,7 +1124,7 @@ def _leak_export(tmp_path, rec):
 
 
 def _leak_settings(tmp_path, rec):
-    for module, argv in ((fd, []), (se, []), (host, ["publish"])):
+    for module, argv in ((dr, []), (fd, []), (se, []), (host, ["publish"])):
         cfg = _settings(tmp_path, router_url=SENTINEL, **{SENTINEL: 1})
         assert module.main(["--config", str(cfg), *argv], io=rec.io()) == 2
 
@@ -1375,7 +1378,7 @@ def test_a_config_that_repeats_a_key_is_refused(tmp_path, monkeypatch, cli, file
 
 
 @pytest.mark.parametrize("argv", [["--SENT"], ["--config"], ["--config", "x", "SENT"], ["--config", "x", "agent", "a", "SENT"]])
-@pytest.mark.parametrize("module", [fd, host, se])
+@pytest.mark.parametrize("module", [dr, fd, host, se])
 def test_a_refused_command_line_is_not_repeated(module, argv, capsys):
     with pytest.raises(SystemExit) as refused:
         module.main([a.replace("SENT", SENTINEL) for a in argv])
@@ -1401,3 +1404,181 @@ def test_settings_are_the_one_home_of_router_env(tmp_path):
     for bad in ({"exec_context": "mars"}, {"cli_lanes": {"a": ()}, "skipped_lanes": {"a": "why"}}):
         with pytest.raises(ValueError):
             RouterProbeSettings.model_validate({**settings.model_dump(), **bad})
+
+
+# --- declared routes: the real client and SDK, against servers on this host -----------------------
+
+ASKED_FOR = {"tool_choice": {"tool_calls": [{"id": "1", "type": "function", "function": {"name": dr.TOOL, "arguments": "{}"}}]},
+             "response_format": {"content": '{"answer": "ok"}'}}
+
+
+def _message_of(body):
+    """What a model that honours every request answers."""
+    return next((shape for key, shape in ASKED_FOR.items() if key in body), {"content": "ok"})
+
+
+class Server:
+    """A router edge, an egress proxy or an endpoint that always fails.
+
+    *answer* takes a request body to ``(status, message)``; ``None`` for it drops the connection."""
+
+    def __init__(self, health=200, answer=lambda body: (200, _message_of(body)), upstream=None):
+        self.health, self.answer, self.upstream, self.asked = health, answer, upstream, []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.reply(outer.health, {})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                outer.asked.append(body)
+                if outer.upstream and self.headers.get("X-Upstream-Host") != outer.upstream:
+                    return self.reply(400, {"error": {"message": f"missing-host-header {SENTINEL}"}})
+                answer = outer.answer(body)
+                if answer is None:
+                    return self.connection.close()
+                status, message = answer
+                self.reply(status, {"error": {"message": SENTINEL}} if status != 200 else {
+                    "id": "x", "object": "chat.completion", "created": 1, "model": body["model"],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    "choices": [{"index": 0, "finish_reason": message.get("finish", "stop"), "message": {
+                        "role": "assistant", "content": None, **{k: v for k, v in message.items() if k != "finish"}}}]})
+
+            def reply(self, status, document):
+                text = json.dumps(document).encode()
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(text)))
+                self.end_headers()
+                self.wfile.write(text)
+
+            def log_message(self, *_):
+                pass
+
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.http.server_port}"
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.http.shutdown()
+        self.http.server_close()
+
+
+class Declared:
+    """One host: its edge, its egress proxy, the endpoint that always fails, and the registry."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        for name, value in {"KREPIS_DLP_DISABLED": "1", "LITELLM_MASTER_KEY": SENTINEL, "ALPHA_ENGINE_SECRETS_SOURCE": "env"}.items():
+            monkeypatch.setenv(name, value)
+        self.tmp_path = tmp_path
+        self.edge, self.proxy, self.failing = Server(), Server(upstream="up.example.com"), Server(health=503)
+        row = {"status": "active", "route": "egress_proxy", "reachable_from": ["ec2"], "api_base": self.proxy.url,
+               "upstream_host": "up.example.com", "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}
+        self.tool = {**row, "id": "tool-row", "provider": "p1", "model": "m-tool", "capabilities": {"tool_choice": True},
+                     "reachable_from": ["ec2", "laptop"]}
+        self.json = {**row, "id": "json-row", "provider": "p2", "model": "m-json", "params": {"structured_outputs": True}}
+        self.chaos = {**row, "id": "chaos", "provider": "p1", "model": "m-chaos", "route": "direct",
+                      "api_base": self.failing.url, "chaos_probe": True}
+        self.groups = {"low": ["tool-row", "json-row"], "med": ["tool-row"], "high": ["json-row"], "chaos_probe": ["chaos"]}
+
+    def run(self, rec=None, **kw):
+        """``(exit code, {finding key: detail}, recorder)``."""
+        registry = {"schema_version": 1, "models": [self.tool, self.json, self.chaos], "model_groups": self.groups}
+        settings = RouterProbeSettings.load(_settings(self.tmp_path, registry, router_credential_secret="LITELLM_MASTER_KEY"))
+        rec = rec or Recorder()
+        code = dr.run(settings.model_copy(update={"router_url": self.edge.url}), rec.io(), now=NOW, **kw)
+        return code, {f["key"]: f["detail"] for f in rec.checks[-1]["findings"]} if rec.checks else {}, rec
+
+
+@pytest.fixture
+def declared(tmp_path, monkeypatch):
+    made = Declared(tmp_path, monkeypatch)
+    yield made
+    for server in (made.edge, made.proxy, made.failing):
+        server.stop()
+
+
+def test_each_declared_flag_and_each_direct_route_is_asked_once(declared):
+    """Also the undamaged run that every case below damages."""
+    code, found, rec = declared.run()
+    assert (code, found, rec.checks[0]["status"]) == (0, {}, "ok")
+    assert [body["model"] for body in declared.edge.asked] == ["tool-row", "json-row"]
+    # two groups share one direct route; the endpoint that fails is only asked for its health
+    assert sorted((b["model"], b["max_tokens"]) for b in declared.proxy.asked) == [("m-json", 1), ("m-tool", 1)]
+    assert declared.failing.asked == [] and rec.alerts == rec.sql == [] and rec.checks[0]["cadence_minutes"] == 10080
+    # tool_choice, structured_outputs; 3 fallbacks; low, med, high refused in lambda and ci, and high on the laptop
+    assert rec.checks[0]["extra"]["coverage"]["owed"] == 12
+    assert rec.checks[0]["extra"]["direct_routes_not_reachable_from_here"] == ["low:laptop", "med:laptop"]
+
+
+def _on(server, answer):
+    return lambda d: setattr(getattr(d, server), "answer", answer)
+
+
+TOOL_ITEM, JSON_ITEM = "tool_choice:tool-row", "structured_outputs:json-row"
+TOOL_ROUTES = ["fallback:low:ec2", "fallback:med:ec2"]
+
+
+#: One damage each: what is done to the host, the exit code, and the items it touches.
+DAMAGED = {
+    "a flag the model ignores": (_on("edge", lambda body: (200, {"content": "ok"})), 3, [TOOL_ITEM, JSON_ITEM]),
+    "another tool called": (_on("edge", lambda body: (200, {"tool_calls": [{"id": "1", "type": "function", "function": {
+        "name": "other", "arguments": "{}"}}]} if "tools" in body else _message_of(body))), 3, [TOOL_ITEM]),
+    "json of another shape": (_on("edge", lambda body: (200, {"content": '{"answer": 1}'} if "response_format" in body
+                                                       else _message_of(body))), 3, [JSON_ITEM]),
+    "a flag the provider refuses": (_on("edge", lambda body: (400, {})), 3, [TOOL_ITEM, JSON_ITEM]),
+    "an answer cut off": (_on("edge", lambda body: (200, {"content": '{"ans', "finish": "length"})), 2, [TOOL_ITEM, JSON_ITEM]),
+    "a busy provider": (_on("edge", lambda body: (429, {})), 2, [TOOL_ITEM, JSON_ITEM]),
+    "a provider down": (_on("edge", lambda body: (503, {})), 2, [TOOL_ITEM, JSON_ITEM]),
+    "a lost connection": (_on("edge", lambda body: None), 2, [TOOL_ITEM, JSON_ITEM]),
+    "the router down": (lambda d: d.edge.stop(), 2, [TOOL_ITEM, JSON_ITEM]),
+    "a direct route that refuses": (lambda d: setattr(d.proxy, "upstream", "another.example.com"), 3, [*TOOL_ROUTES, "fallback:high:ec2"]),
+    "a direct route whose provider fails": (_on("proxy", lambda body: (500, {}) if body["model"] == "m-tool" else (200, {"content": ""})),
+                                            3, TOOL_ROUTES),
+    "a direct route that drops the call": (_on("proxy", lambda body: None if body["model"] == "m-tool" else (200, {"content": ""})),
+                                           2, TOOL_ROUTES),
+    "the egress proxy down": (lambda d: d.proxy.stop(), 3, [*TOOL_ROUTES, "fallback:high:ec2"]),
+    "the failing endpoint healthy": (lambda d: setattr(d.failing, "health", 200), 2, None),
+    "no failing endpoint declared": (lambda d: d.chaos.pop("chaos_probe") and d.groups.pop("chaos_probe"), 2, ["input"]),
+    "nothing asked": (lambda d: d.groups.update(low=["chaos"], med=["chaos"], high=["chaos"]) or d.tool.pop("capabilities")
+                      and d.json.pop("params"), 2, ["measurements"]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(DAMAGED))
+def test_what_the_deployment_does_not_do_is_found_and_what_could_not_be_asked_is_unmeasured(declared, caplog, capsys, case):
+    damage, code, items = DAMAGED[case]
+    caplog.set_level("INFO", "krepis.router_probes")
+    damage(declared)
+    got, found, rec = declared.run()
+    assert (got, rec.checks[0]["status"]) == (code, "error")
+    if items is None:  # every group item, and none of the capabilities
+        assert len(found) == 10 and {TOOL_ITEM, JSON_ITEM}.isdisjoint(found)
+    else:
+        assert sorted(found) == sorted(items)
+    own = "".join(r.getMessage() for r in caplog.records if r.name.startswith("krepis.router_probes"))
+    assert SENTINEL not in repr(rec.checks) + own + "".join(capsys.readouterr())
+
+
+def test_a_route_given_where_the_registry_declares_none_is_found(declared, monkeypatch):
+    real = dr.router.resolve_group_spec
+    monkeypatch.setattr(dr.router, "resolve_group_spec", lambda group, *, exec_context, **kw: real(group, exec_context="ec2", **kw))
+    code, found, _ = declared.run()
+    assert code == EXIT_FINDING and sorted(found) == sorted(
+        [f"refusal:{group}:{context}" for group in ("low", "med", "high") for context in ("lambda", "ci")] + ["refusal:high:laptop"])
+    assert len(declared.proxy.asked) == 2  # and nothing was sent there
+
+
+def test_a_weekly_check_that_was_not_stored_is_not_ok(declared):
+    rec = Recorder()
+    good = rec.io()
+    rec.io = lambda: dataclasses.replace(good, publish_check=_raise)
+    assert declared.run(rec)[0] == 2
+
+
+@pytest.mark.parametrize("defect", sorted(BAD_REGISTRIES))
+def test_declared_routes_refuses_a_registry_it_cannot_examine(tmp_path, defect):
+    rec = Recorder()
+    assert dr.main(["--config", str(_settings(tmp_path, BAD_REGISTRIES[defect]))], io=rec.io()) == 2
+    assert [c["status"] for c in rec.checks] == ["error"]
