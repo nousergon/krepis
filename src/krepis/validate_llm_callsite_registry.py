@@ -24,11 +24,10 @@ from __future__ import annotations
 import argparse
 import ast
 import os
-import re
 import shutil
 import subprocess
 from collections.abc import Iterable, Iterator
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Dict, List, Optional, Set, Tuple, Union, cast
 
@@ -45,15 +44,13 @@ _UNNAMED_CALLSITE = "unknown"
 _NOTHING = ast.Constant(None)
 #: The fields of a syntax node that hold text but bind no name.
 _NOT_BOUND = {"value", "attr", "arg", "module"}
-#: A year, or two numbers around a third: text that may be a date.
-_DATE_LIKE = re.compile(r"(?<!\d)(?:19|20)\d\d(?:\d{4})?(?!\d)|\d[-/]\d+[-/]\d")
 
 
 class CallsiteInputs(Strict):
     """The operator's policy for call sites."""
 
     schema_version: SchemaVersion
-    #: Repositories that may use the ``openrouter`` provider without a carve-out.
+    #: The only repositories that may use the ``openrouter`` provider.
     openrouter_exempt_repositories: List[Name]
     #: Providers that serve call sites but have no model registry row.
     extra_providers: List[Name]
@@ -103,12 +100,8 @@ def _check_row(ledger: Ledger, row: CallsiteRow, registry: ModelRegistryDocument
         providers |= {model.provider for model in registry.native_registry.models}
     expect(row.provider in providers, "provider is neither in the model registry nor in extra_providers")
     expect(row.model_group in ("none", *registry.model_groups), "model_group is not in the model registry")
-    if row.pinned_model is not None:
-        expect(row.pinned_model in {name for model in registry.models for name in (model.id, model.model)},
-               "pinned_model is not in the model registry")
-    needs_carveout = row.provider == "openrouter" and row.repo not in policy.openrouter_exempt_repositories
-    expect(needs_carveout == (row.openrouter_carveout is not None),
-           "openrouter_carveout belongs to a row on the openrouter provider outside the exempt repositories")
+    expect(row.provider != "openrouter" or row.repo in policy.openrouter_exempt_repositories,
+           "its repository may not use the openrouter provider")
 
     dlp, live = row.dlp_coverage, row.status != "retired"
     if dlp.proxy_port is not None:
@@ -123,27 +116,12 @@ def _check_row(ledger: Ledger, row: CallsiteRow, registry: ModelRegistryDocument
 
     today = datetime.now(timezone.utc).date()
     deadlines = {
-        "openrouter_carveout.reexam": row.openrouter_carveout and row.openrouter_carveout.reexam,
         "inference_necessity.reexam": row.inference_necessity and row.inference_necessity.reexam,
-        "unpin_trigger": _as_date(ledger, row),
-        "dlp_coverage.establish_by": dlp.establish_by if live and dlp.execution_host == "unknown" else None,
         "dlp_coverage.reexam": dlp.reexam if live and dlp.exempt else None,
     }
     for name, due in deadlines.items():
         if due is not None:
             expect(due >= today, f"{name} lapsed on {due}; measure again before setting a new date")
-
-
-def _as_date(ledger: Ledger, row: CallsiteRow) -> Optional[date]:
-    trigger = row.unpin_trigger
-    if isinstance(trigger, str):
-        try:
-            return date.fromisoformat(trigger.strip())
-        except ValueError:
-            if _DATE_LIKE.search(trigger):
-                ledger.leave(row.id, "unpin_trigger seems to hold a date; write only YYYY-MM-DD, or a condition without one")
-            return None
-    return trigger
 
 
 def _check_baseline(ledger: Ledger, rows: List[CallsiteRow], path: Path, registry: Path) -> None:

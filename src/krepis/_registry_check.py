@@ -18,17 +18,17 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Callable, Hashable
+from collections.abc import Callable
 from pathlib import Path
-from typing import Literal, NoReturn, Optional, TypeVar, cast
+from typing import Literal, Optional, TypeVar
 
 import requests
 import yaml
 from pydantic import BaseModel, ValidationError
-from yaml.nodes import MappingNode
 
 from .http_retry import HttpRetryError, request_with_retry
 from .safe_errors import failure, invalid_fields
+from .strict_config import json_document, yaml_document
 
 _Model = TypeVar("_Model", bound=BaseModel)
 Format = Literal["yaml", "json"]
@@ -41,25 +41,6 @@ class InputError(ValueError):
         super().__init__(f"{source}: {problem}")
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    def construct_mapping(self, node: MappingNode, deep: bool = False) -> dict[Hashable, object]:
-        mapping = cast("dict[Hashable, object]", super().construct_mapping(node, deep))
-        if len(mapping) != len(node.value):
-            raise yaml.MarkedYAMLError(problem="duplicate key", problem_mark=node.start_mark)
-        return mapping
-
-
-def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    mapping = dict(pairs)
-    if len(mapping) != len(pairs):
-        raise ValueError("duplicate key")
-    return mapping
-
-
-def _not_json(token: str) -> NoReturn:
-    raise ValueError(token)
-
-
 def _line(error: Exception) -> str:
     """The line of a file that is not YAML or JSON at all."""
     mark = error.problem_mark if isinstance(error, yaml.MarkedYAMLError) else None
@@ -70,12 +51,7 @@ def _line(error: Exception) -> str:
 def parse(source: object, text: str, schema: type[_Model], format: Format = "yaml") -> _Model:
     """Decode *text* and validate it, refusing repeated keys and non-JSON numbers."""
     try:
-        value: object = (
-            json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_not_json)
-            if format == "json"
-            else yaml.load(text, Loader=_UniqueKeyLoader)
-        )
-        return schema.model_validate(value)
+        return schema.model_validate(json_document(text) if format == "json" else yaml_document(text))
     except ValidationError as exc:
         raise InputError(source, invalid_fields(exc, schema)) from exc
     except Exception as exc:
