@@ -123,6 +123,8 @@ def run(cli: Cli, docs: dict[str, Any], tmp_path: Path, roots: Optional[list[str
 
 Mutation = tuple[str, Callable[[Any], None]]
 _REJECTED = "sk-rejected-value"
+#: A mapping key may be a number, such as an account's.
+_REJECTED_NUMBER = 987654321
 _WRONG = [[_REJECTED]]
 
 
@@ -206,13 +208,14 @@ def from_document(document: Any, path: tuple[Any, ...] = ()) -> Iterator[Mutatio
 
 
 def foreign_values(document: Any, path: tuple[Any, ...] = ()) -> Iterator[Mutation]:
-    """Each mapping key, and each text field but an id, set to text that names nothing."""
+    """Each mapping key as text and as a number, and each text field but an id, set to text that names nothing."""
     pairs = document.items() if isinstance(document, dict) else enumerate(document)
     for key, value in pairs:
         if isinstance(document, dict):
-            def rename(broken: Any, key: Any = key) -> None:
-                _at(broken, path)[_REJECTED] = _at(broken, path).pop(key)
-            yield ".".join(map(str, (*path, key, "renamed"))), rename
+            for name in (_REJECTED, _REJECTED_NUMBER):
+                def rename(broken: Any, key: Any = key, name: Any = name) -> None:
+                    _at(broken, path)[name] = _at(broken, path).pop(key)
+                yield ".".join(map(str, (*path, key, "renamed", type(name).__name__))), rename
         if isinstance(value, (dict, list)):
             yield from foreign_values(value, (*path, key))
         elif isinstance(value, str) and key != "id":
@@ -292,7 +295,7 @@ def test_no_message_quotes_a_rejected_value(
         broken = copy.deepcopy(good[option])
         change(broken)
         status, captured = run(cli, {**good, option: broken}, tmp_path), capsys.readouterr()
-        if status and _REJECTED in captured.out + captured.err:
+        if status and any(str(name) in captured.out + captured.err for name in (_REJECTED, _REJECTED_NUMBER)):
             quoted.append(label)
     assert not quoted
 

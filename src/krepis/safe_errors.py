@@ -52,10 +52,11 @@ def _field_names(schema: object) -> Iterator[str]:
 
 def invalid_fields(error: ValidationError, model: type[BaseModel]) -> str:
     """Where *model* refused its input, and why, as ``field.path: error_type``. A name that the
-    model does not declare, such as an unknown field or a mapping's key, is shown as ``<key>``."""
+    model does not declare, such as an unknown field or a mapping's key, is shown as ``<key>``. So is
+    a number: pydantic reports a list position and a numeric key, such as an account id, alike."""
     names = set(_field_names(model.model_json_schema()))
     return "; ".join(
-        (".".join(str(part) if isinstance(part, int) or part in names else "<key>" for part in item["loc"]) or "<root>")
+        (".".join(str(part) if part in names else "<key>" for part in item["loc"]) or "<root>")
         + f": {item['type']}"
         for item in error.errors(include_url=False, include_context=False, include_input=False))
 

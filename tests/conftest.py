@@ -8,6 +8,8 @@ Telegram transports — so they must opt back in via the
 ``ALPHA_ENGINE_ALLOW_TEST_ALERTS`` escape hatch. Enable it for the whole
 lib suite here; the one test that verifies the guard itself unsets it.
 """
+from types import SimpleNamespace
+
 import pytest
 
 
@@ -70,6 +72,17 @@ def _no_action_gate_off_unless_asked(request, monkeypatch):
         return
     monkeypatch.setattr("krepis.alerts._no_action_held", lambda *a, **k: False)
     yield
+
+
+@pytest.fixture
+def fallback_marker(monkeypatch):
+    from tests.test_dedup_claim_marker import _FakeS3
+
+    marker = _FakeS3()
+    monkeypatch.setattr("boto3.client", lambda name: marker)
+    monkeypatch.setattr("krepis.alerts.publish", lambda *args, **kwargs: SimpleNamespace(any_ok=True))
+    monkeypatch.setattr("krepis.alerts.publish_clear", lambda *args, **kwargs: SimpleNamespace(any_ok=True))
+    return marker
 
 
 def pytest_configure(config):

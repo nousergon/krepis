@@ -40,6 +40,15 @@ def test_a_deliberate_difference_needs_its_own_reason(tmp_path: Path) -> None:
     assert run(CLI, docs, tmp_path) == 1
 
 
+def test_a_model_listed_twice_upstream_is_not_compared_with_the_last_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    docs = documents(CLI)
+    docs["--offline-openrouter"]["data"] *= 2
+    assert run(CLI, docs, tmp_path) == 2
+    assert "a model id is listed twice" in capsys.readouterr().err
+
+
 def test_a_malformed_card_does_not_hide_another_rows_drift(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
