@@ -4,8 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
+
+from krepis.strict_config import yaml_document
 
 from .context import Layout
 
@@ -42,7 +43,7 @@ class Settings(SlotSettings):
     def load(cls, path: Path) -> tuple[Settings, dict[str, LiveSettings]]:
         """The sections the slot, swap and health commands run on. The whole file, `deploy` and
         `systemd` included, is validated by `config check` before a release is activated."""
-        runtime = Runtime.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+        runtime = Runtime.model_validate(yaml_document(path.read_text(encoding="utf-8")))
         return cls.model_validate({**runtime.slot.model_dump(), "layout": runtime.layout}), runtime.live
 
     def image_repository(self, agent: str) -> str:

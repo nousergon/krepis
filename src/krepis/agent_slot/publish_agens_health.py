@@ -1,7 +1,6 @@
 """Publish a configured Agens heartbeat and queue its daily database record."""
 from __future__ import annotations
 
-import argparse
 import json
 import runpy
 from collections.abc import Callable
@@ -10,6 +9,8 @@ from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
+
+from krepis.safe_arguments import ArgumentParser
 
 from . import live, metrics, slot
 from .settings import HealthPublishSettings as HealthPublishSettings
@@ -90,7 +91,7 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--emit-stop-post", type=Path, metavar="WRITER")
@@ -98,14 +99,14 @@ def main(argv: list[str] | None = None) -> int:
     settings, agents = Settings.load(args.config)
     deployment = agents.get(args.agent)
     if deployment is None or deployment.health_publish is None:
-        parser.error("agent health publication settings are required")
+        parser.refuse("agent health publication settings are required")
     health = deployment.health_publish
     if args.emit_stop_post:
         writer = cast(Callable[[list[str]], int], runpy.run_path(str(args.emit_stop_post))["main"])
         return writer([health.check_id, str(health.cadence_minutes), health.label])
 
     if not deployment.health_path:
-        parser.error("heartbeat path is required")
+        parser.refuse("heartbeat path is required")
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
     envelope = import_module("nousergon_lib.fleet_check_result")
     now = datetime.now(timezone.utc)

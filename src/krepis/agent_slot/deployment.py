@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated
 
-import yaml
 from nousergon_lib.host_deploy import Deploy
 from pydantic import (
     Field,
@@ -16,6 +15,8 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
+
+from krepis.strict_config import yaml_document
 
 from .context import Layout
 from .settings import LiveSettings, SlotSettings, StrictModel, UnitPath
@@ -70,4 +71,4 @@ class Deployment(StrictModel):
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
-        return cls.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+        return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))
