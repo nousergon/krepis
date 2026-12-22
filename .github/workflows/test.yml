@@ -192,14 +192,10 @@ jobs:
           smoke_python="$RUNNER_TEMP/router-tools/bin/python"
           "$smoke_python" -m pip install --quiet '.[router-tools]'
           cd "$RUNNER_TEMP"
-          # The shared publisher logs a deployment destination even in dry runs.
-          if ! "$smoke_python" -I -m krepis.publish_llm_model_registry_check \
-              --settings "$GITHUB_WORKSPACE/tests/router_tools/fixtures/publisher-settings.json" \
-              --event-name push --repo-sha abcdef --pre-sha abcdef --post-sha abcdef \
-              --dry-run > "$RUNNER_TEMP/router-tools-smoke.log" 2>&1; then
-            echo "::error::Installed registry publisher dry run failed"
-            exit 1
-          fi
+          fixtures="$GITHUB_WORKSPACE/tests/router_tools/fixtures"
+          cat "$fixtures/registry.yaml" "$fixtures/private-sections.yaml" > registry.yaml
+          "$smoke_python" -I -m krepis.publish_llm_model_registry \
+            --settings "$fixtures/publisher-settings.json" --registry registry.yaml --event-name push --dry-run
 
       - name: Run pytest
         env:

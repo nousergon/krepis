@@ -1,0 +1,17 @@
+native_registry:  # LEAKED
+  schema_version: 1
+  models: []
+agent_registry:
+  schema_version: 1
+  agent_groups:
+    agents: [agent-one]
+  agents:
+    - id: agent-one
+      name: LEAKED
+      kind: agent
+      family: openai
+      provider: openai
+      status: active
+      billing: subscription
+      credential_type: login
+      runs_via: {argv: [agent], prompt: stdin}

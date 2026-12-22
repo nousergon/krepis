@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 import pytest
+from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from krepis.safe_errors import failure, invalid_fields
@@ -67,6 +68,8 @@ def test_a_failure_is_its_types_place_and_status() -> None:
     assert text.startswith("DriverError from HTTPError at test_safe_errors.py:")
     assert text.endswith(", SQLSTATE 28P01")
     assert failure(HTTPError("LEAKED")) == "HTTPError, HTTP 403"
+    refused = {"Error": {"Code": "LEAKED"}, "ResponseMetadata": {"HTTPStatusCode": 403}}
+    assert failure(ClientError(refused, "LEAKED")) == "ClientError, HTTP 403"
 
 
 def test_a_failure_below_our_code_names_our_own_line() -> None:
