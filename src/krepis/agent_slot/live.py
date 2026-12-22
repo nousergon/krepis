@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import pwd
 import re
@@ -30,7 +29,7 @@ def _checked(run: slot.Runner, argv: list[str], timeout: float = 60) -> str:
 
 def object_file(path: Path) -> dict[str, object]:
     try:
-        value: object = json.loads(path.read_text())
+        value: object = json_document(path.read_text())
     except (OSError, ValueError):
         return {}
     return cast(dict[str, object], value) if isinstance(value, dict) else {}

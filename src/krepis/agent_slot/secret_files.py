@@ -13,6 +13,8 @@ from pathlib import Path
 from shlex import join
 from typing import Protocol, cast
 
+from krepis.safe_arguments import ArgumentParser
+
 MOUNT = "/run/agent-secrets"
 #: Never swapped. tmpfs is refused: its pages can reach the swapfile.
 MEMORY_FS = "ramfs"
@@ -127,17 +129,22 @@ def remove(directory: Path, *, mounts: str = "/proc/self/mounts",
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) == 2 and argv[0] == "write":
-        refs = cast(dict[str, object], json.loads(Path(argv[1]).read_text()))
+    parser = ArgumentParser(prog="secret_files", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    write_command = commands.add_parser("write")
+    _ = write_command.add_argument("refs", type=Path)
+    remove_command = commands.add_parser("remove")
+    _ = remove_command.add_argument("directory", type=Path)
+    _ = remove_command.add_argument("umount")
+    args = parser.parse_args(argv)
+    if args.command == "write":
+        refs = cast(dict[str, object], json.loads(cast(Path, args.refs).read_text()))
         write(Path(cast(str, refs["dir"])), cast(dict[str, str], refs["parameters"]),
               partial(ssm_secret, region=cast(str, refs["region"])),
               uid=cast(int, refs["uid"]), gid=cast(int, refs["gid"]),
               mount=partial(mount_ramfs, binary=cast(str, refs["mount"])))
         return 0
-    if len(argv) == 3 and argv[0] == "remove":
-        return 1 if remove(Path(argv[1]), release=partial(unmount, binary=argv[2])) else 0
-    print("usage: secret_files.py write <refs.json> | remove <dir> <umount>", file=sys.stderr)
-    return 2
+    return 1 if remove(cast(Path, args.directory), release=partial(unmount, binary=cast(str, args.umount))) else 0
 
 
 if __name__ == "__main__":

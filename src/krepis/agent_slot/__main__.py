@@ -36,9 +36,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "deploy":
             render(deployment, args.render)
     except yaml.MarkedYAMLError as error:
-        # PyYAML's str() quotes the document around the mark; say only what and where.
+        # PyYAML's messages quote the document (a token, a tag); say only where and which error.
         line = error.problem_mark.line + 1 if error.problem_mark else "?"
-        parser.refuse(f"{args.config} line {line}: {error.problem}")
+        parser.refuse(f"{args.config} line {line}: {type(error).__name__}")
     except (ValueError, OSError, yaml.YAMLError) as error:
         parser.refuse(str(error))
     return 0
