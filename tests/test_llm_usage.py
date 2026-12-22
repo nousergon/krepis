@@ -20,7 +20,7 @@ from krepis.llm import LLMResult, LLMUsage
 from krepis.llm_config import ROUTER_EDGE_PROVIDER
 from krepis.llm_trace import TraceContext, build_trace_record
 from krepis.llm_usage import __main__ as cli
-from krepis.llm_usage import daily, provider_spend
+from krepis.llm_usage import daily
 from krepis.llm_usage.settings import DailySettings, Settings
 
 DAY = date(2030, 3, 9)  # The 23-hour day: New York clocks change on 2030-03-10.
@@ -38,10 +38,6 @@ llm_usage:
     retention_days: 500
     categories: {reviews: "^review", drafts: "draft"}
     export: {bucket: example-bucket, key: usage.json}
-  provider_spend:
-    key_parameter: example-key
-    reading: {bucket: example-bucket, key: billed.json}
-    lock_file: LOCK
 """
 
 
@@ -52,7 +48,7 @@ def settings(tmp_path):
 
 def write(tmp_path, text=CONFIG):
     path = tmp_path / "config.yaml"
-    path.write_text(text.replace("LOCK", str(tmp_path / "lock")))
+    path.write_text(text)
     return path
 
 
@@ -221,11 +217,60 @@ def test_a_call_on_two_sides_of_a_boundary_is_counted_once_whenever_its_router_r
     arrives()
     rows, error = run(connection, settings, now=NOW + timedelta(days=int(day == DAY)))
     assert counted(rows) == {day: 1}
-    if day == DAY:  # The traced day has left the recomputed ones: unknown, and never a second time.
-        assert states(rows, traced_on) == ["partial", "complete", "partial"]
-        assert error is None
-    else:
-        assert (error, states(rows, traced_on)) == (None, ["complete"] * 3)
+    assert (error, states(rows, traced_on)) == (None, ["complete"] * 3)
+
+
+@pytest.mark.parametrize("source", ["router", "trace"])
+@pytest.mark.parametrize("held", [True, False])
+def test_a_call_that_arrives_after_its_day_left_the_recent_ones_is_still_added(connection, settings, source, held):
+    """Traces are spooled for days when their store is down. Once a purge may have reached the day, it stays as stored."""
+    history(connection)
+    router(connection, "a")
+    kept = changed(settings, retention_days=500 if held else 10)
+    stored, _ = run(connection, kept)
+    connection.commit()
+    (router if source == "router" else trace)(connection, "late")
+    for _ in range(2):
+        rows, error = run(connection, kept, now=NOW + timedelta(days=8))
+        assert (error, calls(rows)) == (None, 1 + held)
+        assert (day_rows(rows) == day_rows(stored)) is not held
+
+
+def test_an_earlier_day_that_also_lost_a_call_is_kept_and_named(connection, settings):
+    history(connection)
+    router(connection, "a", spend=7)
+    stored, _ = run(connection, settings)
+    connection.cursor().execute("DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'a'")
+    connection.commit()
+    trace(connection, "late")
+    summary = daily.run(connection, settings.daily, lambda _: None, now=NOW + timedelta(days=8))
+    assert summary.endswith("; earlier days kept, a source has fewer calls for them than before: 2030-03-09")
+    assert day_rows(run(connection, settings, now=NOW + timedelta(days=8))[0]) == day_rows(stored)
+
+
+@pytest.mark.parametrize(("status", "answers", "rows_there", "state"), [
+    ("success", 2, 1, "partial"), ("success", 2, 2, "complete"), ("success", None, 0, "partial"),
+    ("started", 0, 0, "partial"),  # No outcome is known, so it may have been answered.
+    ("failed", 1, 0, "partial"), ("failed", 0, 0, "complete")])
+def test_a_traced_call_with_fewer_router_rows_than_answers_is_unrecorded(
+        connection, settings, status, answers, rows_there, state):
+    history(connection)
+    caller = {"trace_id": "t", "span_id": "s"}
+    trace(connection, "s", status=status, provider=ROUTER_EDGE_PROVIDER, usage=answers is not None and {"attempts": answers})
+    router(connection, "refused", status="failure", spend=0, caller=caller)  # A row, but of no answer.
+    for n in range(rows_there):
+        router(connection, f"answer-{n}", spend=5, caller=caller)
+    rows, _ = run(connection, settings)
+    assert (states(rows)[0], calls(rows)) == (state, 1 + rows_there)
+
+
+@pytest.mark.parametrize("identity", [{"edge": "a"}, {}], ids=["request id", "span"])
+def test_a_trace_that_names_the_upstream_provider_is_not_counted_beside_its_router_row(connection, settings, identity):
+    history(connection)
+    router(connection, "a", spend=5, caller=None if identity else {"trace_id": "t", "span_id": "s"})
+    trace(connection, "s", cost=5, **identity)
+    rows, error = run(connection, settings)
+    assert (error, calls(rows), total(rows)["spend_usd"]) == (None, 1, 5)
 
 
 @pytest.mark.parametrize("later", [timedelta(0), timedelta(days=2)], ids=["both days", "one left"])
@@ -549,12 +594,6 @@ def test_an_answered_call_is_not_counted_as_unknown(connection, settings, status
     assert (row["calls_failed"], row["calls_unknown"]) == (failed, unknown)
 
 
-@pytest.mark.parametrize(("status", "why"), [(401, "the key was refused"), (403, "the key may lack billing:read")])
-def test_a_refused_billing_key_is_not_reported_as_a_missing_scope(status, why):
-    with pytest.raises(daily.Unmeasured, match=f"HTTP {status}; {why}"):
-        provider_spend.run("key", lambda _: None, now=NOW, get=lambda *_: Reply({}, status))
-
-
 def test_the_summary_names_the_days_written(connection, settings):
     history(connection)
     summary = daily.run(connection, settings.daily, lambda _: None, now=NOW)
@@ -626,16 +665,6 @@ def test_a_pattern_postgresql_refuses_fails_the_run(connection, settings, catego
     assert re.fullmatch(r"InvalidRegularExpression at daily\.py:\d+, SQLSTATE 2201B", cli.failure(caught.value))
 
 
-def test_a_rejected_billing_body_is_not_kept_on_the_error():
-    class Malformed(Reply):
-        def json(self):
-            return json.loads("hidden-value")
-    for reply in (Malformed(None), Reply({"months": "hidden-value"})):
-        with pytest.raises(daily.Unmeasured) as caught:
-            provider_spend.run("key", lambda _: None, now=NOW, get=lambda *_, reply=reply: reply)
-        assert (caught.value.__context__, caught.value.__cause__) == (None, None)
-
-
 def test_overlapping_runs_cannot_publish_out_of_order(connection, settings, monkeypatch, tmp_path, capsys):
     """The first run holds the lock through its check record; a second run stops before it reads or writes."""
     import psycopg2
@@ -666,48 +695,11 @@ def test_overlapping_runs_cannot_publish_out_of_order(connection, settings, monk
     assert cli.main(["daily", "--config", str(path)]) == 0
 
 
-def test_an_overtaken_billing_read_cannot_publish_last_month_over_this_one(monkeypatch, tmp_path, capsys):
-    """A read that starts at the end of a month holds the lock while a second run starts in the next one."""
-    path, published, second = write(tmp_path), [], []
-    now = [datetime(2030, 3, 31, 23, 59, tzinfo=timezone.utc)]
-    months = {"months": [{"period": "2030.03", "total_cost": 900}, {"period": "2030.04", "total_cost": 1}]}
-
-    def slow(*_):
-        if not second:
-            now[0] += timedelta(minutes=1)
-            second.append(cli.main(["provider-spend", "--config", str(path)]))
-        return Reply(months)
-
-    monkeypatch.setattr(cli, "datetime", type("Clock", (), {"now": staticmethod(lambda _zone: now[0])}))
-    monkeypatch.setattr(cli, "publisher", lambda *_: lambda body: published.append(json.loads(body)["period"]))
-    monkeypatch.setattr(cli, "ssm_secret", lambda *_, **__: "example-key")
-    monkeypatch.setattr(provider_spend.run, "__kwdefaults__", {"get": slow})
-    monkeypatch.setattr(cli, "report", lambda *_: True)
-    assert cli.main(["provider-spend", "--config", str(path)]) == 0
-    assert (second, published) == ([2], ["2030.03"])
-    assert "another run holds the billing reading" in capsys.readouterr().err
-    assert cli.main(["provider-spend", "--config", str(path)]) == 0
-    assert published[-1] == "2030.04"
-
-
-class Reply:
-    def __init__(self, body: object, status_code: int = 200) -> None:
-        self.body, self.status_code = body, status_code
-
-    def json(self) -> object:
-        return self.body
-
-
-BILLED = {"months": [{"period": "2030.02", "total_cost": 900}, {"period": "2030.03", "total_cost": 125}]}
-
-
-def cli_run(monkeypatch, tmp_path, command, config=CONFIG, *, reply=None, stored=True):
+def cli_run(monkeypatch, tmp_path, command, config=CONFIG, *, stored=True):
     """The exit status, the published objects and the check status."""
     path = write(tmp_path, config)
     published, checks = [], []
     monkeypatch.setattr(cli, "publisher", lambda *_: published.append)
-    monkeypatch.setattr(cli, "ssm_secret", lambda *_, **__: "example-key")
-    monkeypatch.setattr(provider_spend.run, "__kwdefaults__", {"get": lambda *_: reply})
     monkeypatch.setattr(cli, "report", lambda _id, _label, error, *_: checks.append(error) or stored)
     try:
         code = cli.main([command, "--config", str(path)])
@@ -716,48 +708,30 @@ def cli_run(monkeypatch, tmp_path, command, config=CONFIG, *, reply=None, stored
     return code, published, checks
 
 
-def test_the_billed_total_is_published_for_the_current_month_only(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "datetime", type("Clock", (), {"now": staticmethod(lambda _zone: NOW)}))
-    code, published, checks = cli_run(monkeypatch, tmp_path, "provider-spend", reply=Reply(BILLED))
-    assert (code, checks) == (0, [None])
-    assert json.loads(published[0]) == {"period": "2030.03", "total_cents": 125, "fetched_at": NOW.isoformat()}
-
-
-@pytest.mark.parametrize(("command", "config", "reply"), [
-    ("provider-spend", CONFIG, Reply({}, 401)),
-    ("provider-spend", CONFIG, Reply({}, 500)),
-    ("provider-spend", CONFIG, Reply([])),
-    ("provider-spend", CONFIG, Reply({"months": [{"period": "2030.02", "total_cost": 900}]})),
-    ("provider-spend", CONFIG, Reply({"months": None})),
-    ("daily", CONFIG, None),  # The database is unreachable.
-    ("daily", "", None),
-    ("daily", "llm_usage: {region: region-1}", None),
-    ("daily", CONFIG.replace("daily:", "hidden-value:"), None),
-    ("daily", CONFIG.replace("New_York", "hidden-value"), None),
-    ("check-config", CONFIG.replace('reviews: "^review"', "hidden-value: []"), None),
-    ("daily", CONFIG.replace("usage.traces", "usage.traces; DROP TABLE x"), None),
-    ("daily", CONFIG.replace("region-1", "[hidden-value"), None),
-    ("check-config", "other: {}", None),
-    ("check-config", CONFIG.replace("day_start_hour: 19", "check_id: a/hidden-value"), None),
-    ("check-config", CONFIG.replace("reviews:", "ALL:"), None),
-    ("check-config", CONFIG.replace("drafts:", "reviews:"), None),  # A repeated key would drop the first rule.
-    ("check-config", CONFIG.replace("recompute_days: 3", "max_gap_hours: 23"), None),
-    ("check-config", CONFIG.replace("recompute_days: 3", "recompute_days: 1"), None),
+@pytest.mark.parametrize(("command", "config"), [
+    ("daily", CONFIG),  # The database is unreachable.
+    ("daily", ""),
+    ("daily", "llm_usage: {region: region-1}"),
+    ("daily", CONFIG.replace("daily:", "hidden-value:")),
+    ("daily", CONFIG.replace("New_York", "hidden-value")),
+    ("check-config", CONFIG.replace('reviews: "^review"', "hidden-value: []")),
+    ("daily", CONFIG.replace("usage.traces", "usage.traces; DROP TABLE x")),
+    ("daily", CONFIG.replace("region-1", "[hidden-value")),
+    ("check-config", "other: {}"),
+    ("check-config", CONFIG.replace("day_start_hour: 19", "check_id: a/hidden-value")),
+    ("check-config", CONFIG.replace("reviews:", "ALL:")),
+    ("check-config", CONFIG.replace("drafts:", "reviews:")),  # A repeated key would drop the first rule.
+    ("check-config", CONFIG.replace("recompute_days: 3", "max_gap_hours: 23")),
+    ("check-config", CONFIG.replace("recompute_days: 3", "recompute_days: 1")),
 ])
-def test_input_that_was_not_examined_never_exits_zero(monkeypatch, tmp_path, capsys, command, config, reply):
+def test_input_that_was_not_examined_never_exits_zero(monkeypatch, tmp_path, capsys, command, config):
     def unreachable(*_args, **_kwargs):
         raise RuntimeError("could not connect")
     monkeypatch.setattr(cli, "connect_store", unreachable)
-    code, published, checks = cli_run(monkeypatch, tmp_path, command, config, reply=reply)
+    code, published, checks = cli_run(monkeypatch, tmp_path, command, config)
     assert (code, published) == (2, [])
     assert all(checks)
     assert "hidden-value" not in "".join(capsys.readouterr())
-
-
-def test_since_is_refused_for_provider_spend(tmp_path):
-    with pytest.raises(SystemExit) as stopped:
-        cli.main(["provider-spend", "--config", str(tmp_path / "config.yaml"), "--since", "2030-03-01"])
-    assert stopped.value.code == 2
 
 
 def test_a_refused_argument_is_not_repeated(tmp_path, capsys):
@@ -768,15 +742,15 @@ def test_a_refused_argument_is_not_repeated(tmp_path, capsys):
 
 
 def test_a_lost_check_record_fails_the_run(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "datetime", type("Clock", (), {"now": staticmethod(lambda _zone: NOW)}))
-    assert cli_run(monkeypatch, tmp_path, "provider-spend", reply=Reply(BILLED), stored=False)[0] == 2
-    assert cli_run(monkeypatch, tmp_path, "check-config")[0] == 0
+    monkeypatch.setattr(cli, "measure", lambda *_: "measured")
+    assert cli_run(monkeypatch, tmp_path, "daily")[0] == 0
+    assert cli_run(monkeypatch, tmp_path, "daily", stored=False)[0] == 2
+    assert cli_run(monkeypatch, tmp_path, "check-config", stored=False)[0] == 0
 
 
-@pytest.mark.parametrize("command", ["daily", "provider-spend"])
 @pytest.mark.parametrize("emitter", ["present", "broken"])
-def test_a_credential_never_reaches_output_logs_or_the_check(monkeypatch, tmp_path, capsys, caplog, command, emitter):
-    """Through the real HTTP adapter and the real connect wrapper, with values both of them quote in errors."""
+def test_a_credential_never_reaches_output_logs_or_the_check(monkeypatch, tmp_path, capsys, caplog, emitter):
+    """Through the real connect wrapper, with a value that the driver quotes in its error."""
     checks: list[object] = []
 
     def emit_result(**fields):
@@ -788,20 +762,18 @@ def test_a_credential_never_reaches_output_logs_or_the_check(monkeypatch, tmp_pa
     path = write(tmp_path)
     monkeypatch.setitem(sys.modules, "nousergon_lib", types.ModuleType("nousergon_lib"))
     monkeypatch.setitem(sys.modules, "nousergon_lib.fleet_check_result", types.SimpleNamespace(emit_result=emit_result))
-    monkeypatch.setattr(cli, "ssm_secret", lambda *_, **__: "hidden\n-value hidden-value")
     monkeypatch.setattr(metrics, "ssm_secret", lambda *_, **__: "hidden-value")
     monkeypatch.setattr(cli, "publisher", lambda *_: None)
-    assert cli.main([command, "--config", str(path)]) == 2
+    assert cli.main(["daily", "--config", str(path)]) == 2
     captured = capsys.readouterr()
     assert checks[0]["status"] == "error"
-    assert checks[0]["summary"].startswith(f"{command} failed: ")
+    assert checks[0]["summary"].startswith("daily failed: ")
     assert ("check record not published" in captured.err) == (emitter == "broken")
     assert "hidden" not in "".join([*map(str, checks), *captured, caplog.text])
 
 
-@pytest.mark.parametrize(("command", "calls"), [("provider-spend", ["POST", "PUT"]), ("daily", ["POST", "PUT", "PUT"])])
-def test_a_refusing_store_is_named_by_step_and_never_quoted(connection, tmp_path, command, calls):
-    """The real command and boto3. The provider key, the daily export and both check records are refused."""
+def test_a_refusing_store_is_named_by_step_and_never_quoted(connection, tmp_path):
+    """The real command and boto3. The export and the check record are refused."""
     connection.commit()
     seen = []
 
@@ -839,15 +811,14 @@ def emit_result(**_):  # Logs its failure as nousergon-lib does.
     with HTTPServer(("127.0.0.1", 0), Refusing) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         done = subprocess.run(
-            [sys.executable, "-m", "krepis.llm_usage", command, "--config", str(path)],
+            [sys.executable, "-m", "krepis.llm_usage", "daily", "--config", str(path)],
             check=False, capture_output=True, text=True, timeout=60, env={
                 "PATH": os.environ["PATH"], "PYTHONPATH": os.pathsep.join([str(tmp_path), str(Path(cli.__file__).parents[2])]),
                 "AWS_ENDPOINT_URL": f"http://127.0.0.1:{server.server_port}", "AWS_DEFAULT_REGION": "us-east-1",
                 "AWS_ACCESS_KEY_ID": "example", "AWS_SECRET_ACCESS_KEY": "example", "NO_PROXY": "127.0.0.1"})
         server.shutdown()
-    assert (done.returncode, seen) == (2, calls)
+    assert (done.returncode, seen) == (2, ["POST", "PUT", "PUT"])
     assert "hidden-value" not in done.stdout + done.stderr
     assert '"at": "nousergon_lib.fleet_check_result:' in done.stderr
-    step = "__main__" if command == "daily" else "secret_files"
-    line = rf"^{command} failed: \w+ at {step}\.py:\d+(, HTTP 403)?; check record not published$"
+    line = r"^daily failed: \w+ at __main__\.py:\d+(, HTTP 403)?; check record not published$"
     assert re.search(line, done.stderr, re.MULTILINE)

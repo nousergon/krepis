@@ -38,8 +38,9 @@ class DailySettings(StrictModel):
         description="How long both sources are sure to keep a call, from the settings that purge them. A stored day that "
         "may have lost a call is never recomputed.")
     recompute_days: Annotated[int, Field(strict=True, ge=2)] = Field(
-        default=3, description="Closed days each run recomputes, for calls that arrive late. The router writes its rows "
-        "in batches, so no day is final at the first run after it.")
+        default=3, description="Newest closed days, which each run computes again and which can fail its check. The "
+        "router writes its rows in batches, so no day is final at the first run after it. An older day is computed again "
+        "only when a source has more calls for it than were stored.")
     max_gap_hours: Annotated[int, Field(strict=True, ge=1, le=22)] = Field(
         default=12, description="Longest normal time between two calls of one source. A longer gap leaves every day it "
         "touches partial. A shorter outage is not detected. Below 23, so that an empty day is always partial.")
@@ -72,19 +73,9 @@ class DailySettings(StrictModel):
         raise ValueError("unknown timezone")
 
 
-class ProviderSpendSettings(StrictModel):
-    key_parameter: Name = Field(description="Parameter holding a DeepInfra key with the billing:read scope.")
-    reading: S3Object
-    lock_file: Path = Field(description="Held by a run until its check record is out. Keep it in a directory that only "
-                            "the unit's user writes.")
-    check_id: CheckId = "llm_usage_provider_spend"
-    cadence_minutes: PositiveInt = 60
-
-
 class Settings(StrictModel):
     region: Name
-    daily: DailySettings | None = None
-    provider_spend: ProviderSpendSettings | None = None
+    daily: DailySettings
 
     @classmethod
     def load(cls, path: Path) -> Settings:
