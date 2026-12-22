@@ -37,6 +37,23 @@ def test_config_check_rejects_a_misspelled_host_setting(
     assert "systemd.pth" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("key", "value"), [("root", "/srv/ex ample"), ("home", "/srv/50%h")])
+def test_config_check_refuses_a_deploy_path_with_a_space_or_percent(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
+    key: str, value: str,
+) -> None:
+    document = test_agent_slot.config_document(settings, deployment)
+    document["deploy"][key] = value
+    config = tmp_path / "agent.yaml"
+    config.write_text(yaml.safe_dump(document))
+    with pytest.raises(SystemExit) as error:
+        main(["config", "check", "--config", str(config)])
+    assert error.value.code == 2
+    err = capsys.readouterr().err
+    assert f"deploy.{key} is not safe to write into a systemd unit" in err
+    assert value not in err
+
+
 def test_render_keeps_the_committed_systemd_directives(
     tmp_path: Path, settings: Settings, deployment: LiveSettings,
 ) -> None:

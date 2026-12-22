@@ -12,11 +12,17 @@ from pydantic import (
     IPvAnyNetwork,
     PositiveInt,
     StringConstraints,
+    TypeAdapter,
+    ValidationError,
     model_validator,
 )
 
 from .context import Layout
 from .settings import LiveSettings, SlotSettings, StrictModel, UnitPath
+
+UnitName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,30}$")]
+_UNIT_PATH: TypeAdapter[str] = TypeAdapter(UnitPath)
+_UNIT_NAME: TypeAdapter[str] = TypeAdapter(UnitName)
 
 
 class ImagePin(StrictModel):
@@ -25,7 +31,7 @@ class ImagePin(StrictModel):
 
 
 class SystemdSettings(StrictModel):
-    agent: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,30}$")]
+    agent: UnitName
     path: tuple[UnitPath, ...] = Field(min_length=1)
     failure_registry: UnitPath
     slot_failure_writer: UnitPath
@@ -48,6 +54,18 @@ class Deployment(StrictModel):
         agent = self.live.get(self.systemd.agent)
         if agent is None or agent.health_publish is None or not agent.health_path:
             raise ValueError("systemd.agent requires live heartbeat and publication settings")
+        # The render writes these into unit files, where a space splits a list and `%` is a specifier.
+        release = self.deploy
+        for field, adapter, value in (
+            ("deploy.product", _UNIT_NAME, release.product),
+            ("deploy.root", _UNIT_PATH, release.root.as_posix()),
+            ("deploy.home", _UNIT_PATH, release.home.as_posix()),
+            ("deploy.source.config", _UNIT_PATH, f"/{release.source.config.name}"),
+        ):
+            try:
+                adapter.validate_python(value)
+            except ValidationError:
+                raise ValueError(f"{field} is not safe to write into a systemd unit") from None
         return self
 
     @classmethod
