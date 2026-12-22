@@ -72,6 +72,16 @@ def test_placeholder_digest_refused_without_pull(candidate, tmp_path, settings):
     assert run.calls == [] and envelope["status"] == "error"
 
 
+def test_checkout_ahead_of_the_active_release_is_unknown_not_benched(candidate, tmp_path, settings):
+    """A deploy moves the checkout before it activates, and leaves it there when activation fails:
+    benching it would pair the undeployed config with the active release's pin and role."""
+    run = Fake(settings.cosign)
+    older = image.Release(id="0" * 40, pin=PIN, role=base.ROLE)
+    record, _ = bench(tmp_path, settings, candidate[0], run, release=older)
+    assert record["verdict"] == "unknown" and "source_not_released" in record["reason"]
+    assert run.calls == []
+
+
 def test_pull_manifest_unknown_is_unknown_not_fail(candidate, tmp_path, settings):
     run = Fake(settings.cosign, {"pull": (125, PULL_STDERR)})
     record, envelope = bench(tmp_path, settings, candidate[0], run)

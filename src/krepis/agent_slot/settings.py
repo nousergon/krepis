@@ -1,7 +1,7 @@
 """Typed inputs for rendering and running an agent-slot deployment."""
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
@@ -67,6 +67,9 @@ class Settings(SlotSettings):
     layout: Layout
     #: `deploy.root`: its `.deploy.lock` is the host deploy's lock (nousergon_lib.host_release).
     deploy_root: UnitPath
+    #: The product's folder in that checkout (`deploy.source.config`'s folder): host_release names
+    #: each configuration release by its tree id, so inputs are used only where it is the active one.
+    config_folder: str
 
     @property
     def repo(self) -> str:
@@ -86,7 +89,8 @@ class Settings(SlotSettings):
         """The sections the slot, swap and health commands run on. The whole file, `deploy` and
         `systemd` included, is validated by `config check` before a release is activated."""
         runtime = Runtime.read(path)
-        fields = {**runtime.slot.model_dump(), "layout": runtime.layout, "deploy_root": runtime.deploy.root}
+        fields = {**runtime.slot.model_dump(), "layout": runtime.layout, "deploy_root": runtime.deploy.root,
+                  "config_folder": PurePosixPath(runtime.deploy.source.config).parent.as_posix()}
         return cls.model_validate(fields), runtime.live
 
     def check_path(self, check_id: str) -> str:
@@ -132,12 +136,20 @@ class LiveSettings(StrictModel):
     health_publish: HealthPublishSettings | None = None
 
 
+class DeploySource(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
+
+    config: str
+
+
 class DeployRoot(BaseModel):
-    """`deploy.root` alone; `deployment.Deployment` validates the whole section with the lib's schema."""
+    """`deploy.root` and `deploy.source.config` alone; `deployment.Deployment` validates the whole
+    section with the lib's schema."""
 
     model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
 
     root: UnitPath
+    source: DeploySource
 
 
 class Runtime(BaseModel):

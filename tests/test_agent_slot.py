@@ -28,7 +28,8 @@ ROLE = b"A short sample brief for the test agent."
 VERIFY = ImageVerify(certificate_identity_regexp=r"^https://example\.com/release/v[0-9]+$",
                      certificate_oidc_issuer="https://example.com/issuer", source_repository="example/agent")
 PIN = ImagePin(ref="registry.example/agent", digest=DIGEST, verify=VERIFY)
-RELEASE = image.Release(id="release-1", pin=PIN, role=ROLE)
+#: The candidate fixture's images/assistant tree id: host_release names a configuration release by it.
+RELEASE = image.Release(id="92f38138b1ebe0dcc3c400cce106df134546e99e", pin=PIN, role=ROLE)
 
 
 @contextmanager
@@ -53,7 +54,7 @@ def settings(tmp_path):
     layout = context.Layout(agents_dir="images")
     return Settings(layout=layout,
                     bucket="example", check_prefix="checks", region="test-region", podman="podman",
-                    cosign="/usr/bin/cosign", deploy_root=str(tmp_path / "deploy"),
+                    cosign="/usr/bin/cosign", deploy_root=str(tmp_path / "deploy"), config_folder="images/assistant",
                     state_root=str(tmp_path / "state"), slot_secrets=str(tmp_path / "credentials"),
                     slot_cadence=5, metrics_dsn_parameter="/example/postgres-dsn", mount='/usr/bin/mount', umount='/usr/bin/umount')
 
@@ -99,6 +100,7 @@ def candidate(settings):
     git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
     sha = git(repo, "rev-parse", "HEAD")
     git(repo, "update-ref", settings.ref, sha)
+    assert git(repo, "rev-parse", f"{sha}:{settings.config_folder}") == RELEASE.id
     return repo, sha
 
 
@@ -145,7 +147,7 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     second = slot.slot_run(now=datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc), **args)
     assert first["ops_sha"] == sha
     assert first["image"] == PIN.reference and first["signature"] == "verified"
-    assert first["config_release"] == "release-1"
+    assert first["config_release"] == RELEASE.id
     assert [argv[1] for argv in commands[:4]] == ["pull", "version", "verify", "verify-attestation"]
     bench = commands[4]
     assert PIN.reference in bench and "--pull=never" in bench
@@ -481,6 +483,11 @@ def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settin
         runtime.prepare({"image": PIN.reference, "image_digest": DIGEST, "ops_sha": sha,
                          "inputs_sha256": "c" * 64}, RELEASE)
     assert not Path(deployment.quadlet_path).exists()
+    # A passed bench whose commit is not the release now deployed is never staged either.
+    with pytest.raises(ValueError, match="source_not_released"):
+        runtime.prepare({"image": PIN.reference, "image_digest": DIGEST, "ops_sha": sha,
+                         "inputs_sha256": "c" * 64}, image.Release(id="0" * 40, pin=PIN, role=ROLE))
+    assert not Path(deployment.quadlet_path).exists()
 
 
 def test_metrics_make_schema_and_run_row_one_transaction():
@@ -586,6 +593,7 @@ def config_document(settings, deployment, *, agent=AGENT):
     fields = settings.model_dump()
     layout = fields.pop("layout")
     fields.pop("deploy_root")
+    folder = fields.pop("config_folder")
     health = {
         "check_id": "sample_check",
         "label": "Sample agent health",
@@ -614,7 +622,7 @@ def config_document(settings, deployment, *, agent=AGENT):
             "root": "/srv/example",
             "python": "/usr/bin/python3",
             "release": {"version": "1.2.3", "lock_sha256": "a" * 64},
-            "source": {"repository": "example/host-config", "config": "agent/agent.yaml"},
+            "source": {"repository": "example/host-config", "config": f"{folder}/agent.yaml"},
             "metric": {"namespace": "Example/Infra", "region": "test-region"},
             "lock_path": "agent/host.lock",
             "render": ["{release}/venv/bin/python", "-I", "-m", "krepis.agent_slot", "deploy",
@@ -640,7 +648,7 @@ def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
     """Run the slot CLI to a stored pass and point the live pointer at it; the swap CLI's args."""
     document = config_document(settings, deployment)
     document["deploy"]["root"] = settings.deploy_root
-    folder = tmp_path / "releases" / "tree-1" / "config"
+    folder = tmp_path / "releases" / RELEASE.id / "config"
     folder.mkdir(parents=True)
     (folder / image.ROLE_BRIEF).write_bytes(ROLE)
     (folder / "config.yaml").write_text(json.dumps(document))
@@ -660,7 +668,7 @@ def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
     assert slot.main(["run", *args]) == 0
     assert json.loads(capsys.readouterr().out)["verdict"] == "pass"
     record = json.loads(store.objects["example", "checks/agent-slot-assistant/record.json"])
-    assert record["config_release"] == "tree-1"
+    assert record["config_release"] == RELEASE.id
     root = Path(deployment.root)
     root.mkdir()
     swap.atomic_json(root / "pointer.json", {"current": "rel:" + record["inputs_sha256"], "pending": False})

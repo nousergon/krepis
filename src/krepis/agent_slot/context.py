@@ -58,6 +58,17 @@ def resolve(repo: Path, commit: str) -> str:
     return commit
 
 
+def require_release(repo: Path, commit: str, folder: str, release: str) -> None:
+    """Refuse inputs read at `commit` unless its product folder is `release`, the configuration
+    release in use: nousergon_lib.host_release names each release by that folder's tree id. The
+    checkout moves when a deploy fetches, before it builds and activates, and stays ahead after a
+    failed activation; reading there alone would pair that config with the old release's pin."""
+    name = f"{commit}^{{tree}}" if folder == "." else f"{commit}:{relative(folder)}"
+    tree = git(repo, "rev-parse", "--verify", "--quiet", name).decode().strip()
+    if tree != release:
+        raise ValueError("source_not_released: the checkout's product folder is not the release in use")
+
+
 def relative(path: str) -> str:
     if any(part in ("", ".", "..") for part in path.split("/")):
         raise ValueError("expected a repository-relative file path")

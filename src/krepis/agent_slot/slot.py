@@ -454,6 +454,7 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
             release = release_fn()  # the pin and the role, read once for the whole run
             record.update(config_release=release.id, image=release.pin.reference, image_digest=release.pin.digest)
             signed.require_pinned(release.pin)
+            ctx.require_release(repo, sha, settings.config_folder, release.id)
             with tempfile.TemporaryDirectory(prefix=f"agent-slot-{agent}-", dir=state_dir) as tmp:
                 work = Path(tmp)
                 inputs = ctx.stage(repo, sha, agent, work / "probe", settings.layout, role=release.role,
