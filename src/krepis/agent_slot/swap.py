@@ -1,4 +1,9 @@
-"""Promote only a slot-passed agent image; retain and recover the previous runtime."""
+"""Promote only a slot-passed release of the pinned, signed agent image; retain and recover the
+previous runtime.
+
+A release is `rel:<inputs_sha256>`: the image digest, the role, the policies, the committed config
+and the prompts together, so a role-only change is a new release. A pointer written before the
+re-key names a release by its image digest, `sha256:<hex>`; it is read, never written."""
 from __future__ import annotations
 
 import json
@@ -9,9 +14,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol, cast
 
+from .image import Release
+from .settings import PLACEHOLDER_DIGEST
+
 WINDOW_S = 15 * 60
 POLL_S = 10
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+RELEASE = re.compile(r"(?:rel|sha256):[0-9a-f]{64}")
+INPUTS = re.compile(r"[0-9a-f]{64}")
 
 
 class Refused(ValueError):
@@ -19,9 +29,14 @@ class Refused(ValueError):
 
 
 class Runtime(Protocol):
-    def prepare(self, record: dict[str, object]) -> None: ...
-    def activate(self, digest: str | None) -> None: ...
+    def prepare(self, record: dict[str, object], release: Release) -> None: ...
+    def activate(self, release: str | None) -> None: ...
     def health(self, since: float) -> str | None: ...
+
+
+def release_dir(root: Path, release: str) -> Path:
+    """`rel:<hex>` is staged in `rel-<hex>/`; a legacy `sha256:<hex>` in its `sha256-<hex>/`."""
+    return root / release.replace(":", "-")
 
 
 def read_pointer(root: Path) -> dict[str, object]:
@@ -33,12 +48,16 @@ def read_pointer(root: Path) -> dict[str, object]:
         if not isinstance(value, dict):
             raise TypeError("not an object")
         row = cast(dict[str, object], value)
-        for key in ("current", "previous"):
+        for key, pattern in (("current", RELEASE), ("previous", RELEASE),
+                             ("current_digest", DIGEST), ("previous_digest", DIGEST)):
             item = row.get(key)
-            if item is not None and (not isinstance(item, str) or not DIGEST.fullmatch(item)):
+            if item is not None and (not isinstance(item, str) or not pattern.fullmatch(item)):
                 raise ValueError(f"invalid {key}")
-        if not isinstance(row.get("pending"), bool) or not isinstance(row.get("rejected", []), list):
+        rejected = row.get("rejected", [])
+        if not isinstance(row.get("pending"), bool) or not isinstance(rejected, list):
             raise TypeError("invalid transaction")
+        if not all(isinstance(item, str) and RELEASE.fullmatch(item) for item in cast(list[object], rejected)):
+            raise ValueError("invalid rejected")
         return row
     except (OSError, ValueError, TypeError) as exc:
         raise Refused(f"unreadable pointer: {type(exc).__name__}") from exc
@@ -60,15 +79,22 @@ def atomic_json(path: Path, row: dict[str, object]) -> None:
         os.close(fd)
 
 
-def gate_reason(gate: dict[str, object], *, agent: str, image_repository: str) -> str | None:
+def gate_reason(gate: dict[str, object], *, agent: str, ref: str, pinned: str) -> str | None:
+    """None when `gate` is a complete slot pass of the image pinned now (`ref`@`pinned`)."""
     digest = gate.get("image_digest")
     cases = gate.get("cases")
     if gate.get("agent") != agent or gate.get("verdict") != "pass" or gate.get("store_error"):
         return "a stored slot pass is required"
+    if gate.get("signature") != "verified":
+        return "slot record has no verified image signature"
     if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
         return "slot record names no image digest"
-    if gate.get("image") != f"{image_repository}@{digest}":
+    if gate.get("image") != f"{ref}@{digest}":
         return "slot image and digest disagree"
+    if digest != pinned:
+        return "pin changed since bench"
+    if not isinstance(gate.get("inputs_sha256"), str) or not INPUTS.fullmatch(str(gate["inputs_sha256"])):
+        return "slot record names no release inputs"
     if not isinstance(cases, list) or not cases:
         return "slot record has no graded cases"
     if not all(isinstance(case, dict) and cast(dict[str, object], case).get("passed") is True for case in cast(list[object], cases)):
@@ -76,17 +102,26 @@ def gate_reason(gate: dict[str, object], *, agent: str, image_repository: str) -
     return None
 
 
+def digest_of(state: dict[str, object], which: str) -> str | None:
+    """The image digest of the `current` or `previous` release; a legacy key is its own digest."""
+    digest, release = state.get(f"{which}_digest"), state.get(which)
+    if isinstance(digest, str):
+        return digest
+    return release if isinstance(release, str) and release.startswith("sha256:") else None
+
+
 def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: str) -> dict[str, object]:
-    failed = str(state["current"])
-    previous = cast("str | None", state.get("previous"))
+    failed, failed_digest = str(state["current"]), digest_of(state, "current")
+    previous, previous_digest = cast("str | None", state.get("previous")), digest_of(state, "previous")
     # Do not clear pending until restoring the old runtime succeeds. A failed rollback is
     # retried by ExecStopPost and on the next invocation, never mistaken for a healthy swap.
     runtime.activate(previous)
     rejected = cast(list[str], state.get("rejected") or [])
-    state.update(current=previous, previous=failed, pending=False,
-                 rejected=sorted({*rejected, failed}))
-    result = {"outcome": "rolled_back", "reason": reason, "image_digest": failed,
-              "previous_digest": previous, "slot_run_id": state.get("slot_run_id")}
+    state.update(current=previous, current_digest=previous_digest, previous=failed, previous_digest=failed_digest,
+                 pending=False, rejected=sorted({*rejected, failed}))
+    result = {"outcome": "rolled_back", "reason": reason, "release": failed, "image_digest": failed_digest,
+              "previous_release": previous, "previous_digest": previous_digest,
+              "slot_run_id": state.get("slot_run_id")}
     atomic_json(root / "last-swap.json", result)
     atomic_json(root / "pointer.json", state)
     return result
@@ -101,7 +136,7 @@ def recover(*, root: Path, runtime: Runtime) -> dict[str, object] | None:
 
 
 def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path,
-            agent: str, image_repository: str,
+            agent: str, release: Callable[[], Release],
             clock: Callable[[], float] = time.time,
             sleep: Callable[[float], None] = time.sleep,
             hold_check: Callable[[], bool] | None = None) -> dict[str, object]:
@@ -112,24 +147,30 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
     state = read_pointer(root)
     if hold.exists() or hold.is_symlink() or (hold_check is not None and hold_check()):
         return {"outcome": "held", "reason": "hold.json is present"}
-    reason = gate_reason(gate, agent=agent, image_repository=image_repository)
+    # The pin is read now, from the release deployed now, not when the slot ran.
+    deployed = release()
+    if deployed.pin.digest == PLACEHOLDER_DIGEST:
+        return {"outcome": "refused", "reason": "image_unpinned"}
+    reason = gate_reason(gate, agent=agent, ref=deployed.pin.ref, pinned=deployed.pin.digest)
     if reason:
         return {"outcome": "refused", "reason": reason}
     digest = str(gate["image_digest"])
-    if digest == state.get("current"):
-        return {"outcome": "unchanged", "reason": "slot-passed digest is already live"}
-    if digest in cast(list[str], state.get("rejected") or []):
-        return {"outcome": "refused", "reason": "digest previously rolled back; rebuild it"}
-    runtime.prepare(gate)
+    key = f"rel:{gate['inputs_sha256']}"
+    if key == state.get("current"):
+        return {"outcome": "unchanged", "reason": "slot-passed release is already live"}
+    if key in cast(list[str], state.get("rejected") or []):
+        return {"outcome": "refused", "reason": "release previously rolled back; re-pin or change it"}
+    runtime.prepare(gate, deployed)
     # Loading can take time. A hold that arrived meanwhile must prevent the cutover.
     if hold.exists() or hold.is_symlink() or (hold_check is not None and hold_check()):
         return {"outcome": "held", "reason": "hold.json arrived before cutover"}
     started = clock()
-    state.update(current=digest, previous=state.get("current"), pending=True,
+    state.update(current=key, current_digest=digest, previous=state.get("current"),
+                 previous_digest=digest_of(state, "current"), pending=True,
                  slot_run_id=gate["run_id"], started_at=started)
     atomic_json(root / "pointer.json", state)
     try:
-        runtime.activate(digest)
+        runtime.activate(key)
         while True:
             failure = runtime.health(started)
             if failure:
@@ -140,8 +181,9 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
     except Exception as exc:  # noqa: BLE001 - every watch/start fault must restore the previous runtime
         return _rollback(root, runtime, state, f"{type(exc).__name__}: {exc}"[:300])
     state["pending"] = False
-    result = {"outcome": "kept", "reason": "health watch passed", "image_digest": digest,
-              "previous_digest": state.get("previous"), "slot_run_id": gate["run_id"],
+    result = {"outcome": "kept", "reason": "health watch passed", "release": key, "image_digest": digest,
+              "previous_release": state.get("previous"), "previous_digest": state.get("previous_digest"),
+              "slot_run_id": gate["run_id"],
               "watch_s": round(clock() - started, 1)}
     atomic_json(root / "last-swap.json", result)
     atomic_json(root / "pointer.json", state)

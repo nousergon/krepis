@@ -1,4 +1,4 @@
-"""Promote a qualified image and publish the resulting rollout record."""
+"""Promote a slot-passed release of the pinned image and publish the resulting rollout record."""
 from __future__ import annotations
 
 import hashlib
@@ -8,11 +8,13 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Callable, cast
 
-from . import live, metrics, slot
+from . import image, live, metrics, slot
+from .image import Release
 from .settings import Settings
 from .swap import (
     Refused,
     atomic_json,
+    digest_of,
     promote,
     read_pointer,
     recover,
@@ -27,7 +29,7 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
 
     event = {**gate, **result}
     identity = json.dumps({k: event.get(k) for k in
-                           ("slot_run_id", "run_id", "image_digest", "outcome", "reason", "ops_sha")},
+                           ("slot_run_id", "run_id", "release", "image_digest", "outcome", "reason", "ops_sha")},
                           sort_keys=True)
     stamp = hashlib.sha256(identity.encode()).hexdigest()[:32]
     record = {**gate, **result, "agent": agent, "verdict": gate.get("verdict", "unknown"),
@@ -41,7 +43,7 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
     record.pop("store_error", None)  # a successful retry clears its previous write failure
     previous = live.object_file(root / "published.json")
     changed = any(record.get(k) != previous.get(k) for k in
-                  ("outcome", "reason", "image_digest", "slot_run_id", "ops_sha"))
+                  ("outcome", "reason", "release", "image_digest", "slot_run_id", "ops_sha"))
     if changed:
         error = queue_metrics(record)
         if error:
@@ -57,7 +59,8 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
                 "summary": f"{agent} image: {result['outcome']} — {result['reason']}"[:500],
                 "deep_link": None, "findings": [
                     {"key": k, "detail": str(record[k])} for k in
-                    ("image_digest", "previous_digest", "slot_run_id", "watch_s", "store_error") if record.get(k)]}
+                    ("release", "image_digest", "previous_release", "previous_digest", "slot_run_id", "watch_s",
+                     "store_error") if record.get(k)]}
     atomic_json(root / "last-record.json", record)
     atomic_json(root / "publication-pending.json", record)
     prefix = settings.check_path(check_id)
@@ -78,9 +81,23 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
     return record
 
 
+#: How long a swap waits for a running host deploy, and how long ExecStopPost's recover waits:
+#: under the unit's TimeoutStopSec (3 min). A recover that times out leaves `pending` for the next run.
+SWAP_LOCK_WAIT_S = 15 * 60
+RECOVER_LOCK_WAIT_S = 150
+
+
+def retain_images(runtime: live.BoxRuntime, root: Path, release: Callable[[], Release]) -> None:
+    """Keep the current, previous and pinned images of the pinned repository; remove the rest."""
+    state = read_pointer(root)
+    pin = release().pin
+    keep = frozenset(d for d in (digest_of(state, "current"), digest_of(state, "previous"), pin.digest) if d)
+    failed = image.retain(runtime.run, podman=runtime.settings.podman, ref=pin.ref, keep=keep)
+    print(json.dumps({"event": "agent_swap_retain", "outcome": "error" if failed else "ok", "failed": failed}))
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
-    import fcntl
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("run", "recover"))
@@ -96,51 +113,60 @@ def main(argv: list[str] | None = None) -> int:
     queue = partial(metrics.queue_metrics, outbox=Path(settings.state_root) / "metrics-outbox")
     root = Path(deployment.root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # Share the deployment installer mutex so a rollout cannot interleave with installation.
-    with Path(deployment.install_lock).open("a") as lock:
+    release = partial(image.read_release, args.config)
+    wait = RECOVER_LOCK_WAIT_S if args.command == "recover" else SWAP_LOCK_WAIT_S
+    s3 = slot.s3_client(settings.region)
+    runtime = live.BoxRuntime(root, repo, agent=args.agent, settings=settings, deployment=deployment)
+    publish = partial(publish_result, root, s3=s3, settings=settings, deployment=deployment,
+                      agent=args.agent, queue_metrics=queue)
+
+    def transaction(step: Callable[[], dict[str, object] | None]) -> tuple[bool, dict[str, object] | None]:
+        """Run a live change under the deploy lock, shared, so `current` cannot move during it."""
+        with image.shared_deploy_lock(Path(settings.deploy_root), wait=wait) as held:
+            if not held:
+                print('{"event":"agent_swap","outcome":"deploy_in_progress"}')
+                return False, None
+            result = step()
+            if result is not None and result.get("outcome") in ("kept", "rolled_back"):
+                retain_images(runtime, root, release)
+            return True, result
+
+    gate = live.object_file(root / "gate.json")
+    if args.command == "recover" or read_pointer(root).get("pending"):
+        _, result = transaction(lambda: recover(root=root, runtime=runtime))
+        if result is not None:
+            publish(gate, result, now=time.time())
+        return 0
+    pending = live.object_file(root / "publication-pending.json")
+    if pending:
+        publish(pending, cast(dict[str, object], pending["swap"]), now=time.time())
+        return 0
+    completed = live.object_file(root / "last-swap.json")
+    if completed and completed != live.object_file(root / "last-swap-published.json"):
+        publish(gate, completed, now=time.time())
+        return 0
+    result: dict[str, object] | None
+    try:
+        body = cast(BinaryIO, s3.get_object(Bucket=settings.bucket,
+                                           Key=settings.check_path(slot.check_id(args.agent)) + "/record.json")["Body"])
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print('{"event":"agent_swap","outcome":"install_in_progress"}')
+            doc: object = json.load(body)
+        finally:
+            body.close()
+        if not isinstance(doc, dict):
+            raise Refused("slot record is not an object")
+        gate = cast(dict[str, object], doc)
+        atomic_json(root / "gate.json", gate)
+        held, result = transaction(lambda: promote(
+            root=root, gate=gate, runtime=runtime, hold=Path(deployment.installed_hold), agent=args.agent,
+            release=release, hold_check=lambda: live.committed_hold(
+                repo, gate.get("ops_sha"), ref=settings.ref, path=deployment.committed_hold)))
+        if not held:
             return 0
-        s3 = slot.s3_client(settings.region)
-        runtime = live.BoxRuntime(root, repo, agent=args.agent, settings=settings, deployment=deployment)
-        publish = partial(publish_result, root, s3=s3, settings=settings, deployment=deployment,
-                          agent=args.agent, queue_metrics=queue)
-        gate = live.object_file(root / "gate.json")
-        result: dict[str, object] | None
-        if args.command == "recover" or read_pointer(root).get("pending"):
-            result = recover(root=root, runtime=runtime)
-            if result is not None:
-                publish(gate, result, now=time.time())
-            return 0
-        pending = live.object_file(root / "publication-pending.json")
-        if pending:
-            publish(pending, cast(dict[str, object], pending["swap"]), now=time.time())
-            return 0
-        completed = live.object_file(root / "last-swap.json")
-        if completed and completed != live.object_file(root / "last-swap-published.json"):
-            publish(gate, completed, now=time.time())
-            return 0
-        try:
-            body = cast(BinaryIO, s3.get_object(Bucket=settings.bucket,
-                                               Key=settings.check_path(slot.check_id(args.agent)) + "/record.json")["Body"])
-            try:
-                doc: object = json.load(body)
-            finally:
-                body.close()
-            if not isinstance(doc, dict):
-                raise Refused("slot record is not an object")
-            gate = cast(dict[str, object], doc)
-            atomic_json(root / "gate.json", gate)
-            result = promote(root=root, gate=gate, runtime=runtime,
-                             hold=Path(deployment.installed_hold), agent=args.agent,
-                             image_repository=settings.image_repository(args.agent),
-                             hold_check=lambda: live.committed_hold(
-                                 repo, gate.get("ops_sha"), ref=settings.ref, path=deployment.committed_hold))
-        except (Refused, OSError, ValueError) as exc:
-            result = {"outcome": "refused", "reason": f"{type(exc).__name__}: {exc}"[:300]}
-        publish(gate, result, now=time.time())
+    except (Refused, OSError, ValueError) as exc:
+        result = {"outcome": "refused", "reason": f"{type(exc).__name__}: {exc}"[:300]}
+    assert result is not None  # promote always returns a result
+    publish(gate, result, now=time.time())
     return 0
 
 
