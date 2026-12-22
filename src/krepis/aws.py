@@ -47,7 +47,7 @@ import json as _json
 import logging as _logging
 import random as _random
 import time as _time
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 _DEFAULT_LOGGER = _logging.getLogger(__name__)
 
@@ -155,7 +155,7 @@ def invoke_lambda_with_retry(
     backoff_base: float = _DEFAULT_BACKOFF_BASE,
     backoff_cap: float = _DEFAULT_BACKOFF_CAP,
     retryable_codes: Iterable[str] = DEFAULT_RETRYABLE_INVOKE_CODES,
-    client=None,
+    client: Any = None,  # pyright: ignore[reportExplicitAny] — untyped boto3 SDK boundary
     logger: "_logging.Logger | None" = None,
     label: str = "",
     sleep: Callable[[float], None] = _time.sleep,
@@ -308,11 +308,20 @@ def merge_lambda_environment(
         ) from exc
     variables = dict((config.get("Environment") or {}).get("Variables") or {})
     variables.update(updates)
+    # AWS revision checking prevents overwriting concurrent environment
+    # changes: carrying the RevisionId from the configuration response we
+    # just read makes update-function-configuration fail (PreconditionFailed)
+    # if another writer changed the function between this read and this
+    # write, instead of silently clobbering their change.
+    write_kwargs: "dict[str, str]" = (
+        {"RevisionId": config["RevisionId"]} if "RevisionId" in config else {}
+    )
 
     try:
         client.update_function_configuration(
             FunctionName=function_name,
             Environment={"Variables": variables},
+            **write_kwargs,
         )
     except Exception as exc:  # noqa: BLE001
         raise LambdaEnvMergeError(
@@ -428,6 +437,14 @@ def remove_lambda_environment_keys(
             f"could not read the current environment of {function_name}: {exc}"
         ) from exc
     variables = dict((config.get("Environment") or {}).get("Variables") or {})
+    # AWS revision checking prevents overwriting concurrent environment
+    # changes: carrying the RevisionId from the configuration response we
+    # just read makes update-function-configuration fail (PreconditionFailed)
+    # if another writer changed the function between this read and this
+    # write, instead of silently clobbering their change.
+    write_kwargs: "dict[str, str]" = (
+        {"RevisionId": config["RevisionId"]} if "RevisionId" in config else {}
+    )
 
     absent = sorted(k for k in names if k not in variables)
     if absent and not missing_ok:
@@ -499,6 +516,7 @@ def remove_lambda_environment_keys(
         client.update_function_configuration(
             FunctionName=function_name,
             Environment={"Variables": variables},
+            **write_kwargs,
         )
     except Exception as exc:  # noqa: BLE001
         raise LambdaEnvMergeError(

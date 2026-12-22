@@ -229,7 +229,9 @@ class FakeLambda:
         self.calls.append(("read", FunctionName))
         return {"Environment": {"Variables": dict(self.variables)}}
 
-    def update_function_configuration(self, FunctionName, Environment):  # noqa: N803
+    def update_function_configuration(  # noqa: N803
+        self, FunctionName, Environment, RevisionId=None
+    ):
         if self.write_error:
             raise self.write_error
         self.calls.append(("write", FunctionName))
@@ -549,6 +551,132 @@ class TestRemoveLambdaEnvironmentKeys:
         client.write_error = RuntimeError("conflict")
         with pytest.raises(LambdaEnvMergeError):
             remove_lambda_environment_keys("f", ["GITHUB_TOKEN"], client=client)
+
+
+def _merge_a_new(client):
+    return merge_lambda_environment("fn", {"A": "new"}, client=client)
+
+
+def _remove_a(client):
+    return remove_lambda_environment_keys("fn", ["A"], client=client)
+
+
+_HELPER_CASES = [
+    pytest.param(_merge_a_new, {"A": "new"}, id="merge"),
+    pytest.param(_remove_a, {}, id="remove"),
+]
+
+
+class _RevisionedLambda(FakeLambda):
+    """FakeLambda whose configuration response carries a RevisionId, and whose
+    write rejects a stale one — the server-side revision check AWS performs."""
+
+    def __init__(self, variables=None, revision="r1"):
+        super().__init__(variables)
+        self.live_revision = revision
+        self.attempted_writes = []
+
+    def get_function_configuration(self, FunctionName):  # noqa: N803
+        if self.read_error:
+            raise self.read_error
+        self.calls.append(("read", FunctionName))
+        response = {"Environment": {"Variables": dict(self.variables)}}
+        if self.live_revision is not None:
+            response["RevisionId"] = self.live_revision
+        return response
+
+    def update_function_configuration(  # noqa: N803
+        self, FunctionName, Environment, RevisionId=None
+    ):
+        self.attempted_writes.append(
+            {"FunctionName": FunctionName, "RevisionId": RevisionId}
+        )
+        if RevisionId is not None and RevisionId != self.live_revision:
+            raise RuntimeError(
+                f"PreconditionFailedException: RevisionId {RevisionId} does not "
+                f"match the live revision {self.live_revision}"
+            )
+        if self.write_error:
+            raise self.write_error
+        self.calls.append(("write", FunctionName))
+        self.variables = dict(Environment["Variables"])
+
+
+class _ConcurrentWriterLambda(_RevisionedLambda):
+    """Serves a copied snapshot with the current RevisionId, then simulates
+    another writer changing the live function before the helper writes."""
+
+    def __init__(
+        self,
+        variables=None,
+        revision="r1",
+        concurrent_variables=None,
+        next_revision="r2",
+    ):
+        super().__init__(variables, revision=revision)
+        self._concurrent_variables = dict(concurrent_variables or {})
+        self._next_revision = next_revision
+
+    def get_function_configuration(self, FunctionName):  # noqa: N803
+        snapshot = super().get_function_configuration(FunctionName)
+        # Another writer lands between this read and the helper's write.
+        self.variables.update(self._concurrent_variables)
+        self.live_revision = self._next_revision
+        return snapshot
+
+
+class _NoRevisionIdLambda(FakeLambda):
+    """Configuration response omits RevisionId; the write accepts ONLY
+    FunctionName and Environment, so supplying a RevisionId is a TypeError."""
+
+    def __init__(self, variables=None):
+        super().__init__(variables)
+        self.attempted_writes = []
+
+    def update_function_configuration(self, FunctionName, Environment):  # noqa: N803
+        if self.write_error:
+            raise self.write_error
+        self.attempted_writes.append({"FunctionName": FunctionName})
+        self.calls.append(("write", FunctionName))
+        self.variables = dict(Environment["Variables"])
+
+
+@pytest.mark.parametrize("helper", [_merge_a_new, _remove_a], ids=["merge", "remove"])
+def test_an_environment_changed_since_it_was_read_is_not_overwritten(helper):
+    """The read-modify-write must carry the RevisionId from the configuration
+    it read, so AWS rejects the write when another writer changed the function
+    in between instead of silently overwriting their change."""
+    client = _ConcurrentWriterLambda(
+        {"A": "old"}, concurrent_variables={"OTHER": "preserved"}
+    )
+    with pytest.raises(LambdaEnvMergeError):
+        helper(client)
+    assert client.attempted_writes == [
+        {"FunctionName": "fn", "RevisionId": "r1"}
+    ]
+    assert client.variables == {"A": "old", "OTHER": "preserved"}
+
+
+@pytest.mark.parametrize(
+    ("helper", "expected_variables"), _HELPER_CASES
+)
+def test_an_unchanged_revision_allows_environment_update(helper, expected_variables):
+    client = _RevisionedLambda({"A": "old"}, revision="r1")
+    helper(client)
+    assert client.attempted_writes == [
+        {"FunctionName": "fn", "RevisionId": "r1"}
+    ]
+    assert client.variables == expected_variables
+
+
+@pytest.mark.parametrize(
+    ("helper", "expected_variables"), _HELPER_CASES
+)
+def test_an_absent_revision_allows_environment_update(helper, expected_variables):
+    client = _NoRevisionIdLambda({"A": "old"})
+    helper(client)
+    assert client.attempted_writes == [{"FunctionName": "fn"}]
+    assert client.variables == expected_variables
 
 
 class TestRemoveLambdaEnvCli:
