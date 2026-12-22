@@ -59,7 +59,7 @@ def deployment(parser: argparse.ArgumentParser, args: argparse.Namespace, model:
         # The error's own text quotes the line, which can hold a value that belongs in a secret store.
         parser.error("invalid YAML" + (f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""))
     except ValidationError as error:
-        parser.error(f"invalid config: {invalid_fields(error, cast('type[BaseModel]', model))}")
+        parser.error(f"invalid config: {invalid_fields(error, cast(type[BaseModel], model))}")
     except OSError as error:
         parser.error(f"the config could not be read: {failure(error)}")
     except (ValueError, TypeError, AttributeError):  # how PyYAML reports a value its explicit tag can't hold
