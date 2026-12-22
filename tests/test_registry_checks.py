@@ -10,6 +10,7 @@ without a table entry, fails here.
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 import functools
 import importlib
@@ -60,15 +61,20 @@ assert not hasattr(app, 'ask_gone')
 assert not hasattr(app, 'Asker')  # retired-callsite-guard
 """,
     # Registered ids, and text that is no id: another scope's, a key, a description, or empty.
-    "src/reader.py": """SITE = 'not an id'
+    "src/reader.py": """from app import OTHER
+SITE = 'not an id'
 def read(SITE, row, callsite_id: str = Field(min_length=1, description='Join key.')):
     row['callsite_id'] = row['id']
-    call(callsite_id=SITE or row.get('callsite_id') or '')
+    call(callsite_id=SITE or OTHER or row.get('callsite_id') or '')
 def write():
     SITE = 'writer'
     row = {'model': 'not an id', 'callsite_id': SITE}
     callsite_id, model = SITE if live else row['callsite_id'] or row.get('callsite_id') or SITE, 'not an id'
-    for _, callsite_id in rows.items(): log(SITE)
+    for _, callsite_id in rows.items(): log(SITE, OTHER=1)
+    call(callsite_id=app.OTHER)
+    [call(callsite_id=one) for one in rows if one != 'not an id']
+def default(other, NAMED: str = 'writer', another='not an id'):
+    callsite_id: str = NAMED
 """,
     "tests/test_writer.py": "call(callsite_id='made-up')\n",
     "callsites.yaml": "callsites: [{id: delegated-site}]\n",
@@ -334,23 +340,61 @@ def _directory(root: Path) -> None:
     (root / "src/carved.py").mkdir()
 
 
-#: Each way code can state an id that is not a literal argument.
+#: Each way code can state an id that is not a literal argument. The first part
+#: holds every form that binds a name, and the last line of each reads that name.
+_READ = "\ncall(callsite_id=site)"
 STATED = {
-    "constant": "SITE = 'stray'\ncall(callsite_id=SITE)",
+    **{form: code + _READ for form, code in {
+        "constant": "site = 'stray'",
+        "annotated": "site: str = 'stray'",
+        "tuple target": "site, x = 'stray', 1",
+        "starred target": "x, *site = 1, 'stray', 2",
+        "unpacked": "site, x = pair('stray')",
+        "walrus": "f(site := 'stray')",
+        "walrus in a comprehension": "[site := 'stray' for x in y]",
+        "augmented": "site = 'writer'\nsite += suffix",
+        "deleted": "del site",
+        "loop": "for site in ('writer', 'stray'): pass",
+        "async loop": "async def f():\n    async for site in sites('stray'):\n        call(callsite_id=site)",
+        "with": "with use('stray') as site: pass",
+        "async with": "async def f():\n    async with use() as site: call(callsite_id=site)",
+        "except": "try: pass\nexcept E as site: pass",
+        "function": "def site(): return 'stray'",
+        "async function": "async def site(): return 'stray'",
+        "generator": "def site(): yield 'stray'",
+        "class": "class site: name = 'stray'",
+        "global": "site = 'writer'\ndef f():\n    global site\n    site = 'stray'",
+        "nonlocal": "def f():\n    site = 'writer'\n    def g():\n        nonlocal site\n        site = 'stray'\n    call(callsite_id=site)",
+        "match": "match x:\n    case site: pass",
+        "match star": "match x:\n    case [*site]: pass",
+        "match rest": "match x:\n    case {**site}: pass",
+        "type alias": "type site = X",
+        "type variable": "def f[site](x): call(callsite_id=site)",
+        "type variable tuple": "def f[*site](x): call(callsite_id=site)",
+        "parameter specification": "def f[**site](x): call(callsite_id=site)",
+    }.items()},
     "local name": "def f():\n    site = 'stray'\n    call(callsite_id=site)",
     "parameter default": "def f(site='stray'):\n    call(callsite_id=site)",
     "keyword-only default": "def f(*, site='stray'):\n    call(callsite_id=site)",
+    "class body behind a function's back": "site = 'stray'\ndef f():\n    class A: site = 'writer'\n    call(callsite_id=site)",
+    "comprehension behind a function's back": "site = 'stray'\ndef f():\n    [site for site in x]\n    call(callsite_id=site)",
+    "default from outside": "site = 'stray'\ndef f(site=site): call(callsite_id=site)",
+    "class body in front of its method": "site = 'stray'\nclass A:\n    site = 'writer'\n    def f(self): call(callsite_id=site)",
+    "starred on both sides": "*x, callsite_id = 'stray', *none",
+    "decorator from outside": "site = 'stray'\n@at(callsite_id=site)\ndef f(site): pass",
+    "call in a default": "site = 'stray'\ndef f(site, x=at(callsite_id=site)): pass",
+    "names in a circle": "a = b or 'stray'\nb = a\ncall(callsite_id=b)",
+    "a registered id, computed with too": "a = 'writer'\ncall(callsite_id=a)\ncall(callsite_id=str(a))\ncall(callsite_id=a)",
+    "sum of names": "call(callsite_id=prefix + arm)",
+    "lookup by get": "call(callsite_id={'a': 'stray'}.get(arm))",
     "conditional": "self.callsite_id = 'writer' if live else name or 'stray'",
-    "annotated": "callsite_id: str = 'stray'",
     "subscript": "kw['callsite_id'] = 'stray'",
     "setdefault": "kw.setdefault('callsite_id', 'stray')",
     "option default": "parser.add_argument('--callsite-id', default='stray')",
-    "tuple target": "callsite_id, x = 'stray', 1",
-    "unpacked": "callsite_id, x = pair('stray')",
-    "walrus": "f(callsite_id := 'stray')",
+    "with target": "with use() as self.callsite_id: pass",
+    "match capture": "match x:\n    case callsite_id: pass",
+    "augmented target": "self.callsite_id += suffix",
     "walrus value": "f(callsite_id=(site := 'stray'))",
-    "augmented": "callsite_id = 'writer'\ncallsite_id += suffix",
-    "loop": "for site in ('writer', 'stray'):\n    call(callsite_id=site)",
     "comprehension": "[call(callsite_id=site) for site in ('writer', 'stray')]",
     "f-string": "call(callsite_id=f'writer-{arm}')",
     "percent": "call(callsite_id='stray-%s' % arm)",
@@ -362,6 +406,14 @@ STATED = {
     "field default": "class A:\n    callsite_id: str = field(default='stray')",
     "lookup": "SITES = {'a': 'stray'}\ncall(callsite_id=SITES[arm])",
 }
+
+
+def _parsed(code: str) -> Optional[ast.Module]:
+    try:
+        return ast.parse(code)
+    except SyntaxError:  # newer than this Python
+        return None
+
 
 #: What happens to the checkout, or the --repo-root options that replace it.
 ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
@@ -386,8 +438,6 @@ ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
     "a removed function still called": lambda root: (root / "src/extra.sh").write_text("python -c 'ask_gone()'"),
     **{f"a removed function still named in {name}": lambda root, name=name: plant(root, {name: "ask_gone"})
        for name in ("bin/start", "Dockerfile", "app.service", "src/app.js", "schema.sql", "archive/old.py")},
-    "a unit still starts a removed module": lambda root: plant(root, {"app.service": "ExecStart=python -m app.gone"}),
-    "a script still starts a removed file": lambda root: plant(root, {"bin/start": "python /opt/app/gone.py"}),
     "a removed helper still called": lambda root: (root / "src/a.py").write_text("gone_helper()"),
     "a NUL byte in code": lambda root: (root / "src/a.py").write_bytes(b"\0"),
     "a second removed function still called": lambda root: (root / "docs.md").write_text("Use `Asker`."),
@@ -396,7 +446,7 @@ ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
     "a removed function with a plain name still defined": lambda root: (root / "src/gone.py").write_text("run = 1"),
     "a file that may name a removed function is unreadable": lambda root: (root / "a.md").write_bytes(b"\xff"),
     **{f"unregistered id: {form}": lambda root, code=code: (root / "src/extra.py").write_text(code)
-       for form, code in STATED.items()},
+       for form, code in STATED.items() if _parsed(code)},
     "stale grandfathered id": lambda root: (root / "src/writer.py").write_text(""),
     "delegated registry missing": lambda root: (root / "callsites.yaml").unlink(),
     "delegated registry empty": lambda root: (root / "callsites.yaml").write_text("callsites: []"),
@@ -423,36 +473,103 @@ def test_no_broken_repository_passes(name: str, tmp_path: Path) -> None:
     assert run(cli, documents(cli), tmp_path, [f"app={root}"]) != 0
 
 
-@pytest.mark.parametrize(("file", "function", "sources", "status", "words"), [
-    ("src/gone.py", "run", {"src/a.py": "from app import gone"}, 1, "still names ['gone'], gone with the removal of gone, on lines [1]"),
-    ("src/gone/__init__.py", "run", {"src/a.py": "from src.gone import run"}, 1, "['gone']"),
-    ("bin/old-job.py", "start_job", {"app.service": "ExecStart=/srv/app/old-job.py"}, 1, "['old-job.py']"),
-    ("bin/planned.py", "start_job", {"app.service": "ExecStart=/srv/app/planned.py"}, 0, "OK"),
-    ("bin/job", "run", {"bin/job": "run() {"}, 1, "['run']"),
-    ("src/planned.py", "run", {}, 0, "OK"),
-    ("src/a.py", "run", {"src/a.py": "def ("}, 2, "removal of gone: app/src/a.py cannot be parsed"),
-    ("n/a", "ask_gone", {"src/a.py": "ask_gone()"}, 1, "['ask_gone']"),
-    ("n/a", "ask_gone / run", {}, 2, "names no function of its own, or no file"),
-    ("src/gone.py", "shared_helper", {}, 2, "names no function of its own, or no file"),
-], ids=["its module", "its package", "its file", "another file of that name", "a script that still defines it", "a kept file that only calls another run",
-        "a kept file beyond the parser", "no file", "a plain name without a file", "only a shared helper"])
-def test_a_removal_is_searched_by_what_the_row_names(
-    file: str, function: str, sources: dict[str, str], status: int, words: str, tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
+#: How a file may still name a removed ``src/jobs/worker.py``, by the word the finding prints.
+STARTS = {
+    "its path": ("python /srv/src/jobs/worker.py", "src/jobs/worker.py"),
+    "its name": ("python worker.py", "worker.py"),
+    "a unit": ("ExecStart=/usr/bin/python3 -m src.jobs.worker", "jobs.worker"),
+    "a short unit": ("ExecStart=/usr/bin/python3 -m worker", "worker"),
+    "a unit in a list": ('command: ["python", "-m", "worker"]', "worker"),
+    "import": ("import os as o, worker", "worker"),
+    "import from it": ("from .worker import go", "worker"),
+    "import from below it": ("from worker.parts import go", "worker"),
+    "import it from its package": ("from src.jobs import other, worker", "worker"),
+    "import in brackets": ("from src.jobs import (\n    other,\n    worker,\n)", "worker"),
+    "import on the next line": ("from src.jobs import \\\n    worker", "worker"),
+}
+
+
+@pytest.mark.parametrize("name", STARTS)
+@pytest.mark.parametrize("function", ["run", "run_all", "Runner"])
+def test_a_removed_file_is_searched_whatever_its_function_is_called(
+    name: str, function: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    line, word = STARTS[name]
+    assert _removal(tmp_path, "src/jobs/worker.py", function, {"units/a.service": line}) == 1
+    assert f"'{word}'" in capsys.readouterr().out
+
+
+def _removal(tmp_path: Path, file: str, function: str, sources: dict[str, str]) -> int:
+    """The status when a retired row names this file and function."""
     cli = next(cli for cli in CLIS if cli.trees)
     docs = documents(cli)
     docs["--registry"]["callsites"][3].update(file=file, function=function)
     root = plant(tmp_path / "app", {**cli.trees["app"], **sources})
-    assert run(cli, docs, tmp_path, [f"app={root}"]) == status
+    return run(cli, docs, tmp_path, [f"app={root}"])
+
+
+@pytest.mark.parametrize(("file", "function", "sources", "status", "words"), [
+    ("src/gone.py", "run", {"a.py": "\nfrom app import gone"}, 1,
+     "still names ['gone'], gone with the removal of gone, on lines [2]"),
+    ("src/gone.py", "run", {"a.md": "The worker is gone. Its import has gone. Use -max gone."}, 0, "OK"),
+    ("src/old_job.py", "run", {"a.md": "Uses old_job."}, 1, "['old_job']"),
+    ("src/gone/__init__.py", "run", {"src/a.py": "from src.gone import run"}, 1, "'src.gone'"),
+    ("src/gone/__init__.py", "run", {"a.md": "See __init__.py."}, 0, "OK"),
+    ("gone.py", "run", {"a.md": "The worker is gone."}, 0, "OK"),
+    ("src/gone/__main__.py", "run_all", {"app.service": "ExecStart=python -m gone"}, 1, "['gone']"),
+    ("bin/planned.py", "run_all", {"app.service": "ExecStart=/srv/app/bin/planned.py"}, 1, "['bin/planned.py']"),
+    ("bin/planned.py", "run_all", {"a.py": "from src import planned\nopen('planned.py')"}, 0, "OK"),
+    ("bin/job", "run", {"bin/job": "run() {"}, 1, "['run']"),
+    ("src/planned.py", "run", {}, 0, "OK"),
+    ("src/a.py", "run", {"src/a.py": "def ("}, 2, "removal of gone: app/src/a.py cannot be parsed"),
+    ("n/a", "ask_gone", {"src/a.py": "ask_gone()"}, 1, "['ask_gone']"),
+    ("n/a", "ask_gone / run", {}, 2, "names no function of its own, or only a plain word and no file"),
+    ("src/gone.py", "shared_helper", {}, 2, "names no function of its own, or only a plain word and no file"),
+], ids=["its module", "a one-word module in prose", "a module of two words", "its package", "another package",
+        "a file at the top", "a package that is run", "its path, with another file of that name", "another file of that name",
+        "a script that still defines it", "a kept file that only calls another run", "a kept file beyond the parser",
+        "no file", "a plain name without a file", "only a shared helper"])
+def test_a_removal_is_searched_by_what_the_row_names(
+    file: str, function: str, sources: dict[str, str], status: int, words: str, tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _removal(tmp_path, file, function, sources) == status
     captured = capsys.readouterr()
     assert words in captured.out + captured.err
+
+
+def test_a_submodule_is_another_repository(tmp_path: Path) -> None:
+    cli = next(cli for cli in CLIS if cli.trees)
+    root = plant(tmp_path / "app", {**cli.trees["app"], "vendor/other/a.py": "ask_gone()"})
+    name = ["-c", "user.name=a", "-c", "user.email=a@example.com"]
+    _track(root / "vendor/other")
+    subprocess.run(["git", *name, "commit", "-qm", "a"], cwd=root / "vendor/other", check=True)
+    _track(root)
+    assert run(cli, documents(cli), tmp_path, [f"app={root}"]) == 0
+    (root / "link").symlink_to("nowhere")
+    _track(root)
+    assert run(cli, documents(cli), tmp_path, [f"app={root}"]) == 2
 
 
 def test_a_registry_kept_in_the_checkout_does_not_accuse_itself(tmp_path: Path) -> None:
     cli = next(cli for cli in CLIS if cli.trees)
     plant(tmp_path, cli.trees["app"])
     assert run(cli, documents(cli), tmp_path, [f"app={tmp_path}"]) == 0
+def test_every_form_that_binds_a_name_has_a_case() -> None:
+    """The docstring of a syntax node is its grammar: a form that Python gains fails here until STATED has it."""
+    followed_nowhere = {"arg.arg", "alias.name", "alias.asname"}
+    bind_nothing = {"Name.id", "Attribute.attr", "keyword.arg", "ImportFrom.module", "MatchClass.kwd_attrs"}
+    forms = {
+        f"{name}.{field}" for name, kind in vars(ast).items() if re.match(rf"{name}\(", getattr(kind, "__doc__", None) or "")
+        for field in re.findall(r"identifier[?*]? (\w+)|$", kind.__doc__)
+        + re.findall(r"expr[?*]? (targets?|optional_vars)\b|$", kind.__doc__) if field
+    }
+    cases = {
+        f"{type(node).__name__}.{field}" for code in STATED.values() for node in ast.walk(_parsed(code) or ast.Pass())
+        for field, value in ast.iter_fields(node) if value
+    }
+    assert {"FunctionDef.name", "Global.names", "withitem.optional_vars"} <= forms
+    assert not forms - cases - followed_nowhere - bind_nothing
 
 
 def test_a_checkout_is_listed_by_its_own_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
