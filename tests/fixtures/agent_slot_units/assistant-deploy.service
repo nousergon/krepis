@@ -19,5 +19,9 @@ ProtectKernelModules=yes
 LockPersonality=yes
 RestrictRealtime=yes
 ReadWritePaths=/srv/example /etc/systemd/system
+MemoryHigh=384M
+MemoryMax=512M
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'g=$$(cut -d: -f3 /proc/self/cgroup); echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"'
 StandardOutput=journal
 StandardError=journal

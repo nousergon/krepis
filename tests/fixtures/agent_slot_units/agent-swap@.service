@@ -11,7 +11,10 @@ Environment=HOME=/srv/example/home
 Environment=PATH=/usr/bin:/bin
 StateDirectory=example-agent/assistant
 StateDirectoryMode=0700
+MemoryHigh=768M
 MemoryMax=1G
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'g=$$(cut -d: -f3 /proc/self/cgroup); echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"'
 TasksMax=256
 TimeoutStartSec=35min
 TimeoutStopSec=3min
