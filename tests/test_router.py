@@ -3062,7 +3062,6 @@ class TestASpecSpeaksTheClientsWire:
         monkeypatch.setattr(_router, "_router", None)
         monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(path))
         monkeypatch.setattr(_router, "_litellm_edge_admission", lambda: (False, "", []))
-        monkeypatch.setattr(_router, "_probe_egress_proxy", lambda url: True)
         spec, route = resolve("low", exec_context="ec2", **kw)
         assert route["registry_id"] == "in-a-group"
         return spec.transport, spec.base_url, route["wire"]
