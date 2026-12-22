@@ -8,10 +8,6 @@ CREATE TABLE IF NOT EXISTS {table} (
     day_start timestamptz NOT NULL,
     day_end timestamptz NOT NULL,
     written_at timestamptz NOT NULL DEFAULT now(),
-    kept_at timestamptz,              -- on the day's total: when a source was first seen to hold less than is stored
-    reported_at timestamptz,          -- on the day's total: when a check record named the day as partial or kept
-    first_call_at timestamptz,        -- on a source's total: its first call read
-    calls_seen bigint,                -- on a source's total: calls read, with traced ones the router row counts
     calls bigint,                     -- NULL: the source held no call, so its usage is unknown
     calls_failed bigint,
     calls_unknown bigint,             -- no outcome, or one that is not known here

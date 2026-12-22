@@ -1,17 +1,19 @@
 """Read DeepInfra's own billed total for the month. A router or trace estimate cannot see other callers of the key."""
 from __future__ import annotations
 
+import fcntl
 import json
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Protocol, cast
 
 import requests
 
 from krepis.http_retry import request_with_retry
 
-from .daily import Unmeasured
+from .daily import Busy, Unmeasured
 
 USAGE_URL = "https://api.deepinfra.com/payment/usage"
 
@@ -30,6 +32,17 @@ def http_get(period: str, key: str) -> Response:
         session.headers["Authorization"] = f"Bearer {key}"
         return cast(Response, request_with_retry(USAGE_URL, params={"from": period}, session=session,
                                                  timeout=30, label="DeepInfra billing"))
+
+
+@contextmanager
+def lock(path: Path) -> Generator[None, None, None]:
+    """Hold the reading, or raise Busy: a run that waited could otherwise publish last month's total last."""
+    with path.open("ab") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy("another run holds the billing reading; nothing was measured") from None
+        yield
 
 
 def run(key: str, publish: Callable[[bytes], None], *, now: datetime, get: Get = http_get) -> str:
