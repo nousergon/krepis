@@ -160,13 +160,16 @@ def test_serve_passes_secrets_only_to_litellm_never_to_logs(
     assert steps == ["resolve_secret", "generate_config", "exec_litellm"]
 
 
+@pytest.mark.parametrize("empty", [True, False])
 def test_serve_refuses_when_a_configured_secret_does_not_resolve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty: bool,
 ) -> None:
     stub_generation(monkeypatch, tmp_path, ok=True)
 
     def fetch(name: str) -> str:
         if name.endswith("dsn"):
+            if empty:
+                return "\n"
             raise LookupError(name)
         return MASTER_KEY
 
@@ -200,7 +203,7 @@ def test_serve_degrades_only_to_a_complete_generated_config_when_generation_fail
 
 def test_serve_refuses_when_the_release_has_no_litellm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     stub_generation(monkeypatch, tmp_path, ok=True)
-    monkeypatch.setattr(host.sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(host, "RELEASE", tmp_path)
     with pytest.raises(host.Refused, match="could not be started") as refused:
         host.serve(router(tmp_path).router, fetch=lambda _name: MASTER_KEY)
     assert refused.value.__context__ is None
@@ -256,7 +259,7 @@ class Host:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
         self.deployment = router(root)
         self.freshness = 0
-        self.restarts = 0
+        self.restarts = self.starts = 0
         self.on_restart: Callable[[], None] = self.start
         self.directory = root / "litellm"
         self.runtime = root / "runtime"
@@ -272,7 +275,8 @@ class Host:
             return self.freshness
 
         def new_invocation() -> None:
-            monkeypatch.setattr(host, "RUN_ID", f"start-{self.restarts}")
+            self.starts += 1
+            monkeypatch.setattr(host, "RUN_ID", f"start-{self.starts}")
 
         self.new_invocation = new_invocation
         monkeypatch.setattr(reconcile_litellm_config, "run_provenance_check", freshness)
@@ -296,7 +300,7 @@ class Host:
 
 
 def _new_release(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
-    monkeypatch.setattr(host.sys, "prefix", "/srv/example/next")
+    monkeypatch.setattr(host, "RELEASE", Path("/srv/example/next"))
 
 
 def _new_config(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
@@ -343,8 +347,28 @@ def test_a_restart_that_did_not_apply_is_reported_and_never_repeated(
     box.on_restart = starts_the_old_settings
     assert [box.tick() for _ in range(3)] == [1, 1, 1]
     assert box.restarts == 1
+    starts_the_old_settings()  # it crashed and systemd started it: a new start is worth one more try
+    assert [box.tick() for _ in range(2)] == [1, 1]
+    assert box.restarts == 2
     box.on_restart = box.start
     _new_config(monkeypatch, box)  # what is installed changed, so it is worth another try
+    assert (box.tick(), box.restarts) == (0, 3)
+
+
+def test_a_release_installed_during_a_restart_is_applied_by_the_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    box = Host(monkeypatch, tmp_path)
+    box.start()
+    _new_port(monkeypatch, box)
+
+    def starts_then_a_release_arrives() -> None:
+        box.start()
+        _new_release(monkeypatch, box)
+
+    box.on_restart = starts_then_a_release_arrives
+    assert (box.tick(), box.restarts) == (1, 1)
+    box.on_restart = box.start
     assert (box.tick(), box.restarts) == (0, 2)
 
 
@@ -419,6 +443,24 @@ def test_reconcile_reads_the_installed_registry_without_a_git_repository(
     assert config["model_list"]
 
 
+def test_a_failed_generation_never_logs_what_the_generator_printed(tmp_path: Path) -> None:
+    box_config = tmp_path / "router.yaml"
+    doc = document(tmp_path)
+    box_config.write_text(yaml.safe_dump(doc))
+    release, runtime = tmp_path / "release", tmp_path / "runtime"
+    release.mkdir()
+    runtime.mkdir()
+    (release / "models.yaml").write_bytes(
+        (Path(__file__).with_name("router_tools") / "fixtures" / "registry.yaml").read_bytes())
+    (release / "provider-rpm.json").write_text("{}")
+    (release / "proxy-settings.json").write_text('{"LEAKED": 1}')
+    ran = subprocess.run([sys.executable, "-m", "krepis.router_host", "reconcile", "--config", str(box_config)],
+                         capture_output=True, text=True, check=False, env={**os.environ, "RUNTIME_DIRECTORY": str(runtime)})
+    assert ran.returncode == 1
+    assert [json.loads(line)["outcome"] for line in ran.stderr.splitlines()] == ["generation_failed"]
+    assert "LEAKED" not in ran.stdout + ran.stderr
+
+
 @pytest.mark.parametrize("config_exists, fault", [(True, "registry"), (False, "registry"), (True, "provenance")])
 def test_reconcile_reports_unknown_when_it_cannot_examine_its_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_exists: bool, fault: str,
@@ -429,29 +471,59 @@ def test_reconcile_reports_unknown_when_it_cannot_examine_its_inputs(
         Path(box.deployment.router.inputs.registry).unlink()
         if not config_exists:
             (box.directory / reconcile_litellm_config.CONFIG_FILENAME).unlink()
-    box.freshness = 2
+    else:
+        box.freshness = 2
     assert (box.tick(), box.restarts) == (2, 0)
     assert json.loads(capsys.readouterr().err.splitlines()[-1])["outcome"] == "could_not_run"
 
 
-def test_the_proxy_is_ready_only_once_it_listens_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    polls: list[float] = []
-    with socket.create_server(("127.0.0.1", 0)) as server:  # another process holds the port
-        listen = document()["router"]
-        assert isinstance(listen, dict)
-        listen["listen"] = {"host": "127.0.0.1", "port": cast(int, server.getsockname()[1])}
-        settings = Deployment.model_validate({**document(), "router": listen}).router
+def _settings(port: int) -> host.Router:
+    doc = document()
+    cast("dict[str, object]", doc["router"])["listen"] = {"host": "127.0.0.1", "port": port}
+    return Deployment.model_validate(doc).router
+
+
+def test_the_proxy_is_ready_only_once_it_listens_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Waits(Exception):
+        pass
+
+    def waits(_seconds: float) -> None:
+        raise Waits
+
+    with socket.create_server(("127.0.0.1", 0)) as server, socket.create_connection(server.getsockname()) as client:
+        port, client_port = (cast(int, end.getsockname()[1]) for end in (server, client))
+        monkeypatch.setenv("MAINPID", str(os.getpid()))
+        host.ready(_settings(port), sleep=waits)
+        with pytest.raises(Waits):
+            host.ready(_settings(client_port), sleep=waits)  # it uses the port but does not listen on it
         with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as other:
             monkeypatch.setenv("MAINPID", str(other.pid))
+            polls: list[float] = []
 
-            def sleep(seconds: float) -> None:
+            def exits(seconds: float) -> None:
                 polls.append(seconds)
-                if len(polls) == 2:
-                    _ = other.communicate(b"\n")
+                _ = other.communicate(b"\n")
 
             with pytest.raises(host.Refused, match="exited"):  # so systemd fails the start at once
-                host.ready(settings, sleep=sleep)
-        assert len(polls) == 2
-        monkeypatch.setenv("MAINPID", str(os.getpid()))
-        host.ready(settings, sleep=sleep)
-        assert len(polls) == 2
+                host.ready(_settings(port), sleep=exits)  # this process holds the port, not that one
+            assert len(polls) == 1
+
+
+@pytest.mark.parametrize("command, module", [
+    ("serve", "serve"), ("ready", "ready"), ("reconcile", "reconcile"), ("confirm", "reconcile")])
+def test_each_unit_command_runs_its_step_and_returns_its_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, module: str,
+) -> None:
+    config = tmp_path / "router.yaml"
+    config.write_text(yaml.safe_dump(document()))
+    ran: list[bool] = []
+
+    def step(_router: object, *, confirm: bool = False) -> int:
+        ran.append(confirm)
+        if module != "reconcile":
+            raise host.Refused("no")
+        return 1
+
+    monkeypatch.setattr(f"krepis.router_host.__main__.{module}", step)
+    assert main([command, "--config", str(config)]) == 1
+    assert ran == [command == "confirm"]

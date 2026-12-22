@@ -9,7 +9,7 @@ from .settings import Deployment
 
 PROXY_UNIT = "litellm-proxy.service"
 RECONCILE_UNIT = "litellm-config-reconcile"
-#: Written by reconcile to its unit's RuntimeDirectory, which systemd empties after each run.
+#: What reconcile wants the proxy restarted for, written to its unit's RuntimeDirectory, which systemd empties after each run.
 RESTART_REQUEST = "restart"
 
 

@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import os
 import subprocess
 import sys
@@ -33,6 +32,7 @@ import yaml
 
 from krepis import reconcile_litellm_config
 from krepis.agent_slot.secret_files import ssm_secret
+from krepis.agent_slot.swap import atomic_json
 from krepis.check_router_config_provenance import ProvenanceError, read_stamp
 from krepis.model_registry import EGRESS_PLACEHOLDER_DEFAULT, EGRESS_PLACEHOLDER_ENV
 
@@ -40,6 +40,10 @@ from .render import PROXY_UNIT, RESTART_REQUEST
 from .settings import Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
+#: The environment this process runs from. It holds litellm too, is built once per release and is never
+#: upgraded in place, so its path identifies everything in it. Read once: a deploy can move the link in the
+#: path while this process runs.
+RELEASE = Path(sys.prefix).resolve()
 NOT_GENERATED = "hasn't been generated"
 #: What the running litellm was started with, beside the generated config.
 STARTED_WITH = "litellm_started_with.json"
@@ -105,15 +109,9 @@ def generate_config(router: Router) -> tuple[Path, bool]:
     return target, True
 
 
-def release() -> Path:
-    """The environment this process runs from. It holds litellm too, is built once per
-    release and is never upgraded in place, so its path identifies everything in it."""
-    return Path(sys.prefix).resolve()
-
-
 def base_environment(router: Router) -> dict[str, str]:
     """litellm and Prisma run the release's own programs by name, so its bin comes first."""
-    return {"HOME": os.path.expanduser("~"), "PATH": ":".join((str(release() / "bin"), *router.path))}
+    return {"HOME": os.path.expanduser("~"), "PATH": ":".join((str(RELEASE / "bin"), *router.path))}
 
 
 def ensure_prisma_client(router: Router, run: Callable[..., subprocess.CompletedProcess[str]]) -> None:
@@ -123,12 +121,12 @@ def ensure_prisma_client(router: Router, run: Callable[..., subprocess.Completed
         return
     except (OSError, subprocess.SubprocessError) as exc:
         failure = type(exc).__name__
-    log("prisma_client", str(release()), "failed", reason=failure)
+    log("prisma_client", str(RELEASE), "failed", reason=failure)
     raise Refused("the Prisma client could not be examined")
 
 
 def _ensure_prisma_client(router: Router, run: Callable[..., subprocess.CompletedProcess[str]]) -> None:
-    python = str(release() / "bin" / "python")
+    python = str(RELEASE / "bin" / "python")
     probe = partial(run, check=False, capture_output=True, text=True, env=base_environment(router),
                     timeout=PRISMA_TIMEOUT_S)
     first = probe([python, "-c", "from prisma import Prisma"])
@@ -156,13 +154,7 @@ def installed(router: Router) -> dict[str, object]:
     config = Path(router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
     return {"config": hashlib.sha256(config.read_bytes()).hexdigest(),
             "settings": hashlib.sha256(router.model_dump_json().encode()).hexdigest(),
-            "release": str(release())}
-
-
-def _write(path: Path, record: dict[str, object]) -> None:
-    staged = path.with_suffix(".new")
-    _ = staged.write_text(json.dumps(record), encoding="utf-8")
-    _ = staged.replace(path)
+            "release": str(RELEASE)}
 
 
 def _read(path: Path) -> dict[str, object]:
@@ -177,7 +169,6 @@ def _read(path: Path) -> dict[str, object]:
 def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
           execve: Callable[[str, list[str], dict[str, str]], NoReturn] = os.execve) -> NoReturn:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s [%(name)s] %(message)s")
     secrets = resolve_secrets(router, fetch or partial(ssm_secret, region=router.region))
     config, degraded = generate_config(router)
     if "DATABASE_URL" in secrets:
@@ -189,11 +180,11 @@ def serve(router: Router, *, fetch: Callable[[str], str] | None = None,
         "AWS_DEFAULT_REGION": router.region,
         **secrets,
     }
-    litellm = str(release() / "bin" / "litellm")
+    litellm = str(RELEASE / "bin" / "litellm")
     argv = [litellm, "--config", str(config), "--port", str(router.listen.port),
             "--host", str(router.listen.host)]
-    _write(Path(router.config_dir) / STARTED_WITH,
-           {**installed(router), "invocation": RUN_ID, "degraded": degraded})
+    atomic_json(Path(router.config_dir) / STARTED_WITH,
+                {**installed(router), "invocation": RUN_ID, "degraded": degraded})
     log("exec_litellm", litellm, "starting", config=str(config))
     try:
         execve(litellm, argv, env)
@@ -240,14 +231,14 @@ def _reconcile(router: Router, *, confirm: bool) -> str:
     now = installed(router)
     if all(started.get(name) == value for name, value in now.items()):
         return "current"
-    attempt = {"invocation": started.get("invocation"), "installed": now}
     if confirm:
-        if request.exists():
-            _write(directory / NOT_APPLIED, attempt)
+        # The request says what the restart was for; anything installed since then has not been tried yet.
+        if tried := _read(request):
+            atomic_json(directory / NOT_APPLIED, {"invocation": started.get("invocation"), "installed": tried})
         return "restart_not_applied"
-    if _read(directory / NOT_APPLIED) == attempt:
+    if _read(directory / NOT_APPLIED) == {"invocation": started.get("invocation"), "installed": now}:
         return "restart_not_applied"
-    request.touch()
+    atomic_json(request, now)
     return "restart_requested"
 
 

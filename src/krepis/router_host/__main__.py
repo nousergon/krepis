@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from krepis import host_cli
+import logging
+
+from krepis import host_cli, reconcile_litellm_config
 
 from .render import render
 from .serve import Refused, log, ready, reconcile, serve
@@ -27,4 +29,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Its messages quote the generator's own output, which can hold an input value. This package logs the
+    # outcome; `python -m krepis.generate_litellm_proxy_config --working-tree` run by hand shows the reason.
+    logging.getLogger(reconcile_litellm_config.__name__).disabled = True
     raise SystemExit(main())
