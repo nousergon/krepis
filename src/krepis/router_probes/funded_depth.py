@@ -46,17 +46,17 @@ from typing import Annotated, cast
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from krepis.model_registry import EXCLUDED_STATUSES, Registry, entry_reachable_from
+from krepis.safe_errors import start_logging
 
 from ._common import (
     Account,
     HostIO,
     Unmeasured,
-    failure,
+    cause,
     live_io,
     load_registry,
     log_step,
     run_stamp,
-    start_logging,
     wire_routes,
     write_rows,
 )
@@ -162,7 +162,7 @@ def probe_entries(pop: Population, serve: Callable[[str], tuple[str, int]]) -> l
             verdict, status = serve(model)
             detail = "" if status else f"no answer from the router: {verdict}"
         except Exception as exc:  # noqa: BLE001 - recorded as unmeasured, never as a verdict
-            verdict, status, detail = "", 0, f"probe raised {failure(exc)}"
+            verdict, status, detail = "", 0, f"probe raised {cause(exc)}"
         out.append({"model": model, "verdict": verdict if status else "not_probed", "http_status": status or None,
                     "detail": detail, "duration_s": round(time.monotonic() - started, 2)})
     return out
@@ -297,9 +297,9 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
          router: RouterIO | None = None) -> int:
     parser = argparse.ArgumentParser(description="Router funded-depth probe.")
     _ = parser.add_argument("--config", type=Path, required=True)
-    _ = parser.add_argument("--dry-run", action="store_true", help="probe; write, publish and alert nothing")
+    _ = parser.add_argument("--dry-run", action="store_true", help="ask the models, but do not write, publish or alert")
     args = parser.parse_args(argv)
-    start_logging()
+    start_logging("krepis.router_probes")
     check_io, check_id = None, ""
     try:
         settings = RouterProbeSettings.load(cast(Path, args.config))

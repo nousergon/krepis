@@ -44,7 +44,9 @@ from typing import Annotated, Literal, NamedTuple, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from krepis.agent_slot.live import atomic_text
 from krepis.model_registry import Registry, entry_transport, litellm_model
+from krepis.safe_errors import start_logging
 
 from ._common import (
     Account,
@@ -58,9 +60,7 @@ from ._common import (
     load_registry,
     read_state,
     run_stamp,
-    start_logging,
     wire_routes,
-    write_atomic,
 )
 from .settings import RouterProbeSettings
 
@@ -376,7 +376,7 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
         start = max(since + timedelta(days=1), closed - timedelta(days=MAX_DAYS - 1))
         days = [start + timedelta(days=n) for n in range((closed - start).days + 1)]
         if not dry_run and not state.exists():  # so that a first run that fails still owes its day
-            write_atomic(state, covered.model_dump_json())
+            atomic_text(state, covered.model_dump_json())
         registry = load_registry(settings)
         routes = wire_routes(registry)
         conn = io.connect()
@@ -410,16 +410,16 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
                           extra={"days": graded})
     if account.delivered:
         unmeasured = next((day for day in days if not account.measured(f"calls:{day}")), closed + timedelta(days=1))
-        write_atomic(state, Covered(since=since, through=unmeasured - timedelta(days=1), closed=closed).model_dump_json())
+        atomic_text(state, Covered(since=since, through=unmeasured - timedelta(days=1), closed=closed).model_dump_json())
     return payload, code
 
 
 def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None) -> int:
     parser = argparse.ArgumentParser(description="Router spend export.")
     _ = parser.add_argument("--config", type=Path, required=True)
-    _ = parser.add_argument("--dry-run", action="store_true", help="read and grade; write, publish and alert nothing")
+    _ = parser.add_argument("--dry-run", action="store_true", help="read and grade only: no export, state or check")
     args = parser.parse_args(argv)
-    start_logging()
+    start_logging("krepis.router_probes")
     check_io: HostIO | None = None
     try:
         settings = RouterProbeSettings.load(cast(Path, args.config))

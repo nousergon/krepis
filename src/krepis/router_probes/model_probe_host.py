@@ -62,23 +62,23 @@ from pydantic import (
 
 from krepis import model_probe as mp
 from krepis import model_registry as mr
+from krepis.agent_slot.live import atomic_text
+from krepis.safe_errors import start_logging
 
 from ._common import (
     Account,
     HostIO,
     State,
     Unmeasured,
+    cause,
     checked_dir,
     exclusive,
-    failure,
     live_io,
     load_registry,
     log_step,
     native_registry,
     read_state,
     run_stamp,
-    start_logging,
-    write_atomic,
     write_rows,
 )
 from .settings import AgentId, NativeLane, RouterProbeSettings
@@ -244,11 +244,11 @@ def prepare(settings: RouterProbeSettings, *, resolve: Callable[[str], Mapping[s
             if lane in settings.cli_lanes:
                 answer = resolve(lane)
                 request.update(prompt_channel=answer["prompt"], argv=tuple(cast("Sequence[str]", answer["argv"])))
-            write_atomic(requests / f"{lane}.json", LaneRequest.model_validate(request).model_dump_json())
+            atomic_text(requests / f"{lane}.json", LaneRequest.model_validate(request).model_dump_json())
             account.ok(lane)
         except Exception as exc:  # noqa: BLE001 - this lane goes unmeasured; publish reports it
-            account.unmeasured(lane, failure(exc))
-    write_atomic(requests / "cycle", cycle.model_dump_json())
+            account.unmeasured(lane, cause(exc))
+    atomic_text(requests / "cycle", cycle.model_dump_json())
     account.ok("cycle")
     return account
 
@@ -279,7 +279,7 @@ def run_lane(settings: RouterProbeSettings, lane: str, ask: Callable[[LaneReques
     except Exception as exc:  # noqa: BLE001 - no answer that could be graded; sent or not, it is not sent again
         reason = "cli_not_installed" if isinstance(exc, FileNotFoundError) else "agent_failed"
         out = result({"measured": False, "reason": reason, "thinking": "not_observed", "error": type(exc).__name__})
-    write_atomic(own / "result.json", out.model_dump_json())
+    atomic_text(own / "result.json", out.model_dump_json())
     return out
 
 
@@ -410,7 +410,7 @@ def publish(settings: RouterProbeSettings, io: HostIO, *, api: Callable[..., mp.
     code = account.finish(io, check_id=mp.CHECK_ID, label=LABEL, extra={
         "results": published, "registry_revision": revision, "krepis_version": _version()})
     if code != 2:  # everything owed was measured and delivered
-        write_atomic(last, Published(id=cycle.id, code=code).model_dump_json())
+        atomic_text(last, Published(id=cycle.id, code=code).model_dump_json())
     return code
 
 
@@ -447,7 +447,7 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
     _ = parser.add_argument("step", choices=("prepare", "agent", "native", "publish"))
     _ = parser.add_argument("agent_id", nargs="?")
     args = parser.parse_args(argv)
-    start_logging()
+    start_logging("krepis.router_probes")
     step = cast(str, args.step)
     check_io: HostIO | None = None
     try:

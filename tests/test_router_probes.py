@@ -11,7 +11,6 @@ import hashlib
 import json
 import logging
 import os
-import subprocess
 import sys
 import threading
 import urllib.request
@@ -22,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from krepis import alerts
 from krepis import model_probe as mp
 from krepis.router_probes import funded_depth as fd
 from krepis.router_probes import model_probe_host as host
@@ -55,6 +55,8 @@ REGISTRY = {
 def _isolated_environ(monkeypatch):
     """``export_router_env`` writes the process environment; keep it per test."""
     monkeypatch.setattr(os, "environ", os.environ.copy())
+    for module in (fd, host, se):  # it replaces every handler, pytest's included
+        monkeypatch.setattr(module, "start_logging", lambda own: None)
 
 
 class Recorder:
@@ -69,7 +71,7 @@ class Recorder:
                       alert=self._alert, get_secret=lambda name: "k")
 
     def _db(self):
-        sql, table = self.sql, self.rows
+        sql, table, pending = self.sql, self.rows, {}
 
         class Cursor:
             rowcount = 0
@@ -80,14 +82,14 @@ class Recorder:
                 if self.rowcount:  # the store's upsert: one row per (run_id, model)
                     assert "ON CONFLICT (run_id, model) DO UPDATE SET" in q
                     width = len(p) // self.rowcount
-                    table.update({tuple(p[i:i + 2]): p[i + 2:i + width] for i in range(0, len(p), width)})
+                    pending.update({tuple(p[i:i + 2]): p[i + 2:i + width] for i in range(0, len(p), width)})
 
         class Conn:
             def cursor(self):
                 return Cursor()
 
             def commit(self):
-                pass
+                table.update(pending)
 
             def rollback(self):
                 pass
@@ -312,6 +314,9 @@ CASES_NOT_MEASURED = {
     "spend_export/no price card": _export_case([_spend(), _spend(model="openai/m-chaos")]),
     **{f"spend_export/no {column}": _export_case([_spend(), _spend(**{column: None})])
        for column in ("status", "model", "model_group", "spend", "prompt_tokens", "completion_tokens")},
+    "spend_export/spend not finite": _export_case([_spend(), _spend(spend=float("inf"))]),
+    "spend_export/a zoned time of the next UTC day": _export_case(
+        [_spend(startTime=YESTERDAY.replace(hour=23, tzinfo=timezone(timedelta(hours=-5))))]),
     "spend_export/config": _bad_config(se),
 }
 
@@ -366,6 +371,27 @@ def test_a_check_the_store_did_not_confirm_is_not_published(tmp_path, monkeypatc
     rec, live = Recorder(), live_io(RouterProbeSettings.load(_settings(tmp_path)), "x")
     io = dataclasses.replace(rec.io(), publish_check=live.publish_check)
     assert fd.main(["--config", str(_settings(tmp_path))], io=io, router=_router(["alpha", "beta"], {})) == code
+
+
+@pytest.mark.parametrize(("sent", "delivered"), [
+    ({"sns": True, "tier": "page"}, True),
+    ({"sns": True, "tier": "notify-silent"}, False),  # that topic has no reader
+    ({"telegram": True}, True),
+    ({"digest": True}, True),
+    ({"digest": False}, False),
+    ({"dedup_skipped": True}, True),
+    ({"sns": True, "chat_cooldown_held": True}, True),  # a repeat of what a person already has
+    ({"event_emitted": True}, False),
+])
+def test_an_alert_no_person_can_read_is_not_delivered(tmp_path, monkeypatch, sent, delivered):
+    result = alerts.PublishResult(**{k: alerts.ChannelResult(ok=v) if k in ("sns", "telegram", "digest") else v
+                                     for k, v in sent.items()})
+    monkeypatch.setattr(alerts, "publish", lambda *a, **k: result)
+    account = Account(logging.getLogger("t"), "r")
+    live = live_io(RouterProbeSettings.load(_settings(tmp_path)), "x")
+    account.deliver("alert", lambda: live.alert("m", severity="warning", source="s", dedup_key="k", details_url=None))
+    assert account.coverage["unmeasured"].get("delivery of alert") == (
+        None if delivered else "no channel a person reads accepted the alert")
 
 
 @pytest.mark.parametrize("cli", ["funded_depth", "spend_export"])
@@ -472,14 +498,17 @@ def _request(base_url, *, path, timeout, **_):
 
 def test_a_router_that_gives_no_answer_is_unmeasured_not_unable_to_serve(tmp_path, monkeypatch):
     """Through the live adapter, against a closed port."""
+    keys = set()
     monkeypatch.setitem(sys.modules, "nousergon_lib.llm_endpoint_probe",
-                        SimpleNamespace(request=_request, classify=lambda status, body: "unreachable"))
+                        SimpleNamespace(request=lambda url, **k: keys.add(k["headers"].get("Authorization")) or _request(url, **k),
+                                        classify=lambda status, body: "unreachable"))
     rec, cfg = Recorder(), _settings(tmp_path, router_url="https://localhost:1")
     settings = RouterProbeSettings.load(cfg)
     router = dataclasses.replace(fd.live_router(settings, "k"), list_models=lambda: _offer("alpha", "beta"))
     record, code = fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
     assert (record["status"], code, rec.alerts) == ("error", 2, [])
     assert set(record["coverage"]["unmeasured"]) == {"alpha", "beta", "chaos", "group:low"}
+    assert keys == {"Bearer k"}
     assert fd.main(["--config", str(cfg)], io=rec.io()) == 2  # nor is an offer that never came
 
 
@@ -494,6 +523,7 @@ def _message(text):
 
 
 RIGHT = _events(_message("391"), {"type": "turn.completed", "usage": {"reasoning_output_tokens": 9}})
+NO_THINKING = _events(_message("391"), {"type": "turn.completed", "usage": {}})
 
 
 @pytest.mark.parametrize(("stdout", "measured", "reason"), [
@@ -569,10 +599,10 @@ def test_a_cycle_runs_each_lane_once_and_publishes_it(tmp_path):
     assert rows["codex-sub"]["thinking"] == "observed"
 
 
-@pytest.mark.parametrize(("text", "code"), [("391", 0), ("392", EXIT_FINDING)])
-def test_a_repeated_publish_keeps_the_first_result_and_exit_code(tmp_path, text, code):
+@pytest.mark.parametrize(("stdout", "code"), [(RIGHT, 0), (NO_THINKING, EXIT_FINDING)])
+def test_a_repeated_publish_keeps_the_first_result_and_exit_code(tmp_path, stdout, code):
     lanes, probed, rec = Lanes(tmp_path), [], Recorder()
-    assert (lanes.prepare(), lanes.agent(), lanes.native(Native(text=text))) == (0, 0, code)
+    assert (lanes.prepare(), lanes.agent(stdout), lanes.native()) == (0, code, 0)
     assert lanes.publish()[0] == code
     api = lambda mid, entry, exec_context: probed.append(mid)
     assert lanes.step("publish", io=rec.io(), api=api) == code
@@ -586,11 +616,11 @@ def _break_at(monkeypatch, step, error):
     """Makes the next publish die or fail at *step*; returns its ``(io changes, api)``."""
     def fail(*_, **__):
         raise error
-    real = host.write_atomic
+    real = host.atomic_text
     if step == "load_registry":
         monkeypatch.setattr(host, "load_registry", fail)
     if step == "published.json":
-        monkeypatch.setattr(host, "write_atomic", lambda path, text: fail() if path.name == step else real(path, text))
+        monkeypatch.setattr(host, "atomic_text", lambda path, text: fail() if path.name == step else real(path, text))
     return {"connect": {"connect": fail}, "check": {"publish_check": fail}}.get(step, {}), fail if step == "probe" else _answers()
 
 
@@ -608,10 +638,12 @@ def test_a_publish_that_died_or_failed_at_any_step_is_done_again_under_the_same_
         else:
             assert first() == 2 and all(c["status"] == "error" for c in rec.checks[-1:])
     assert not (lanes.state / "requests" / "published.json").exists()
-    assert lanes.step("publish", io=rec.io(), api=_answers()) == 0
+    later = datetime.now(timezone.utc) + timedelta(seconds=5)
+    assert host.publish(RouterProbeSettings.load(lanes.cfg), rec.io(), api=_answers(), now=later) == 0
     assert rec.checks[-1]["status"] == "ok" and len(client.sent) == 1
-    # One set of rows, whichever attempts wrote them.
-    assert len(rec.rows) == len({model for _, model in rec.rows}) == len(rec.checks[-1]["extra"]["results"])
+    # One set of rows under the cycle's id, whichever attempts wrote them.
+    run_id = "ec2/" + json.loads((lanes.state / "requests" / "cycle").read_text())["id"]
+    assert set(rec.rows) == {(run_id, r["id"]) for r in rec.checks[-1]["extra"]["results"]}
 
 
 @pytest.mark.parametrize("cli", ["model_probe", "spend_export"])
@@ -865,48 +897,6 @@ def test_no_secret_reaches_a_log_row_artifact_check_or_state_file(tmp_path, leak
     assert [t for t in SENTINEL_TEXTS if t in out] == []
 
 
-#: Stand-ins for the installed libraries: they fail, and log, the way the real ones do.
-LIBRARIES = {
-    "boto3.py": """
-class ClientError(Exception): pass
-class _Client:
-    def __getattr__(self, name):
-        def call(**kw): raise ClientError("AccessDenied: token SENTINEL")
-        return call
-def client(*a, **kw): return _Client()
-""",
-    "nousergon_lib/__init__.py": "",
-    "nousergon_lib/fleet_check_result.py": """
-import logging
-def build(**kw): return kw
-def emit(envelope):
-    import boto3
-    try:
-        boto3.client("s3").put_object()
-    except Exception:
-        logging.getLogger(__name__).warning("could not publish to SENTINEL", exc_info=True)
-        return None
-""",
-}
-
-
-@pytest.mark.parametrize("argv", [["funded_depth"], ["model_probe_host", "publish"], ["spend_export"]])
-def test_a_library_that_logs_a_failed_publish_leaks_no_text_from_the_process(tmp_path, argv):
-    for name, text in LIBRARIES.items():
-        path = tmp_path / "lib" / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text.replace("SENTINEL", SENTINEL))
-    path = os.pathsep.join([str(tmp_path / "lib"), *sys.path])
-    done = subprocess.run([sys.executable, "-m", f"krepis.router_probes.{argv[0]}", "--config", str(_settings(tmp_path)),
-                           *argv[1:]], capture_output=True, text=True, check=False, cwd=tmp_path,
-                          env={**os.environ, "PYTHONPATH": path})
-    out = done.stdout + done.stderr
-    assert done.returncode == 2 and SENTINEL not in out and "Traceback" not in out
-    lines = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
-    assert {"ClientError"} == {line["error"] for line in lines if line.get("at", "").startswith("nousergon_lib.")}
-    assert "delivery of check" in lines[-1]["summary"]
-
-
 # --- spend export ------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", ["low", "low-alpha", "low-cap-streaming", "low-cap-streaming-tool_choice", "alpha"])
@@ -1030,9 +1020,9 @@ def test_a_day_whose_run_died_or_failed_is_graded_by_the_next_one(tmp_path, monk
     def fail(*_, **__):
         raise error
     with monkeypatch.context() as broken:
-        rec, real = Recorder(), se.write_atomic
+        rec, real = Recorder(), se.atomic_text
         if step == "covered_through":  # the write after the check, not the one that opens a first run
-            broken.setattr(se, "write_atomic", lambda path, text: fail() if rec.checks else real(path, text))
+            broken.setattr(se, "atomic_text", lambda path, text: fail() if rec.checks else real(path, text))
             changes = {}
         else:
             changes = {step: fail}
@@ -1093,10 +1083,3 @@ def test_settings_are_the_one_home_of_router_env(tmp_path):
     for bad in ({"exec_context": "mars"}, {"cli_lanes": {"a": ()}, "skipped_lanes": {"a": "why"}}):
         with pytest.raises(ValueError):
             RouterProbeSettings.model_validate({**settings.model_dump(), **bad})
-
-
-def test_a_crash_never_exits_with_the_finding_code(tmp_path):
-    """Units accept the finding code, so an uncaught error must not produce it."""
-    script = tmp_path / "crash.py"
-    script.write_text("raise RuntimeError('record not written')")
-    assert subprocess.run([sys.executable, str(script)], capture_output=True, check=False).returncode != EXIT_FINDING

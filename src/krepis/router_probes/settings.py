@@ -59,9 +59,10 @@ class RouterProbeSettings(_Strict):
     results_bucket: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")]
     funded_depth_prefix: Prefix
     spend_export_prefix: Prefix
-    #: State kept between runs. The host provides, each owned by the user that
-    #: writes it, mode 0755: ``requests`` (prepare and publish), ``results``
-    #: (root or publish), ``results/<lane>`` (that lane) and ``spend`` (export).
+    #: State kept between runs. The host provides, mode 0755, each owned by the
+    #: user that writes it: ``requests`` (prepare and publish), ``results`` (root
+    #: or publish), ``results/<lane>`` (that lane) and ``spend`` (export). One
+    #: step's user reads another's file, so units keep the default umask 0022.
     state_dir: Path
     request_timeout_s: float = Field(gt=0, le=600)
     #: Console page an alert links to; omitted means alerts carry the record URI only.

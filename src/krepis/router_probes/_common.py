@@ -23,9 +23,9 @@ from krepis.generate_litellm_proxy_config import (
     capability_subsets,
     generate,
 )
-from krepis.llm_errors import http_status_of
 from krepis.model_registry import Registry, entry_transport, litellm_model
 from krepis.model_registry import load_registry as _load_registry
+from krepis.safe_errors import failure, invalid_fields
 
 from .settings import RouterProbeSettings
 
@@ -41,44 +41,17 @@ def log_step(logger: logging.Logger, step: str, *, run_id: str, outcome: str, **
                            sort_keys=True, default=str))
 
 
-class _LogLine(logging.Formatter):
-    """Our own steps as they are. From a library's record, whose text and traceback can
-    quote a secret or a provider body, only who logged, where, and the exception's type."""
-
-    def format(self, record: logging.LogRecord) -> str:
-        if record.name.startswith(f"{__package__}."):
-            return record.getMessage()
-        error = record.exc_info[0] if record.exc_info else None
-        return json.dumps({"step": "library log", "outcome": record.levelname, "error": error and error.__name__,
-                           "at": f"{record.name}:{record.lineno}"}, sort_keys=True)
-
-
-def start_logging() -> None:
-    """For a process entry point: every logger ends in the one handler above."""
-    handler = logging.StreamHandler()
-    handler.setFormatter(_LogLine())
-    logging.basicConfig(level=logging.WARNING, handlers=[handler])
-    logging.getLogger(__package__).setLevel(logging.INFO)
-
-
 class Unmeasured(RuntimeError):
     """Input a run could not examine. The text is ours (codes, table and column names), so it is publishable."""
 
 
-def failure(exc: BaseException) -> str:
-    """Class names, SQLSTATE, HTTP status and settings field names only: a driver,
-    HTTP or validation message can quote a DSN, a header or a provider body."""
+def cause(exc: BaseException) -> str:
+    """What a record may say about *exc*: our own refusal, or types, places and settings field names."""
     if isinstance(exc, Unmeasured):
         return str(exc)
-    out = " from ".join(type(e).__name__ for e in (exc, exc.__cause__) if e is not None)
-    state: object = getattr(exc, "pgcode", None)
-    if state:
-        return f"{out}, SQLSTATE {state}"
     if isinstance(exc, ValidationError):
-        fields = {str(e["loc"][0]) for e in exc.errors() if e["loc"]} & set(RouterProbeSettings.model_fields)
-        return f"{out} ({', '.join(sorted(fields))})" if fields else out
-    status = http_status_of(exc)
-    return f"{out}, HTTP {status}" if status else out
+        return f"ValidationError ({invalid_fields(exc, RouterProbeSettings)})"
+    return failure(exc)
 
 
 def _checked(registry: Registry) -> Registry:
@@ -150,14 +123,6 @@ def checked_dir(path: Path, owners: Collection[int] | None = None) -> Path:
     return path
 
 
-def write_atomic(path: Path, text: str) -> None:
-    """World-readable: another step's user reads it."""
-    tmp = path.with_name(f"{path.name}.tmp")
-    _ = tmp.write_text(text)
-    tmp.chmod(0o644)
-    _ = tmp.replace(path)
-
-
 class State(BaseModel):
     """One small JSON document a step leaves for a later step or run."""
 
@@ -218,7 +183,7 @@ class Account:
     def refused(cls, logger: logging.Logger, run_id: str, exc: BaseException) -> Account:
         """The account of a run whose input could not be read, so nothing else is known to be owed."""
         account = cls(logger, run_id, ["input"])
-        account.unmeasured("input", failure(exc))
+        account.unmeasured("input", cause(exc))
         return account
 
     def owe(self, item: str) -> None:
@@ -261,7 +226,7 @@ class Account:
         try:
             _ = write()
         except Exception as exc:  # noqa: BLE001 - surfaced on the check, so an outage costs one record, not the run
-            self._undelivered[f"delivery of {item}"] = failure(exc)
+            self._undelivered[f"delivery of {item}"] = cause(exc)
 
     @property
     def delivered(self) -> bool:
@@ -402,6 +367,7 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
     import boto3  # pyright: ignore[reportMissingTypeStubs]
 
     from krepis.agent_slot.metrics import connect_store
+    from krepis.alert_tiers import TIER_PAGE
     from krepis.alerts import publish
     from krepis.secrets import get_secret
 
@@ -423,8 +389,12 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
             raise Unmeasured("the check store did not confirm the write")
 
     def alert(message: str, *, severity: str, source: str, dedup_key: str, details_url: str | None) -> None:
-        _ = publish(message, severity=severity, source=source, dedup_key=dedup_key,
-                    dedup_window_min=60 * 12, details_url=details_url)
+        sent = publish(message, severity=severity, source=source, dedup_key=dedup_key,
+                       dedup_window_min=60 * 12, details_url=details_url)
+        # A repeat is held because a person already has it. Below the page tier the topic has no reader.
+        if not (sent.dedup_skipped or sent.chat_cooldown_held or sent.telegram.ok
+                or (sent.digest is not None and sent.digest.ok) or (sent.sns.ok and sent.tier == TIER_PAGE)):
+            raise Unmeasured("no channel a person reads accepted the alert")
 
     def secret(name: str) -> str:
         return str(get_secret(name, required=True))
