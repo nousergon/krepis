@@ -1,0 +1,13 @@
+{
+  "predecessor": "check_retired_callsites.py",
+  "argv": [
+    "--registry",
+    "LLM_CALLSITE_REGISTRY.yaml",
+    "--repo-root",
+    "app=app"
+  ],
+  "changes": [],
+  "returncode": 1,
+  "stdout": "retired rows: 1 | repos named: 1\n  ✗ app: 1 reference(s) to retired call sites:\n      src/extra.py:1: 'ask_gone' (retired row 'gone') — ask_gone()\n\nA retired call site must have NO reference left in its repo — source or tests.\nEither finish the retirement (delete the code and its tests), or, if the reference is a test that GU...\nDo not re-flip the row to `active` to quiet this: a test caller is not liveness — that is the §2 mis...",
+  "stderr": ""
+}

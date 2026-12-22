@@ -1,0 +1,113 @@
+# Synthetic. Every field of krepis.callsite_registry.CallsiteRegistryDocument
+# appears here at least once: tests/test_registry_checks.py breaks each in turn.
+schema_version: 1
+callsites:
+  - id: writer
+    status: active
+    repo: app
+    file: src/writer.py + src/prompts.py
+    function: Writer.write
+    provider: example-one
+    model: high group
+    transport: krepis_llm
+    model_group: high
+    callsite_id: writer
+    context_delivery: {mechanism: prompt_template, source: src/prompts.py, summary: Synthetic.}
+    cache: {bucket: 2, hit_rate_floor: 0.5, floor_status: measured, ttl: 5m, why: Synthetic.}
+    dlp_coverage:
+      mechanism: egress_proxy
+      tier: custodial
+      execution_host: ec2
+      execution_target: example-service
+      execution_host_established: Synthetic.
+      proxy_port: 32100
+      upstream_host: api.example.com
+    pinned_model: alpha
+    pin_reason: Synthetic.
+    unpin_trigger: '2099-01-01'
+    addressing: pinned_registry_entry
+    trace_capture: full
+    grounded_output: required
+    requires_forced_tool_call: true
+    requires_streaming: true
+    requires_batches: true
+    router_consumer: false
+    router_consumer_reason: Synthetic.
+    fan_out_serialization: {status: serialized, reason: Synthetic.}
+    notes: Synthetic.
+  - id: carved
+    status: active
+    repo: app
+    file: src/carved.py
+    function: carve
+    provider: openrouter
+    model: example/carved
+    transport: openai_sdk
+    model_group: none
+    context_delivery: {mechanism: none, source: none, summary: none}
+    cache: {bucket: 3, hit_rate_floor: null, floor_status: not_applicable, ttl: n/a, why: Synthetic.}
+    dlp_coverage:
+      mechanism: none
+      tier: voluntary
+      execution_host: unknown
+      establish_by: 2099-01-01
+      exempt_reason: Synthetic.
+      reexam: 2099-01-01
+    openrouter_carveout: {reason: Synthetic., tracking_issue: example-I1, reexam: 2099-01-01}
+    inference_necessity:
+      status: justified
+      reason: Synthetic.
+      tracking_issue: example-I1
+      capability: Synthetic.
+      alternatives_assessed: [{approach: Rules., inadequate_because: Synthetic.}]
+      evidence: Synthetic.
+      residual_scope: Synthetic.
+      authority: Synthetic.
+      io_contract: Synthetic.
+      quality_baseline: Synthetic.
+      owner: Owner
+      reexam: 2099-01-01
+      removal_condition: Synthetic.
+    trace_capture: "off"
+    trace_capture_reason: Synthetic.
+    grounded_output: not_factual
+    grounded_output_reason: Synthetic.
+  - id: planned
+    status: pending
+    pending_reason: Synthetic.
+    repo: app
+    file: src/planned.py
+    function: plan
+    provider: example-one
+    model: ultra group
+    transport: krepis_router
+    model_group: ultra
+    context_delivery: {mechanism: none, source: none, summary: none}
+    cache: {bucket: 1, hit_rate_floor: null, floor_status: pending_measurement, ttl: 1h, why: Synthetic.}
+    dlp_coverage:
+      {mechanism: egress_proxy, tier: custodial, execution_host: ec2, proxy_port: 32100, upstream_host: api.example.com}
+  - id: gone
+    status: retired
+    retired_reason: Synthetic.
+    retired_date: 2026-01-01
+    repo: app
+    file: src/gone.py
+    function: ask_gone / Asker / run -> shared_helper
+    provider: none
+    model: none
+    transport: none
+    model_group: none
+    context_delivery: {mechanism: none, source: none, summary: none}
+    cache: {bucket: n/a, hit_rate_floor: null, floor_status: not_applicable, ttl: n/a, why: Retired.}
+    dlp_coverage: {mechanism: none, execution_host: n/a, exempt_reason: Retired.}
+_custodial_exceptions:
+  - id: writer-key
+    repo: app
+    path: src/writer.py
+    function: client
+    provider_key: EXAMPLE_KEY
+    client_type: ExampleClient
+    classification: chokepoint
+    reason: Synthetic.
+    blocking_issue: example-I1
+    re_exam: 2099-01-01

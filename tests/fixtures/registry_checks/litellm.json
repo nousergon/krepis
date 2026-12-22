@@ -1,0 +1,15 @@
+{
+  "alpha-model": {
+    "input_cost_per_token": 0.00004125,
+    "output_cost_per_token": 0.00008925,
+    "cache_read_input_token_cost": 0.0000045,
+    "max_input_tokens": 12000,
+    "max_output_tokens": 12000
+  },
+  "delta-model": {
+    "input_cost_per_token": 0.000001,
+    "output_cost_per_token": 0.0000015,
+    "max_input_tokens": 9000,
+    "max_output_tokens": 3000
+  }
+}

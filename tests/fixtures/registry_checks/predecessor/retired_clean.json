@@ -1,0 +1,13 @@
+{
+  "predecessor": "check_retired_callsites.py",
+  "argv": [
+    "--registry",
+    "LLM_CALLSITE_REGISTRY.yaml",
+    "--repo-root",
+    "app=app"
+  ],
+  "changes": [],
+  "returncode": 0,
+  "stdout": "retired rows: 1 | repos named: 1\n  ✓ app: clean (1 retired symbol(s) checked)\n\nAll retired call sites are unreferenced.",
+  "stderr": ""
+}

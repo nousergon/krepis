@@ -1,7 +1,17 @@
+# Synthetic rates.
 cards:
-  - model_name: sample-model
+  - model_name: alpha
     effective_from: 2026-01-01
-    input_per_1m: 100
-    output_per_1m: 120
-    cache_read_per_1m: 0
-    cache_create_per_1m: 0
+    input_per_1m: 41.25
+    output_per_1m: 89.25
+    cache_read_per_1m: 4.5
+    cache_create_per_1m: 50.0
+    cache_create_1h_per_1m: 80.0
+  - model_name: beta
+    effective_from: 2026-01-01
+    input_per_1m: 2.0
+    output_per_1m: 3.0
+    cache_read_per_1m: 0.5
+    cache_create_per_1m: 2.0
+tool_fees:
+  - {tool_name: gamma, effective_from: 2026-01-01, per_1k_requests_usd: 7.0}

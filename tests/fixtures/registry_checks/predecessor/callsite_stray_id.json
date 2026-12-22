@@ -1,0 +1,12 @@
+{
+  "predecessor": "validate_llm_callsite_registry.py",
+  "argv": [
+    "--drift",
+    "--sibling-repo",
+    "app=app"
+  ],
+  "changes": [],
+  "returncode": 1,
+  "stdout": "inference_necessity (active rows): justified 1 · unresolved 0 · not_applicable 0 · unrecorded 1 of 2...\ntrace_capture (active rows): full 1 · hash_only 0 · off 1 · undeclared 0 of 2\ngrounded_output (active rows): not_factual 1 · required 1 · undeclared 0 of 2\n✅ LLM_CALLSITE_REGISTRY.yaml OK — 4 callsite(s); same-repo (drift-checkable): 0\nRunning drift checks...\n  ✓ drift ok: writer (src/writer.py + src/prompts.py)\n  ✓ drift ok: carved (src/carved.py)\n  ✓ drift ok: planned (src/planned.py)\n  ✓ drift ok: gone (retired; src/gone.py removed)\n✅ All 4 drift check(s) passed.\nRunning emitted-id check...\n  ⏳ emitted-id grandfathered: app/src/writer.py:2 'unlisted-site' (under review)",
+  "stderr": "  ❌ emitted-id unregistered: app/src/extra.py:1 emits 'stray'\n❌ LLM_CALLSITE_REGISTRY.yaml validation failure:\n   emitted-id check: 1 literal callsite id(s) with no registry row, 0 stale grandfather entr(ies). S..."
+}

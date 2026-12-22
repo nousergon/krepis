@@ -1,0 +1,10 @@
+schema_version: 1
+openrouter_exempt_repositories: [other]
+extra_providers: [openrouter]
+custodial_hosts: [ec2]
+proxy_reachable_hosts: [laptop, ec2]
+target_required_hosts: [lambda]
+compelled_enabled: false
+delegated_registries: {app: callsites.yaml}
+grandfathered_ids: {app: {unlisted-site: Its row is under review.}}
+shared_symbols: [shared_helper]

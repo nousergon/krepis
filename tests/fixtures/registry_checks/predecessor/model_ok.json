@@ -1,0 +1,8 @@
+{
+  "predecessor": "validate_llm_model_registry.py",
+  "argv": [],
+  "changes": [],
+  "returncode": 0,
+  "stdout": "LLM_MODEL_REGISTRY.yaml OK — 6 models, 3 groups; structural validation only.",
+  "stderr": "NOTE: native group 'native-content': 1 active candidate(s), processors=['example-processor']; qualif...\nNOTE: group 'high' servable-entry count = 2 ['alpha', 'beta']; forced-tool-call-capable = 2 ['alpha'...\nNOTE: group 'ultra' servable-entry count = 2 ['delta', 'gamma']; forced-tool-call-capable = 2 ['delt...\nNOTE: group 'high' tool_choice-capable chain depth = 2 ['alpha', 'beta']; providers = 2 ['example-on...\nNOTE: group 'ultra' tool_choice-capable chain depth = 2 ['gamma', 'delta']; providers = 2 ['example-...\nNOTE: group 'high' streaming-capable chain depth = 2 ['alpha', 'beta']; providers = 2 ['example-one'...\nNOTE: group 'ultra' streaming-capable chain depth = 2 ['gamma', 'delta']; providers = 2 ['example-on...\nNOTE: group 'high' batches-capable chain depth = 2 ['alpha', 'beta']; providers = 2 ['example-one',...\nNOTE: group 'ultra' batches-capable chain depth = 2 ['gamma', 'delta']; providers = 2 ['example-one'..."
+}

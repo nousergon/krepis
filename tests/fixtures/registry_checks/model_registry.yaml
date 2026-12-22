@@ -1,0 +1,209 @@
+# Synthetic. Every field of krepis.model_registry.ModelRegistryDocument appears here
+# at least once: tests/test_registry_checks.py breaks each one in turn.
+schema_version: 1
+models:
+  - id: alpha
+    name: Alpha
+    provider: example-one
+    route: egress_proxy
+    model: alpha-model
+    status: active
+    api_key_env: EGRESS_PROXY_PLACEHOLDER
+    api_base: http://127.0.0.1:32100
+    upstream_host: api.example.com
+    native_egress: false
+    chaos_probe: false
+    execution_transport: api
+    reachable_from: [laptop, ec2, lambda, ci]
+    endpoints: {openai: "http://127.0.0.1:32100", anthropic: "http://127.0.0.1:32100/anthropic"}
+    params:
+      max_tokens: 1000
+      structured_outputs: true
+      reasoning: {exclude: true, effort: low}
+      thinking: {type: disabled}
+      cache_control: true
+    capabilities:
+      web_search: false
+      tool_choice: true
+      prompt_caching: false
+      automatic_prefix_caching: true
+      batches: true
+      streaming: true
+      cache_min_tokens: 512
+      cache_min_tokens_source: measured
+      cache_ttl_seconds: 300
+    cost_per_1m_input: 41.25
+    cost_per_1m_output: 89.25
+    cost_per_1m_cache_read: 4.5
+    max_context_tokens: 12000
+    max_output_tokens: 1001
+    pricing_overrides: {max_output_tokens: The catalogue repeats the context window.}
+    rpm: 60
+    tpm: 1000000
+    thinking:
+      wire: openai
+      default: low
+      levels: [low]
+      params: {low: {reasoning_effort: low}}
+      source: https://example.com/thinking
+    group: high
+    group_role: primary
+    notes: Synthetic.
+  - id: beta
+    name: Beta
+    provider: example-two
+    route: openrouter
+    model: example/beta
+    status: active
+    api_key_env: OPENROUTER_API_KEY
+    openrouter_provider_pinning: {only: [example]}
+    reachable_from: [laptop, ec2, lambda, ci]
+    endpoints: {openai: "https://example.com/api"}
+    params: {max_tokens: 1000}
+    capabilities:
+      web_search: false
+      tool_choice: true
+      prompt_caching: false
+      automatic_prefix_caching: false
+      batches: true
+      streaming: true
+      cache_min_tokens: null
+      cache_ttl_seconds: null
+    cost_per_1m_input: 2.0
+    cost_per_1m_output: 3.0
+    max_context_tokens: 8000
+    max_output_tokens: 2000
+    thinking: unknown
+    group: high
+    group_role: fallback
+  - id: gamma
+    name: Gamma
+    provider: example-one
+    route: direct
+    model: alpha-model
+    status: active
+    api_key_env: EGRESS_PROXY_PLACEHOLDER
+    reachable_from: [laptop, ec2, lambda, ci]
+    endpoints: {openai: "https://example.com/api"}
+    params: {max_tokens: 1000}
+    capabilities:
+      web_search: false
+      tool_choice: true
+      prompt_caching: false
+      automatic_prefix_caching: true
+      batches: true
+      streaming: true
+      cache_min_tokens: 512
+      cache_min_tokens_source: measured
+      cache_ttl_seconds: null
+    cost_per_1m_input: 41.25
+    cost_per_1m_output: 89.25
+    cost_per_1m_cache_read: 4.5
+    max_context_tokens: 12000
+    max_output_tokens: 12000
+    thinking: unknown
+    group: ultra
+    group_role: primary
+  - id: delta
+    name: Delta
+    provider: example-two
+    route: direct
+    model: delta-model
+    status: active
+    api_key_env: EGRESS_PROXY_PLACEHOLDER
+    reachable_from: [laptop, ec2, lambda, ci]
+    endpoints: {openai: "https://example.com/api"}
+    params: {max_tokens: 1000}
+    capabilities:
+      web_search: false
+      tool_choice: true
+      prompt_caching: false
+      automatic_prefix_caching: false
+      batches: true
+      streaming: true
+      cache_min_tokens: null
+      cache_ttl_seconds: null
+    cost_per_1m_input: 1.0
+    cost_per_1m_output: 1.5
+    max_context_tokens: 9000
+    max_output_tokens: 3000
+    thinking: unknown
+    group: ultra
+    group_role: fallback
+  - id: old
+    name: Old
+    provider: example-one
+    route: direct
+    model: old-model
+    status: deprecated
+    api_key_env: EGRESS_PROXY_PLACEHOLDER
+    reachable_from: [laptop]
+    endpoints: {openai: "https://example.com/api"}
+    params: {max_tokens: 1000}
+    capabilities: {web_search: false, tool_choice: false, prompt_caching: false, automatic_prefix_caching: false, batches: false}
+    excluded_from_group: high
+    excluded_from_group_reason: Superseded.
+model_groups:
+  high: [alpha, beta]
+  ultra: [gamma, delta]
+group_visibility:
+  high: {public: alpha, private: beta}
+group_disjointness_exemptions:
+  - groups: [high, ultra]
+    provider: example-one
+    model: alpha-model
+    ruled_by: Owner
+    ruled: 2026-01-01
+    expires: 2099-01-01
+    reason: Synthetic exception.
+provider_billing:
+  example-one:
+    billing_model: prepaid
+    ssm_key: /example/key
+    dashboard: https://example.com/billing
+    manual_check_required: false
+    typical_weekly_usd: 1.0
+    headroom_floor_multiple: 3
+    headroom_floor_usd_fallback: 5.0
+    balance_api:
+      available: true
+      reason: Synthetic.
+      endpoint: https://example.com/balance
+      method: GET
+      auth: bearer
+      headroom_field: balance.total
+      notes: Synthetic.
+native_registry:
+  schema_version: 1
+  models:
+    - id: native-one
+      name: Native one
+      provider: example-one
+      model: native-model
+      status: active
+      execution_transport: native
+      router_qualified: true
+      native:
+        schema_version: 1
+        adapter_id: example-adapter
+        processors: [example-processor]
+        execution_class: content
+        billing: subscription
+        deployment_ref: example-deployment
+        qualification_ref: example-qualification
+        served_models: [native-model]
+  model_groups: {native-content: [native-one]}
+agent_registry:
+  schema_version: 1
+  agents:
+    - id: agent-one
+      name: Agent one
+      kind: agent
+      family: example
+      provider: example-one
+      status: active
+      billing: subscription
+      credential_type: example_login
+      runs_via: {argv: [agent, exec], prompt: stdin}
+  agent_groups: {agents: [agent-one]}
+  plans: {example-plan: agent-one}

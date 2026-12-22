@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Callable, cast
 
 from krepis import model_registry as _mr
-from krepis._registry_check_inputs import model_document, read_input
 from krepis.model_registry import RegistryMapping
 from krepis.router import resolve_router_credential
 
@@ -141,7 +140,7 @@ def _post(
         method="POST",
     )
     with _urlopen_retrying(req, timeout) as resp:
-        return read_input(url, lambda: resp.read().decode(), model_document, format="json")
+        return cast("RegistryMapping", json.loads(resp.read().decode()))
 
 
 def _post_stream(

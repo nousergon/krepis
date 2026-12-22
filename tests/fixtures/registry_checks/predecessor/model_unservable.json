@@ -1,0 +1,36 @@
+{
+  "predecessor": "validate_llm_model_registry.py",
+  "argv": [],
+  "changes": [
+    [
+      "model_registry.yaml",
+      [
+        "models",
+        0,
+        "upstream_host"
+      ],
+      "gone.example.com"
+    ],
+    [
+      "ports.yaml",
+      [
+        "services",
+        0,
+        "status"
+      ],
+      "retired"
+    ],
+    [
+      "callsite_registry.yaml",
+      [
+        "callsites",
+        0,
+        "model_group"
+      ],
+      "ultra"
+    ]
+  ],
+  "returncode": 1,
+  "stdout": "",
+  "stderr": "NOTE: native group 'native-content': 1 active candidate(s), processors=['example-processor']; qualif...\nNOTE: group 'high' servable-entry count = 1 ['beta']; forced-tool-call-capable = 1 ['beta']; NOT ser...\nNOTE: group 'ultra' servable-entry count = 2 ['delta', 'gamma']; forced-tool-call-capable = 2 ['delt...\nNOTE: group 'high' tool_choice-capable chain depth = 2 ['alpha', 'beta']; providers = 2 ['example-on...\nNOTE: group 'ultra' tool_choice-capable chain depth = 2 ['gamma', 'delta']; providers = 2 ['example-...\nNOTE: group 'high' streaming-capable chain depth = 2 ['alpha', 'beta']; providers = 2 ['example-one'...\nNOTE: group 'ultra' streaming-capable chain depth = 2 ['gamma', 'delta']; providers = 2 ['example-on...\nNOTE: group 'high' batches-capable chain depth = 2 ['alpha', 'beta']; providers = 2 ['example-one',...\nNOTE: group 'ultra' batches-capable chain depth = 2 ['gamma', 'delta']; providers = 2 ['example-one'...\nLLM_MODEL_REGISTRY.yaml validation FAILED:\n   - alpha: endpoints.openai='http://127.0.0.1:32100' is declared reachable from 'ec2', but no activ...\n   - alpha: endpoints.anthropic='http://127.0.0.1:32100/anthropic' is declared reachable from 'ec2',...\n   - alpha: status: active and a member of a model group, but upstream_host 'gone.example.com' is no..."
+}
