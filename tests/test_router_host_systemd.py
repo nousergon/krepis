@@ -171,4 +171,4 @@ def test_the_unit_starts_restarts_recovers_and_stops_cleanly(store: Store, tmp_p
     assert (show("ActiveState"), show("Result")) == ("inactive", "success")
     assert not listening(port) and not Path("/run/litellm-proxy").exists()
     logged = journal()
-    assert '"reason": "ClientError' in logged and SECRET not in logged
+    assert '"outcome": "failed", "reason": "AccessDeniedException at' in logged and SECRET not in logged
