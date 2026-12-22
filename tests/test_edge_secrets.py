@@ -510,6 +510,10 @@ def test_a_file_that_a_person_put_there_is_not_undone(edge, store, capfd, start)
     assert refusal(capfd, store)["rollback"] == "unconfirmed"
     assert edge.live.read_bytes() == repair
     store["/example/alpha"] = "fresh-2"
+    capfd.readouterr()
+    assert edge(reload_command=["false"]) == 2  # it was replaced, so it is what the way back restores
+    assert refusal(capfd, store)["rollback"] == "unconfirmed"
+    assert edge.live.read_bytes() == edge.journal.read_bytes() == repair
     assert edge() == 0
     assert b"fresh\\-2" in edge.settled()
 

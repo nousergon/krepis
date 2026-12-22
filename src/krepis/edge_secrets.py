@@ -256,6 +256,11 @@ def _serves(config: Config, content: bytes | None, seconds: float = OVERLAP_SECO
     return generation is not None and _settles(config, generation, seconds)
 
 
+def _foreign(content: bytes | None, previous: bytes | None) -> bool:
+    """Whether a person put this file there after ``previous`` was journalled: it is not ours to undo."""
+    return content is not None and _generation(content) is None and content != previous
+
+
 def _attempt(config: Config, live: Path, journal: Path) -> bool:
     for path in (live, journal):
         _remove(path.with_suffix(".new"))
@@ -267,7 +272,7 @@ def _attempt(config: Config, live: Path, journal: Path) -> bool:
     if serving and found == render(owners, _generation(found) or ""):
         return False
     live.parent.mkdir(mode=0o700, exist_ok=True)
-    if not journal.exists():
+    if not journal.exists() or _foreign(found, _read(journal)):
         _write(journal, ABSENT if found is None else found)
     generation = token_hex(8)
     _write(live, render(owners, generation))
@@ -284,8 +289,7 @@ def _attempt(config: Config, live: Path, journal: Path) -> bool:
 def _roll_back(config: Config, live: Path, journal: Path) -> str:
     previous, candidate = _read(journal), _read(live)
     serving = _serves(config, candidate)
-    foreign = candidate is not None and _generation(candidate) is None and candidate != previous
-    if serving or previous is None or foreign:  # a person's file is not ours to undo
+    if serving or previous is None or _foreign(candidate, previous):
         return "served" if serving else "unconfirmed"
     kept = candidate if candidate and _run(config.test_command) else None
     if previous == ABSENT:
