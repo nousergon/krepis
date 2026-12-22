@@ -19,6 +19,7 @@ from typing_extensions import LiteralString
 
 Status = Literal["active", "deprecated", "unavailable", "pending"]
 Name = Annotated[str, Field(max_length=512, pattern=r"^\S(.*\S)?$")]
+Text = Annotated[str, Field(pattern=r"\S")]
 _Members = Annotated[List[Name], Field(min_length=1)]
 _Groups = Annotated[Dict[Name, _Members], Field(min_length=1)]
 SchemaVersion = Annotated[int, Field(ge=1, le=1)]
@@ -54,7 +55,7 @@ class ModelRow(Strict):
     group: Optional[Name] = None
     group_role: Optional[Literal["primary", "fallback"]] = None
     excluded_from_group: Optional[Name] = None
-    excluded_from_group_reason: Optional[Name] = None
+    excluded_from_group_reason: Optional[Text] = None
     api_key_env: Optional[Name] = None
     api_base: Optional[Name] = None
     upstream_host: Optional[Name] = None

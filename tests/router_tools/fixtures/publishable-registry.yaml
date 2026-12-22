@@ -27,7 +27,8 @@ models:
     params: {max_tokens: 1000}
     capabilities: *capabilities
     excluded_from_group: high
-    excluded_from_group_reason: Superseded.
+    excluded_from_group_reason: |
+      Superseded.
 model_groups:
   high: [alpha, beta]
 group_visibility:

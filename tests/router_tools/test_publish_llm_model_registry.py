@@ -182,7 +182,7 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
                                         "model_groups <0>.1 declares no home group"),
     "row excluded from an unknown group": (
         edited("excluded_from_group: high", "excluded_from_group: LEAKED"), "models.2 is excluded from an unknown group"),
-    "row excluded without a reason": (edited("excluded_from_group_reason: Superseded.", "notes: LEAKED"),
+    "row excluded without a reason": (edited("excluded_from_group_reason: |\n      Superseded.", "notes: LEAKED"),
                                       "models.2 needs both excluded_from_group and its reason"),
     "excluded row that is also a member": (
         edited("high: [alpha, beta]", "high: [alpha, beta, old]"), "models.2 is excluded from its group and also a member"),
