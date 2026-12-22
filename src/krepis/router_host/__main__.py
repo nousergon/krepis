@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import traceback
+from pathlib import Path
 
 from krepis import host_cli, reconcile_litellm_config
 
@@ -17,14 +19,21 @@ def main(argv: list[str] | None = None) -> int:
     deployment = host_cli.deployment(parser, args, Deployment, render)
     if deployment is None:
         return 0
-    if args.command in ("reconcile", "confirm"):
-        return reconcile(deployment.router, confirm=args.command == "confirm")
-    if args.command in ("serve", "ready"):
-        try:
-            (serve if args.command == "serve" else ready)(deployment.router)
-        except Refused as error:
-            log(args.command, deployment.router.venv, "refused", reason=str(error))
-            return 1
+    router = deployment.router
+    try:
+        if args.command in ("reconcile", "confirm"):
+            return reconcile(router, confirm=args.command == "confirm")
+        if args.command == "serve":
+            serve(router)
+        if args.command == "ready":
+            ready(router)
+    except Refused as error:
+        log(args.command, router.venv, "refused", reason=str(error))
+        return 1
+    except Exception as error:  # noqa: BLE001 - a traceback would put the exception's own text in the journal
+        frame = traceback.extract_tb(error.__traceback__)[-1]
+        log(args.command, router.venv, "crashed", reason=type(error).__name__, at=f"{Path(frame.filename).name}:{frame.lineno}")
+        return 1
     return 0
 
 

@@ -509,8 +509,27 @@ def test_the_proxy_is_ready_only_once_it_listens_itself(monkeypatch: pytest.Monk
             assert len(polls) == 1
 
 
-@pytest.mark.parametrize("command, module", [
-    ("serve", "serve"), ("ready", "ready"), ("reconcile", "reconcile"), ("confirm", "reconcile")])
+COMMANDS = [("serve", "serve"), ("ready", "ready"), ("reconcile", "reconcile"), ("confirm", "reconcile")]
+
+
+@pytest.mark.parametrize("command, module", COMMANDS)
+def test_a_unit_command_that_crashes_fails_and_logs_no_exception_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str, module: str,
+) -> None:
+    config = tmp_path / "router.yaml"
+    config.write_text(yaml.safe_dump(document()))
+
+    def step(_router: object, *, confirm: bool = False) -> int:
+        raise OSError(28, "LEAKED")  # such as a full disk when the start record is written
+
+    monkeypatch.setattr(f"krepis.router_host.__main__.{module}", step)
+    assert main([command, "--config", str(config)]) == 1
+    [line] = capsys.readouterr().err.splitlines()
+    assert "LEAKED" not in line
+    assert (json.loads(line)["outcome"], json.loads(line)["reason"]) == ("crashed", "OSError")
+
+
+@pytest.mark.parametrize("command, module", COMMANDS)
 def test_each_unit_command_runs_its_step_and_returns_its_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, module: str,
 ) -> None:
