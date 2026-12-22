@@ -7,8 +7,10 @@ runtime, so this writes them daily as gzipped JSON with an explicit
 :data:`TOKEN_FIELDS`), not a ``pg_dump`` and not LiteLLM's column names: a
 runtime swap re-points those maps and every field keeps its meaning. No key,
 key hash or key fragment is selected: a spend row names its caller by the
-key's alias. A mapped column that disappears from the live schema is
-reported, not silently dropped.
+key's alias. No text that a caller controls is copied: what it declares about a
+call is kept only in the shape of :data:`DECLARED`, and a failed call's names
+only when the registry knows them (:func:`known_names`). A mapped column that
+disappears from the live schema is reported, not silently dropped.
 
 Each run grades every UTC day that closed since the last day that was measured
 and delivered. A missed, unmeasured or undelivered day is graded again by the
@@ -29,13 +31,14 @@ status and the exit code.
 """
 from __future__ import annotations
 
-import argparse
 import gzip
+import hashlib
 import io as _io
 import json
 import logging
 import math
 import os
+import re
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -49,7 +52,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from krepis.agent_slot.live import atomic_text
 from krepis.model_registry import Registry, entry_transport, litellm_model
+from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
+from krepis.strict_config import json_document
 
 from ._common import (
     Account,
@@ -71,18 +76,20 @@ logger = logging.getLogger("krepis.router_probes.spend_export")
 
 CHECK_ID = "router-spend-export"
 LABEL = "Router spend export"
-#: 4: no key-derived field; a spend record names its caller in ``consumer``, the key's alias,
-#: the group it asked for whoever answered, and ``attempted_fallbacks``.
-SCHEMA_VERSION = 4
+#: 5: nothing a caller can write. ``end_user`` and ``run_id`` are gone (``trace_id`` joins a call
+#: to its run), ``request_id`` is ``request_id_sha256``, ``callsite_id``, ``trace_id`` and ``span_id``
+#: are null unless well-formed, and a failed call names only a group, model or provider we know and
+#: has no ``call_type`` or ``cache_hit``.
+SCHEMA_VERSION = 5
 SPEND_TABLE = "LiteLLM_SpendLogs"
 TOKEN_TABLE = "LiteLLM_VerificationToken"
 #: LiteLLM column -> our field. Their schema is theirs to change; ours is the contract.
 SPEND_FIELDS = {
-    "request_id": "request_id", "call_type": "call_type",
+    "request_id": "request_id_sha256", "call_type": "call_type",
     "spend": "spend_usd", "total_tokens": "tokens_total", "prompt_tokens": "tokens_prompt",
     "completion_tokens": "tokens_completion", "startTime": "started_at", "endTime": "ended_at",
     "model": "model_served", "model_group": "model_group_requested", "custom_llm_provider": "provider",
-    "cache_hit": "cache_hit", "end_user": "end_user", "status": "status",
+    "cache_hit": "cache_hit", "status": "status",
 }
 #: Key metadata only: never ``token`` (the key's hash) or ``key_name`` (its last characters).
 TOKEN_FIELDS = {
@@ -92,9 +99,12 @@ TOKEN_FIELDS = {
 }
 #: Read for attribution, never copied: an allowlist of keys inside them is.
 ATTRIBUTION_COLUMNS = ("metadata", "request_tags")
-ATTRIBUTION_FIELDS = ("callsite_id", "run_id", "trace_id", "span_id")
+#: What a request may declare about itself, and the one shape each is kept in: words joined into a
+#: program name, none long or mixed enough to be a token, and the W3C ids ``krepis.llm`` sends.
+_WORD = "[a-z]{1,16}[0-9]{0,3}"
+DECLARED = {"callsite_id": re.compile(rf"(?=.{{1,64}}\Z){_WORD}([._:/-]{_WORD})*"),
+            "trace_id": re.compile("[0-9a-f]{32}"), "span_id": re.compile("[0-9a-f]{16}")}
 CALLSITE_TAG = "callsite:"
-ATTRIBUTION_MAX_CHARS = 200
 #: Fewer calls than this in a day say too little to grade a group, or to call refused names a finding.
 TRAFFIC_MIN_CALLS = 10
 TRAFFIC_ERROR_SHARE = 0.10
@@ -116,9 +126,9 @@ class Cursor(Protocol):
 
 
 def _json(value: object) -> object:
-    if isinstance(value, (str, bytes, bytearray)):
+    if isinstance(value, str):
         try:
-            return cast(object, json.loads(value))
+            return json_document(value)
         except ValueError:
             return None
     return value
@@ -129,19 +139,23 @@ def _mapping(value: object) -> Mapping[str, object]:
     return cast("Mapping[str, object]", parsed) if isinstance(parsed, dict) else {}
 
 
-def _bounded(value: object) -> str | None:
-    return value if isinstance(value, str) and 0 < len(value) <= ATTRIBUTION_MAX_CHARS else None
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _declared(field: str, value: object) -> str | None:
+    return value if isinstance(value, str) and DECLARED[field].fullmatch(value) else None
 
 
 def attribution(metadata: object, request_tags: object) -> Record:
-    """The key alias the router recorded, and the call site, run and trace the
-    request declared; ``None`` per field it did not send."""
+    """The key alias the router recorded, and the call site and trace the request
+    declared; ``None`` per field it did not send in its shape."""
     declared = _mapping(_mapping(metadata).get("spend_logs_metadata"))
-    out: Record = {f: _bounded(declared.get(f)) for f in ATTRIBUTION_FIELDS}
-    out["consumer"] = _bounded(_mapping(metadata).get("user_api_key_alias"))
+    out: Record = {f: _declared(f, declared.get(f)) for f in DECLARED}
+    out["consumer"] = _text(_mapping(metadata).get("user_api_key_alias"))
     tags = _json(request_tags)
     if out["callsite_id"] is None and isinstance(tags, list):
-        out["callsite_id"] = next((_bounded(t[len(CALLSITE_TAG):]) for t in cast("list[object]", tags)
+        out["callsite_id"] = next((_declared("callsite_id", t[len(CALLSITE_TAG):]) for t in cast("list[object]", tags)
                                    if isinstance(t, str) and t.startswith(CALLSITE_TAG)), None)
     return out
 
@@ -189,30 +203,21 @@ def export_table(cur: Cursor, table: str, fields: Mapping[str, str],
             rec["attempted_fallbacks"] = fallbacks if type(fallbacks) is int and fallbacks >= 0 else None
             # LiteLLM overwrites ``model_group`` with the group that answered; what the caller asked for
             # is in its metadata. A call refused before routing has neither, and no fallback.
-            asked = _bounded(metadata.get("original_model_group"))
+            asked = _text(metadata.get("original_model_group"))
             if asked or fallbacks:
                 values["model_group"] = asked
             cached = cached_tokens(metadata)
             if cached is not None:
                 rec["tokens_cached"] = cached
+            # A caller sets it with a header when no answer brings one. A digest still tells rows apart,
+            # and its prefix keeps it from being the stored hash of a key sent there.
+            values["request_id"] = hashlib.sha256(f"request_id:{values['request_id']}".encode()).hexdigest()
         for column, name in fields.items():
             rec[name] = _jsonable(values[column])
         out.append(rec)
     if not out:
         raise Unmeasured(f"{table} has no rows")
     return out
-
-
-def name_refused(spend: Sequence[Record], routes: Mapping[str, Route]) -> None:
-    """LiteLLM leaves ``model_group`` blank on a call it refused before routing (a spent
-    budget, a malformed request) and puts the requested name in ``model``. An offered name
-    goes to our field for it. Any other is the caller's own text, so it is replaced."""
-    for r in spend:
-        if r["status"] == "failure" and r["model_group_requested"] == "":
-            if r["model_served"] in routes:
-                r["model_group_requested"], r["model_served"] = r["model_served"], ""
-            else:
-                r["model_served"] = NOT_OFFERED
 
 
 Count = Annotated[int, Field(ge=0)]
@@ -252,6 +257,7 @@ class ServedModels:
                 prices.setdefault(litellm_model(row).lower(), set()).add(
                     None if None in price else cast("tuple[float, float]", price))
         self._cards = {m: Card(m, next(iter(p)) if len(p) == 1 else None) for m, p in prices.items()}
+        self.providers = {model.partition("/")[0] for model in prices}
         self._bare: dict[str, list[Card]] = {}
         for model, card in self._cards.items():
             self._bare.setdefault(model.partition("/")[2], []).append(card)
@@ -259,6 +265,25 @@ class ServedModels:
     def match(self, served: str) -> Card | None:
         bare = self._bare.get(served.lower(), [])
         return self._cards.get(served.lower()) or (bare[0] if len(bare) == 1 else None)
+
+
+def known_names(spend: Sequence[Record], routes: Mapping[str, Route], models: ServedModels) -> None:
+    """Keep on a call that was not served only names we know. LiteLLM 1.114.2 builds such a row from
+    the request body and headers, so a caller can write any of these five fields; a served one gets
+    them from the route that answered.
+
+    It also leaves ``model_group`` blank on a call it refused before routing (a spent budget, a
+    malformed request) and puts the requested name in ``model``; an offered one goes to our field for it."""
+    for r in spend:
+        if r["status"] == "success":
+            continue
+        group, served = str(r["model_group_requested"] or ""), str(r["model_served"] or "")
+        if group not in routes and served in routes:
+            group, served = served, ""
+        r["model_group_requested"] = group if not group or group in routes else NOT_OFFERED
+        r["model_served"] = served if not served or models.match(served) else NOT_OFFERED
+        r["provider"] = r["provider"] if r["provider"] in models.providers else None
+        r["call_type"] = r["cache_hit"] = None
 
 
 def ungraded(call: Call, routes: Mapping[str, Route], models: ServedModels) -> str | None:
@@ -361,7 +386,7 @@ def read_covered(path: Path, now: datetime) -> tuple[Covered, date]:
 
 
 def grade_calls(account: Account, spend: Sequence[Mapping[str, object]], days: Sequence[date], registry: Registry,
-                routes: Mapping[str, Route]) -> list[Record]:
+                routes: Mapping[str, Route], models: ServedModels) -> list[Record]:
     by_day: dict[date, list[Mapping[str, object]]] = {day: [] for day in days}
     undated = 0
     for r in spend:
@@ -374,7 +399,6 @@ def grade_calls(account: Account, spend: Sequence[Mapping[str, object]], days: S
             by_day[day].append(r)
     if undated:
         account.tally("calls:undated", read=undated, graded=0, ungraded={"without a usable started_at": undated})
-    models = ServedModels(registry)
     graded = [grade_day(account, day, rows, routes, models) for day, rows in by_day.items()]
     # Nothing is owed for a group nobody called, but the check says which they were.
     return [{**d, "groups_without_calls": sorted(
@@ -395,7 +419,7 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
         if not dry_run and not state.exists():  # so that a first run that fails still owes its day
             atomic_text(state, covered.model_dump_json())
         registry = load_registry(settings)
-        routes = wire_routes(registry)
+        routes, models = wire_routes(registry), ServedModels(registry)
         conn = io.connect()
         try:
             cur = cast(Cursor, conn.cursor())
@@ -403,8 +427,8 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
             keys = export_table(cur, TOKEN_TABLE, TOKEN_FIELDS)
         finally:
             conn.close()
-        name_refused(spend, routes)
-        graded = grade_calls(account, spend, days, registry, routes)
+        known_names(spend, routes, models)
+        graded = grade_calls(account, spend, days, registry, routes, models)
     except Exception as exc:  # noqa: BLE001 - reported as unmeasurable, never as an empty store
         return {}, Account.refused(logger, run_id, exc).finish(published, check_id=CHECK_ID, label=LABEL)
     given_up = (start - since).days - 1
@@ -432,7 +456,7 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
 
 
 def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Router spend export.")
+    parser = ArgumentParser(description="Router spend export.")
     _ = parser.add_argument("--config", type=Path, required=True)
     _ = parser.add_argument("--dry-run", action="store_true", help="read and grade only: no export, state or check")
     args = parser.parse_args(argv)

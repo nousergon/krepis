@@ -26,6 +26,7 @@ from krepis.generate_litellm_proxy_config import (
 from krepis.model_registry import Registry, entry_transport
 from krepis.model_registry import load_registry as _load_registry
 from krepis.safe_errors import failure, invalid_fields
+from krepis.strict_config import json_document
 
 from .settings import RouterProbeSettings
 
@@ -119,19 +120,26 @@ def checked_dir(path: Path, owners: Collection[int] | None = None) -> Path:
     return path
 
 
+S = TypeVar("S", bound="State")
+
+
 class State(BaseModel):
     """One small JSON document a step leaves for a later step or run."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-
-S = TypeVar("S", bound=State)
+    @classmethod
+    def parse(cls: type[S], text: str) -> S:
+        """The document, or ``ValueError``; pydantic alone would keep the last of two equal keys."""
+        doc = cls.model_validate_json(text)
+        _ = json_document(text)
+        return doc
 
 
 def read_state(path: Path, model: type[S]) -> S:
     """The document at *path*; a missing or malformed one is refused by file name."""
     try:
-        return model.model_validate_json(path.read_text())
+        return model.parse(path.read_text())
     except FileNotFoundError:
         raise Unmeasured(f"state file {path.name} is missing") from None
     except ValueError:
