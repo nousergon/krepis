@@ -77,7 +77,8 @@ class Settings(SlotSettings):
 
     @property
     def ref(self) -> str:
-        """The deployed commit of that checkout: the newest input the slot benches."""
+        """That checkout's last fetched commit: the newest input the slot benches. A deploy moves it
+        before it builds and activates the release, so it can run ahead of `current` briefly."""
         return "HEAD"
 
     @classmethod
