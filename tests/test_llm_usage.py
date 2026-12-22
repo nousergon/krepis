@@ -236,14 +236,19 @@ def test_a_call_that_arrives_after_its_day_left_the_recent_ones_is_still_added(c
         assert (day_rows(rows) == day_rows(stored)) is not held
 
 
-def test_an_earlier_day_that_also_lost_a_call_is_kept_and_named(connection, settings):
+@pytest.mark.parametrize("neighbour", ["complete", "partial"])
+def test_an_earlier_day_that_also_lost_a_call_is_kept_and_named(connection, settings, neighbour):
+    """It is picked in every run from then on, so neither it nor a partial day beside it may fail the check."""
     history(connection)
     router(connection, "a", spend=7)
+    if neighbour == "partial":
+        trace(connection, "lost", at=START - timedelta(hours=2), provider=ROUTER_EDGE_PROVIDER)
     stored, _ = run(connection, settings)
     connection.cursor().execute("DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'a'")
     connection.commit()
     trace(connection, "late")
     summary = daily.run(connection, settings.daily, lambda _: None, now=NOW + timedelta(days=8))
+    assert ("partial since earlier: 2030-03-08" in summary) == (neighbour == "partial")
     assert summary.endswith("; earlier days kept, a source has fewer calls for them than before: 2030-03-09")
     assert day_rows(run(connection, settings, now=NOW + timedelta(days=8))[0]) == day_rows(stored)
 

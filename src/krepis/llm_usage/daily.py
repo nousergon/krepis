@@ -58,8 +58,8 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
         now: datetime, since: date | None = None) -> str:
     """Compute the days that `days.sql` picks, and export. The caller holds `lock`.
 
-    Raises Unmeasured, after exporting, while one of them is partial, or a source holds fewer calls for a recent one than
-    were stored.
+    Raises Unmeasured, after exporting, while a day that was due is partial, or a source holds fewer calls for it than were
+    stored.
     """
     cursor = connection.cursor()
     cursor.execute("SET application_name = 'krepis_llm_usage'")
