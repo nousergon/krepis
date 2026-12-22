@@ -869,7 +869,6 @@ def _leak_model_probe(tmp_path, rec):
 
 
 def _leak_export(tmp_path, rec):
-    se.main(["--config", str(_settings(tmp_path))], io=rec.io())
     key = hashlib.sha256(SENTINEL.encode()).hexdigest()
     meta = json.dumps({"user_api_key_alias": "probe", "user_api_key": key})
     rows = [_spend(api_key=key, metadata=meta)]
@@ -878,6 +877,8 @@ def _leak_export(tmp_path, rec):
     assert code == 0 and payload["spend_records"][0]["consumer"] == payload["consumer_records"][0]["consumer"] == "probe"
     rec.objects = {k: gzip.decompress(v) for k, v in ok.objects.items()}
     rec.checks += ok.checks
+    # Last: it runs on the real clock, and a state file never goes back a day.
+    se.main(["--config", str(_settings(tmp_path))], io=rec.io())
 
 
 def _leak_settings(tmp_path, rec):
