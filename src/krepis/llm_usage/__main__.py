@@ -6,6 +6,7 @@ Exit status: 0 measured, 2 when any input was missing, empty or unreadable.
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 from collections.abc import Callable
 from contextlib import ExitStack, closing
@@ -41,6 +42,14 @@ def report(check_id: str, label: str, error: str | None, summary: str, cadence_m
                     cadence_minutes=cadence_minutes) is not None
     except Exception:  # noqa: BLE001 - the caller reports the loss
         return False
+
+
+class ExceptionTypes(logging.Handler):
+    """Replaces the text of every library's log: a message or traceback can quote a secret or a resource name."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.exc_info and record.exc_info[0]:
+            print(f"{record.name} failed: {record.exc_info[0].__name__}", file=sys.stderr)
 
 
 def failure(exc: BaseException) -> str:
@@ -103,4 +112,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(handlers=[ExceptionTypes()], force=True)
     raise SystemExit(main())

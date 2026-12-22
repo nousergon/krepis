@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
+import threading
 import types
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -609,3 +614,56 @@ def test_a_credential_never_reaches_output_logs_or_the_check(monkeypatch, tmp_pa
     assert checks[0]["summary"].startswith("failed: ")
     assert ("check record not published" in captured.err) == (emitter == "broken")
     assert "hidden" not in "".join([*map(str, checks), *captured, caplog.text])
+
+
+def test_a_library_log_cannot_print_what_the_stores_refused_to_do(tmp_path):
+    """The real command and the real boto3; the publisher logs its failure as nousergon-lib's does."""
+    refused = []
+
+    class Refusing(BaseHTTPRequestHandler):
+        def answer(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            refused.append(self.command)
+            body = (b"<Error><Code>AccessDenied</Code><Message>hidden-value</Message></Error>" if self.command == "PUT"
+                    else b'{"__type": "AccessDeniedException", "message": "hidden-value"}')
+            self.send_response(403)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_PUT = do_POST = answer
+
+        def log_message(self, *_args):
+            pass
+
+    package = tmp_path / "nousergon_lib"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "fleet_check_result.py").write_text("""
+import logging
+def emit_result(**_):
+    try:
+        import boto3
+        boto3.client("s3").put_object(Bucket="example-bucket", Key="check.json", Body=b"{}")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("could not publish: %s", exc, exc_info=True)
+""")
+    path = tmp_path / "config.yaml"
+    path.write_text(CONFIG)
+    server = HTTPServer(("127.0.0.1", 0), Refusing)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        done = subprocess.run(
+            [sys.executable, "-m", "krepis.llm_usage", "provider-spend", "--config", str(path)],
+            check=False, capture_output=True, text=True, timeout=60, env={
+                "PATH": os.environ["PATH"], "PYTHONPATH": os.pathsep.join([str(tmp_path), str(Path(cli.__file__).parents[2])]),
+                "AWS_ENDPOINT_URL": f"http://127.0.0.1:{server.server_port}", "AWS_DEFAULT_REGION": "us-east-1",
+                "AWS_ACCESS_KEY_ID": "example", "AWS_SECRET_ACCESS_KEY": "example", "NO_PROXY": "127.0.0.1"})
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert (done.returncode, refused) == (2, ["POST", "PUT"])
+    assert "hidden-value" not in done.stdout + done.stderr
+    # boto3 names the refusal ClientError or, when newer, AccessDenied. On Python 3.9 it also prints a deprecation.
+    assert re.search(r"^nousergon_lib\.fleet_check_result failed: \w+$", done.stderr, re.MULTILINE)
+    assert re.search(r"^failed: \w+; check record not published$", done.stderr, re.MULTILINE)

@@ -90,10 +90,10 @@ FROM usage_days d CROSS JOIN (SELECT source, until AS oldest FROM gaps WHERE sin
 LEFT JOIN (SELECT day, source, count(*) AS seen, count(*) FILTER (WHERE NOT counted) AS duplicates
            FROM usage_calls GROUP BY day, source) c USING (day, source);
 -- A stored day is kept whole once either source may hold less of it: fewer calls, fewer traces matched to a router row
--- (that row may lie in the day before), or a complete day that now starts before the source's oldest call. After a change of the day's bounds the counts cover different hours, so any stored
--- calls are kept when either version of the day starts before that oldest call. The sources are deduplicated against
--- each other, so neither can be rewritten alone, and a trace that arrives after its day's router rows are gone is not
--- added.
+-- (that row may lie in the day before), or a complete day that now starts before the source's oldest call. After a
+-- change of the day's bounds the counts cover different hours, so any stored calls are kept when either version of the
+-- day starts before that oldest call. The sources are deduplicated against each other, so neither can be rewritten
+-- alone, and a trace that arrives after its day's router rows are gone is not added.
 DELETE FROM usage_states WHERE day IN (
     SELECT s.day FROM usage_states s JOIN {table} t USING (day, source)
     WHERE t.category = 'ALL' AND CASE WHEN (t.day_start, t.day_end) = (s.day_start, s.day_end)
