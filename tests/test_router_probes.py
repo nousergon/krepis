@@ -399,6 +399,7 @@ def test_a_check_the_store_did_not_confirm_is_not_published(tmp_path, monkeypatc
     ({"dedup_skipped": True, "tier": "tracked-only"}, False),
     ({"sns": True, "chat_cooldown_held": True}, False),  # a claim, maybe of a run that died sending
     ({"event_emitted": True}, False),
+    ({"event_emitted": True, "tier": "tracked-only", "no_action_held": True}, False),  # held back at run time
 ])
 def test_an_alert_no_person_can_read_is_not_delivered(tmp_path, monkeypatch, sent, delivered):
     result = alerts.PublishResult(**{k: alerts.ChannelResult(ok=v) if k in ("sns", "telegram", "digest") else v
@@ -424,11 +425,11 @@ class _Tomorrow(datetime):
     ("page", True, [3, 3, 3, 3], [0, 0, 1, 1], 1),  # the page topic has a reader, so the first run did tell someone
     ("page", False, [2, 2, 3, 3], [0, 0, 1, 1], 0),
     ("notify-silent", True, [2, 2, 3, 3], [0, 0, 1, 1], 0),
-    ("tracked-only", True, [2, 2, 2, 2], [0, 0, 0, 0], 0),
+    ("tracked-only", True, [2, 2, 3, 3], [0, 0, 0, 0], 0),  # declared so: the alert log is all it asked for
 ])
 def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_next_day(
         tmp_path, monkeypatch, fake_boto3_with_s3, tier, topic_up, codes, chats, pages):  # noqa: F811
-    """Through the real publisher: the chat is down for the first two runs."""
+    """Through the real publisher: the chat and the alert log are down for the first two runs."""
     fake, _, sns, _, _ = fake_boto3_with_s3
     chat_up, sent, seen = [False], [], []
 
@@ -440,7 +441,7 @@ def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_nex
     monkeypatch.setattr(alerts, "_publish_telegram", chat)
     monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
     monkeypatch.setattr(alerts, "_muted_topic_arn", lambda arn: "muted")
-    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: chat_up[0])
     declared = [tier]
     monkeypatch.setattr(alerts.alert_tiers, "resolve_tier",
                         lambda *a, **k: alerts.alert_tiers.TierDecision(tier=declared[0], reason="r"))

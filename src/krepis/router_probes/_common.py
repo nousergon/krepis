@@ -438,20 +438,25 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
     def alert(message: str, *, severity: str, source: str, condition: str, details_url: str | None) -> None:
         # The console page is the same for every probe; without one the alert links to the run's record.
         # A lasting condition is told once each UTC day, and again when its declared tier changes.
+        # A source declared tracked-only asked for the record and no message. It has no key: the library
+        # would call a repeat a duplicate though the record of the first was lost.
         tier = alert_tiers.resolve_tier(source, severity).tier
-        sent = publish(message, severity=severity, source=source, identity_key=condition, chat_cooldown="key",
-                       dedup_key=f"{condition}:{tier}:{datetime.now(timezone.utc):%Y-%m-%d}",
+        record_only = tier == alert_tiers.TIER_TRACKED_ONLY
+        sent = publish(message, severity=severity, source=source, identity_key=condition,
+                       chat_cooldown="message" if record_only else "key",
+                       dedup_key=None if record_only else f"{condition}:{tier}:{datetime.now(timezone.utc):%Y-%m-%d}",
                        dedup_window_min=CADENCE_MINUTES, details_url=settings.details_url or details_url)
         # With this key the library calls a repeat a duplicate only once the chat has the message, or
-        # when it was tracked-only, which reports telegram.ok but sends none. A held chat claim proves
+        # when it was held at tracked-only, which reports telegram.ok but sends none. A held chat claim proves
         # nothing: a run killed while sending leaves one behind for a few minutes. Taken down: a person
         # closed this kind while its incident is open.
         # Below the page tier the topic has no reader.
         chat = sent.tier != alert_tiers.TIER_TRACKED_ONLY and (sent.telegram.ok or sent.dedup_skipped)
-        if not (chat or sent.taken_down
+        if not (chat or sent.taken_down or (record_only and sent.event_emitted)
                 or (sent.digest is not None and sent.digest.ok)
                 or (sent.sns.ok and sent.tier == alert_tiers.TIER_PAGE)):
-            raise Unmeasured("no channel a person reads accepted the alert")
+            raise Unmeasured("the alert log did not take the alert" if record_only else
+                             "no channel a person reads accepted the alert")
 
     def secret(name: str) -> str:
         return str(get_secret(name, required=True))
