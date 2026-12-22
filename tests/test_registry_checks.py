@@ -516,6 +516,8 @@ def _removal(tmp_path: Path, file: str, function: str, sources: dict[str, str]) 
     ("src/gone/__init__.py", "run", {"src/a.py": "from src.gone import run"}, 1, "'src.gone'"),
     ("src/gone/__init__.py", "run", {"a.md": "See __init__.py."}, 0, "OK"),
     ("gone.py", "run", {"a.md": "The worker is gone."}, 0, "OK"),
+    ("planned.py", "run", {"a.md": "As planned."}, 2, "no file to look for"),
+    (".", "run", {}, 2, "no file to look for"),
     ("src/gone/__main__.py", "run_all", {"app.service": "ExecStart=python -m gone"}, 1, "['gone']"),
     ("bin/planned.py", "run_all", {"app.service": "ExecStart=/srv/app/bin/planned.py"}, 1, "['bin/planned.py']"),
     ("bin/planned.py", "run_all", {"a.py": "from src import planned\nopen('planned.py')"}, 0, "OK"),
@@ -526,7 +528,7 @@ def _removal(tmp_path: Path, file: str, function: str, sources: dict[str, str]) 
     ("n/a", "ask_gone / run", {}, 2, "names no function of its own, or only a plain word and no file"),
     ("src/gone.py", "shared_helper", {}, 2, "names no function of its own, or only a plain word and no file"),
 ], ids=["its module", "a one-word module in prose", "a module of two words", "its package", "another package",
-        "a file at the top", "a package that is run", "its path, with another file of that name", "another file of that name",
+        "a file at the top", "one with another file of that name", "the checkout itself", "a package that is run", "its path, with another file of that name", "another file of that name",
         "a script that still defines it", "a kept file that only calls another run", "a kept file beyond the parser",
         "no file", "a plain name without a file", "only a shared helper"])
 def test_a_removal_is_searched_by_what_the_row_names(

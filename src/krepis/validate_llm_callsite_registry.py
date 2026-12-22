@@ -437,17 +437,18 @@ class _Removal:
         kept = {name for name in row.paths if (root / name).is_file()}
         alive = {name for path in files for name in (path.name, *_unit(path)[-1:])}
         self.item: str = f"removal of {row.id}"
-        self.complete: bool = bool(names) and (not plain or bool(row.paths))
         self.defined: Dict[str, List[str]] = {name: sorted(plain) for name in kept}
         words = {name: re.escape(name) for name in names if name not in plain}
         for path in [PurePosixPath(name) for name in row.paths if name not in kept]:
             unit = _unit(path)
             words.update({name: re.escape(name) for name in (str(path), ".".join(unit[-2:])) if len(unit) > 1})
-            for name in {path.name, *unit[-1:]} - alive - {"__init__.py", "__main__.py"}:
+            for name in {path.name, *unit[-1:]} - alive - {"", "__init__.py", "__main__.py"}:
                 word = re.escape(name)
                 words[name] = word if re.search(r"[._-]", name) else (
                     rf"""-m[\s"',]*(?:[\w.]+\.)?{word}|from\s+(?:[\w.]*\.)?{word}(?:\.[\w.]+)?\s+import"""
                     rf"""|import[\s\\]*(?:\((?:[^)]*\W)?|(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*(?:[\w.]+\.)?){word}""")
+        file_known = bool(kept) or len(words) > len({*names} - plain)
+        self.complete: bool = bool(names) and (not plain or file_known)
         self.words: Dict[str, re.Pattern[str]] = {name: self._whole(word) for name, word in words.items()}
 
     @staticmethod
@@ -517,7 +518,7 @@ def _check_repository(
             if removal.complete:
                 removals.append(removal)
             else:
-                ledger.leave(removal.item, "the row names no function of its own, or only a plain word and no file")
+                ledger.leave(removal.item, "the row names no function of its own, or only a plain word and no file to look for")
     code = {path for path in files if path.suffix == ".py" and not _is_test(path.relative_to(root))}
     if not code:
         ledger.leave(item, "no Python source was found")
