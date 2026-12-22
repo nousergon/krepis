@@ -29,6 +29,8 @@ class Runtime:
         self.starts: list[str] = []
         self.failure: str | None = None
         self.prepared = False
+        self.repair: str | None = None
+        self.down: str | None = None
 
     def prepare(self, record: dict[str, object], release: Release) -> None:
         self.prepared = True
@@ -39,6 +41,11 @@ class Runtime:
 
     def health(self, since: float) -> str | None:
         return self.failure
+
+    def ensure_running(self, pin: object) -> str | None:
+        if self.down:
+            raise swap.Refused(self.down)
+        return self.repair
 
 
 class Clock:
@@ -187,6 +194,25 @@ def test_existing_release_is_noop_without_restart_or_watch(tmp_path: Path) -> No
     record = gate(image_digest=OLD_DIGEST, image=f"{REF}@{OLD_DIGEST}", inputs_sha256=OLD.removeprefix("rel:"))
     assert run(tmp_path, runtime, record, pinned=OLD_DIGEST)["outcome"] == "unchanged"
     assert runtime.starts == [] and not runtime.prepared
+
+
+def test_unchanged_release_whose_unit_stopped_is_reported_repaired(tmp_path: Path) -> None:
+    seed(tmp_path)
+    runtime = Runtime()
+    runtime.repair = swap.LIVE_UNIT_RESTARTED
+    record = gate(image_digest=OLD_DIGEST, image=f"{REF}@{OLD_DIGEST}", inputs_sha256=OLD.removeprefix("rel:"))
+    result = run(tmp_path, runtime, record, pinned=OLD_DIGEST)
+    assert (result["outcome"], result["reason"]) == ("repaired", swap.LIVE_UNIT_RESTARTED)
+    assert pointer(tmp_path)["current"] == OLD and not runtime.prepared
+
+
+def test_unchanged_release_that_cannot_run_is_reported_down(tmp_path: Path) -> None:
+    seed(tmp_path)
+    runtime = Runtime()
+    runtime.down = swap.LIVE_UNIT_NOT_RUNNING
+    record = gate(image_digest=OLD_DIGEST, image=f"{REF}@{OLD_DIGEST}", inputs_sha256=OLD.removeprefix("rel:"))
+    result = run(tmp_path, runtime, record, pinned=OLD_DIGEST)
+    assert (result["outcome"], result["reason"]) == ("down", swap.LIVE_UNIT_NOT_RUNNING)
 
 
 def test_corrupt_pointer_never_becomes_first_cutover(tmp_path: Path) -> None:

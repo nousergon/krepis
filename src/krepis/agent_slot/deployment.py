@@ -26,8 +26,6 @@ class SystemdSettings(StrictModel):
     agent: UnitName
     path: tuple[UnitPath, ...] = Field(min_length=1)
     failure_registry: UnitPath
-    slot_failure_writer: UnitPath
-    health_failure_writer: UnitPath
     ip_address_deny: tuple[IPvAnyNetwork, ...] = ()
     timer_offset_minutes: Annotated[int, Field(strict=True, ge=0, le=4)]
     slot_dead_man_minutes: PositiveInt
