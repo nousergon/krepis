@@ -73,7 +73,8 @@ def run(cli: Cli, docs: dict[str, Any], tmp_path: Path) -> int:
 # ── Generated mutations ─────────────────────────────────────────────────────
 
 Mutation = tuple[str, Callable[[Any], None]]
-_WRONG = [["wrong"]]
+_REJECTED = "sk-rejected-value"
+_WRONG = [[_REJECTED]]
 
 
 def _unwrap(annotation: Any) -> Iterator[Any]:
@@ -119,7 +120,7 @@ def _breaks(path: tuple[Any, ...], key: str, *, required: bool, enum: bool = Fal
     if required:
         yield f"{where} removed", lambda document: _at(document, path).pop(key)
     if enum:
-        yield f"{where} not in the enum", lambda document: _at(document, path).update({key: "bogus"})
+        yield f"{where} not in the enum", lambda document: _at(document, path).update({key: _REJECTED})
 
 
 def from_schema(schema: type[BaseModel], document: Any) -> tuple[list[Mutation], set[str]]:
@@ -152,6 +153,18 @@ def from_document(document: Any, path: tuple[Any, ...] = ()) -> Iterator[Mutatio
     elif isinstance(document, list):
         for index, value in enumerate(document):
             yield from from_document(value, (*path, index))
+
+
+def foreign_values(document: Any, path: tuple[Any, ...] = ()) -> Iterator[Mutation]:
+    """Each text field but an id, set to text that names nothing."""
+    pairs = document.items() if isinstance(document, dict) else enumerate(document)
+    for key, value in pairs:
+        if isinstance(value, (dict, list)):
+            yield from foreign_values(value, (*path, key))
+        elif isinstance(value, str) and key != "id":
+            def change(broken: Any, key: Any = key) -> None:
+                _at(broken, path)[key] = _REJECTED
+            yield ".".join(map(str, (*path, key))), change
 
 
 FILE_BREAKS: dict[str, Any] = {
@@ -206,10 +219,26 @@ def test_no_broken_input_passes(
     for label, mutate in mutations:
         broken = copy.deepcopy(good[option])
         mutate(broken)
-        if run(cli, {**good, option: broken}, tmp_path) == 0 or "OK:" in capsys.readouterr().out:
+        status, captured = run(cli, {**good, option: broken}, tmp_path), capsys.readouterr()
+        if status == 0 or "OK:" in captured.out or _REJECTED in captured.out + captured.err:
             passed.append(label)
     assert not passed
     assert len(mutations) > 5
+
+
+@pytest.mark.parametrize(("cli", "option"), TABLE, ids=IDS)
+def test_no_message_quotes_a_rejected_value(
+    cli: Cli, option: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    good = documents(cli)
+    quoted: list[str] = []
+    for label, change in foreign_values(good[option]):
+        broken = copy.deepcopy(good[option])
+        change(broken)
+        status, captured = run(cli, {**good, option: broken}, tmp_path), capsys.readouterr()
+        if status and _REJECTED in captured.out + captured.err:
+            quoted.append(label)
+    assert not quoted
 
 
 # ── The boundary itself ─────────────────────────────────────────────────────
@@ -244,14 +273,11 @@ def test_a_crash_is_exit_2_names_only_its_type_and_keeps_findings(
 ], ids=["nothing owed", "forgotten", "compared", "finding", "finding and forgotten",
         "partly read", "only waived", "given twice", "never owed"])
 def test_only_a_comparison_settles_an_owed_item(steps: list[tuple[Any, ...]], status: int) -> None:
-    published: list[bool] = []
-
     def check(ledger: boundary.Ledger) -> None:
         for name, *args in steps:
             getattr(ledger, name)(*args)
 
-    assert boundary.run_check("items", check, lambda: published.append(True)) == status
-    assert bool(published) is (status == 0)
+    assert boundary.run_check("items", check) == status
 
 
 @pytest.mark.parametrize("text", [

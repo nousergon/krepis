@@ -46,7 +46,7 @@ def _reconcile_row(
     except UnknownOpenRouterModel:
         ledger.owe(row.id)
         _ = ledger.expect(
-            row.id, False, f"{row.id}: DEAD, model {row.model!r} is absent from OpenRouter's catalogue")
+            row.id, False, f"{row.id}: DEAD, its model is absent from OpenRouter's catalogue")
         return
     except InputError as exc:
         ledger.owe(row.id)
@@ -58,8 +58,8 @@ def _reconcile_row(
             ledger.waive(row.id, "in no upstream catalogue; every value has a pricing_overrides reason")
         else:
             ledger.leave(row.id, (
-                f"{row.provider}/{row.model} is in no upstream catalogue; correct the slug, or give "
-                "each declared value a pricing_overrides reason"))
+                "its model is in no upstream catalogue; correct the slug, or give each "
+                "declared value a pricing_overrides reason"))
         return
 
     compared: list[UpstreamField] = [

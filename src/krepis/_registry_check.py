@@ -10,8 +10,8 @@ Only :meth:`Ledger.expect`, which makes one comparison, settles it. An item the
 check forgets, skips or loses to an exception therefore ends unexamined, and
 status 2 wins over status 1. Findings are printed in every case.
 
-No message carries input text: an input's parser may only name the place and
-the rule, and an unexpected exception is reported by its type.
+No message carries a rejected value: a schema error names the place and the
+rule, a finding names the row and the field, and an unexpected exception is reported by its type.
 """
 
 from __future__ import annotations
@@ -193,20 +193,13 @@ def _report(ledger: Ledger, stopped: Optional[str]) -> int:
     return 1 if ledger.findings else 0
 
 
-def run_check(
-    item: str, check: Callable[[Ledger], None], publish: Optional[Callable[[], None]] = None
-) -> int:
-    """Run one check and return its exit status; no CLI computes its own.
-
-    *publish* writes a check's output file. It runs only on a pass.
-    """
+def run_check(item: str, check: Callable[[Ledger], None]) -> int:
+    """Run one check and return its exit status; no CLI computes its own."""
     ledger = Ledger(item)
     stopped: Optional[str] = None
     try:
         check(ledger)
         ledger.settle()
-        if publish is not None and ledger.comparisons and not (ledger.findings or ledger.unexamined):
-            publish()
     except Exception as exc:
         stopped = str(exc) if isinstance(exc, InputError) else f"{type(exc).__name__} stopped the check"
     try:
