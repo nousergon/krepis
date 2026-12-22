@@ -19,3 +19,7 @@ ProtectHome=yes
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
 SupplementaryGroups=native-clients
+MemoryHigh=80M
+MemoryMax=85M
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)/memory.peak")"'

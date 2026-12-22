@@ -15,7 +15,7 @@ Restart=always
 RestartSec=10
 TimeoutStartSec=600
 TimeoutStopSec=300
-ExecStopPost=-/usr/bin/aws cloudwatch put-metric-data --namespace Example/Router --metric-name RouterRestart --value 1 --unit Count --dimensions Result=${SERVICE_RESULT},Host=example --region example-region-1
+ExecStopPost=-/usr/bin/aws cloudwatch put-metric-data --namespace Example/Router --metric-name RouterRestart --value 1 --unit Count --dimensions Host=example --region example-region-1
 
 [Install]
 WantedBy=multi-user.target

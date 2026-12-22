@@ -11,3 +11,7 @@ TimeoutStartSec=600
 NoNewPrivileges=yes
 PrivateTmp=yes
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
+MemoryHigh=10M
+MemoryMax=15M
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)/memory.peak")"'
