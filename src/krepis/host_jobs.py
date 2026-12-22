@@ -139,7 +139,7 @@ def _probes(units: _Units, probes: RouterProbeSettings) -> None:
               found, limit_s=1800, after=(PROXY_UNIT,))
     units.job("spend-export", "Router spend export", "krepis.router_probes.spend_export", *owns("spend"), limit_s=600)
     units.job("declared-routes", "Router declared routes: capabilities and fallbacks", "krepis.router_probes.declared_routes",
-              found, limit_s=1800, after=(PROXY_UNIT,))
+              found, limit_s=3600, after=(PROXY_UNIT,))
 
 
 def render(deployment: Deployment, directory: Path) -> None:

@@ -1518,8 +1518,8 @@ def test_each_declared_flag_and_each_direct_route_is_asked_once(declared):
     code, found, rec = declared.run()
     assert (code, found, rec.checks[0]["status"]) == (0, {}, "ok")
     assert [body["model"] for body in declared.edge.asked] == ["tool-row", "json-row"]
-    # two groups share one direct route; the endpoint that fails is only asked for its health
-    assert sorted((b["model"], b["max_tokens"]) for b in declared.proxy.asked) == [("m-json", 1), ("m-tool", 1)]
+    # one call for each group, though low and med share a model; the endpoint that fails is only asked for its health
+    assert sorted((b["model"], b["max_tokens"]) for b in declared.proxy.asked) == [("m-json", 1), ("m-tool", 1), ("m-tool", 1)]
     assert declared.failing.asked == [] and rec.alerts == rec.sql == [] and rec.checks[0]["cadence_minutes"] == 10080
     # tool_choice, structured_outputs; 3 fallbacks; low, med, high refused in lambda and ci, and high on the laptop
     assert rec.checks[0]["extra"]["coverage"]["owed"] == 12
@@ -1582,13 +1582,39 @@ def test_what_the_deployment_does_not_do_is_found_and_what_could_not_be_asked_is
     assert SENTINEL not in repr(rec.checks) + own + "".join(capsys.readouterr())
 
 
+def test_a_setting_only_one_group_sends_is_asked_though_another_group_shares_its_model(declared):
+    """The provider refuses the thinking level of one of two rows for the same model."""
+    declared.tool["params"] = {"reasoning": {"effort": "low"}}
+    declared.json.update({k: declared.tool[k] for k in ("provider", "model")}, params={"reasoning": {"effort": "max"}})
+    declared.proxy.answer = lambda body: (400, {}) if '"max"' in json.dumps(body) else (200, _message_of(body))
+    code, found, _ = declared.run()
+    assert (code, list(found)) == (EXIT_FINDING, ["fallback:high:ec2"])
+
+
+def test_a_run_that_is_out_of_time_says_so_before_systemd_ends_it(declared, monkeypatch):
+    clock, longest = [0.0], next(m.le for m in RouterProbeSettings.model_fields["request_timeout_s"].metadata if hasattr(m, "le"))
+    monkeypatch.setattr(dr, "monotonic", lambda: clock[0])
+
+    def slow(body):
+        clock[0] += longest
+        return 200, _message_of(body)
+    declared.edge.answer = slow
+    _deploys(declared, _with_a_new_row(declared))
+    code, found, rec = declared.run()
+    assert (code, rec.checks[0]["status"]) == (2, "error")
+    assert len(declared.edge.asked) == 3 and declared.proxy.asked and "out of time" in found["tool_choice:new-row"]
+    unit = Path(__file__).parent / "fixtures/host_jobs_units/krepis-declared-routes.service"
+    limit = int(unit.read_text().split("TimeoutStartSec=")[1].split()[0])
+    assert dr.BUDGET_S + 3 * longest + 60 <= limit  # connect, send and read each wait that long
+
+
 def test_a_route_given_where_the_registry_declares_none_is_found(declared, monkeypatch):
     real = dr.router.resolve_group_spec
     monkeypatch.setattr(dr.router, "resolve_group_spec", lambda group, *, exec_context, **kw: real(group, exec_context="ec2", **kw))
     code, found, _ = declared.run()
     assert code == EXIT_FINDING and sorted(found) == sorted(
         [f"refusal:{group}:{context}" for group in ("low", "med", "high") for context in ("lambda", "ci")] + ["refusal:high:laptop"])
-    assert len(declared.proxy.asked) == 2  # and nothing was sent there
+    assert len(declared.proxy.asked) == 3  # and nothing was sent there
 
 
 def test_a_weekly_check_that_was_not_stored_is_not_ok(declared):
@@ -1627,6 +1653,7 @@ def test_a_registry_deployed_during_the_run_is_the_one_that_is_asked(declared):
     _deploys(declared, _with_a_new_row(declared))
     code, found, rec = declared.run()
     assert (code, found, len(rec.checks), rec.checks[0]["extra"]["coverage"]["owed"]) == (0, {}, 1, 13)
+    assert rec.checks[0]["extra"]["registry_sha256"] == hashlib.sha256((declared.tmp_path / "registry.yaml").read_bytes()).hexdigest()
     # the first attempt keeps to its own registry; the second asks everything, the new row too
     assert [b["model"] for b in declared.edge.asked] == ["tool-row", "json-row", "tool-row", "json-row", "new-row"]
 
@@ -1675,4 +1702,4 @@ def test_a_direct_route_at_the_providers_default_endpoint_is_asked(declared, mon
     declared.proxy.upstream = None
     declared.json.update(provider="openai", route="direct", endpoints={"openai": ""})
     assert declared.run()[:2] == (0, {})
-    assert sorted(b["model"] for b in declared.proxy.asked) == ["m-json", "m-tool"]
+    assert sorted(b["model"] for b in declared.proxy.asked) == ["m-json", "m-tool", "m-tool"]
