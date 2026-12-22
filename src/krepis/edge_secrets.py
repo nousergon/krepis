@@ -28,7 +28,7 @@ nginx``. Keep the site's ``error_log`` at ``warn`` or above: at ``info`` nginx l
 values of a repeated ``Authorization`` header.
 
 ``previous.conf`` is a write-ahead journal: the exact file, or a marker for none, that a
-change started from. Without it, ``edge.conf`` is confirmed. A change writes the journal,
+change started from. Without it, no change is under way. A change writes the journal,
 replaces the file, runs the test command (``nginx -t``), reloads, waits until nginx
 itself reports the new id (a reload that returned 0 proves nothing) and commits by
 deleting the journal. No new file is written until config and secrets are valid, and
@@ -38,7 +38,8 @@ A run that finds a journal first commits a file that nginx already reports. A re
 run undoes any other change under way, and logs as ``rollback`` how the host was left:
 
 - ``not_run``: refused before the files were looked at. ``failed``: a file error.
-- ``served``: nginx reports the file in place. ``unconfirmed``: it does not.
+- ``served``: nginx reports the file in place. ``unconfirmed``: it does not, the reload
+  failed, or there is no file.
 - ``restored``: the earlier state is back and nginx reports it.
 - ``restored_unconfirmed``: it is back and reloaded, but has no id to report.
 - ``candidate_kept``: the test rejects the earlier state but passes the new file, which stays.
