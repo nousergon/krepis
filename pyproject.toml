@@ -113,13 +113,15 @@ openai = ["openai==3.51.0"]
 # only if it actually sends Web Push notifications.
 webpush = ["pywebpush>=1.14"]
 router-tools = ["psutil>=6", "nousergon-lib>=0.124.150"]
-# Runtime dependencies for the systemd agent-slot host.
+# Runtime dependencies for the systemd agent-slot host and `krepis.llm_usage`.
 agent-slot-host = ["nousergon-lib>=0.124.150", "psycopg2-binary>=2.9.10"]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "moto>=5.0",
     "psutil>=6",
+    # tests/test_llm_usage.py runs the packaged SQL on a real PostgreSQL server.
+    "psycopg2-binary>=2.9.10",
     # litellm 1.97.0 cannot be imported under Python 3.10: its `LiteLLM_Params`
     # model carries a forward reference to `ChatCompletionReasoningSummaryTextBlock`
     # that pydantic cannot resolve there, and every `krepis.router` group
@@ -181,6 +183,7 @@ where = ["src"]
 "krepis" = ["model_pricing.yaml", "cache_minimums.yaml", "fleet_event_schema_v1.json", "resolve_schema.json", "native_entry_schema.json", "py.typed", "dlp_config/*.toml"]
 
 "krepis.agent_slot" = ["sql/*.sql"]
+"krepis.llm_usage" = ["*.sql"]
 
 [tool.uv]
 # uv.lock is the DEV lockfile only: CI (test.yml's 3.9-3.13 matrix) and every

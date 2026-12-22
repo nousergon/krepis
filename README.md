@@ -37,6 +37,7 @@ pip install krepis
 | `ssm_dispatcher` | SSM command dispatch |
 | `ssm_log_capture` | SSM run-command log capture |
 | `usage_pacing` | Linear-pace short-circuit against a rolling reset-window quota |
+| `llm_usage` | Daily LLM usage table from the LiteLLM spend log and `llm_trace.v1` rows, and DeepInfra's billed month (`agent-slot-host` extra) |
 
 ## Development
 

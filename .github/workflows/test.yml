@@ -26,6 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    services:
+      # tests/test_llm_usage.py runs the packaged SQL here; with CI set it fails rather than skips.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
@@ -204,6 +212,7 @@ jobs:
       - name: Run pytest
         env:
           FLEET_DIR: ${{ github.workspace }}/.fleet
+          KREPIS_TEST_DSN: postgresql://postgres:test@localhost:5432/postgres
         run: python -m pytest -q --cov=krepis --cov-report=term-missing --cov-fail-under=90
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
