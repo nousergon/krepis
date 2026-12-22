@@ -83,7 +83,8 @@ class Deployment(StrictModel):
             _ = state_directory(probes.state_dir)
         if self.edge_secrets:
             jobs.add("edge-secrets")
-            if not any(argv[-2:] == ("start", EDGE_UNIT) for argv in self.deploy.health.commands):
+            # Exactly this command: with an option such as --no-block it succeeds before the unit has run.
+            if ("/usr/bin/systemctl", "start", EDGE_UNIT) not in self.deploy.health.commands:
                 raise PydanticCustomError("edge_not_started_at_deploy", "deploy.health.commands must start the edge unit")
         if not jobs or self.systemd.jobs.keys() != jobs:
             raise PydanticCustomError("jobs_differ_from_sections", "systemd.jobs must name exactly the configured jobs")
