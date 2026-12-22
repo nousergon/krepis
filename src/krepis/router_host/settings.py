@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, TypeVar
 
 from pydantic import (
+    BeforeValidator,
     Field,
     IPvAnyAddress,
     PositiveInt,
@@ -25,10 +26,29 @@ RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE",
                           "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
 
+Seconds = Annotated[PositiveInt, Field(strict=True)]
+T = TypeVar("T")
+
+
+def _filled(value: T) -> T:
+    if value is None:
+        raise ValueError("leave this setting out or give it a value")
+    return value
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str):  # the number 0 would be read as every address of the host
+        raise ValueError("an address is written as text")  # noqa: TRY004 - pydantic reports a ValueError
+    return value
+
+
+#: An optional setting that is present but blank is a cut-off file, not a choice.
+Filled = BeforeValidator(_filled)
+
 
 class Secrets(StrictModel):
     master_key: ParameterName = Field(description="SSM name of LITELLM_MASTER_KEY.")
-    database_url: ParameterName | None = Field(
+    database_url: Annotated[ParameterName | None, Filled] = Field(
         default=None, description="SSM name of the virtual-key store DSN; unset runs keyless."
     )
 
@@ -42,7 +62,7 @@ class Inputs(StrictModel):
 
 
 class Listen(StrictModel):
-    host: IPvAnyAddress
+    host: Annotated[IPvAnyAddress, BeforeValidator(_text)]
     port: Annotated[int, Field(strict=True, ge=1, le=65535)]
 
 
@@ -81,10 +101,10 @@ class RestartMetric(StrictModel):
 
 class Systemd(StrictModel):
     config_path: UnitPath = Field(description="This file in the active release.")
-    restart_s: PositiveInt = 10
-    timeout_start_s: PositiveInt = Field(default=600, description="Until litellm listens.")
-    timeout_stop_s: PositiveInt = Field(default=300, description="How long a stop may drain before litellm is killed.")
-    restart_metric: RestartMetric | None = None
+    restart_s: Seconds = 10
+    timeout_start_s: Seconds = Field(default=600, description="Until litellm listens.")
+    timeout_stop_s: Seconds = Field(default=300, description="How long a stop may drain before litellm is killed.")
+    restart_metric: Annotated[RestartMetric | None, Filled] = None
 
 
 class Deployment(StrictModel):
