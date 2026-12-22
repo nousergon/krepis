@@ -12,7 +12,8 @@ it names, and every literal ``callsite_id`` in that repository's Python code
 must have a row. No text file may still name what a retired row's ``function``
 names, unless that line or the one above carries ``retired-callsite-guard``: a
 test of the removal. A repository without a checkout, a checkout without Python
-source and a file that cannot be parsed are unexamined, never clean. Without
+source, a file that cannot be parsed and an id built from parts are unexamined,
+never clean. Without
 ``--repo-root`` the run says that no source was audited. Exit status follows
 :mod:`krepis._registry_check`.
 """
@@ -346,7 +347,7 @@ def _check_repository(
         emitted |= {name for _, name in ids if name is not None}
         built = sorted(line for line, name in ids if name is None)
         if built:
-            ledger.notes.append(f"{where} builds a callsite id from parts on lines {built}: not compared")
+            ledger.leave(item, f"{where} builds a callsite id from parts on lines {built}; state it whole")
         strays = sorted(line for line, name in ids if name is not None and name not in known and name not in allowed)
         _ = ledger.expect(item, not strays, (
             f"{where} emits a callsite id with no row on lines {strays}: its spend and traces join to nothing"))
