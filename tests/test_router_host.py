@@ -312,12 +312,16 @@ def test_the_real_litellm_must_accept_every_deployment(
     assert "LEAKED" not in err and '"step": "check_litellm_config"' in err
 
 
-@pytest.mark.parametrize("failing", [None, "litellm", "python", "prisma"])
+@pytest.mark.parametrize("failing", [None, "litellm", "python", "engine", "prisma"])
 def test_a_release_qualifies_only_if_its_programs_run(
-    tmp_path: Path, programs: Callable[..., Path], failing: str | None,
+    tmp_path: Path, programs: Callable[..., Path], capfd: pytest.CaptureFixture[str], failing: str | None,
 ) -> None:
     programs(**{name: int(name == failing) for name in ("litellm", "python", "prisma")})
+    if failing == "engine":
+        (tmp_path / "bin" / "python").write_text(
+            '#!/bin/sh\ncase "$*" in *prisma.engine*) echo LEAKED; echo LEAKED >&2; exit 1;; esac\n')
     assert main(["qualify", "--config", str(release(tmp_path, KEY_STORE))]) == int(failing is not None)
+    assert "LEAKED" not in "".join(capfd.readouterr())
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])
