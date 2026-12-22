@@ -20,8 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from yaml.nodes import MappingNode, ScalarNode
 
 from krepis import s3_surface
-from krepis._registry_gate import ModelRegistryDocument
-from krepis.model_registry import Registry, load_agents
+from krepis.model_registry import ModelRegistryDocument, Registry
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields, start_logging
 from krepis.spot_evidence import parse_s3_uri
@@ -101,7 +100,6 @@ def api_projection(path: Path) -> bytes:
     _ = ModelRegistryDocument.model_validate(document)
     sections = cast("dict[str, object]", document)
     registry = Registry(path, sections)  # Safe to index now: every row has its own id.
-    _ = load_agents(registry)
     if not any(registry.iter_live_groups()):
         raise ValueError("no API group has a live model")
 

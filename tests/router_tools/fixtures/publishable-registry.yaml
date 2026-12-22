@@ -10,6 +10,7 @@ models:
     status: active
     reachable_from: [ec2]
     endpoints: {openai: "https://example.com/api"}
+    upstream_host: example.com
     params: {max_tokens: 1000}
     capabilities: &capabilities
       {web_search: false, tool_choice: true, prompt_caching: false, automatic_prefix_caching: false, batches: false}
@@ -29,10 +30,12 @@ models:
     excluded_from_group: high
     excluded_from_group_reason: |
       Superseded.
+  # The model for private work stands outside the group: a fallback must never reach it or leave it.
+  - {<<: *row, id: outside, provider: example-two, upstream_host: other.example.com, group: null, group_role: null}
 model_groups:
   high: [alpha, beta]
 group_visibility:
-  high: {public: alpha, private: beta}
+  high: {public: alpha, private: outside}
 group_disjointness_exemptions:
   - groups: [high, high]
     provider: example-one
