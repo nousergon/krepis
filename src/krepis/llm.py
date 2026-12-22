@@ -84,6 +84,7 @@ from krepis.llm_trace import (
     record_emission_failure,
     resolve_capture_mode,
     resolve_trace_context,
+    usage_unreported,
 )
 
 logger = logging.getLogger(__name__)
@@ -698,6 +699,27 @@ def _budget_exhausted_error(
 _BUDGET_ESCALATION_FACTOR = 2.0
 
 
+def _count_attempt(resp: object, into: "Optional[LLMUsage]") -> "LLMUsage":
+    """Count one response into *into*, marking it if its usage is not reported.
+
+    One response processed is one ATTEMPT on the wire, and both transports'
+    accumulators start here, so an attempt that reported no usage marks the
+    call unknown on every path. The mark is only ever set: a later attempt
+    that did report must not hide it.
+    """
+    usage = into or LLMUsage()
+    usage.attempts += 1
+    if usage_unreported(getattr(resp, "usage", None)):
+        usage.usage_unknown = True
+        logger.error(
+            "llm: no complete usage arrived from model=%s — this call's "
+            "spend is UNKNOWN and will not be priced; it is not a zero-cost "
+            "call.",
+            getattr(resp, "model", None),
+        )
+    return usage
+
+
 def _absorb_usage(into: "LLMUsage", other: "Optional[LLMUsage]") -> None:
     """Add *other*'s counters into *into*, in place.
 
@@ -1021,7 +1043,6 @@ class _StreamedChatCompletion:
         usage: Any,
         served_provider: Optional[str],
         chunks: int,
-        usage_reported: bool,
         response_id: Optional[str] = None,
     ) -> None:
         # The provider's response id, as every chunk of one stream carries it.
@@ -1039,7 +1060,6 @@ class _StreamedChatCompletion:
             self.provider = served_provider
         self.krepis_streamed = True
         self.krepis_stream_chunks = chunks
-        self.krepis_usage_reported = usage_reported
 
 
 class _StreamedAnthropicUsage:
@@ -1050,10 +1070,11 @@ class _StreamedAnthropicUsage:
     output. Merging by delegation rather than by copying fields keeps every
     provider extension ``_usage_from_anthropic`` reads (DeepSeek's
     Anthropic-compatible cache fields, ``server_tool_use``) reachable without
-    this class having to enumerate them.
+    this class having to enumerate them. ``output_tokens`` is ``None`` when the
+    final event never arrived: not reported, which is not zero.
     """
 
-    def __init__(self, base: Any, *, output_tokens: int) -> None:
+    def __init__(self, base: Any, *, output_tokens: Optional[int]) -> None:
         self._base = base
         self.output_tokens = output_tokens
 
@@ -1081,7 +1102,6 @@ class _StreamedMessage:
         usage: Any,
         stop_reason: Optional[str],
         chunks: int,
-        usage_reported: bool,
         message_id: Optional[str] = None,
     ) -> None:
         self.id = message_id
@@ -1091,7 +1111,6 @@ class _StreamedMessage:
         self.stop_reason = stop_reason
         self.krepis_streamed = True
         self.krepis_stream_chunks = chunks
-        self.krepis_usage_reported = usage_reported
 
 
 def _reasoning_delta_len(delta: Any) -> int:
@@ -1208,7 +1227,6 @@ def _accumulate_openai_stream(
         usage=usage_obj,
         served_provider=served_provider,
         chunks=chunks,
-        usage_reported=usage_obj is not None,
         response_id=response_id,
     )
 
@@ -1348,9 +1366,8 @@ def _accumulate_anthropic_stream(
         else:
             content.append(SimpleNamespace(type=block["type"], text=joined))
 
-    usage_reported = start_usage is not None and output_tokens is not None
     usage = (
-        _StreamedAnthropicUsage(start_usage, output_tokens=output_tokens or 0)
+        _StreamedAnthropicUsage(start_usage, output_tokens=output_tokens)
         if start_usage is not None
         else None
     )
@@ -1360,7 +1377,6 @@ def _accumulate_anthropic_stream(
         usage=usage,
         stop_reason=stop_reason,
         chunks=chunks,
-        usage_reported=usage_reported,
         message_id=message_id,
     )
 
@@ -1467,12 +1483,8 @@ class LLMUsage:
     # of this call — the token counts here are therefore incomplete and any
     # cost derived from them would be an understatement dressed as a number.
     #
-    # It exists because streaming makes the absence possible at all. A
-    # non-streaming response always carries usage; a streamed one carries it
-    # only in a final chunk the client has to ask for
-    # (``stream_options.include_usage`` on the OpenAI wire, ``message_delta``
-    # on the Anthropic wire), and a route that drops that chunk would
-    # otherwise price the call at zero. ``krepis.cost.record_llm_call`` reads
+    # Set by ``_count_attempt`` from :func:`krepis.llm_trace.usage_unreported`,
+    # the one definition of "not reported". ``krepis.cost.record_llm_call`` reads
     # this flag and refuses to price such a call: ``cost_usd`` is ``None`` and
     # ``cost_source`` is ``"usage_unreported"``. UNKNOWN, never 0
     # (alpha-engine-config-I8164).
@@ -1774,10 +1786,6 @@ def _stamp_response_facts(result: Any) -> None:
     field assigned at six of them is the ``dropped_params`` defect again
     (alpha-engine-config-I7232) — a result that reads as undegraded because no
     return site said otherwise.
-
-    ``usage_unknown`` is only ever set, never cleared: on the structured path
-    ``raw_response`` is the LAST attempt's, and an earlier attempt that
-    reported no usage must not be forgotten because a later one did.
     """
     resp = getattr(result, "raw_response", None)
     if resp is None:
@@ -1791,8 +1799,6 @@ def _stamp_response_facts(result: Any) -> None:
     if getattr(resp, "krepis_streamed", False):
         result.streamed = True
         result.stream_chunks = getattr(resp, "krepis_stream_chunks", 0)
-        if not getattr(resp, "krepis_usage_reported", True):
-            result.usage.usage_unknown = True
 
 
 class LLMClient:
@@ -2815,11 +2821,7 @@ class LLMClient:
 
     @staticmethod
     def _usage_from_anthropic(msg: Any, into: Optional[LLMUsage] = None) -> LLMUsage:
-        usage = into or LLMUsage()
-        # One response processed == one ATTEMPT on the wire. Every call site
-        # of this accumulator handles exactly one response, so counting here
-        # is exact (alpha-engine-config-I8334).
-        usage.attempts += 1
+        usage = _count_attempt(msg, into)
         _reasoning_before = usage.reasoning_tokens
         u = getattr(msg, "usage", None)
         if u is None:
@@ -2873,11 +2875,7 @@ class LLMClient:
 
     @staticmethod
     def _usage_from_openai(resp: Any, into: Optional[LLMUsage] = None) -> LLMUsage:
-        usage = into or LLMUsage()
-        # One response processed == one ATTEMPT on the wire. Every call site
-        # of this accumulator handles exactly one response, so counting here
-        # is exact (alpha-engine-config-I8334).
-        usage.attempts += 1
+        usage = _count_attempt(resp, into)
         _reasoning_before = usage.reasoning_tokens
         u = getattr(resp, "usage", None)
         if u is None:
@@ -3442,16 +3440,6 @@ class LLMClient:
                 total_timeout=total_timeout,
             )
             self._usage_from_anthropic(msg, into=usage)
-            # See the openai path: per ATTEMPT, because ``raw_response`` on the
-            # result is only the last attempt's.
-            if not getattr(msg, "krepis_usage_reported", True):
-                usage.usage_unknown = True
-                logger.error(
-                    "llm stream: no complete usage arrived for a streamed call "
-                    "on provider=%s model=%s — this call's spend is UNKNOWN "
-                    "and will not be priced.",
-                    self.spec.provider, self.spec.model,
-                )
             tool_input = self._extract_tool_input(msg, schema_name)
             # Same fault, Anthropic's spelling of it: the forced tool never
             # got emitted because the budget ran out first. Raised outside the
@@ -3606,20 +3594,6 @@ class LLMClient:
                     total_timeout=total_timeout,
                 )
                 self._usage_from_openai(resp, into=usage)
-                # Per ATTEMPT, not per result: ``raw_response`` on the returned
-                # StructuredResult is only the last attempt's, so an earlier
-                # attempt whose usage never arrived would otherwise be
-                # forgotten by a later one that reported normally.
-                if not getattr(resp, "krepis_usage_reported", True):
-                    usage.usage_unknown = True
-                    logger.error(
-                        "llm stream: no usage block arrived for a streamed "
-                        "call on provider=%s model=%s despite "
-                        "stream_options.include_usage — this call's spend is "
-                        "UNKNOWN and will not be priced. That is a route "
-                        "contract violation, not a zero-cost call.",
-                        self.spec.provider, self.spec.model,
-                    )
                 raw_text = _choice_text(resp, caller_raises_on_empty=True)
                 # Deliberately OUTSIDE the retry classification below: a
                 # budget exhausted before any content is not an attempt
@@ -3654,6 +3628,10 @@ class LLMClient:
                 #
                 # Both are ordinary bounded-retry attempt failures, not caller
                 # crashes.
+                if not isinstance(exc, NullChoicesError):
+                    # Answered, but unreadable: its usage is not reported.
+                    # A null-choices body was already counted above.
+                    self._usage_from_openai(None, into=usage)
                 # Cause-specific wording: "which body-level failure" is the
                 # first thing an operator needs off the log line.
                 kind = (
@@ -3930,6 +3908,10 @@ class LLMClient:
                 # the body. Neither is a ``RuntimeError``/``LLMError``
                 # subclass, so unclassified they crash the caller instead of
                 # engaging its cross-provider fallback.
+                if not isinstance(exc, NullChoicesError):
+                    # Answered, but unreadable: its usage is not reported.
+                    # A null-choices body was already counted above.
+                    self._usage_from_openai(None, into=usage)
                 # Cause-specific wording: "which body-level failure" is the
                 # first thing an operator needs off the log line.
                 kind = (
