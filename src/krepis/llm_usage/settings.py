@@ -25,7 +25,8 @@ class DailySettings(StrictModel):
     table: Relation = Field(description="Table this package creates and owns.")
     trace_table: Relation = Field(description="Existing table of llm_trace.v1 rows.")
     timezone: Name
-    day_start_hour: Annotated[int, Field(strict=True, ge=0, le=23)] = 0
+    day_start_hour: Annotated[int, Field(strict=True, ge=0, le=23)] = Field(
+        default=0, description="After a change, days that are not recomputed keep their old hours; rerun with --since.")
     recompute_days: PositiveInt = Field(
         default=3, description="Closed days each run recomputes; keep it inside the spend log's retention.")
     max_gap_hours: Annotated[int, Field(strict=True, ge=1, le=22)] = Field(

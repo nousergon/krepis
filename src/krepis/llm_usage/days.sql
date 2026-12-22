@@ -84,17 +84,22 @@ WITH gaps AS MATERIALIZED (
     WHERE until > since + make_interval(hours => %(gap)s)
 )
 SELECT d.*, source, coalesce(c.seen, 0) AS seen,
-       CASE WHEN g.touching > 0 THEN 'partial' ELSE 'complete' END AS state, g.cut
+       CASE WHEN g.touching > 0 THEN 'partial' ELSE 'complete' END AS state,
+       (SELECT until FROM gaps WHERE gaps.source = s.source AND since = '-infinity') AS oldest
 FROM usage_days d CROSS JOIN unnest(ARRAY['router', 'trace']) s (source)
 LEFT JOIN (SELECT day, source, count(*) AS seen FROM usage_calls GROUP BY day, source) c USING (day, source)
-CROSS JOIN LATERAL (SELECT count(*) AS touching, bool_or(since = '-infinity') AS cut FROM gaps
+CROSS JOIN LATERAL (SELECT count(*) AS touching FROM gaps
                     WHERE gaps.source = s.source AND since < day_end AND until > day_start) g;
--- A stored day is kept whole once either source holds less of it: fewer calls, or a complete day without the call
--- before it. The two are deduplicated against each other, so neither can be rewritten alone, and a trace that
--- arrives after its day's router rows are gone is not added.
+-- A stored day is kept whole once either source may hold less of it: fewer calls, or a complete day that now starts
+-- before the source's oldest call. After a change of the day's bounds the counts cover different hours, so any stored
+-- calls are kept when either version of the day starts before that oldest call. The sources are deduplicated against
+-- each other, so neither can be rewritten alone, and a trace that arrives after its day's router rows are gone is not
+-- added. Not detected: a traced call whose router row lay just before the day counts again once that row is gone.
 DELETE FROM usage_states WHERE day IN (
-    SELECT s.day FROM usage_states s JOIN {table} t USING (day, source, day_start, day_end)
-    WHERE t.category = 'ALL' AND (t.calls_seen > s.seen OR (t.state = 'complete' AND s.cut)));
+    SELECT s.day FROM usage_states s JOIN {table} t USING (day, source)
+    WHERE t.category = 'ALL' AND CASE WHEN (t.day_start, t.day_end) = (s.day_start, s.day_end)
+        THEN t.calls_seen > s.seen OR (t.state = 'complete' AND s.oldest > s.day_start)
+        ELSE t.calls_seen > 0 AND s.oldest > least(t.day_start, s.day_start) END);
 
 DELETE FROM {table} WHERE day IN (SELECT day FROM usage_states);
 INSERT INTO {table} (

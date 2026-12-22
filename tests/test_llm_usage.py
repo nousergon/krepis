@@ -280,15 +280,63 @@ def test_a_purge_of_the_day_before_does_not_turn_a_complete_day_partial(connecti
     assert day_rows(rows) == day_rows(stored)
 
 
-def test_a_changed_day_start_rewrites_the_stored_days(connection, settings):
-    history(connection)
+def starting_at(settings, hour):
+    return settings.model_copy(update={"daily": settings.daily.model_copy(update={"day_start_hour": hour})})
+
+
+@pytest.mark.parametrize("traces", [True, False])
+def test_a_changed_day_start_rewrites_the_stored_days(connection, settings, traces):
+    """Also when one source has never been used: it has no history to protect."""
+    steady(connection, "router")
+    if traces:
+        steady(connection, "trace")
     for n in range(5):
         router(connection, f"evening-{n}", at=END - timedelta(minutes=10 + n))
     assert calls(run(connection, settings)[0]) == 5
-    moved = settings.model_copy(update={"daily": settings.daily.model_copy(update={"day_start_hour": 18})})
-    rows, error = run(connection, moved)
-    assert (error, calls(rows)) == (None, 0)
+    rows, error = run(connection, starting_at(settings, 18))
+    assert (error is None, calls(rows)) == (traces, 0)
     assert datetime.fromisoformat(total(rows)["day_end"]) == END - timedelta(hours=1)
+
+
+@pytest.mark.parametrize("hour", [19, 18])
+@pytest.mark.parametrize("cut", [True, False])
+@pytest.mark.parametrize("stored_calls", ["more", "same", "fewer"])
+@pytest.mark.parametrize("stored_state", ["complete", "partial"])
+def test_a_stored_day_is_rewritten_only_when_its_source_can_still_hold_all_of_it(
+        connection, settings, hour, cut, stored_calls, stored_state):
+    history(connection)
+    for n in range(3):
+        router(connection, f"kept-{n}", at=START + timedelta(hours=10))
+    run(connection, settings)
+    cursor = connection.cursor()
+    if cut:
+        cursor.execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "startTime" < %s', (START.replace(tzinfo=None) + timedelta(hours=6),))
+    start, end = (at.replace(tzinfo=None) - timedelta(hours=19 - hour) for at in (START, END))
+    cursor.execute("""UPDATE usage.calls_day SET state = %s, calls_seen = %s + (
+                          SELECT count(*) FROM "LiteLLM_SpendLogs" WHERE "startTime" >= %s AND "startTime" < %s)
+                      WHERE day = %s AND source = 'router' AND category = 'ALL'""",
+                   (stored_state, {"more": 1, "same": 0, "fewer": -1}[stored_calls], start, end, DAY))
+    cursor.execute("UPDATE usage.calls_day SET runs = 99 WHERE day = %s AND source = 'ALL'", (DAY,))
+    rows, error = run(connection, starting_at(settings, hour), since=DAY)
+    kept = cut if hour != 19 else stored_calls == "more" or (cut and stored_state == "complete")
+    assert (total(rows)["runs"] == 99, "stored days kept" in (error or "")) == (kept, kept)
+
+
+@pytest.mark.parametrize("both", [True, False])
+@pytest.mark.parametrize(("hour", "purged_to"), [(18, END + timedelta(hours=1)), (20, START + timedelta(minutes=30))])
+def test_a_purge_and_a_changed_day_start_do_not_erase_the_stored_day(connection, settings, both, hour, purged_to):
+    """The second purge ends between the old and the new start of the day."""
+    history(connection)
+    for minutes in (10, 45):
+        router(connection, f"early-{minutes}", at=START + timedelta(minutes=minutes))
+        if both:
+            trace(connection, f"early-{minutes}", at=START + timedelta(minutes=minutes), edge=f"early-{minutes}")
+    stored, _ = run(connection, settings)
+    assert calls(stored) == 2
+    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "startTime" < %s', (purged_to.replace(tzinfo=None),))
+    rows, error = run(connection, starting_at(settings, hour), since=DAY)
+    assert day_rows(rows) == day_rows(stored)
+    assert "stored days kept, a source now holds less of them: 2030-03-09" in error
 
 
 @pytest.mark.parametrize("router_up", [True, False])
