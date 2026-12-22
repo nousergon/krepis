@@ -1,0 +1,16 @@
+[Unit]
+Description=Router model probe: ask the API models and publish the cycle
+Wants=network-online.target krepis-model-probe-prepare.service krepis-model-probe-lane-cli-one.service krepis-model-probe-lane-native-one.service
+After=network-online.target litellm-proxy.service krepis-model-probe-prepare.service krepis-model-probe-lane-cli-one.service krepis-model-probe-lane-native-one.service
+
+[Service]
+Type=oneshot
+User=probe
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_probes.model_probe_host --config /srv/example/current/config/config.yaml publish
+TimeoutStartSec=1800
+NoNewPrivileges=yes
+PrivateTmp=yes
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+SuccessExitStatus=3
+StateDirectory=router-probes/requests
+StateDirectoryMode=0755

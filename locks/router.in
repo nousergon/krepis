@@ -1,0 +1,7 @@
+# The model router: krepis.router_host serves litellm's proxy and its key store client.
+# litellm is held here, not in an extra: it generates the key store's schema, so a new
+# version is a migration that someone decides on.
+krepis[router-tools]
+nousergon-lib[github-app]
+litellm[proxy]==1.114.2
+prisma==0.15.0

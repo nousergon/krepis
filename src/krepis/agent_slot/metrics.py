@@ -130,7 +130,7 @@ def metrics_write_window(now: datetime) -> datetime | None:
     return utc.replace(minute=0, second=0, microsecond=0) if utc.minute < 5 else None
 
 
-def connect_store(parameter: str, *, region: str) -> _Connection:
+def connect_store(parameter: str, *, region: str, application_name: str = "agent_slot") -> _Connection:
     """Read the DSN on demand and keep connection diagnostics free of credentials."""
     driver = import_module("psycopg2")
     try:
@@ -141,7 +141,7 @@ def connect_store(parameter: str, *, region: str) -> _Connection:
         raise ValueError("metrics DSN must use the direct PostgreSQL endpoint")
     try:
         return cast(_Connection, driver.connect(
-            dsn, connect_timeout=20, application_name="agent_slot",
+            dsn, connect_timeout=20, application_name=application_name,
             options="-c statement_timeout=30s -c lock_timeout=5s",
         ))
     except Exception:

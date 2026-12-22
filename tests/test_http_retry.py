@@ -3,7 +3,9 @@ external-API retry primitive (L4499)."""
 
 from __future__ import annotations
 
+import http.server
 import random
+import traceback
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -170,6 +172,53 @@ def test_non_transient_request_exception_raises_immediately():
     with pytest.raises(HttpRetryError):
         request_with_retry("https://x", session=s, max_attempts=3, sleep=_NOSLEEP)
     assert s.request.call_count == 1  # no retry on a deterministic error
+
+
+def _header(value):
+    return {"Authorization": value}
+
+
+def _mask(text):
+    return str(text).replace("LEAKED", "***")
+
+
+@pytest.mark.parametrize(("headers", "kwargs", "kind"), [
+    # http.client raises a plain ValueError on older requests, InvalidHeader on newer.
+    (_header("Bearer LEAKED\n"), {}, requests.RequestException),
+    (_header(b"Bearer LEAKED\n"), {}, requests.RequestException),
+    (_header("Bearer LEAKED\r\nX: y"), {}, requests.RequestException),
+    (_header(" Bearer LEAKED"), {}, requests.RequestException),
+    # UnicodeEncodeError: only its repr and .object hold the value.
+    (_header("Bearer LEAKED\u2019"), {}, requests.RequestException),
+    (_header(["LEAKED"]), {}, requests.RequestException),
+    # Nothing listens on port 1: the connection error quotes the full URL.
+    ({}, {"url": "http://127.0.0.1:1/?api_key=LEAKED"}, requests.ConnectionError),
+    ({}, {"url": "http://127.0.0.1:1/", "params": {"apiKey": "LEAKED"}}, requests.ConnectionError),
+    ({}, {"url": "http://127.0.0.1:1/?token=LEAKED"}, requests.ConnectionError),
+    ({}, {"url": "http://127.0.0.1:1/LEAKED", "scrub": _mask}, requests.ConnectionError),
+])
+def test_credential_never_leaves_in_an_error_or_log(headers, kwargs, kind, caplog):
+    # A credential must not escape through the message, the traceback, the
+    # retry warnings, or an exception still attached to the error.
+    with http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler) as server:
+        call = {"url": f"http://127.0.0.1:{server.server_port}/", **kwargs}
+        with requests.Session() as s:  # accepts the connection; the headers are never sent
+            s.trust_env = False
+            s.headers.update(headers)
+            with pytest.raises(HttpRetryError) as ei:
+                request_with_retry(**call, session=s, max_attempts=2, sleep=_NOSLEEP)
+    err = ei.value
+    assert isinstance(err.last_exc, kind)
+    assert err.attempts == (2 if kind is requests.ConnectionError else 1)
+    assert err.__cause__ is None and err.__context__ is None
+    text = "".join(traceback.format_exception(type(err), err, err.__traceback__))
+    assert "LEAKED" not in text + repr(err) + repr(err.last_exc) + err.label + caplog.text
+
+
+def test_http_status_warning_names_only_the_host_of_an_unlabelled_url(caplog):
+    url = "https://user:LEAKED@x/LEAKED?token=LEAKED"
+    request_with_retry(url, session=_session(_resp(503), _resp(200)), sleep=_NOSLEEP)
+    assert "https://x HTTP 503" in caplog.text and "LEAKED" not in caplog.text
 
 
 def test_max_attempts_must_be_positive():

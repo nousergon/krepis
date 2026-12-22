@@ -32,7 +32,11 @@ def failure(error: BaseException) -> str:
         text += f" at {Path(ours[-1].filename).name}:{ours[-1].lineno}"
     if isinstance(state := cast(object, getattr(error, "pgcode", None)), str):
         text += f", SQLSTATE {state}"
-    if status := http_status_of(error):
+    # botocore keeps the parsed answer as nested mappings, not as a response object.
+    answer = cast(object, getattr(error, "response", None))
+    metadata = cast("dict[str, object]", answer).get("ResponseMetadata") if isinstance(answer, dict) else None
+    aws_status = cast("dict[str, object]", metadata).get("HTTPStatusCode") if isinstance(metadata, dict) else None
+    if status := http_status_of(error) or (aws_status if isinstance(aws_status, int) else None):
         text += f", HTTP {status}"
     return text
 
