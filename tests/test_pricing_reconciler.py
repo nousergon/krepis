@@ -1,6 +1,8 @@
 """Tests for krepis.pricing._reconciler — upstream fetchers, normalisers, comparison."""
 
 
+import json
+
 import pytest
 
 from krepis.pricing._reconciler import (
@@ -10,6 +12,9 @@ from krepis.pricing._reconciler import (
     values_agree,
     upstream_for,
     check_card_against_upstream,
+    load_litellm_prices,
+    load_openrouter_models,
+    ReconcileError,
     UnknownOpenRouterModel,
     LITELLM_PREFIXES,
 )
@@ -198,3 +203,72 @@ class TestLitellmPrefixes:
         assert "deepseek" in LITELLM_PREFIXES
         assert "anthropic" in LITELLM_PREFIXES
         assert "openrouter" not in LITELLM_PREFIXES
+
+
+# ── upstream documents without a single model are unknown, not an answer ─────
+
+_LITELLM_REFUSED_DOCUMENTS = (
+    ("empty-object", "{}"),
+    ("not-an-object", "[]"),
+    ("null", "null"),
+)
+_OPENROUTER_REFUSED_DOCUMENTS = (
+    ("empty-object", "{}"),
+    ("not-an-object", "[]"),
+    ("empty-data", '{"data": []}'),
+    ("null-data", '{"data": null}'),
+    ("no-entry-with-id", '{"data": [{"name": "x"}]}'),
+)
+
+
+@pytest.mark.parametrize(
+    ("loader", "source_name", "document"),
+    [
+        pytest.param(load_litellm_prices, "litellm", document, id=f"litellm-{name}")
+        for name, document in _LITELLM_REFUSED_DOCUMENTS
+    ]
+    + [
+        pytest.param(
+            load_openrouter_models, "openrouter", document, id=f"openrouter-{name}",
+        )
+        for name, document in _OPENROUTER_REFUSED_DOCUMENTS
+    ],
+)
+def test_a_price_list_without_models_is_refused(loader, source_name, document, tmp_path):
+    """A document with no model in it is a loading failure, not an empty answer."""
+    path = tmp_path / "upstream.json"
+    path.write_text(document)
+
+    with pytest.raises(ReconcileError) as excinfo:
+        loader(offline=str(path))
+
+    message = str(excinfo.value)
+    assert source_name in message.lower()
+    assert str(path) in message
+    assert document not in message  # quotes nothing from the document
+
+
+def test_valid_upstream_documents_load_as_before(tmp_path):
+    litellm_path = tmp_path / "litellm.json"
+    litellm_path.write_text(
+        json.dumps({"deepseek/deepseek-v4-flash": {"input_cost_per_token": 1.5e-7}})
+    )
+    assert load_litellm_prices(offline=str(litellm_path)) == {
+        "deepseek/deepseek-v4-flash": {"input_cost_per_token": 1.5e-7}
+    }
+
+    openrouter_path = tmp_path / "openrouter.json"
+    openrouter_path.write_text(
+        json.dumps({
+            "data": [
+                {"id": "deepseek/deepseek-v4-flash", "pricing": {}},
+                {"name": "no-id"},
+            ]
+        })
+    )
+    assert load_openrouter_models(offline=str(openrouter_path)) == {
+        "deepseek/deepseek-v4-flash": {
+            "id": "deepseek/deepseek-v4-flash",
+            "pricing": {},
+        }
+    }
