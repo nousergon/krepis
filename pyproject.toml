@@ -218,10 +218,6 @@ constraint-dependencies = ["filelock>=4.2.1", "litellm>=1.88.6"]
 testpaths = ["tests"]
 markers = ["real_stream_transport: exercises the probe's incremental HTTP response handling"]
 
-[tool.coverage.run]
-# Measured with its own floor by the CI step that installs what its tests need.
-omit = ["*/krepis/router_host/*"]
-
 [tool.basedpyright]
 # Strict typing gate (fleet strict-typing rollout, alpha-engine-config-I12607).
 # CI runs it as a BLOCKING step in the existing test job.

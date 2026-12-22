@@ -2,26 +2,29 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import socket
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import NoReturn, cast
 
 import pytest
 import yaml
 
-_ = pytest.importorskip("nousergon_lib.yaml_strict", reason="needs the router-tools extra")
-
-from krepis.router_host import serve as host  # noqa: E402
-from krepis.router_host.__main__ import main  # noqa: E402
-from krepis.router_host.settings import Deployment, Router  # noqa: E402
+from krepis.router_host import serve as host
+from krepis.router_host.__main__ import main
+from krepis.router_host.settings import Deployment, Router
 
 UNITS = Path(__file__).with_name("fixtures") / "router_host_units"
 REGISTRY = Path(__file__).with_name("router_tools") / "fixtures" / "registry.yaml"
 MASTER_KEY = "sk-test-master-value"
+# The dev extra leaves nousergon-lib out. A CI step runs this file again with the real one.
+STRICT_YAML = (importlib.util.find_spec("nousergon_lib") is not None
+               and importlib.util.find_spec("nousergon_lib.yaml_strict") is not None)
 
 
 @pytest.fixture(autouse=True)
@@ -30,6 +33,9 @@ def restore_input_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("LITELLM_PROVIDER_RPM_PATH", "LITELLM_PROXY_SETTINGS_PATH"):
         monkeypatch.setenv(name, "")  # recorded, so teardown removes what the test exports
         monkeypatch.delenv(name)
+    if not STRICT_YAML:
+        monkeypatch.setitem(sys.modules, "nousergon_lib.yaml_strict",
+                            SimpleNamespace(safe_load_unique=yaml.safe_load))
 
 
 def document() -> dict[str, object]:
@@ -219,7 +225,7 @@ def _registry(
     _registry(lambda doc, _: doc["models"].append({"id": None})),
     _registry(lambda doc, _: doc["models"].append(doc["models"][0])),
     _registry(lambda doc, _: doc["models"][0].update(route="openrouter", provider="openrouter")),
-    _repeated_groups,
+    pytest.param(_repeated_groups, marks=pytest.mark.skipif(not STRICT_YAML, reason="needs the router-tools extra")),
 ], ids=["missing-input", "bad-setting", "cut-off-registry", "unknown-member", "group-out-of-service", "row-without-id",
         "null-id", "repeated-id", "key-the-router-lacks", "groups-replaced-by-a-bad-merge"])
 def test_a_release_that_would_serve_fewer_models_is_not_qualified(

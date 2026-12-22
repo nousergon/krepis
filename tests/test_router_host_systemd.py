@@ -22,9 +22,10 @@ from pathlib import Path
 
 import pytest
 
-from .test_router_host import document, main, release
+from .test_router_host import STRICT_YAML, document, main, release
 
-pytestmark = pytest.mark.skipif(not os.environ.get("GITHUB_ACTIONS"), reason="needs a disposable host with systemd")
+pytestmark = pytest.mark.skipif(not (STRICT_YAML and os.environ.get("GITHUB_ACTIONS")),
+                                reason="needs a disposable host with systemd, and the router-tools extra")
 
 UNIT = "litellm-proxy.service"
 SECRET = "sk-stub-master-value"
