@@ -41,6 +41,26 @@ def log_step(logger: logging.Logger, step: str, *, run_id: str, outcome: str, **
                            sort_keys=True, default=str))
 
 
+class _LogLine(logging.Formatter):
+    """Our own steps as they are. From a library's record, whose text and traceback can
+    quote a secret or a provider body, only who logged, where, and the exception's type."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        if record.name.startswith(f"{__package__}."):
+            return record.getMessage()
+        error = record.exc_info[0] if record.exc_info else None
+        return json.dumps({"step": "library log", "outcome": record.levelname, "error": error and error.__name__,
+                           "at": f"{record.name}:{record.lineno}"}, sort_keys=True)
+
+
+def start_logging() -> None:
+    """For a process entry point: every logger ends in the one handler above."""
+    handler = logging.StreamHandler()
+    handler.setFormatter(_LogLine())
+    logging.basicConfig(level=logging.WARNING, handlers=[handler])
+    logging.getLogger(__package__).setLevel(logging.INFO)
+
+
 class Unmeasured(RuntimeError):
     """Input a run could not examine. The text is ours (codes, table and column names), so it is publishable."""
 

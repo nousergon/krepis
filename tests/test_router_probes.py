@@ -865,6 +865,48 @@ def test_no_secret_reaches_a_log_row_artifact_check_or_state_file(tmp_path, leak
     assert [t for t in SENTINEL_TEXTS if t in out] == []
 
 
+#: Stand-ins for the installed libraries: they fail, and log, the way the real ones do.
+LIBRARIES = {
+    "boto3.py": """
+class ClientError(Exception): pass
+class _Client:
+    def __getattr__(self, name):
+        def call(**kw): raise ClientError("AccessDenied: token SENTINEL")
+        return call
+def client(*a, **kw): return _Client()
+""",
+    "nousergon_lib/__init__.py": "",
+    "nousergon_lib/fleet_check_result.py": """
+import logging
+def build(**kw): return kw
+def emit(envelope):
+    import boto3
+    try:
+        boto3.client("s3").put_object()
+    except Exception:
+        logging.getLogger(__name__).warning("could not publish to SENTINEL", exc_info=True)
+        return None
+""",
+}
+
+
+@pytest.mark.parametrize("argv", [["funded_depth"], ["model_probe_host", "publish"], ["spend_export"]])
+def test_a_library_that_logs_a_failed_publish_leaks_no_text_from_the_process(tmp_path, argv):
+    for name, text in LIBRARIES.items():
+        path = tmp_path / "lib" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text.replace("SENTINEL", SENTINEL))
+    path = os.pathsep.join([str(tmp_path / "lib"), *sys.path])
+    done = subprocess.run([sys.executable, "-m", f"krepis.router_probes.{argv[0]}", "--config", str(_settings(tmp_path)),
+                           *argv[1:]], capture_output=True, text=True, check=False, cwd=tmp_path,
+                          env={**os.environ, "PYTHONPATH": path})
+    out = done.stdout + done.stderr
+    assert done.returncode == 2 and SENTINEL not in out and "Traceback" not in out
+    lines = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    assert {"ClientError"} == {line["error"] for line in lines if line.get("at", "").startswith("nousergon_lib.")}
+    assert "delivery of check" in lines[-1]["summary"]
+
+
 # --- spend export ------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", ["low", "low-alpha", "low-cap-streaming", "low-cap-streaming-tool_choice", "alpha"])

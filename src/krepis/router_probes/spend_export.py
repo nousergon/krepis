@@ -58,6 +58,7 @@ from ._common import (
     load_registry,
     read_state,
     run_stamp,
+    start_logging,
     wire_routes,
     write_atomic,
 )
@@ -418,7 +419,7 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None) -> int:
     _ = parser.add_argument("--config", type=Path, required=True)
     _ = parser.add_argument("--dry-run", action="store_true", help="read and grade; write, publish and alert nothing")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    start_logging()
     check_io: HostIO | None = None
     try:
         settings = RouterProbeSettings.load(cast(Path, args.config))

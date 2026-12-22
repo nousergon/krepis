@@ -77,6 +77,7 @@ from ._common import (
     native_registry,
     read_state,
     run_stamp,
+    start_logging,
     write_atomic,
     write_rows,
 )
@@ -446,7 +447,7 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
     _ = parser.add_argument("step", choices=("prepare", "agent", "native", "publish"))
     _ = parser.add_argument("agent_id", nargs="?")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    start_logging()
     step = cast(str, args.step)
     check_io: HostIO | None = None
     try:
