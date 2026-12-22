@@ -179,12 +179,13 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.publish.outputs.version }}
     steps:
       - name: Check whether this release already has its locks
         id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select((.draft | not) and any(.assets[]; .name | endswith("-host.lock"))) | .tag_name')
@@ -197,19 +198,28 @@ jobs:
         if: steps.release.outputs.exists == 'false'
         with:
           python-version: "3.12"
-      - name: Compile and install the locks, then release them
+      # This step runs what the locks install, so it gets no token.
+      - name: Compile and install the locks
         if: steps.release.outputs.exists == 'false'
         run: |
           set -euo pipefail
           python -m pip install --quiet uv==0.11.32
-          # Both follow the push on their own time: PyPI's index, and auto-tag.yml.
-          for _ in $(seq 40); do
-            if curl -sf https://pypi.org/simple/krepis/ | grep -F "krepis-$VERSION-" >/dev/null \
-              && gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then break; fi
+          for _ in $(seq 40); do  # PyPI's index follows the upload on its own time
+            if curl -sf https://pypi.org/simple/krepis/ | grep -F "krepis-$VERSION-" >/dev/null; then break; fi
             sleep 15
           done
           scripts/host_locks.sh "==$VERSION" dist
           (cd dist && sha256sum -- *-host.lock) | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Release the locks
+        if: steps.release.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 40); do  # auto-tag.yml makes the tag on its own time
+            if gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then break; fi
+            sleep 15
+          done
           # With its assets, a release is created as a draft and shown only once they are all uploaded.
           gh release create "v$VERSION" dist/*-host.lock --verify-tag --title "v$VERSION" --generate-notes
 

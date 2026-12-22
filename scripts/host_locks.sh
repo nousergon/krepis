@@ -20,5 +20,14 @@ for source in locks/*.in; do
   python3.12 -m venv "$work/$name"
   "$work/$name/bin/pip" install --quiet --no-deps --require-hashes -r "$out/$name-host.lock"
   "$work/$name/bin/pip" check
+  # uv and pip only warn about an extra that a package does not have, and leave its packages out.
+  "$work/$name/bin/python" - "$source" <<'EOF'
+import re, sys
+from importlib.metadata import metadata
+for package, extras in re.findall(r"^([\w.-]+)\[(.+?)\]", open(sys.argv[1]).read(), re.M):
+    missing = set(extras.split(",")) - set(metadata(package).get_all("Provides-Extra") or [])
+    if missing:
+        sys.exit(f"{package} has no extra {sorted(missing)}")
+EOF
 done
 "$work/router/bin/litellm" --version
