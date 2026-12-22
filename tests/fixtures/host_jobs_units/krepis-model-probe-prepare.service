@@ -1,0 +1,16 @@
+[Unit]
+Description=Router model probe: open a cycle
+Wants=network-online.target
+After=network-online.target litellm-proxy.service
+
+[Service]
+Type=oneshot
+User=probe
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_probes.model_probe_host --config /srv/example/current/config/config.yaml prepare
+TimeoutStartSec=300
+NoNewPrivileges=yes
+PrivateTmp=yes
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+SuccessExitStatus=3
+StateDirectory=router-probes/requests
+StateDirectoryMode=0755

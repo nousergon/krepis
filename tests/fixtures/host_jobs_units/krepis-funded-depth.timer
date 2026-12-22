@@ -1,0 +1,10 @@
+[Unit]
+Description=Router funded depth: which models can serve
+
+[Timer]
+OnCalendar=*-*-* 11:30:00 UTC
+Persistent=true
+RandomizedDelaySec=90
+
+[Install]
+WantedBy=timers.target

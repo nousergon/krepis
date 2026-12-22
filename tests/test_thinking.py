@@ -222,6 +222,14 @@ def test_thinking_not_per_model_refuses_a_level_on_a_group(chat_entry, monkeypat
     assert exc.value.reason == "thinking_not_per_model"
 
 
+def test_a_pinned_model_gets_the_level_it_declares_when_no_wire_is_named(chat_entry, monkeypatch):
+    """The default wire did not match the row's, so the level was dropped without a word."""
+    chat_entry["native_egress"] = False
+    monkeypatch.setattr(router, "_litellm_edge_admission", lambda: (True, "https://router.example:8443", []))
+    spec, _ = router.resolve_model_spec("chat-fixture", exec_context="ec2")
+    assert (spec.transport, spec.thinking) == ("openai", "medium")
+
+
 # ── LLMClient sends the fields and records the level ──────────────────────
 
 

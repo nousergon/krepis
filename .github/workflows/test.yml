@@ -26,6 +26,14 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    services:
+      # tests/test_llm_usage.py runs the packaged SQL here; with CI set it fails rather than skips.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
@@ -132,6 +140,16 @@ jobs:
           echo "$dlp_preflight"
           grep -qx 'ruleset_matches_packaged: True' <<<"$dlp_preflight"
 
+      # publish.yml attaches these locks to every release. A requirement that cannot resolve, or
+      # install by hash, fails here instead of after the version is out.
+      - name: Host locks compile and install
+        if: matrix.python-version == '3.12'
+        run: |
+          set -euo pipefail
+          pip install --quiet uv==0.11.32
+          pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
+          scripts/host_locks.sh " @ file://$(echo "$RUNNER_TEMP"/wheel/*.whl)" "$RUNNER_TEMP/locks"
+
       # Strict typing, BLOCKING (alpha-engine-config-I12607). Errors recorded in
       # `.basedpyright/baseline.json` are tolerated; any new one fails. On a PR the
       # baseline may only shrink: a count that grew for any (file, rule) pair means the baseline was
@@ -182,7 +200,7 @@ jobs:
             fi
           fi
 
-      - name: Smoke-test the installed registry publisher
+      - name: Smoke-test the installed router tools
         if: matrix.python-version == '3.9' || matrix.python-version == '3.12'
         env:
           AWS_EC2_METADATA_DISABLED: "true"
@@ -192,18 +210,21 @@ jobs:
           smoke_python="$RUNNER_TEMP/router-tools/bin/python"
           "$smoke_python" -m pip install --quiet '.[router-tools]'
           cd "$RUNNER_TEMP"
-          # The shared publisher logs a deployment destination even in dry runs.
-          if ! "$smoke_python" -I -m krepis.publish_llm_model_registry_check \
-              --settings "$GITHUB_WORKSPACE/tests/router_tools/fixtures/publisher-settings.json" \
-              --event-name push --repo-sha abcdef --pre-sha abcdef --post-sha abcdef \
-              --dry-run > "$RUNNER_TEMP/router-tools-smoke.log" 2>&1; then
-            echo "::error::Installed registry publisher dry run failed"
-            exit 1
+          fixtures="$GITHUB_WORKSPACE/tests/router_tools/fixtures"
+          "$smoke_python" -I -m krepis.publish_llm_model_registry \
+            --settings "$fixtures/publisher-settings.json" --registry "$fixtures/publishable-registry.yaml" \
+            --event-name push --dry-run
+          # The extras the router probes' host installs, and nothing the test environment adds.
+          # The pinned openai SDK needs Python 3.10, so that host does too.
+          if [ "${{ matrix.python-version }}" = 3.12 ]; then
+            "$smoke_python" -m pip install --quiet "$GITHUB_WORKSPACE[router-tools,agent-slot-host,openai,anthropic]"
+            "$smoke_python" -I "$GITHUB_WORKSPACE/tests/router_tools/router_probes_smoke.py"
           fi
 
       - name: Run pytest
         env:
           FLEET_DIR: ${{ github.workspace }}/.fleet
+          KREPIS_TEST_DSN: postgresql://postgres:test@localhost:5432/postgres
         run: python -m pytest -q --cov=krepis --cov-report=term-missing --cov-fail-under=90
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default

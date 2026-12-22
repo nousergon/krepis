@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily LLM usage table
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=metrics
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.llm_usage --config /srv/example/current/config/config.yaml daily
+TimeoutStartSec=600
+NoNewPrivileges=yes
+PrivateTmp=yes
+Environment=PATH=/usr/local/bin:/usr/bin:/bin

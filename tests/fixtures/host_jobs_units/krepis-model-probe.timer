@@ -1,0 +1,10 @@
+[Unit]
+Description=Router model probe: ask the API models and publish the cycle
+
+[Timer]
+OnCalendar=*-*-* 12:00:00 UTC
+Persistent=true
+RandomizedDelaySec=90
+
+[Install]
+WantedBy=timers.target

@@ -257,6 +257,13 @@ class ResolveContract(BaseModel):
             "resolution, the pinned entry's own id."
         ),
     )
+    upstream_host: Optional[str] = Field(
+        default=None,
+        description=(
+            "Host a multi-tenant egress proxy forwards to, sent as "
+            "X-Upstream-Host. Present on a direct route only."
+        ),
+    )
     capabilities: ResolveCapabilities = Field(
         description="Per-model feature flags as declared in the registry.",
     )

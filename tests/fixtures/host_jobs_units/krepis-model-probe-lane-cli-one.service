@@ -1,0 +1,20 @@
+[Unit]
+Description=Router model probe: ask lane cli-one
+Wants=network-online.target
+After=network-online.target krepis-model-probe-prepare.service
+
+[Service]
+Type=oneshot
+User=lane-one
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_probes.model_probe_host --config /srv/example/current/config/config.yaml agent cli-one
+TimeoutStartSec=600
+NoNewPrivileges=yes
+PrivateTmp=yes
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+SuccessExitStatus=3
+StateDirectory=router-probes/results/cli-one
+StateDirectoryMode=0755
+ProtectSystem=strict
+ProtectHome=yes
+IPAddressDeny=169.254.169.254 fd00:ec2::254
+ReadWritePaths=/var/lib/lane-one

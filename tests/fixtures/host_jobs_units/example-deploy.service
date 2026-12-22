@@ -1,0 +1,19 @@
+[Unit]
+Description=Reconcile example with its configuration repository
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/srv/example/current/venv/bin/python -I -m nousergon_lib.host_deploy --config /srv/example/current/config/config.yaml deploy
+TimeoutStartSec=7200
+NoNewPrivileges=yes
+PrivateTmp=yes
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+SuccessExitStatus=75
+CacheDirectory=example-deploy
+Environment=HOME=/var/cache/example-deploy
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/example /etc/systemd/system
