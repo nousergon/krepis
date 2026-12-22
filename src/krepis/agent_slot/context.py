@@ -20,7 +20,7 @@ COMMIT = re.compile(r"[a-f0-9]{40}")
 MAX_SOURCE = 4 * 1024 * 1024
 
 
-@validated_dataclass(frozen=True, config=ConfigDict(extra="forbid"))
+@validated_dataclass(frozen=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
 class Layout:
     agents_dir: str
     image_prefix: str

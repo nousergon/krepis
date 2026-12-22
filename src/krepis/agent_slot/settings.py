@@ -54,7 +54,8 @@ class Settings(SlotSettings):
 
 class HealthPublishSettings(StrictModel):
     check_id: str
-    label: Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f]+$")]
+    # Written into Description=, where % is a specifier and a quote or backslash is an escape.
+    label: Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f%\"'\\]+$")]
     cadence_minutes: PositiveInt
     stale_after_s: PositiveInt
     record_key: str
