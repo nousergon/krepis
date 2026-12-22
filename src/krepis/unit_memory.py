@@ -11,7 +11,9 @@ from pydantic_core import PydanticCustomError
 
 #: MiB or GiB, as systemd reads them. No "infinity", and no share of a host whose size can change.
 Size = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,5}[MG]$")]
-_PEAK = '"/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)/memory.peak"'
+#: systemd turns `$$` into `$` and `%%` into `%`. A unit with Delegate=yes runs this in its subgroup `.control`.
+_PEAK = ('g=$$(cut -d: -f3 /proc/self/cgroup); '
+         'echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"')
 
 
 def _mebibytes(size: str) -> int:
@@ -39,5 +41,5 @@ class Memory(BaseModel):
             # /tmp can be memory, and then counts as the unit's.
             "Environment=TMPDIR=/var/tmp",
             # What the run needed, page cache included, in its own journal. `-`: a peak that can't be read fails no run.
-            f"ExecStopPost=-/bin/sh -c 'echo \"memory_peak_bytes=$$(cat {_PEAK})\"'",
+            f"ExecStopPost=-/bin/sh -c '{_PEAK}'",
         )

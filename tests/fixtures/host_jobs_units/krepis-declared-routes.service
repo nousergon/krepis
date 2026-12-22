@@ -15,4 +15,4 @@ SuccessExitStatus=3
 MemoryHigh=50M
 MemoryMax=55M
 Environment=TMPDIR=/var/tmp
-ExecStopPost=-/bin/sh -c 'echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)/memory.peak")"'
+ExecStopPost=-/bin/sh -c 'g=$$(cut -d: -f3 /proc/self/cgroup); echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"'
