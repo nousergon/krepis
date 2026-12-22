@@ -37,7 +37,9 @@ class DailySettings(StrictModel):
     retention_days: PositiveInt = Field(
         description="How long both sources are sure to keep a call, from the settings that purge them. A stored day that "
         "may have lost a call is never recomputed.")
-    recompute_days: PositiveInt = Field(default=3, description="Closed days each run recomputes, for calls that arrive late.")
+    recompute_days: Annotated[int, Field(strict=True, ge=2)] = Field(
+        default=3, description="Closed days each run recomputes, for calls that arrive late. The router writes its rows "
+        "in batches, so no day is final at the first run after it.")
     max_gap_hours: Annotated[int, Field(strict=True, ge=1, le=22)] = Field(
         default=12, description="Longest normal time between two calls of one source. A longer gap leaves every day it "
         "touches partial. A shorter outage is not detected. Below 23, so that an empty day is always partial.")

@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS {table} (
     day_start timestamptz NOT NULL,
     day_end timestamptz NOT NULL,
     written_at timestamptz NOT NULL DEFAULT now(),
-    calls_elsewhere bigint,           -- on a source's total only: calls it also holds that count in a router row
+    calls_elsewhere bigint,           -- on a source's total only: calls it also holds that count in the router's rows
     calls bigint,                     -- NULL: the source held no call, so its usage is unknown
     calls_failed bigint,
     calls_unknown bigint,             -- no outcome, or one that is not known here

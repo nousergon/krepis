@@ -7,6 +7,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Protocol, cast
 
+from krepis.llm_config import ROUTER_EDGE_PROVIDER
+
 from .settings import DailySettings
 
 
@@ -65,7 +67,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
     values = {"now": now, "since": since, "recompute": settings.recompute_days, "gap": settings.max_gap_hours,
               "zone": settings.timezone, "hour": settings.day_start_hour, "retention": settings.retention_days,
-              "export": settings.export_days, "categories": json.dumps(list(settings.categories.items()))}
+              "export": settings.export_days, "edge": ROUTER_EDGE_PROVIDER, "categories": json.dumps(list(settings.categories.items()))}
     cursor.execute(_sql("refusals.sql", settings), values)
     other_hours, too_early = cursor.fetchall()[0]
     if other_hours:
