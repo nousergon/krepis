@@ -17,14 +17,9 @@ from pydantic import (
 from krepis.strict_config import yaml_document
 
 from .context import Layout
-from .settings import LiveSettings, SlotSettings, StrictModel, UnitPath
+from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath
 
 UnitName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,30}$")]
-
-
-class ImagePin(StrictModel):
-    ref: Annotated[str, StringConstraints(pattern=r"^[^\s@]+$")]
-    digest: Annotated[str, StringConstraints(pattern=r"^sha256:[a-f0-9]{64}$")]
 
 
 class SystemdSettings(StrictModel):
@@ -43,7 +38,7 @@ class Deployment(StrictModel):
     slot: SlotSettings
     live: dict[str, LiveSettings]
     deploy: Deploy
-    image: ImagePin = Field(description="MG-3b uses this to select the pinned deployment image.")
+    image: ImagePin = Field(description="The signed image the slot benches and the swap promotes.")
     systemd: SystemdSettings
 
     @model_validator(mode="after")

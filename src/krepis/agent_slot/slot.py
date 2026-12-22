@@ -1,16 +1,17 @@
-"""Build and evaluate an agent image at an exact commit."""
+"""Bench the pinned, signed agent image with the inputs at an exact commit."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
@@ -21,7 +22,9 @@ from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document
 
 from . import context as ctx
+from . import image as signed
 from . import metrics, reply_check, secret_files
+from .image import Runner
 from .reply_check import Prompt
 from .settings import Settings
 
@@ -51,12 +54,13 @@ def podman(*args: str, cgroup: str, binary: str) -> list[str]:
     return [binary, "--cgroup-manager=cgroupfs", *args, f"--cgroup-parent={cgroup}"]
 
 
-BUILD_TIMEOUT_S = 20 * 60
 RUN_TIMEOUT_S = 20 * 60
 SCRIPT_DEADLINE_S = 900
 #: Paths inside the container.
 SLOT_MOUNT = "/slot"
 ROLE_DIR = "/etc/agent/role"
+#: How long a bench waits for a running host deploy before its run is unknown.
+LOCK_WAIT_S = 15 * 60
 VERDICTS = ("pass", "fail", "unknown")
 
 
@@ -123,10 +127,10 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Sl
 
 
 def runner_version() -> str:
-    """Bind the verdict cache to the installed builder and grader."""
+    """Bind the verdict and verification caches to the installed verifier and grader."""
     package = Path(__file__).resolve().parent
     files = {name: hashlib.sha256((package / name).read_bytes()).hexdigest()
-             for name in ("slot.py", "context.py", "reply_check.py", "secret_files.py", "settings.py")}
+             for name in ("slot.py", "context.py", "image.py", "reply_check.py", "secret_files.py", "settings.py")}
     identity = {"basis": "installed-runner-v2", "files": files}
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
@@ -211,16 +215,12 @@ def verdict_of(cases: Sequence[dict[str, object]]) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
-class Runner(Protocol):
-    def __call__(self, argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]: ...
-
-
 def run_command(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
 
 
 class StepFailed(Exception):
-    """A harness, build or run step that failed: the verdict is unknown, never fail."""
+    """A harness or run step that failed: the verdict is unknown, never fail."""
 
 
 @contextmanager
@@ -259,31 +259,13 @@ def _ok(proc: subprocess.CompletedProcess[str], what: str) -> str:
     return proc.stdout.strip()
 
 
-def build_image(run: Runner, *, name: str, tag: str, context_dir: Path, cgroup: str, binary: str,
-                build_args: dict[str, str] | None = None) -> str:
-    """`localhost/<name>@sha256:<digest>` of the image for these inputs, built only when the
-    `in-<inputs>` tag is absent. Fixed timestamps, so the same inputs give the same layers."""
-    ref = f"localhost/{name}:{tag}"
-    if run([binary, "image", "exists", ref], timeout=60).returncode != 0:
-        argv = [*podman("build", cgroup=cgroup, binary=binary), "--pull=missing", "--network=host", "--timestamp=0",
-                "--layers", "-t", ref, "-f", str(context_dir / "Containerfile")]
-        for key, value in (build_args or {}).items():
-            argv += ["--build-arg", f"{key}={value}"]
-        _ok(run([*argv, str(context_dir)], timeout=BUILD_TIMEOUT_S), f"podman build {name}")
-    digest = _ok(run([binary, "image", "inspect", "--format", "{{.Digest}}", ref], timeout=60),
-                 f"podman image inspect {name}")
-    if not digest.startswith("sha256:") or len(digest) != 71:
-        raise StepFailed(f"{name} has no image digest ({digest[:80]!r})")
-    return f"localhost/{name}@{digest}"
-
-
 def run_argv(image: str, slot: Slot, run_dir: Path, *, agent: str, cgroup: str,
              settings: Settings, secrets: Path | None = None) -> list[str]:
     """Run the isolated container below the caller's delegated service cgroup."""
     argv = [*podman("run", cgroup=cgroup, binary=settings.podman), "--rm", f"--name=agent-slot-{agent}", "--pull=never",
             "--read-only", "--read-only-tmpfs=true", "--cap-drop=all",
             "--security-opt=no-new-privileges", "--userns=auto", "--network=host",
-            f"--volume={run_dir}:{SLOT_MOUNT}:rw,U"]
+            f"--volume={run_dir}:{SLOT_MOUNT}:rw,U", f"--volume={run_dir / 'role'}:{ROLE_DIR}:ro,U"]
     argv += [f"--env={k}={v}" for k, v in sorted(slot.env.items())]
     if secrets is not None:
         # Credentials are ramfs files read through NAME_FILE, never values in the OCI config.
@@ -316,9 +298,14 @@ def prepare_run_dir(run_dir: Path, *, config: dict[str, object], events: list[di
     (run_dir / "events.json").write_text(json.dumps(events, sort_keys=True))
 
 
+Lock = Callable[[], AbstractContextManager[bool]]
+
+
 def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup: str,
-            settings: Settings, resolve_secret: Callable[[str], str] | None = None) -> dict[str, object]:
-    """Build and run the image at `sha`, grade it. Raises StepFailed for an unknown."""
+            settings: Settings, release: signed.Release, lock: Lock, verified: Path,
+            resolve_secret: Callable[[str], str] | None = None) -> dict[str, object]:
+    """Pull and verify the pinned image, bench it with the role mounted, grade it. Raises
+    ImageRefused or StepFailed for an unknown."""
     started = time.monotonic()
     slot = slot_manifest(repo, sha, agent, settings.layout)
     if slot.prompts is None:
@@ -327,29 +314,31 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     score = partial(reply_check.score, prompts=prompts, notices=tuple(settings.notices),
                     command_prefixes=tuple(settings.command_prefixes),
                     command_replies=tuple(settings.command_replies))
-    staged = ctx.stage(repo, sha, agent, work / "ctx", settings.layout)
-    base = build_image(run, name=staged["base_image"],
-                       tag="in-" + staged["base_inputs_sha256"][:32],
-                       context_dir=work / "ctx" / "base", cgroup=cgroup, binary=settings.podman)
-    image = build_image(run, name=f"{settings.layout.image_prefix}{agent}",
-                        tag="in-" + staged["agent_inputs_sha256"][:32],
-                        context_dir=work / "ctx" / agent, cgroup=cgroup, binary=settings.podman,
-                        build_args={"BASE": base})
+    pin = release.pin
+    staged = ctx.stage(repo, sha, agent, work / "ctx", settings.layout, role=release.role, digest=pin.digest)
+    signed.pull(run, pin, podman=settings.podman)
+    signature = signed.verify(run, pin, cosign=settings.cosign, cache=verified, runner_version=runner_version())
     build_s = round(time.monotonic() - started, 1)
-    role = (work / "ctx" / agent / "role" / "CONTEXT.md").read_bytes()
-    policies_path = work / "ctx" / agent / "role" / "pinned-policies.md"
+    role_dir = work / "ctx" / "role"
+    role = (role_dir / "CONTEXT.md").read_bytes()
+    policies_path = role_dir / "pinned-policies.md"
     policies = policies_path.read_bytes() if policies_path.is_file() else None
     committed = ctx.mapping(json_document(ctx.show(repo, sha, slot.config).decode()), slot.config)
     config = slot_config(committed, role=role, policies=policies)
     events = script_events(sha, prompts)
     run_dir = work / "run"
     prepare_run_dir(run_dir, config=config, events=events)
+    _ = shutil.copytree(role_dir, run_dir / "role")
     started = time.monotonic()
     cleanup: list[str] = []
     resolve = resolve_secret or partial(secret_files.ssm_secret, region=settings.region)
-    with slot_secrets(agent, slot.secrets, resolve, cleanup, settings) as secrets:
-        argv = run_argv(image, slot, run_dir, agent=agent, cgroup=cgroup, secrets=secrets, settings=settings)
-        proc = run(argv, timeout=RUN_TIMEOUT_S)
+    with lock() as held:
+        if not held:
+            raise StepFailed(f"a host deploy held its lock for {LOCK_WAIT_S} s")
+        with slot_secrets(agent, slot.secrets, resolve, cleanup, settings) as secrets:
+            argv = run_argv(pin.reference, slot, run_dir, agent=agent, cgroup=cgroup, secrets=secrets,
+                            settings=settings)
+            proc = run(argv, timeout=RUN_TIMEOUT_S)
     run_s = round(time.monotonic() - started, 1)
     results_doc: object = None
     try:
@@ -362,9 +351,9 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     cases = grade(events, cast(list[dict[str, object]], results_doc),
                   brief=role.decode(errors="replace"), score=score)
     verdict, reason = verdict_of(cases)
-    return {"inputs_sha256": staged["agent_inputs_sha256"], "image": image,
-            "image_digest": image.rsplit("@", 1)[1], "verdict": verdict, "reason": reason,
-            "cases": cases, "build_s": build_s, "run_s": run_s,
+    return {"inputs_sha256": staged["agent_inputs_sha256"], "image": pin.reference,
+            "image_digest": pin.digest, "signature": signature["signature"], "verdict": verdict,
+            "reason": reason, "cases": cases, "build_s": build_s, "run_s": run_s,
             **({"cleanup_error": "; ".join(cleanup)[:400]} if cleanup else {})}
 
 
@@ -388,18 +377,25 @@ def check_id(agent: str) -> str:
     return f"agent-slot-{agent}"
 
 
+IMAGE_REASONS = frozenset({signed.UNPINNED, signed.PULL_FAILED, signed.SIGNATURE_UNVERIFIED, signed.TOOL_MISSING,
+                           signed.RELEASE_UNREADABLE})
+
+
 def envelope(record: dict[str, object], cadence_minutes: int) -> dict[str, object]:
-    """The fleet check envelope: ok on a pass, error on a fail, attention on an unknown."""
+    """The fleet check envelope: ok on a pass, error on a fail or on an image that cannot be
+    benched (its reason code), attention on any other unknown."""
     agent = str(record["agent"])
     status = {"pass": "ok", "fail": "error"}.get(str(record["verdict"]), "attention")
+    if str(record.get("reason") or "").split(":", 1)[0] in IMAGE_REASONS:
+        status = "error"
     if (record.get("store_error") or record.get("cleanup_error")) and status == "ok":
         status = "attention"
     sha = str(record.get("ops_sha") or "")
     summary = (f"{agent} image at main {sha[:12] or '(none)'}: {record['verdict']}"
                + (" (reused)" if record.get("reused") else "") + f" — {record['reason']}")[:500]
     findings: list[dict[str, object]] = [{"key": k, "detail": str(record[k])} for k in
-                                         ("ops_sha", "image_digest", "inputs_sha256", "runner_version", "reason",
-                                          "store_error", "cleanup_error") if record.get(k)]
+                                         ("ops_sha", "config_release", "image_digest", "signature", "inputs_sha256",
+                                          "runner_version", "reason", "store_error", "cleanup_error") if record.get(k)]
     for c in cast(list[dict[str, object]], record.get("cases") or []):
         detail = "passed" if c["passed"] else "failed: " + ",".join(cast(list[str], c["failed"]))
         findings.append({"key": f"case:{c['audience']}:{c['case']}", "detail": detail})
@@ -422,7 +418,7 @@ def publish(s3: ObjectStore, record: dict[str, object], settings: Settings) -> N
 
 
 def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: Runner, settings: Settings, now: datetime, cgroup: str,
-             store_fn: Callable[[dict[str, object]], str | None],
+             store_fn: Callable[[dict[str, object]], str | None], release_fn: Callable[[], signed.Release], lock: Lock,
              execute_fn: Callable[..., dict[str, object]] = execute) -> dict[str, object]:
     ran_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     record: dict[str, object] = {"schema_version": 1, "agent": agent, "ran_at": ran_at,
@@ -451,25 +447,36 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
         try:
             version = runner_version()
             record["runner_version"] = version
+            release = release_fn()  # the pin and the role, read once for the whole run
+            record.update(config_release=release.id, image=release.pin.reference, image_digest=release.pin.digest)
+            signed.require_pinned(release.pin)
             with tempfile.TemporaryDirectory(prefix=f"agent-slot-{agent}-", dir=state_dir) as tmp:
                 work = Path(tmp)
-                inputs = ctx.stage(repo, sha, agent, work / "probe", settings.layout)["agent_inputs_sha256"]
+                inputs = ctx.stage(repo, sha, agent, work / "probe", settings.layout, role=release.role,
+                                   digest=release.pin.digest)["agent_inputs_sha256"]
                 record["inputs_sha256"] = inputs
-                if reusable(last, inputs, now.timestamp(), runner_version=version):
+                # A pass stands only while its exact image is still local: the live unit cannot pull.
+                if reusable(last, inputs, now.timestamp(), runner_version=version) and (
+                        last is not None and (last.get("verdict") != "pass" or signed.present(
+                            run, podman=settings.podman, reference=release.pin.reference))):
                     assert last is not None
-                    record.update({k: last.get(k) for k in ("inputs_sha256", "image", "image_digest", "verdict",
-                                                             "reason", "cases", "build_s", "run_s")})
+                    record.update({k: last.get(k) for k in ("inputs_sha256", "image", "image_digest", "signature",
+                                                             "verdict", "reason", "cases", "build_s", "run_s")})
                     record.update(reused=last.get("ops_sha") != sha,
                                   reused_from=last.get("reused_from") or last.get("ops_sha"))
                     reached_at = last.get("at")
                 else:
                     executed = True
                     record.update(execute_fn(agent=agent, sha=sha, repo=repo, run=run, work=work,
-                                             cgroup=cgroup, settings=settings))
+                                             cgroup=cgroup, settings=settings, release=release, lock=lock,
+                                             verified=state_dir / "verified"))
+        except signed.ImageRefused as error:
+            record.update(verdict="unknown", reason=str(error)[:400])
         except (StepFailed, ValueError, OSError, subprocess.SubprocessError) as error:
             record.update(verdict="unknown", reason=f"{type(error).__name__}: {error}"[:400])
     same = not executed and last is not None and all(record.get(k) == last.get(k)
-                              for k in ("ops_sha", "inputs_sha256", "runner_version", "verdict", "reason"))
+                              for k in ("ops_sha", "config_release", "inputs_sha256", "runner_version", "verdict",
+                                        "reason"))
     if same:
         # Nothing changed since the last run: no model call was made, no row is written. The
         # envelope alone is republished, so the console's staleness stays a true liveness signal.
@@ -482,8 +489,9 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
     if error:
         record["store_error"] = f"metrics not queued: {error}"
     publish(s3, record, settings)
-    remembered = {k: record.get(k) for k in ("agent", "ops_sha", "inputs_sha256", "runner_version", "image", "image_digest",
-                                            "verdict", "reason", "cases", "run_id", "reused", "reused_from", "build_s", "run_s")}
+    remembered = {k: record.get(k) for k in ("agent", "ops_sha", "config_release", "inputs_sha256", "runner_version",
+                                            "image", "image_digest", "signature", "verdict", "reason", "cases",
+                                            "run_id", "reused", "reused_from", "build_s", "run_s")}
     remembered["at"] = reached_at if isinstance(reached_at, (int, float)) else now.timestamp()
     tmp_path = last_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(remembered, sort_keys=True))
@@ -513,7 +521,9 @@ def main(argv: list[str] | None = None) -> int:
     record = slot_run(agent=args.agent, s3=s3_client(settings.region), repo=repo,
                       state_dir=state_dir, run=run_command, settings=settings, now=datetime.now(timezone.utc),
                       cgroup=enter_leaf(own_cgroup(PROC_CGROUP.read_text())), execute_fn=execute,
-                      store_fn=partial(metrics.queue_metrics, outbox=outbox))
+                      store_fn=partial(metrics.queue_metrics, outbox=outbox),
+                      release_fn=partial(signed.read_release, args.config),
+                      lock=partial(signed.shared_deploy_lock, Path(settings.deploy_root), wait=LOCK_WAIT_S))
     print(json.dumps({k: record.get(k) for k in ("agent", "ops_sha", "verdict", "reason", "reused",
                                                  "image_digest", "unchanged", "store_error")}, sort_keys=True))
     return 0

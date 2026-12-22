@@ -7,9 +7,20 @@ from pathlib import Path
 import pytest
 
 from krepis.agent_slot import swap
+from krepis.agent_slot.image import Release
+from krepis.agent_slot.settings import PLACEHOLDER_DIGEST, ImagePin, ImageVerify
 
-OLD = "sha256:" + "1" * 64
-NEW = "sha256:" + "2" * 64
+REF = "registry.example/agent"
+OLD_DIGEST = "sha256:" + "1" * 64
+NEW_DIGEST = "sha256:" + "2" * 64
+OLD = "rel:" + "3" * 64
+NEW = "rel:" + "b" * 64
+VERIFY = ImageVerify(certificate_identity_regexp="^https://example.com/release$",
+                     certificate_oidc_issuer="https://example.com/issuer", source_repository="example/agent")
+
+
+def release(digest: str = NEW_DIGEST) -> Release:
+    return Release(id="r1", pin=ImagePin(ref=REF, digest=digest, verify=VERIFY), role=b"brief")
 
 
 class Runtime:
@@ -19,11 +30,11 @@ class Runtime:
         self.failure: str | None = None
         self.prepared = False
 
-    def prepare(self, record: dict[str, object]) -> None:
+    def prepare(self, record: dict[str, object], release: Release) -> None:
         self.prepared = True
 
-    def activate(self, digest: str | None) -> None:
-        self.running = digest or "bundle"
+    def activate(self, release: str | None) -> None:
+        self.running = release or "bundle"
         self.starts.append(self.running)
 
     def health(self, since: float) -> str | None:
@@ -43,15 +54,16 @@ class Clock:
 
 def gate(**updates: object) -> dict[str, object]:
     return {"agent": "example", "ops_sha": "a" * 40, "run_id": "example/test", "verdict": "pass",
-            "inputs_sha256": "b" * 64, "image_digest": NEW, "image": "localhost/agent-example@" + NEW,
+            "signature": "verified", "inputs_sha256": "b" * 64, "image_digest": NEW_DIGEST,
+            "image": f"{REF}@{NEW_DIGEST}",
             "reason": "1/1 passed", "cases": [{"passed": True, "audience": "dm", "case": "who", "failed": []}], **updates}
 
 
 def run(root: Path, runtime: Runtime, record: dict[str, object] | None = None,
-        hold: Path | None = None) -> dict[str, object]:
+        hold: Path | None = None, pinned: str = NEW_DIGEST) -> dict[str, object]:
     clock = Clock()
     return swap.promote(root=root, gate=record or gate(), runtime=runtime,
-                        agent="example", image_repository="localhost/agent-example",
+                        agent="example", release=lambda: release(pinned),
                         hold=hold or root / "hold.json", clock=clock, sleep=clock.sleep)
 
 
@@ -60,7 +72,8 @@ def pointer(root: Path) -> dict[str, object]:
 
 
 def seed(root: Path) -> None:
-    (root / "pointer.json").write_text(json.dumps({"current": OLD, "previous": None, "pending": False}))
+    (root / "pointer.json").write_text(json.dumps({"current": OLD, "current_digest": OLD_DIGEST,
+                                                   "previous": None, "pending": False}))
 
 
 def test_slot_pass_is_required_before_any_live_change(tmp_path: Path) -> None:
@@ -74,7 +87,8 @@ def test_slot_pass_is_required_before_any_live_change(tmp_path: Path) -> None:
 _CASES_INCOMPLETE_OR_MISMATCHED_GATE_CANNOT_SWAP = [
     {"store_error": "database unavailable"}, {"cases": []},
     {"cases": [{"passed": False}]}, {"image_digest": "latest"},
-    {"agent": "other"}, {"image": "localhost/agent-example@" + OLD},
+    {"agent": "other"}, {"image": f"{REF}@{OLD_DIGEST}"}, {"signature": None},
+    {"image": f"localhost/agent@{NEW_DIGEST}"}, {"inputs_sha256": "../x"},
 ]
 
 
@@ -141,7 +155,7 @@ def test_first_cutover_failure_restores_bundle_unit(tmp_path: Path) -> None:
     assert pointer(tmp_path)["current"] is None
 
 
-def test_terminated_watch_is_recovered_before_any_other_promotion(tmp_path: Path) -> None:
+def test_kill_during_watch_rolls_back(tmp_path: Path) -> None:
     (tmp_path / "pointer.json").write_text(json.dumps({
         "current": NEW, "previous": OLD, "pending": True, "slot_run_id": "example/test",
         "rejected": [], "started_at": 1000,
@@ -157,9 +171,9 @@ def test_start_exception_also_restores_previous(tmp_path: Path) -> None:
     seed(tmp_path)
 
     class Broken(Runtime):
-        def activate(self, digest: str | None) -> None:
-            super().activate(digest)
-            if digest == NEW:
+        def activate(self, release: str | None) -> None:
+            super().activate(release)
+            if release == NEW:
                 raise RuntimeError("restart failed")
 
     runtime = Broken()
@@ -167,10 +181,11 @@ def test_start_exception_also_restores_previous(tmp_path: Path) -> None:
     assert runtime.running == OLD
 
 
-def test_existing_digest_is_noop_without_restart_or_watch(tmp_path: Path) -> None:
+def test_existing_release_is_noop_without_restart_or_watch(tmp_path: Path) -> None:
     seed(tmp_path)
     runtime = Runtime()
-    assert run(tmp_path, runtime, gate(image_digest=OLD, image="localhost/agent-example@" + OLD))["outcome"] == "unchanged"
+    record = gate(image_digest=OLD_DIGEST, image=f"{REF}@{OLD_DIGEST}", inputs_sha256=OLD.removeprefix("rel:"))
+    assert run(tmp_path, runtime, record, pinned=OLD_DIGEST)["outcome"] == "unchanged"
     assert runtime.starts == [] and not runtime.prepared
 
 
@@ -186,10 +201,10 @@ def test_rollback_failure_keeps_pending_for_next_recovery(tmp_path: Path) -> Non
     seed(tmp_path)
 
     class Broken(Runtime):
-        def activate(self, digest: str | None) -> None:
-            if digest == OLD:
+        def activate(self, release: str | None) -> None:
+            if release == OLD:
                 raise RuntimeError("old image could not start")
-            super().activate(digest)
+            super().activate(release)
 
     runtime = Broken()
     runtime.failure = "disconnected"
@@ -202,7 +217,7 @@ def test_hold_arriving_during_prepare_prevents_cutover(tmp_path: Path) -> None:
     seed(tmp_path)
 
     class Held(Runtime):
-        def prepare(self, record: dict[str, object]) -> None:
+        def prepare(self, record: dict[str, object], release: Release) -> None:
             (tmp_path / "hold.json").write_text("{}")
 
     runtime = Held()
@@ -215,14 +230,56 @@ def test_fetched_hold_arriving_during_prepare_prevents_cutover(tmp_path: Path) -
     held = False
 
     class Held(Runtime):
-        def prepare(self, record: dict[str, object]) -> None:
+        def prepare(self, record: dict[str, object], release: Release) -> None:
             nonlocal held
             held = True
 
     runtime, clock = Held(), Clock()
     result = swap.promote(root=tmp_path, gate=gate(), runtime=runtime,
-                        agent="example", image_repository="localhost/agent-example",
+                          agent="example", release=release,
                           hold=tmp_path / "hold.json", hold_check=lambda: held,
                           clock=clock, sleep=clock.sleep)
     assert result["outcome"] == "held"
     assert pointer(tmp_path)["current"] == OLD and not runtime.starts
+
+
+def test_gate_refuses_digest_not_equal_to_current_pin(tmp_path: Path) -> None:
+    seed(tmp_path)
+    runtime = Runtime()
+    result = run(tmp_path, runtime, pinned=OLD_DIGEST)
+    assert result == {"outcome": "refused", "reason": "pin changed since bench"}
+    assert not runtime.prepared and not runtime.starts
+
+
+def test_placeholder_pin_at_gate_time_is_refused_as_unpinned(tmp_path: Path) -> None:
+    runtime = Runtime()
+    assert run(tmp_path, runtime, pinned=PLACEHOLDER_DIGEST) == {"outcome": "refused", "reason": "image_unpinned"}
+    assert not runtime.prepared
+
+
+def test_role_only_change_promotes_new_release(tmp_path: Path) -> None:
+    seed(tmp_path)
+    runtime = Runtime()
+    same_image = gate(image_digest=OLD_DIGEST, image=f"{REF}@{OLD_DIGEST}", inputs_sha256="c" * 64)
+    result = run(tmp_path, runtime, same_image, pinned=OLD_DIGEST)
+    assert result["outcome"] == "kept" and result["release"] == "rel:" + "c" * 64
+    assert pointer(tmp_path)["current_digest"] == OLD_DIGEST and runtime.starts == ["rel:" + "c" * 64]
+
+
+def test_legacy_digest_pointer_rolls_back_after_rekey(tmp_path: Path) -> None:
+    (tmp_path / "pointer.json").write_text(json.dumps({"current": OLD_DIGEST, "previous": None, "pending": False}))
+    runtime = Runtime()
+    runtime.failure = "disconnected"
+    result = run(tmp_path, runtime)
+    assert result["outcome"] == "rolled_back" and runtime.starts == [NEW, OLD_DIGEST]
+    assert swap.release_dir(tmp_path, OLD_DIGEST) == tmp_path / OLD_DIGEST.replace(":", "-")
+    state = pointer(tmp_path)
+    assert state["current"] == OLD_DIGEST and state["current_digest"] == OLD_DIGEST
+    assert state["rejected"] == [NEW]
+
+
+@pytest.mark.parametrize("current", ["latest", "rel:" + "A" * 64, "sha512:" + "a" * 64, "rel:" + "a" * 63, 7])
+def test_pointer_naming_no_release_is_refused_not_treated_as_first_cutover(tmp_path: Path, current: object) -> None:
+    (tmp_path / "pointer.json").write_text(json.dumps({"current": current, "pending": False}))
+    with pytest.raises(swap.Refused, match="pointer"):
+        swap.read_pointer(tmp_path)

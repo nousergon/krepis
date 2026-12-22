@@ -1,4 +1,4 @@
-"""Podman and systemd adapter for health-gated agent image promotion."""
+"""Podman and systemd adapter for health-gated promotion of the pinned, signed agent image."""
 from __future__ import annotations
 
 import hashlib
@@ -15,6 +15,7 @@ from typing import cast
 from krepis.strict_config import json_document
 
 from . import context, secret_files, slot, swap
+from .image import Release, present
 from .settings import LiveSettings as LiveSettings
 from .settings import Settings
 
@@ -35,8 +36,8 @@ def object_file(path: Path) -> dict[str, object]:
 
 
 def ensure_image(record: dict[str, object], run: slot.Runner, *, settings: Settings, ref: str) -> None:
-    """Verify that the tested image is present locally at the recorded digest."""
-    if run([settings.podman, "image", "exists", ref], timeout=60).returncode:
+    """Verify that the benched image is present locally at the recorded digest (`Pull=never`)."""
+    if not present(run, podman=settings.podman, reference=ref):
         raise swap.Refused("slot image is not local")
     digest = _checked(run, [settings.podman, "image", "inspect", "--format", "{{.Digest}}", ref])
     if digest != record["image_digest"]:
@@ -63,11 +64,13 @@ def process_health(path: Path, *, since: float, now: float, failed_before: int, 
     return None
 
 
-def quadlet(digest: str, *, uid: int, gid: int, memory_max: int,
-            tasks_max: int, config: Path, image_repository: str, deployment: LiveSettings, umount: str,
+def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
+            tasks_max: int, config: Path, role: Path, deployment: LiveSettings, umount: str,
             refs: Path | None = None, targets: list[str] | None = None) -> str:
-    if not swap.DIGEST.fullmatch(digest) or memory_max <= 0 or tasks_max <= 0:
-        raise swap.Refused("invalid digest or qualified service limits")
+    """The live unit: the image by digest only, its config and role mounted read-only."""
+    name, _, digest = image.rpartition("@")
+    if not re.fullmatch(r"[^\s@]+", name) or not swap.DIGEST.fullmatch(digest) or memory_max <= 0 or tasks_max <= 0:
+        raise swap.Refused("invalid image digest or qualified service limits")
     bindings = stage = ""
     if refs is not None and targets:
         bindings = f"Volume={deployment.credential_dir}:{secret_files.MOUNT}:ro\n" + "".join(
@@ -83,7 +86,7 @@ StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Container]
-Image={image_repository}@{digest}
+Image={image}
 Pull=never
 ContainerName={deployment.container_name}
 UserNS=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1
@@ -93,6 +96,7 @@ DropCapability=all
 Network=host
 Volume={Path(deployment.state).parent}:{Path(deployment.state).parent}:rw
 Volume={config}:{deployment.config_target}:ro
+Volume={role}:{slot.ROLE_DIR}:ro
 {bindings}
 [Service]
 {stage}Restart=on-failure
@@ -172,21 +176,26 @@ class BoxRuntime:
         self.health_path = Path(deployment.state + ".health.json")
         self.failed_before = 0
 
-    def prepare(self, record: dict[str, object]) -> None:
+    def prepare(self, record: dict[str, object], release: Release) -> None:
+        """Stage `<root>/rel-<inputs>/`: the config, the role and the unit, from the slot's commit
+        and the release deployed now; refused unless they hash to the benched inputs."""
         if not Path(self.deployment.generator).is_file():
             raise swap.Refused("pinned Quadlet generator is not installed")
-        repository = self.settings.image_repository(self.agent)
-        ensure_image(record, self.run, settings=self.settings, ref=f"{repository}@{record['image_digest']}")
-        image_dir = self.root / str(record["image_digest"]).replace(":", "-")
+        image = str(record["image"])
+        ensure_image(record, self.run, settings=self.settings, ref=image)
+        image_dir = swap.release_dir(self.root, f"rel:{record['inputs_sha256']}")
         image_dir.mkdir(exist_ok=True)
-        # Stage pinned role files from the same git objects the slot built, never HEAD.
         staged = image_dir / "ctx"
-        if staged.exists():
-            shutil.rmtree(staged)
-        inputs = context.stage(self.repo, str(record["ops_sha"]), self.agent, staged, self.settings.layout)
+        for old in (staged, image_dir / "role"):
+            if old.exists():
+                shutil.rmtree(old)
+        inputs = context.stage(self.repo, str(record["ops_sha"]), self.agent, staged, self.settings.layout,
+                               role=release.role, digest=str(record["image_digest"]))
         if inputs["agent_inputs_sha256"] != record["inputs_sha256"]:
             raise swap.Refused("slot inputs differ from the candidate source")
-        role = staged / self.agent / "role"
+        role = image_dir / "role"
+        os.replace(staged / "role", role)
+        shutil.rmtree(staged)
         if object_file(Path(self.deployment.activation_config)).get("enabled") is not True:
             raise swap.Refused("live agent is not activated")
         manifest = slot.slot_manifest(self.repo, str(record["ops_sha"]), self.agent, self.settings.layout)
@@ -196,11 +205,11 @@ class BoxRuntime:
         self.health_path = Path(cast(str, config["health_path"]))
         jobs = cast(dict[str, object], object_file(self.health_path).get("jobs") or {})
         self.failed_before = int(cast(int, jobs.get("failed") or 0))
-        config.update(context_path="/etc/agent/role/CONTEXT.md",
+        config.update(context_path=f"{slot.ROLE_DIR}/CONTEXT.md",
                       context_sha256=hashlib.sha256((role / "CONTEXT.md").read_bytes()).hexdigest())
         policies = role / "pinned-policies.md"
         if policies.is_file():
-            config.update(policy_context_path="/etc/agent/role/pinned-policies.md",
+            config.update(policy_context_path=f"{slot.ROLE_DIR}/pinned-policies.md",
                           policy_context_sha256=hashlib.sha256(policies.read_bytes()).hexdigest())
         swap.atomic_json(image_dir / "config.json", config)
         # The bind-mounted config has no secrets. The mapped user must be able to read it.
@@ -215,22 +224,22 @@ class BoxRuntime:
         swap.atomic_json(refs, {"dir": self.deployment.credential_dir, "uid": identity.pw_uid, "gid": identity.pw_gid,
                                 "region": self.settings.region, "mount": self.settings.mount,
                                 "parameters": parameter_refs})
-        content = quadlet(str(record["image_digest"]), uid=identity.pw_uid, gid=identity.pw_gid,
+        content = quadlet(image, uid=identity.pw_uid, gid=identity.pw_gid,
                           memory_max=int(limits["MemoryMax"]), tasks_max=int(limits["TasksMax"]),
-                          config=image_dir / "config.json", image_repository=repository,
+                          config=image_dir / "config.json", role=role,
                           deployment=self.deployment, umount=self.settings.umount, refs=refs, targets=list(parameter_refs))
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
         preserve_bundle(self.root, Path(self.deployment.bundle_unit))
         backup_state(Path(self.deployment.state), image_dir / "before.db",
                      self.deployment.state_tables)
 
-    def activate(self, digest: str | None) -> None:
+    def activate(self, release: str | None) -> None:
         _checked(self.run, ["systemctl", "stop", self.deployment.unit], timeout=30)
-        if digest is None:
+        if release is None:
             atomic_text(Path(self.deployment.bundle_unit), (self.root / "bundle-unit.service").read_text())
             Path(self.deployment.quadlet_path).unlink(missing_ok=True)
         else:
-            candidate = self.root / digest.replace(":", "-") / Path(self.deployment.quadlet_path).name
+            candidate = swap.release_dir(self.root, release) / Path(self.deployment.quadlet_path).name
             atomic_text(Path(self.deployment.quadlet_path), candidate.read_text())
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
         _checked(self.run, ["systemctl", "daemon-reload"])

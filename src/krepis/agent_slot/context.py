@@ -1,4 +1,4 @@
-"""Stage container build inputs from a candidate commit and hash them."""
+"""Stage an agent's bench and live inputs from a candidate commit and hash them."""
 from __future__ import annotations
 
 import hashlib
@@ -6,14 +6,12 @@ import json
 import os
 import re
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass as validated_dataclass
 
-from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document, yaml_document
 
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
@@ -24,15 +22,7 @@ MAX_SOURCE = 4 * 1024 * 1024
 @validated_dataclass(frozen=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
 class Layout:
     agents_dir: str
-    image_prefix: str
     policies_repo: str
-
-
-@dataclass(frozen=True)
-class Image:
-    role: str
-    policies_pin: str | None
-    base: str
 
 
 def mapping(value: object, what: str) -> dict[str, object]:
@@ -97,14 +87,10 @@ def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tu
     return raw, doc
 
 
-def image_manifest(doc: dict[str, object], layout: Layout) -> Image:
-    image = mapping(doc.get("image"), "image")
-    base = text(image, "base", "image")
-    name = base[len(layout.image_prefix):]
-    if not base.startswith(layout.image_prefix) or not AGENT.fullmatch(name):
-        raise ValueError("image.base must name a base image in the configured image prefix")
-    pin = text(image, "policies_pin", "image") if "policies_pin" in image else None
-    return Image(role=text(image, "role", "image"), policies_pin=pin, base=base)
+def policies_pin(doc: dict[str, object]) -> str | None:
+    """agent.yaml `image.policies_pin`: the file pinning the policies mounted beside the role."""
+    image = mapping(doc.get("image") or {}, "image")
+    return text(image, "policies_pin", "image") if "policies_pin" in image else None
 
 
 def pinned_policies(repo: Path, commit: str, pin_path: str, layout: Layout) -> bytes:
@@ -120,67 +106,34 @@ def pinned_policies(repo: Path, commit: str, pin_path: str, layout: Layout) -> b
     return body
 
 
-def contexts(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[Image, dict[str, dict[str, bytes]]]:
+def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes) -> dict[str, bytes]:
+    """The bench and live inputs besides the image: the manifest, the committed runtime config and
+    the role files. `role` is the brief from the deployed configuration release; the pinned
+    policies come from `commit`."""
     resolve(repo, commit)
     raw, doc = manifest_document(repo, commit, agent, layout)
-    image = image_manifest(doc, layout)
-    base_dir = image.base[len(layout.image_prefix):]
-    base = {"Containerfile": show(repo, commit, f"{layout.agents_dir}/{base_dir}/Containerfile")}
-    own = {"Containerfile": show(repo, commit, f"{layout.agents_dir}/{agent}/Containerfile"), "agent.yaml": raw}
-    config_path = None
-    if "slot" in doc:
-        slot = mapping(doc["slot"], "slot")
-        config_path = text(slot, "config", "slot")
-        own["config.json"] = show(repo, commit, config_path)
-    role = show(repo, commit, image.role)
+    slot = mapping(doc.get("slot"), "slot")
+    own = {"agent.yaml": raw, "config.json": show(repo, commit, text(slot, "config", "slot"))}
     if not role.strip():
-        raise ValueError(f"role brief {image.role} is empty")
+        raise ValueError("the role brief is empty")
     own["role/CONTEXT.md"] = role
-    if image.policies_pin:
-        own["role/pinned-policies.md"] = pinned_policies(repo, commit, image.policies_pin, layout)
-    if config_path is not None:
-        config = mapping(json_document(own["config.json"].decode()), config_path)
-        pins = {"context_sha256": role}
-        if image.policies_pin:
-            pins["policy_context_sha256"] = own["role/pinned-policies.md"]
-        for field, contents in pins.items():
-            if config.get(field) != hashlib.sha256(contents).hexdigest():
-                raise ValueError(f"{config_path}: {field} does not match the packaged file")
-    return image, {"base": base, agent: own}
+    pin = policies_pin(doc)
+    if pin:
+        own["role/pinned-policies.md"] = pinned_policies(repo, commit, pin, layout)
+    return own
 
 
-def stage(repo: Path, commit: str, agent: str, out: Path, layout: Layout) -> dict[str, str]:
-    image, staged = contexts(repo, commit, agent, layout)
+def stage(repo: Path, commit: str, agent: str, out: Path, layout: Layout, *, role: bytes,
+          digest: str) -> dict[str, str]:
+    """Write the inputs under `out` (files 0644, directories 0755, readable by the container's
+    mapped user) and return their hash with the image digest: the release id."""
+    own = contexts(repo, commit, agent, layout, role=role)
     out.mkdir(parents=True, exist_ok=True)
-    for name, files in staged.items():
-        for relative_name, body in files.items():
-            target = out / name / relative_name
-            target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-            with target.open("xb") as stream:
-                os.fchmod(stream.fileno(), 0o644)
-                stream.write(body)
-    base_hash = inputs_sha256(staged["base"])
-    return {"agent": agent, "commit": commit, "base_image": image.base,
-            "base_inputs_sha256": base_hash,
-            "agent_inputs_sha256": inputs_sha256(staged[agent], {"@base": base_hash})}
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--agent", required=True)
-    parser.add_argument("--commit", required=True)
-    parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--repo", required=True, type=Path)
-    parser.add_argument("--config", required=True, type=Path)
-    args = parser.parse_args(argv)
-    if args.out.exists() and any(args.out.iterdir()):
-        parser.refuse("--out must be absent or empty")
-    from .settings import Settings
-
-    layout = Settings.load(args.config)[0].layout
-    print(json.dumps(stage(args.repo, args.commit, args.agent, args.out, layout), sort_keys=True))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    for relative_name, body in own.items():
+        target = out / relative_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.chmod(0o755)
+        with target.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o644)
+            stream.write(body)
+    return {"agent": agent, "commit": commit, "agent_inputs_sha256": inputs_sha256(own, {"@image": digest})}

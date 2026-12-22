@@ -12,10 +12,37 @@ from .context import Layout
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
+Digest = Annotated[str, StringConstraints(pattern=r"^sha256:[a-f0-9]{64}$")]
+#: The digest a deployment file carries until its operator pins a signed image.
+PLACEHOLDER_DIGEST = "sha256:" + "0" * 64
 
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+
+class ImageVerify(StrictModel):
+    """The consumer's trust policy for the pinned image, passed to cosign unchanged."""
+
+    certificate_identity_regexp: Annotated[str, StringConstraints(min_length=1)]
+    certificate_oidc_issuer: Annotated[str, StringConstraints(min_length=1)]
+    source_repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
+
+
+#: An OCI repository with no tag or digest (distribution reference grammar): an optional registry
+#: host with port, then lowercase path components. A tag is refused, so only the digest selects.
+Repository = Annotated[str, StringConstraints(
+    pattern=r"^(?:[A-Za-z0-9.-]+(?::[0-9]+)?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*$")]
+
+
+class ImagePin(StrictModel):
+    ref: Repository
+    digest: Digest
+    verify: ImageVerify
+
+    @property
+    def reference(self) -> str:
+        return f"{self.ref}@{self.digest}"
 
 
 class SlotSettings(StrictModel):
@@ -25,6 +52,8 @@ class SlotSettings(StrictModel):
     check_prefix: str
     region: str
     podman: str
+    #: cosign >= 3.0.1 (checked at run time); it verifies the pinned image's signature and provenance.
+    cosign: UnitPath
     state_root: UnitPath
     slot_secrets: str
     slot_cadence: TimerMinutes
@@ -38,16 +67,16 @@ class SlotSettings(StrictModel):
 
 class Settings(SlotSettings):
     layout: Layout
+    #: `deploy.root`: its `.deploy.lock` is the host deploy's lock (nousergon_lib.host_release).
+    deploy_root: UnitPath
 
     @classmethod
     def load(cls, path: Path) -> tuple[Settings, dict[str, LiveSettings]]:
         """The sections the slot, swap and health commands run on. The whole file, `deploy` and
         `systemd` included, is validated by `config check` before a release is activated."""
-        runtime = Runtime.model_validate(yaml_document(path.read_text(encoding="utf-8")))
-        return cls.model_validate({**runtime.slot.model_dump(), "layout": runtime.layout}), runtime.live
-
-    def image_repository(self, agent: str) -> str:
-        return f"localhost/{self.layout.image_prefix}{agent}"
+        runtime = Runtime.read(path)
+        fields = {**runtime.slot.model_dump(), "layout": runtime.layout, "deploy_root": runtime.deploy.root}
+        return cls.model_validate(fields), runtime.live
 
     def check_path(self, check_id: str) -> str:
         return f"{self.check_prefix.rstrip('/')}/{check_id}"
@@ -85,13 +114,20 @@ class LiveSettings(StrictModel):
     description: str
     committed_hold: str
     installed_hold: str
-    install_lock: str
     cadence: PositiveInt
     health_fresh_seconds: PositiveInt
     state_tables: tuple[str, ...] = ()
     health_path: str | None = None
 
     health_publish: HealthPublishSettings | None = None
+
+
+class DeployRoot(BaseModel):
+    """`deploy.root` alone; `deployment.Deployment` validates the whole section with the lib's schema."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
+
+    root: UnitPath
 
 
 class Runtime(BaseModel):
@@ -102,3 +138,9 @@ class Runtime(BaseModel):
     layout: Layout
     slot: SlotSettings
     live: dict[str, LiveSettings]
+    deploy: DeployRoot
+    image: ImagePin
+
+    @classmethod
+    def read(cls, path: Path) -> Runtime:
+        return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))
