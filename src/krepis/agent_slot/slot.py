@@ -106,7 +106,7 @@ def _secrets(raw: object, where: str, taken: Mapping[str, object]) -> dict[str, 
 
 
 def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Slot:
-    where = f"{layout.agents_dir}/{agent}/agent.yaml"
+    where = layout.manifest(agent)
     _, doc = ctx.manifest_document(repo, commit, agent, layout)
     row = ctx.mapping(doc.get("slot"), f"{where}: slot")
     env = ctx.mapping(row.get("env") or {}, f"{where}: slot.env")

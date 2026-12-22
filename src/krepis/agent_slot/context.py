@@ -12,7 +12,7 @@ from typing import cast
 from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass as validated_dataclass
 
-from krepis.strict_config import json_document, yaml_document
+from krepis.strict_config import yaml_document
 
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
@@ -21,8 +21,11 @@ MAX_SOURCE = 4 * 1024 * 1024
 
 @validated_dataclass(frozen=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
 class Layout:
+    #: The folder holding `<agent>/agent.yaml` in the product's own checkout; "." for its top level.
     agents_dir: str
-    policies_repo: str
+
+    def manifest(self, agent: str) -> str:
+        return "/".join(part for part in (self.agents_dir, agent, "agent.yaml") if part != ".")
 
 
 def mapping(value: object, what: str) -> dict[str, object]:
@@ -79,7 +82,7 @@ def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) 
 def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tuple[bytes, dict[str, object]]:
     if not AGENT.fullmatch(agent):
         raise ValueError(f"agent name {agent!r} refused")
-    path = f"{layout.agents_dir}/{agent}/agent.yaml"
+    path = layout.manifest(agent)
     raw = show(repo, commit, path)
     doc = mapping(yaml_document(raw.decode()), path)
     if doc.get("name") != agent:
@@ -87,29 +90,16 @@ def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tu
     return raw, doc
 
 
-def policies_pin(doc: dict[str, object]) -> str | None:
-    """agent.yaml `image.policies_pin`: the file pinning the policies mounted beside the role."""
+def policies_path(doc: dict[str, object]) -> str | None:
+    """agent.yaml `image.policies`: the policies file, in the same commit, mounted beside the role."""
     image = mapping(doc.get("image") or {}, "image")
-    return text(image, "policies_pin", "image") if "policies_pin" in image else None
-
-
-def pinned_policies(repo: Path, commit: str, pin_path: str, layout: Layout) -> bytes:
-    pin = mapping(json_document(show(repo, commit, pin_path).decode()), pin_path)
-    row = mapping(pin.get("policies"), f"{pin_path}: policies")
-    if row.get("repo") != layout.policies_repo:
-        raise ValueError(f"{pin_path}: policies must name a file in the configured repository")
-    pinned = resolve(repo, text(row, "commit", "policies"))
-    path = text(row, "path", "policies")
-    body = show(repo, pinned, path)
-    if hashlib.sha256(body).hexdigest() != text(row, "sha256", "policies"):
-        raise ValueError(f"{pin_path}: policies sha256 differs from {path} at {pinned[:12]}")
-    return body
+    return text(image, "policies", "image") if "policies" in image else None
 
 
 def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes) -> dict[str, bytes]:
     """The bench and live inputs besides the image: the manifest, the committed runtime config and
-    the role files. `role` is the brief from the deployed configuration release; the pinned
-    policies come from `commit`."""
+    the role files. `role` is the brief from the deployed configuration release; the policies
+    come from `commit`, like every other input."""
     resolve(repo, commit)
     raw, doc = manifest_document(repo, commit, agent, layout)
     slot = mapping(doc.get("slot"), "slot")
@@ -117,9 +107,9 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     if not role.strip():
         raise ValueError("the role brief is empty")
     own["role/CONTEXT.md"] = role
-    pin = policies_pin(doc)
-    if pin:
-        own["role/pinned-policies.md"] = pinned_policies(repo, commit, pin, layout)
+    policies = policies_path(doc)
+    if policies:
+        own["role/pinned-policies.md"] = show(repo, commit, policies)
     return own
 
 

@@ -46,8 +46,6 @@ class ImagePin(StrictModel):
 
 
 class SlotSettings(StrictModel):
-    repo: str
-    ref: str
     bucket: str
     check_prefix: str
     region: str
@@ -69,6 +67,18 @@ class Settings(SlotSettings):
     layout: Layout
     #: `deploy.root`: its `.deploy.lock` is the host deploy's lock (nousergon_lib.host_release).
     deploy_root: UnitPath
+
+    @property
+    def repo(self) -> str:
+        """The product's own configuration checkout, which nousergon_lib.host_release keeps at
+        `<deploy.root>/source`. The slot and swap read every input at a full commit there, so no
+        other repository's checkout can feed a release."""
+        return f"{self.deploy_root.rstrip('/')}/source"
+
+    @property
+    def ref(self) -> str:
+        """The deployed commit of that checkout: the newest input the slot benches."""
+        return "HEAD"
 
     @classmethod
     def load(cls, path: Path) -> tuple[Settings, dict[str, LiveSettings]]:

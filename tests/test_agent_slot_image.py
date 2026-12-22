@@ -172,7 +172,7 @@ def test_torn_or_stale_verified_cache_fails_closed(tmp_path, settings, cached):
 
 def test_bench_never_runs_while_a_deploy_holds_the_lock(candidate, tmp_path, settings):
     root = Path(settings.deploy_root)
-    root.mkdir()
+    root.mkdir(exist_ok=True)  # holds the product checkout (candidate)
     run = Fake(settings.cosign)
     with (root / ".deploy.lock").open("a") as deploy:
         fcntl.flock(deploy, fcntl.LOCK_EX | fcntl.LOCK_NB)  # nousergon_lib.host_release's side

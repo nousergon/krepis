@@ -50,8 +50,8 @@ class ObjectStore:
 
 @pytest.fixture
 def settings(tmp_path):
-    layout = context.Layout(agents_dir="images", policies_repo="project")
-    return Settings(layout=layout, repo=str(tmp_path / "repo"), ref="refs/remotes/origin/main",
+    layout = context.Layout(agents_dir="images")
+    return Settings(layout=layout,
                     bucket="example", check_prefix="checks", region="test-region", podman="podman",
                     cosign="/usr/bin/cosign", deploy_root=str(tmp_path / "deploy"),
                     state_root=str(tmp_path / "state"), slot_secrets=str(tmp_path / "credentials"),
@@ -80,7 +80,7 @@ def git(repo, *args):
 @pytest.fixture
 def candidate(settings):
     repo = Path(settings.repo)
-    repo.mkdir()
+    repo.mkdir(parents=True)
     git(repo, "init", "-q")
     files = {
         "images/assistant/brief.md": ROLE.decode(),
@@ -557,24 +557,30 @@ def test_secret_files_reports_partial_cleanup_without_replacing_the_result(tmp_p
     assert len(failures) == 1 and "still mounted" in failures[0]
 
 
-def test_packaged_context_preserves_the_pinned_policy(candidate, tmp_path, settings):
-    repo, old = candidate
-    policy = (repo / "images/assistant/brief.md").read_bytes()
-    pin = {"policies": {"repo": "project", "commit": old, "path": "images/assistant/brief.md",
-                        "sha256": hashlib.sha256(policy).hexdigest()}}
-    (repo / "policy.json").write_text(json.dumps(pin))
-    config_path = repo / "images/assistant/settings.json"
-    config = json.loads(config_path.read_text())
-    config["policy_context_sha256"] = pin["policies"]["sha256"]
-    config_path.write_text(json.dumps(config))
+def test_packaged_context_mounts_the_policies_file_from_the_same_commit(candidate, tmp_path, settings):
+    repo, _ = candidate
     agent_yaml = repo / "images/assistant/agent.yaml"
-    agent_yaml.write_text(agent_yaml.read_text().replace("image: {}\n", "image:\n  policies_pin: policy.json\n"))
+    agent_yaml.write_text(agent_yaml.read_text().replace("image: {}\n", "image:\n  policies: policies/core.md\n"))
+    (repo / "policies").mkdir()
+    (repo / "policies/core.md").write_bytes(b"core v1")
     git(repo, "add", ".")
-    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "pin policy")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "policies")
     sha = git(repo, "rev-parse", "HEAD")
+    (repo / "policies/core.md").write_bytes(b"dirty checkout")
     out = tmp_path / "out"
-    context.stage(repo, sha, AGENT, out, settings.layout, role=ROLE, digest=DIGEST)
-    assert (out / "role/pinned-policies.md").read_bytes() == policy
+    staged = context.stage(repo, sha, AGENT, out, settings.layout, role=ROLE, digest=DIGEST)
+    assert (out / "role/pinned-policies.md").read_bytes() == b"core v1"
+    # A policies change is an input change: it makes a new release.
+    before = context.stage(repo, git(repo, "rev-parse", "HEAD~1"), AGENT, tmp_path / "old", settings.layout,
+                           role=ROLE, digest=DIGEST)
+    assert staged["agent_inputs_sha256"] != before["agent_inputs_sha256"]
+
+
+def test_slot_reads_only_the_products_own_checkout(settings):
+    """A slot that read another repository's checkout let a stale copy of the config reach a release."""
+    assert settings.repo == f"{settings.deploy_root}/source" and settings.ref == "HEAD"
+    assert context.Layout(agents_dir=".").manifest("gen") == "gen/agent.yaml"
+    assert context.Layout(agents_dir="images").manifest("gen") == "images/gen/agent.yaml"
 
 
 def config_document(settings, deployment, *, agent=AGENT):
@@ -639,7 +645,7 @@ def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
     folder.mkdir(parents=True)
     (folder / image.ROLE_BRIEF).write_bytes(ROLE)
     (folder / "config.yaml").write_text(json.dumps(document))
-    Path(settings.deploy_root).mkdir()
+    Path(settings.deploy_root).mkdir(exist_ok=True)
     args = ["--config", str(folder / "config.yaml"), "--agent", AGENT]
     cgroup = tmp_path / "cgroup"
     cgroup.write_text("0::/test.service\n")
@@ -664,7 +670,7 @@ def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
 
 def test_cli_slot_and_swap_share_config_and_keep_recovery_available(candidate, tmp_path, settings,
                                                                    deployment, monkeypatch, capsys):
-    _ = candidate  # the ops checkout the slot reads
+    _ = candidate  # the product checkout the slot reads
     args, _root, _store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
     monkeypatch.setattr(live.BoxRuntime, "ensure_running", lambda self, pin: None)  # unit active, image local
     assert promote.main(["run", *args]) == 0
