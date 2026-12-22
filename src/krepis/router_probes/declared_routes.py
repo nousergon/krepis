@@ -12,8 +12,8 @@ Weekly, and stateless. Two questions, both asked by the client that consumers us
 * **Fallbacks.** When the router fails its health check, :mod:`krepis.router` answers a group with
   its first member the registry declares reachable from here, or refuses. This process takes the
   registry's always-failing endpoint (a ``chaos_probe`` row's) for the router, resolves every
-  production group and sends one token to the direct route it is given: once per route, however
-  many groups share it. For every other context where the registry declares no direct member,
+  production group and sends one token to the direct route it is given: once per group, because
+  groups that share a model still send different settings. For every other context where the registry declares no direct member,
   resolving must refuse. The router keeps running.
 
 An answer without the declared shape, a refusal (400 or 422) of a capability, any refusal by a
@@ -22,12 +22,15 @@ unmeasured: a lost connection or a busy provider says nothing about a declaratio
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
 from typing import TYPE_CHECKING, Optional, cast
 
 from pydantic import BaseModel
@@ -51,6 +54,7 @@ from ._common import (
     cause,
     live_io,
     load_registry,
+    log_step,
     run_stamp,
 )
 from .settings import RouterProbeSettings
@@ -65,6 +69,11 @@ LABEL = "Router declared routes (capabilities and fallbacks do what the registry
 CADENCE_MINUTES = 7 * 1440
 #: Room for a short answer after some thinking; an answer cut off here is unmeasured.
 MAX_TOKENS = 4096
+#: One deploy during the run is ordinary and must not leave a weekly check red.
+ATTEMPTS = 2
+#: No question starts later than this. The unit's limit leaves room after it for one that waits its
+#: longest (to connect, send and read) and for the check, so a slow run still says that it was slow.
+BUDGET_S = 1500
 #: Names neither the tool nor JSON: only a flag that is honoured gives the declared shape.
 QUESTION = "What is the capital of France?"
 TOOL = "record_value"
@@ -172,28 +181,31 @@ def ask_capability(name: str, mid: str, settings: RouterProbeSettings) -> None:
         raise Finding("declared, but the answer does not have it")
 
 
-def endpoint(row: Mapping[str, object]) -> object:
-    """The row's own endpoint for the wire that ``LLMClient`` speaks to a direct route."""
-    endpoints = row.get("endpoints") or {router.WIRE_OPENAI: row.get("api_base")}
-    return cast("Mapping[str, object]", endpoints).get(router.WIRE_OPENAI)
+def endpoint(row: Mapping[str, object]) -> str | None:
+    """Where a direct route calls the row on ``LLMClient``'s wire: ``""`` is the provider's default, None is nowhere."""
+    # The rule's one home; the walk over a group's members is what this module checks.
+    rule = cast("Callable[[Mapping[str, object], str], str]", router._entry_endpoint)  # pyright: ignore[reportPrivateUsage]
+    try:
+        return rule(row, router.WIRE_OPENAI)
+    except ValueError:
+        return None
 
 
 def failing_endpoint(registry: Registry, context: str) -> str:
     for row in registry.live_models.values():
-        if row.get("chaos_probe") is True and entry_reachable_from(row, context) and isinstance(url := endpoint(row), str) and url:
+        if row.get("chaos_probe") is True and entry_reachable_from(row, context) and (url := endpoint(row)):
             return url
     raise Unmeasured("the registry declares no always-failing endpoint (chaos_probe) reachable from here")
 
 
 def has_direct_route(registry: Registry, group: str, context: str) -> bool:
     """Whether the registry lets a client in *context* reach a member of *group* without the router."""
-    return any(entry_reachable_from(registry.models[mid], context) and endpoint(registry.models[mid])
+    return any(entry_reachable_from(registry.models[mid], context) and endpoint(registry.models[mid]) is not None
                for mid in registry.live_group_ids(group))
 
 
-def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbeSettings,
-                 asked: dict[tuple[object, ...], Exception | None]) -> None:
-    """*expected*: the registry declares a direct route. *asked*: how each route already asked ended."""
+def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbeSettings) -> None:
+    """*expected*: the registry declares a direct route."""
     resolve = cast("Callable[..., tuple[ModelSpec, Mapping[str, object]]]", router.resolve_group_spec)
     try:
         spec, route = resolve(group, exec_context=context, wire=router.WIRE_OPENAI, max_tokens=1)
@@ -205,23 +217,17 @@ def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbe
         raise Unmeasured("the endpoint that must fail passed for a healthy router")
     if not expected:
         raise Finding("given a direct route that the registry does not declare")
-    path = (spec.base_url, spec.upstream_host, spec.model)
-    if path not in asked:
-        try:
-            _ = ask(spec, "ok", timeout=settings.request_timeout_s)
-            asked[path] = None
-        except Exception as exc:  # noqa: BLE001 - raised below, for each group that shares the route
-            asked[path] = exc
-    if error := asked[path]:
-        if http_status_of(error):
-            raise Finding(f"the direct route did not answer: {cause(error)}")
-        raise error
+    try:
+        _ = ask(spec, "ok", timeout=settings.request_timeout_s)
+    except Exception as exc:
+        if http_status_of(exc):
+            raise Finding(f"the direct route did not answer: {cause(exc)}") from exc
+        raise
 
 
-def run(settings: RouterProbeSettings, io: HostIO | None, *, now: datetime | None = None) -> int:
-    """One run; *io* is None for a dry run, which asks everything and publishes nothing."""
+def examine(settings: RouterProbeSettings, run_id: str, stop: float) -> tuple[Account, list[str]]:
+    """Ask, until *stop*, all that the registry at ``settings.registry_path`` declares; also what cannot be asked from here."""
     here = settings.exec_context
-    run_id = f"{here}/{run_stamp(now or datetime.now(timezone.utc))}"
     capabilities: dict[str, tuple[str, str]] = {}
     fallbacks: dict[str, tuple[str, str, bool]] = {}
     failing, elsewhere = "", list[str]()
@@ -243,6 +249,8 @@ def run(settings: RouterProbeSettings, io: HostIO | None, *, now: datetime | Non
 
     def end(item: str, step: Callable[[], None]) -> None:
         try:
+            if monotonic() >= stop:
+                raise Unmeasured("not asked: the run was out of time")
             step()
         except Finding as exc:
             account.find(item, str(exc), failing=True)
@@ -255,11 +263,46 @@ def run(settings: RouterProbeSettings, io: HostIO | None, *, now: datetime | Non
     for item, (name, mid) in capabilities.items():
         end(item, lambda name=name, mid=mid: ask_capability(name, mid, settings))
     settings.model_copy(update={"router_url": failing}).export_router_env()
-    asked: dict[tuple[object, ...], Exception | None] = {}
     for item, (group, context, expected) in fallbacks.items():
-        end(item, lambda group=group, context=context, expected=expected: ask_fallback(group, context, expected, settings, asked))
+        end(item, lambda group=group, context=context, expected=expected: ask_fallback(group, context, expected, settings))
+    return account, elsewhere
+
+
+def _content(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def run(settings: RouterProbeSettings, io: HostIO | None, *, now: datetime | None = None) -> int:
+    """One run; *io* is None for a dry run, which asks everything and publishes nothing.
+
+    The resolver reads the registry again on every call, so each attempt gives it a private copy. A
+    deploy meanwhile makes the answers about a registry that is gone: they are dropped and the new
+    one is asked. The last attempt's answers count only if its registry is still the deployed one.
+    """
+    run_id = f"{settings.exec_context}/{run_stamp(now or datetime.now(timezone.utc))}"
+    stop = monotonic() + BUDGET_S
+    with TemporaryDirectory() as folder:
+        attempt = 0
+        while True:
+            attempt += 1
+            copy, content = Path(folder, f"{attempt}.yaml"), _content(settings.registry_path)
+            if content is not None:
+                _ = copy.write_bytes(content)
+            account, elsewhere = examine(settings.model_copy(update={"registry_path": copy}), run_id, stop)
+            if _content(settings.registry_path) == content:
+                break
+            log_step(logger, "registry", run_id=run_id, outcome="replaced during the run", attempt=attempt)
+            if attempt == ATTEMPTS:
+                account.owe("registry")
+                account.unmeasured("registry", "replaced during every attempt, so the deployed one was not asked")
+                break
     return account.finish(io, check_id=COMPONENT_ID, label=LABEL, cadence_minutes=CADENCE_MINUTES,
-                          extra={"direct_routes_not_reachable_from_here": elsewhere})
+                          extra={
+        "direct_routes_not_reachable_from_here": elsewhere,
+        "registry_sha256": None if content is None else hashlib.sha256(content).hexdigest()})
 
 
 def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None) -> int:

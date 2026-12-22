@@ -7,7 +7,7 @@ After=network-online.target litellm-proxy.service
 Type=oneshot
 User=probe
 ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_probes.declared_routes --config /srv/example/current/config/config.yaml
-TimeoutStartSec=1800
+TimeoutStartSec=3600
 NoNewPrivileges=yes
 PrivateTmp=yes
 Environment=PATH=/usr/local/bin:/usr/bin:/bin

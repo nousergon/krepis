@@ -85,7 +85,8 @@ class Deployment(StrictModel):
             _ = state_directory(probes.state_dir)
         if self.edge_secrets:
             jobs.add("edge-secrets")
-            if not any(argv[-2:] == ("start", EDGE_UNIT) for argv in self.deploy.health.commands):
+            # Exactly this command: with an option such as --no-block it succeeds before the unit has run.
+            if ("/usr/bin/systemctl", "start", EDGE_UNIT) not in self.deploy.health.commands:
                 raise PydanticCustomError("edge_not_started_at_deploy", "deploy.health.commands must start the edge unit")
         if not jobs or self.systemd.jobs.keys() != jobs:
             raise PydanticCustomError("jobs_differ_from_sections", "systemd.jobs must name exactly the configured jobs")
@@ -140,7 +141,7 @@ def _probes(units: _Units, probes: RouterProbeSettings) -> None:
               found, limit_s=1800, after=(PROXY_UNIT,))
     units.job("spend-export", "Router spend export", "krepis.router_probes.spend_export", *owns("spend"), limit_s=600)
     units.job("declared-routes", "Router declared routes: capabilities and fallbacks", "krepis.router_probes.declared_routes",
-              found, limit_s=1800, after=(PROXY_UNIT,))
+              found, limit_s=3600, after=(PROXY_UNIT,))
 
 
 def render(deployment: Deployment, directory: Path) -> None:
