@@ -695,3 +695,35 @@ def test_metrics_failure_keeps_the_error_status_of_a_down_unit(tmp_path, setting
                            queue_metrics=lambda _: "metrics outbox unavailable")
     envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
     assert envelope["status"] == "error"
+
+
+def test_older_publication_retry_never_replaces_a_newer_error_or_stops_the_repair(
+        candidate, tmp_path, settings, deployment, monkeypatch, capsys):
+    _ = candidate
+    args, root, store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
+    failing_metrics = lambda _: "metrics outbox unavailable"  # noqa: E731
+    promote.publish_result(root, {"verdict": "pass"}, {"outcome": "unchanged", "reason": "older"}, store, 10,
+                           settings=settings, deployment=deployment, agent=AGENT, queue_metrics=failing_metrics)
+    promote.publish_result(root, {"verdict": "pass"}, {"outcome": "down", "reason": swap.LIVE_UNIT_NOT_RUNNING},
+                           store, 20, settings=settings, deployment=deployment, agent=AGENT,
+                           queue_metrics=failing_metrics)
+    capsys.readouterr()
+    put = store.put_object
+    older_runs = {path.stem for path in (root / promote.PENDING_DIR).glob("*.json")}
+
+    def history_fails(**kwargs: object) -> object:  # the older runs' history writes keep failing
+        if any(f"/runs/{stamp}" in str(kwargs["Key"]) for stamp in older_runs):
+            raise OSError("history write failed")
+        return put(**kwargs)
+
+    monkeypatch.setattr(store, "put_object", history_fails)
+    monkeypatch.setattr(promote.metrics, "queue_metrics", lambda record, outbox: "metrics outbox unavailable")
+    repaired: list[object] = []
+    monkeypatch.setattr(live.BoxRuntime, "ensure_running", lambda self, pin: repaired.append(pin))
+    monkeypatch.setattr(promote.slot, "s3_client", lambda region: store)
+    assert promote.main(["run", *args]) == 0
+    assert repaired  # the live unit was still checked
+    out = capsys.readouterr().out
+    assert "publication_retry_failed" in out
+    envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+    assert "older" not in envelope["summary"]

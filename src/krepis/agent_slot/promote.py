@@ -27,6 +27,8 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
                    s3: slot.ObjectStore, now: float, *, settings: Settings,
                    deployment: live.LiveSettings, agent: str,
                    queue_metrics: Callable[[dict[str, object]], str | None]) -> dict[str, object]:
+    """Publish one swap result. latest.json moves only forward in ran_at, so a retried older run
+    writes its history and metrics but never replaces a newer run's status."""
     from datetime import datetime, timezone
 
     event = {**gate, **result}
@@ -68,12 +70,16 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
     atomic_json(root / "last-record.json", record)
     atomic_json(pending, record)
     prefix = settings.check_path(check_id)
-    documents = [(f"{prefix}/latest.json", envelope)]
+    shown = live.object_file(root / LATEST_SHOWN)
+    newest = str(record["ran_at"]) >= str(shown.get("ran_at", ""))
+    documents = [(f"{prefix}/latest.json", envelope)] if newest else []
     if changed:
         documents += [(f"{prefix}/runs/{stamp}.json", record), (f"{prefix}/record.json", record)]
     for key, doc in documents:
         s3.put_object(Bucket=settings.bucket, Key=key, Body=json.dumps(doc, sort_keys=True).encode(),
                       ContentType="application/json")
+        if doc is envelope:
+            atomic_json(root / LATEST_SHOWN, {"ran_at": record["ran_at"]})
     if changed and not record.get("store_error"):
         atomic_json(root / "published.json", record)
     if not record.get("store_error"):
@@ -85,6 +91,8 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
     return record
 
 
+#: ran_at of the envelope last written to latest.json, so an older run's retry never replaces it.
+LATEST_SHOWN = "latest-shown.json"
 #: Publications not yet complete, one `<stamp>.json` per run; LEGACY_PENDING is the old single file.
 PENDING_DIR = "publication-pending"
 LEGACY_PENDING = "publication-pending.json"
@@ -161,13 +169,21 @@ def main(argv: list[str] | None = None) -> int:
     # last, so its envelope status is the one that stands.
     for path in pending_publications(root):
         pending = live.object_file(path)
-        if pending.get("swap"):
-            publish(pending, cast(dict[str, object], pending["swap"]), now=time.time())
-        if path.name == LEGACY_PENDING:
-            path.unlink()  # now under PENDING_DIR when it is still incomplete
+        try:
+            if pending.get("swap"):
+                publish(pending, cast(dict[str, object], pending["swap"]), now=time.time())
+            if path.name == LEGACY_PENDING:
+                path.unlink()  # now under PENDING_DIR when it is still incomplete
+        except Exception as error:  # noqa: BLE001 - kept pending, reported, and the live unit is still checked
+            print(json.dumps({"event": "agent_swap", "outcome": "publication_retry_failed",
+                              "pending": path.name, "error": type(error).__name__}))
     completed = live.object_file(root / "last-swap.json")
     if completed and completed != live.object_file(root / "last-swap-published.json"):
-        publish(gate, completed, now=time.time())
+        try:
+            publish(gate, completed, now=time.time())
+        except Exception as error:  # noqa: BLE001 - its pending file keeps it for the next run
+            print(json.dumps({"event": "agent_swap", "outcome": "publication_retry_failed",
+                              "pending": "last-swap", "error": type(error).__name__}))
     result: dict[str, object] | None
     try:
         body = cast(BinaryIO, s3.get_object(Bucket=settings.bucket,
