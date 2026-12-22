@@ -116,6 +116,8 @@ router-tools = ["psutil>=6", "nousergon-lib>=0.124.150"]
 # Runtime dependencies for the systemd agent-slot host and `krepis.llm_usage`.
 agent-slot-host = ["nousergon-lib>=0.124.150", "psycopg2-binary>=2.9.10"]
 dev = [
+    # The router probes' tests call a local server through the real Messages client.
+    "krepis[anthropic]",
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "moto>=5.0",

@@ -93,10 +93,12 @@ logger = logging.getLogger("krepis.router_probes.model_probe_host")
 LABEL = "Router model probe (every model answers, thinking on)"
 TABLE = "praxis.router_model_probe"
 COLUMNS = ("run_id", "model", "ran_at", "exec_context", "status", "reason", "thinking", "thinking_level",
-           "calls", "reasoning_tokens", "output_tokens", "elapsed_ms", "detail")
-#: The table's schema, unchanged from the store it continues. Keys (run_id,
+           "calls", "reasoning_tokens", "output_tokens", "elapsed_ms", "detail", "usage_unknown")
+#: The table's schema: the store it continues, plus usage_unknown. Keys (run_id,
 #: model). Units: elapsed_ms milliseconds, tokens provider-reported, both
 #: summed over the model's calls (2 for a model that declares thinking).
+#: usage_unknown: a call reported no tokens, so the sums are too low; NULL when
+#: the row has no call, or is older than the column.
 DDL = (
     "CREATE SCHEMA IF NOT EXISTS praxis",
     """CREATE TABLE IF NOT EXISTS praxis.router_model_probe (
@@ -116,6 +118,7 @@ DDL = (
     written_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (run_id, model)
 )""",
+    "ALTER TABLE praxis.router_model_probe ADD COLUMN IF NOT EXISTS usage_unknown boolean",
     "CREATE INDEX IF NOT EXISTS router_model_probe_model_ran_at ON praxis.router_model_probe (model, ran_at)",
 )
 NATIVE_REFUSALS = frozenset({"no_qualified_route", "capacity_unavailable", "native_socket_unavailable",
@@ -168,8 +171,9 @@ class LaneResult(State):
     reason: Optional[str]
     thinking: Literal["observed", "not_observed", "cli_internal"]
     error: Optional[Annotated[str, StringConstraints(pattern=r"^\w{1,100}$")]] = None
-    reasoning_tokens: Tokens = 0
-    output_tokens: Tokens = 0
+    #: None: the lane reported no usage.
+    reasoning_tokens: Optional[Tokens] = None
+    output_tokens: Optional[Tokens] = None
     elapsed_ms: Tokens
 
     @model_validator(mode="after")
@@ -183,8 +187,8 @@ class LaneResult(State):
         return "unavailable" if not self.measured else "fail" if self.reason else "ok"
 
     def probe_result(self) -> mp.ProbeResult:
-        call: Doc = {"measured": True, "stream": self.thinking != "cli_internal", "status": self.status,
-                     **self.model_dump(include={"reason", "reasoning_tokens", "output_tokens", "elapsed_ms"})}
+        call: Doc = {"measured": True, "stream": self.thinking != "cli_internal", "status": self.status, "reason": self.reason,
+                     **self.model_dump(include={"reasoning_tokens", "output_tokens", "elapsed_ms"}, exclude_none=True)}
         return mp.ProbeResult(self.lane, "agent", "subscription", self.status, reason=self.reason,
                               detail=self.error or "", thinking=self.thinking, calls=[call] if self.measured else [])
 
@@ -235,10 +239,10 @@ def grade_codex_events(stdout: bytes) -> Doc:
         return broken
     if not completed:
         return broken
-    reasoning = usage.get("reasoning_output_tokens") or 0
+    reasoning = usage.get("reasoning_output_tokens")
     return {"measured": True, "reason": mp.grade_text("\n".join(messages))[1],
             "thinking": "observed" if reasoning_items or reasoning else "not_observed",
-            "reasoning_tokens": reasoning, "output_tokens": usage.get("output_tokens") or 0}
+            "reasoning_tokens": reasoning, "output_tokens": usage.get("output_tokens")}
 
 
 def prepare(settings: RouterProbeSettings, *, resolve: Callable[[str], Mapping[str, object]],
@@ -391,8 +395,8 @@ def store_rows(results: object, *, run_id: str, ran_at: str, context: str) -> li
                      sum(int(cast(int, c.get("reasoning_tokens") or 0)) for c in calls),
                      sum(int(cast(int, c.get("output_tokens") or 0)) for c in calls),
                      sum(int(cast(int, c.get("elapsed_ms") or 0)) for c in calls),
-                     # the token columns take no NULL, so a zero that nobody reported is named here
-                     str(r.get("detail") or ("usage not reported" if any(c.get("usage_unknown") for c in calls) else ""))[:300]))
+                     str(r.get("detail") or "")[:300],
+                     any(c.get("usage_unknown") is True or c.get("output_tokens") is None for c in calls) if calls else None))
     return rows
 
 

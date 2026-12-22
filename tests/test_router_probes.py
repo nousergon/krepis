@@ -720,10 +720,26 @@ def test_a_cycle_runs_each_lane_once_and_publishes_it(tmp_path):
     assert rows["codex-sub"]["thinking"] == "observed"
 
 
-def test_a_zero_that_nobody_reported_is_named_in_the_stored_row():
-    stored = {unknown: host.store_rows([{"id": "m", "status": "ok", "calls": [{"output_tokens": 0, "usage_unknown": unknown}]}],
-                                       run_id="r", ran_at="t", context="ec2")[0][-1] for unknown in (True, False)}
-    assert stored == {True: "usage not reported", False: ""}
+REPORTED = {"output_tokens": 0, "usage_unknown": False}
+
+
+@pytest.mark.parametrize(("calls", "unknown"), [
+    ([REPORTED], False), ([REPORTED, {"output_tokens": 0, "usage_unknown": True}], True),
+    ([REPORTED, {"reason": "stream_broken"}], True), ([], None)])
+def test_a_stored_row_says_whether_its_token_sums_are_complete(calls, unknown):
+    row = host.store_rows([{"id": "m", "status": "fail", "detail": "stream: stream_broken", "calls": calls}],
+                          run_id="r", ran_at="t", context="ec2")[0]
+    assert dict(zip(host.COLUMNS, row))["usage_unknown"] is unknown
+    assert dict(zip(host.COLUMNS, row))["detail"] == "stream: stream_broken"
+
+
+@pytest.mark.parametrize(("given", "unknown"), [
+    ({"thinking": "cli_internal"}, True), ({"thinking": "observed", "output_tokens": 0}, False)])
+def test_a_lane_that_reports_no_tokens_is_stored_as_unknown_usage(given, unknown):
+    lane = host.LaneResult(cycle="c", lane="a", measured=True, reason=None, elapsed_ms=1, **given)
+    published = mp.build_record([host.LaneResult.parse(lane.model_dump_json()).probe_result()])["results"]
+    row = host.store_rows(published, run_id="r", ran_at="t", context="ec2")[0]
+    assert dict(zip(host.COLUMNS, row))["usage_unknown"] is unknown
 
 
 @pytest.mark.parametrize(("stdout", "code"), [(RIGHT, 0), (NO_THINKING, EXIT_FINDING)])
@@ -1459,6 +1475,11 @@ class Server:
                 if answer is None:
                     return self.connection.close()
                 status, message = answer
+                if self.path == "/v1/messages" and status == 200:
+                    return self.reply(200, {
+                        "id": "x", "type": "message", "role": "assistant", "model": body["model"], "stop_sequence": None,
+                        "stop_reason": message.get("finish", "end_turn"), "usage": {"input_tokens": 1, "output_tokens": 0},
+                        "content": [{"type": "text", "text": message["content"]}] if message["content"] else []})
                 self.reply(status, {"error": {"message": SENTINEL}} if status != 200 else {
                     "id": "x", "object": "chat.completion", "created": 1, "model": body["model"],
                     "usage": {"prompt_tokens": 1, "completion_tokens": message.get("tokens", 1), "total_tokens": 2},
@@ -1525,7 +1546,7 @@ def test_each_declared_flag_and_each_direct_route_is_asked_once(declared):
     assert (code, found, rec.checks[0]["status"]) == (0, {}, "ok")
     assert [body["model"] for body in declared.edge.asked] == ["tool-row", "json-row"]
     # one call for each group, though low and med share a model; the endpoint that fails is only asked for its health
-    assert sorted((b["model"], b["max_tokens"]) for b in declared.proxy.asked) == [("m-json", 1), ("m-tool", 1), ("m-tool", 1)]
+    assert sorted((b["model"], b["max_tokens"]) for b in declared.proxy.asked) == [(m, dr.MAX_TOKENS) for m in ("m-json", "m-tool", "m-tool")]
     assert declared.failing.asked == [] and rec.alerts == rec.sql == [] and rec.checks[0]["cadence_minutes"] == 10080
     # tool_choice, structured_outputs; 3 fallbacks; low, med, high refused in lambda and ci, and high on the laptop
     assert rec.checks[0]["extra"]["coverage"]["owed"] == 12
@@ -1559,10 +1580,12 @@ DAMAGED = {
     "a lost connection": (_on("edge", lambda body: None), 2, [TOOL_ITEM, JSON_ITEM]),
     "the router down": (lambda d: d.edge.stop(), 2, [TOOL_ITEM, JSON_ITEM]),
     "a direct route that refuses": (lambda d: setattr(d.proxy, "upstream", "another.example.com"), 3, [*TOOL_ROUTES, "fallback:high:ec2"]),
-    "a direct route whose provider fails": (_on("proxy", lambda body: (500, {}) if body["model"] == "m-tool" else (200, {"content": ""})),
+    "a direct route whose provider fails": (_on("proxy", lambda body: (500, {}) if body["model"] == "m-tool" else (200, {"content": "Paris"})),
                                             3, TOOL_ROUTES),
-    "a direct route that drops the call": (_on("proxy", lambda body: None if body["model"] == "m-tool" else (200, {"content": ""})),
+    "a direct route that drops the call": (_on("proxy", lambda body: None if body["model"] == "m-tool" else (200, {"content": "Paris"})),
                                            2, TOOL_ROUTES),
+    "a direct route whose answer is empty": (_on("proxy", lambda body: (200, {"content": "" if body["model"] == "m-tool" else "Paris"})),
+                                             2, TOOL_ROUTES),
     "the egress proxy down": (lambda d: d.proxy.stop(), 3, [*TOOL_ROUTES, "fallback:high:ec2"]),
     "the failing endpoint healthy": (lambda d: setattr(d.failing, "health", 200), 2, None),
     "no failing endpoint declared": (lambda d: d.chaos.pop("chaos_probe") and d.groups.pop("chaos_probe"), 2, ["input"]),
@@ -1703,15 +1726,19 @@ def test_the_registry_declares_a_direct_route_exactly_where_the_real_resolver_gi
     assert 0 < sum(given.values()) < len(given)
 
 
-def test_an_anthropic_members_direct_route_is_asked_on_its_own_wire(declared, monkeypatch):
-    """Asked on the OpenAI wire it has no route, and a refusal was recorded as what the registry declares."""
+@pytest.mark.parametrize(("message", "code", "found"), [
+    ({"content": "Paris"}, 0, []), ({"content": " "}, 2, ["fallback:high:ec2"]), ({"content": ""}, 2, ["fallback:high:ec2"]),
+    ({"content": "", "finish": "max_tokens"}, 2, ["fallback:high:ec2"])])
+def test_an_anthropic_members_direct_route_is_asked_on_its_own_wire(declared, message, code, found):
+    """Asked on the OpenAI wire it has no route, and a refusal was recorded as what the registry declares.
+    An answer without text was recorded as an answer."""
     del declared.json["api_base"]
     declared.json.update(provider="anthropic", endpoints={"anthropic": declared.proxy.url})
-    asked, real = [], dr.ask  # the anthropic SDK is not a test dependency
-    monkeypatch.setattr(dr, "ask", lambda spec, *a, **kw: asked.append((spec.model, spec.base_url)) if spec.transport == "anthropic"
-                        else real(spec, *a, **kw))
-    assert declared.run()[:2] == (0, {})
-    assert asked == [("m-json", declared.proxy.url)]
+    declared.groups["low"] = ["tool-row"]
+    declared.proxy.answer = lambda body: (200, message if body["model"] == "m-json" else {"content": "Paris"})
+    got = declared.run()
+    assert (got[0], sorted(got[1])) == (code, found)
+    assert [b["model"] for b in declared.proxy.asked].count("m-json") == 1
 
 
 def test_a_direct_route_at_the_providers_default_endpoint_is_asked(declared, monkeypatch):

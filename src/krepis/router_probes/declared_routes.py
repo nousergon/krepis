@@ -12,13 +12,14 @@ Weekly, and stateless. Two questions, both asked by the client that consumers us
 * **Fallbacks.** When the router fails its health check, :mod:`krepis.router` answers a group with
   its first member the registry declares reachable from here, or refuses. This process takes the
   registry's always-failing endpoint (a ``chaos_probe`` row's) for the router, resolves every
-  production group and sends one token to the direct route it is given: once per group, because
-  groups that share a model still send different settings. For every other context where the registry declares no direct member,
-  resolving must refuse. The router keeps running.
+  production group and sends one question to the direct route it is given, which must answer with
+  text: once per group, because groups that share a model still send different settings. For every
+  other context where the registry declares no direct member, resolving must refuse. The router
+  keeps running.
 
 An answer without the declared shape, a refusal (400 or 422) of a capability, any refusal by a
 fallback and a wrong resolution are findings. Whatever else stops an answer leaves its item
-unmeasured: a lost connection or a busy provider says nothing about a declaration.
+unmeasured: an empty answer, a lost connection or a busy provider says nothing about a declaration.
 """
 from __future__ import annotations
 
@@ -213,7 +214,7 @@ def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbe
     """*expected*: the registry declares a direct route."""
     resolve = cast("Callable[..., tuple[ModelSpec, Mapping[str, object]]]", router.resolve_group_spec)
     try:
-        spec, route = resolve(group, exec_context=context, max_tokens=1)
+        spec, route = resolve(group, exec_context=context, max_tokens=MAX_TOKENS)
     except ValueError as exc:  # how the resolver fails closed
         if expected:
             raise Finding("refused, though the registry declares a direct route") from exc
@@ -223,11 +224,13 @@ def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbe
     if not expected:
         raise Finding("given a direct route that the registry does not declare")
     try:
-        _ = ask(spec, "ok", timeout=settings.request_timeout_s)
+        text = ask(spec, QUESTION, timeout=settings.request_timeout_s).text
     except Exception as exc:
         if http_status_of(exc):
             raise Finding(f"the direct route did not answer: {cause(exc)}") from exc
         raise
+    if not (text or "").strip():
+        raise Unmeasured("the direct route's answer has no text")
 
 
 def examine(settings: RouterProbeSettings, run_id: str, stop: float) -> tuple[Account, list[str]]:
