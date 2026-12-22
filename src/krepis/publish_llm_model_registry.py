@@ -46,7 +46,8 @@ class PublishSettings(BaseModel):
     check_id: str = Field(min_length=1, pattern=r"^[^/]+$")
     label: str = Field(min_length=1)
     cadence_minutes: int = Field(gt=0)
-    registry_uri: str = Field(pattern=r"^s3://[^/]+/.*[^/]$")
+    # Every check record is a ``latest.json``, a rehearsal's too, so none can ever replace a YAML object.
+    registry_uri: str = Field(pattern=r"^s3://[^/]+/.*[^/]\.ya?ml$")
     consumers: dict[str, str] = Field(min_length=1)
     failure_impact: str = Field(min_length=1)
 
@@ -64,8 +65,6 @@ class Envelope(TypedDict):
 
 
 class EnvelopePublisher(Protocol):
-    CHECKS_PREFIX: str
-
     def build(self, *, check_id: str, label: str, cadence_minutes: int, status: str, summary: str,
               findings: list[Finding]) -> Envelope: ...
 
@@ -216,11 +215,7 @@ def main(argv: list[str] | None = None) -> int:
 
     dry_run = cast(bool, args.dry_run)
     try:
-        publisher = _publisher()
-        # In any bucket: a check record would replace the registry, after it was read back as right.
-        if publisher.CHECKS_PREFIX in parse_s3_uri(settings.registry_uri)[1]:
-            parser.refuse("the settings were refused: registry_uri is among the check records")
-        check = Check(settings, publisher, dry_run=dry_run)
+        check = Check(settings, _publisher(), dry_run=dry_run)
         try:
             body = api_projection(cast(Path, args.registry))
         except Exception as error:  # Whatever was wrong with the source, it is not published.

@@ -43,8 +43,6 @@ DENIED = ClientError({"Error": {"Code": "AccessDenied", "Message": "LEAKED"},
 class Publisher:
     """``nousergon_lib.fleet_check_result``'s contract: a failed write is swallowed and gives None."""
 
-    CHECKS_PREFIX = "checks/"
-
     def __init__(self, s3):
         self.s3 = s3
         self.written = []
@@ -373,3 +371,17 @@ def test_unusable_settings_stop_the_run_before_it_publishes(world, tmp_path, cap
     assert stopped.value.code == 2
     assert world.get() is None
     assert "LEAKED" not in "".join(capfd.readouterr())
+
+
+@pytest.mark.parametrize("token", ["", "rehearsal-1"])
+def test_no_check_record_of_the_shared_publisher_can_replace_the_registry(monkeypatch, token):
+    lib = pytest.importorskip("nousergon_lib.fleet_check_result")
+    sent = {}
+    monkeypatch.setenv(lib.rehearsal.RUN_TOKEN_ENV, token)
+    monkeypatch.setenv(lib.ALLOW_TEST_WRITES_ENV, "1")
+    monkeypatch.setattr("boto3.client", lambda *_, **__: type("S3", (), {"put_object": lambda _, **call: sent.update(call)})())
+    envelope = lib.build(check_id="registry.yaml", label="x", cadence_minutes=1, status="ok", summary="x", findings=[])
+    assert lib.emit(envelope, dry_run=False)
+    assert ("rehearsal-1" in sent["Key"]) is bool(token)
+    with pytest.raises(mod.ValidationError):
+        mod.PublishSettings.model_validate({**VALID, "registry_uri": f"s3://{sent['Bucket']}/{sent['Key']}"})
