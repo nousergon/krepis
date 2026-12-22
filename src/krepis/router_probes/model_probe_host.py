@@ -24,7 +24,8 @@ its own host user, so each lane runs as a separate step under that user:
 ``publish`` returns the recorded exit code; one that was killed, or that could
 not measure or deliver everything, is done again under the same cycle id. That
 costs a few small API calls per model and never asks a lane. One that refuses
-its input forgets that the cycle was published, so the next one measures again.
+its input forgets that the cycle was published, so the next one measures again
+(unless it refused the ``requests`` directory itself, where it touches nothing).
 A lane step claims its cycle with an exclusive file before it sends anything,
 so a second run, a crash or a restart never sends twice. With no cycle, or one older than :data:`CYCLE_MAX_AGE`,
 nothing is sent and the check is an error. Each state file is a typed
