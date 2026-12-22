@@ -179,12 +179,11 @@ def repo_roots(pairs: Iterable[str]) -> Dict[str, Path]:
 def source_files(root: Path) -> List[Path]:
     """Every tracked file of a checkout, or every file of an exported tree."""
     if (root / ".git").exists():
-        # Git's own variables would point it at another repository.
+        # Neither a folder above nor Git's own variables may answer for this one.
         environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        environment["GIT_CEILING_DIRECTORIES"] = str(root.parent)
         listing = subprocess.run(
-            [shutil.which("git") or "git", "-C", str(root), "ls-files", "-z"],
-            capture_output=True, check=True, timeout=60, env=environment,
+            [shutil.which("git") or "git", f"--git-dir={root / '.git'}", "ls-files", "-z"],
+            capture_output=True, check=True, timeout=60, env=environment, cwd=root,
         ).stdout
         return [root / os.fsdecode(name) for name in listing.split(b"\0") if name]
 
