@@ -4,6 +4,8 @@ from pathlib import Path, PurePosixPath
 
 from nousergon_lib.host_release import BUSY, Deployer
 
+from krepis.unit_memory import Memory
+
 from .deployment import Deployment
 
 
@@ -13,6 +15,10 @@ def duration(seconds: int) -> str:
     if seconds % 60 == 0:
         return f"{seconds // 60}m"
     return f"{seconds}s"
+
+
+def memory(limits: Memory) -> str:
+    return "\n".join(limits.settings())
 
 
 def state_directory(value: str) -> PurePosixPath:
@@ -64,7 +70,7 @@ PrivateTmp=yes
 Nice=10
 IOSchedulingClass=idle
 Delegate=yes
-MemoryMax=1G
+{memory(unit.slot_memory)}
 IPAddressDeny={address_deny}
 TasksMax=256
 TimeoutStartSec=50min
@@ -98,7 +104,7 @@ Environment={home}
 Environment={path}
 StateDirectory={swap_state}
 StateDirectoryMode=0700
-MemoryMax=1G
+{memory(unit.swap_memory)}
 TasksMax=256
 TimeoutStartSec=35min
 TimeoutStopSec=3min
@@ -121,6 +127,7 @@ ExecStart={publish}
 Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
 ExecStopPost=-{failure_page} health {config} --agent {unit.agent}
 TimeoutStartSec=90
+{memory(unit.health_memory)}
 StandardOutput=journal
 StandardError=journal
 """
@@ -159,6 +166,7 @@ ProtectKernelModules=yes
 LockPersonality=yes
 RestrictRealtime=yes
 ReadWritePaths={release.root} {Deployer.units_dir}
+{memory(unit.deploy_memory)}
 StandardOutput=journal
 StandardError=journal
 """

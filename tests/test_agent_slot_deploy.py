@@ -64,6 +64,22 @@ def test_render_keeps_the_committed_systemd_directives(
     }
 
 
+def test_every_agent_slot_service_declares_memory_high_and_max(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    """A host that totals its units' memory limits refuses to deploy when a unit lacks either one."""
+    document = test_agent_slot.config_document(settings, deployment)
+    document["slot"]["state_root"] = "/var/lib/example-slot"
+    document["live"][test_agent_slot.AGENT]["root"] = "/var/lib/example-agent/assistant"
+    output = tmp_path / "units"
+    render(Deployment.model_validate(document), output)
+    services = {path.name: path.read_text().splitlines() for path in output.glob("*.service")}
+    assert len(services) == 4
+    for name, lines in services.items():
+        for setting in ("MemoryHigh", "MemoryMax"):
+            assert sum(line.startswith(f"{setting}=") for line in lines) == 1, (name, setting)
+
+
 def test_second_agent_renders_and_upserts_with_its_configured_identity(
     tmp_path: Path, settings: Settings, deployment: LiveSettings,
 ) -> None:

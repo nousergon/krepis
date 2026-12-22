@@ -623,6 +623,10 @@ def config_document(settings, deployment, *, agent=AGENT):
             "ip_address_deny": ["192.0.2.0/24", "2001:db8::/32"],
             "timer_offset_minutes": 2,
             "slot_dead_man_minutes": 60,
+            "slot_memory": {"high": "768M", "max": "1G"},
+            "swap_memory": {"high": "768M", "max": "1G"},
+            "health_memory": {"high": "96M", "max": "128M"},
+            "deploy_memory": {"high": "384M", "max": "512M"},
         },
     }
 
