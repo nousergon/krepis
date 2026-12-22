@@ -49,7 +49,7 @@ def _find_litellm_process() -> prov.RouterProcess | None:
     return match[0] if match else None
 
 
-def run_provenance_check(config_path: Path) -> int:
+def _run_provenance_check(config_path: Path) -> int:
     """Run the provenance drift checker. Returns its exit code."""
     cmd = [
         sys.executable,
@@ -71,21 +71,19 @@ def run_provenance_check(config_path: Path) -> int:
     return res.returncode
 
 
-def regenerate_config(*, installed: bool = False) -> bool:
-    """Regenerate the config to the durable path. Returns True on success.
-
-    *installed*: the registry is a file of an installed release, which has no Git
-    repository. The default reads the committed registry, never local edits.
-    """
+def _regenerate_config() -> bool:
+    """Regenerate the config to the durable path. Returns True on success."""
     config_dir = Path(os.environ.get("CONFIG_DIR", DEFAULT_CONFIG_DIR))
     config_dir.mkdir(parents=True, exist_ok=True)
 
-    tmp_path = config_dir / f"{CONFIG_FILENAME}.tmp.{int(time.time())}.{os.getpid()}"
+    tmp_path = config_dir / f"{CONFIG_FILENAME}.tmp.{int(time.time())}"
     final_path = config_dir / CONFIG_FILENAME
 
-    cmd = [GEN_PYTHON, "-m", "krepis.generate_litellm_proxy_config"]
-    if installed:
-        cmd.append("--working-tree")
+    cmd = [
+        GEN_PYTHON,
+        "-m",
+        "krepis.generate_litellm_proxy_config",
+    ]
     try:
         res = subprocess.run(
             cmd, capture_output=True, text=True, timeout=REGENERATE_TIMEOUT
@@ -187,7 +185,7 @@ def main() -> int:
 
     config_path = _resolve_config_path()
 
-    check_exit = run_provenance_check(config_path)
+    check_exit = _run_provenance_check(config_path)
 
     if check_exit == 0:
         log.info("config is fresh — no action needed")
@@ -201,7 +199,7 @@ def main() -> int:
             log.info("no generated config exists — regenerating")
             if args.dry_run:
                 log.info("DRY RUN: would regenerate config")
-            elif regenerate_config():
+            elif _regenerate_config():
                 log.info("config regenerated from scratch")
                 return 0
             else:
@@ -213,14 +211,14 @@ def main() -> int:
         return 0
 
     log.info("config is STALE — regenerating")
-    if not regenerate_config():
+    if not _regenerate_config():
         return 1
 
     log.info("restarting litellm with new config")
     if not _restart_litellm(config_path):
         return 1
 
-    fresh_check = run_provenance_check(config_path)
+    fresh_check = _run_provenance_check(config_path)
     if fresh_check == 0:
         log.info("reconcile complete — config is now fresh")
         return 0

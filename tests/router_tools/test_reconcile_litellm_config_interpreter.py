@@ -50,7 +50,7 @@ def test_regenerate_config_invokes_gen_python_not_sys_executable(
 
     monkeypatch.setattr(r.subprocess, "run", _fake_run)
 
-    assert r.regenerate_config() is True
+    assert r._regenerate_config() is True
     assert captured_cmd[0] == "/fixture/venv/bin/python"
     assert captured_cmd[0] != sys.executable
     assert captured_cmd[1:] == ["-m", "krepis.generate_litellm_proxy_config"]
@@ -69,7 +69,7 @@ def test_regenerate_config_names_a_missing_interpreter_loudly(
     monkeypatch.setattr(r.subprocess, "run", _raise_not_found)
 
     with mock.patch.object(r.log, "error") as mock_error:
-        assert r.regenerate_config() is False
+        assert r._regenerate_config() is False
         assert mock_error.called
         message = mock_error.call_args[0][0] % mock_error.call_args[0][1:]
         assert "not found" in message

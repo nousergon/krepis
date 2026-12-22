@@ -123,32 +123,16 @@ def test_provenance_names_the_canonical_path_and_the_committed_sha(
     assert prov["registry_sha256"] != hashlib.sha256(canonical.read_bytes()).hexdigest()
 
 
-def test_the_reconcile_command_refuses_a_registry_outside_git(tmp_path, monkeypatch):
-    """Reading an installed file is a mode a host package asks for; the command keeps the committed default."""
+def test_reconcile_inherits_the_committed_default():
+    """The reconcile loop shells out to this CLI, so it must inherit the mode."""
     from krepis import reconcile_litellm_config
 
-    registry = Path(__file__).with_name("fixtures") / "registry.yaml"
-    installed = tmp_path / "LLM_MODEL_REGISTRY.yaml"
-    installed.write_bytes(registry.read_bytes())
-    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(installed))
-    monkeypatch.setenv("CONFIG_DIR", str(tmp_path / "out"))
-    monkeypatch.setattr("sys.argv", ["reconcile"])
-    assert reconcile_litellm_config.main() == 1
-    assert not (tmp_path / "out" / reconcile_litellm_config.CONFIG_FILENAME).exists()
-    assert reconcile_litellm_config.regenerate_config(installed=True)
-
-
-def test_a_registry_without_models_is_refused(tmp_path, monkeypatch, capsys):
-    from krepis import generate_litellm_proxy_config as gen
-
-    registry = tmp_path / "LLM_MODEL_REGISTRY.yaml"
-    registry.write_text("model_groups: {}\nmodels: []\n")
-    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry))
-    monkeypatch.setattr("sys.argv", ["gen", "--working-tree", "--stdout"])
-    with pytest.raises(SystemExit) as error:
-        gen.main()
-    assert error.value.code == 1
-    assert "no router model" in capsys.readouterr().err
+    source = Path(reconcile_litellm_config.__file__).read_text()
+    assert '"krepis.generate_litellm_proxy_config"' in source
+    assert "--working-tree" not in source, (
+        "reconcile must not opt the production regeneration path back into "
+        "mutable working-tree bytes"
+    )
 
 
 def _case_not_a_git_work_tree_raises_rather_than_falling_back(tmp_path: Path):

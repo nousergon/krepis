@@ -1,16 +1,13 @@
-"""Render the router host's systemd units to a directory."""
+"""Render the router host's systemd unit to a directory."""
 from __future__ import annotations
 
 from pathlib import Path
 
-from krepis.agent_slot.render import duration
-
 from .settings import Deployment
 
 PROXY_UNIT = "litellm-proxy.service"
-RECONCILE_UNIT = "litellm-config-reconcile"
-#: What reconcile wants the proxy restarted for, written to its unit's RuntimeDirectory, which systemd empties after each run.
-RESTART_REQUEST = "restart"
+#: systemd creates it empty for each start and removes it at each stop.
+RUNTIME = "litellm-proxy"
 
 
 def _restart_metric(deployment: Deployment) -> str:
@@ -28,18 +25,21 @@ def _restart_metric(deployment: Deployment) -> str:
 
 def render(deployment: Deployment, directory: Path) -> None:
     router, unit = deployment.router, deployment.systemd
-    command = f"{router.python} -I -m krepis.router_host"
+    command = f"{router.venv}/bin/python -I -m krepis.router_host"
     config = f"--config {unit.config_path}"
+    # No start limit: after an outage of the secret store the router must come back without anyone acting.
+    # A crash loop still shows, because the deployer reports a worker that does not stay up.
     proxy = f"""[Unit]
 Description=LiteLLM model router proxy (port {router.listen.port})
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec={unit.start_limit_interval_s}
-StartLimitBurst={unit.start_limit_burst}
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User={router.user}
+RuntimeDirectory={RUNTIME}
+RuntimeDirectoryMode=0700
 ExecStart={command} serve {config}
 ExecStartPost={command} ready {config}
 Restart=always
@@ -50,42 +50,5 @@ TimeoutStopSec={unit.timeout_stop_s}
 [Install]
 WantedBy=multi-user.target
 """
-    # The checks run as the router's user; `+` runs only the restart itself with privileges. Not ExecCondition:
-    # it reads exit codes 1 to 254 as "nothing to do", and a Python crash exits 1.
-    reconcile = f"""[Unit]
-Description=LiteLLM config reconcile: regenerate and restart on input change
-After={PROXY_UNIT}
-Wants={PROXY_UNIT}
-
-[Service]
-Type=oneshot
-ExecStart={command} reconcile {config}
-ExecStart=+/bin/sh -c 'test ! -e "$RUNTIME_DIRECTORY/{RESTART_REQUEST}" || exec systemctl restart {PROXY_UNIT}'
-ExecStart={command} confirm {config}
-RuntimeDirectory={RECONCILE_UNIT}
-User={router.user}
-Group={router.user}
-PrivateTmp=true
-ProtectSystem=strict
-ReadWritePaths={router.config_dir}
-TimeoutStartSec={unit.reconcile_run_s}
-"""
-    timer = f"""[Unit]
-Description=Reconcile LiteLLM config every {unit.reconcile_minutes} minutes
-X-DeadManStaleness={duration(unit.reconcile_dead_man_minutes * 60)}
-
-[Timer]
-OnCalendar=*:0/{unit.reconcile_minutes}
-Persistent=true
-RandomizedDelaySec=30
-
-[Install]
-WantedBy=timers.target
-"""
     directory.mkdir(parents=True, exist_ok=True)
-    for name, body in (
-        (PROXY_UNIT, proxy),
-        (f"{RECONCILE_UNIT}.service", reconcile),
-        (f"{RECONCILE_UNIT}.timer", timer),
-    ):
-        _ = (directory / name).write_text(body, encoding="utf-8")
+    _ = (directory / PROXY_UNIT).write_text(proxy, encoding="utf-8")

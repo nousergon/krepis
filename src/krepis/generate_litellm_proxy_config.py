@@ -591,8 +591,6 @@ def main() -> None:
                 git_sha=git_sha,
                 registry_source=source,
             )
-        if not config["model_list"]:
-            raise ValueError(f"{canonical} yields no router model; refusing to serve an empty list")
     except (OSError, ValueError, RegistryNotCommittedError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)

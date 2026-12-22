@@ -1,44 +1,45 @@
-"""Validate the router host config, render its systemd units, and run their commands."""
-
+"""Validate the router host config, render its systemd unit, and run the steps of a release and of the unit."""
 from __future__ import annotations
 
-import logging
-import traceback
 from pathlib import Path
+from typing import cast
 
-from krepis import host_cli, reconcile_litellm_config
+from krepis import host_cli
+from krepis.safe_errors import failure, start_logging
 
 from .render import render
-from .serve import Refused, log, ready, reconcile, serve
+from .serve import VENV, Refused, log, prepare, qualify, ready, serve
 from .settings import Deployment
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = host_cli.arguments("krepis.router_host", __doc__, commands=("serve", "ready", "reconcile", "confirm"))
+    parser = host_cli.arguments("krepis.router_host", __doc__, commands=("qualify", "serve", "ready"),
+                                bare=("prepare",))
     args = parser.parse_args(argv)
-    deployment = host_cli.deployment(parser, args, Deployment, render)
-    if deployment is None:
-        return 0
-    router = deployment.router
+    step = cast(str, args.command)
     try:
-        if args.command in ("reconcile", "confirm"):
-            return reconcile(router, confirm=args.command == "confirm")
-        if args.command == "serve":
-            serve(router)
-        if args.command == "ready":
+        if step == "prepare":
+            prepare()
+            return 0
+        deployment = host_cli.deployment(parser, args, Deployment, render)
+        if deployment is None or step in ("config", "deploy"):
+            return 0
+        router, folder = deployment.router, cast(Path, args.config).resolve().parent
+        if step == "qualify":
+            qualify(router, folder)
+        elif step == "serve":
+            serve(router, folder)
+        else:
             ready(router)
     except Refused as error:
-        log(args.command, router.venv, "refused", reason=str(error))
+        log(step, str(VENV), "refused", reason=str(error))
         return 1
     except Exception as error:  # noqa: BLE001 - a traceback would put the exception's own text in the journal
-        frame = traceback.extract_tb(error.__traceback__)[-1]
-        log(args.command, router.venv, "crashed", reason=type(error).__name__, at=f"{Path(frame.filename).name}:{frame.lineno}")
+        log(step, str(VENV), "failed", reason=failure(error))
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    # Its messages quote the generator's own output, which can hold an input value. This package logs the
-    # outcome; `python -m krepis.generate_litellm_proxy_config --working-tree` run by hand shows the reason.
-    logging.getLogger(reconcile_litellm_config.__name__).disabled = True
+    start_logging("krepis.router_host")
     raise SystemExit(main())

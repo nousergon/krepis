@@ -2,14 +2,15 @@
 Description=LiteLLM model router proxy (port 4000)
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=router
-ExecStart=/srv/example/venv/bin/python -I -m krepis.router_host serve --config /etc/example/router.yaml
-ExecStartPost=/srv/example/venv/bin/python -I -m krepis.router_host ready --config /etc/example/router.yaml
+RuntimeDirectory=litellm-proxy
+RuntimeDirectoryMode=0700
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_host serve --config /srv/example/current/config/config.yaml
+ExecStartPost=/srv/example/current/venv/bin/python -I -m krepis.router_host ready --config /srv/example/current/config/config.yaml
 Restart=always
 RestartSec=10
 TimeoutStartSec=600
