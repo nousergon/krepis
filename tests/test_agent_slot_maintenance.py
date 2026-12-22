@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -117,6 +118,12 @@ def test_health_fails_unit_when_heartbeat_stale(tmp_path: Path, settings: Settin
     monkeypatch.setattr(publish_agens_health, "datetime", Now)
     monkeypatch.setattr(publish_agens_health.slot, "s3_client", lambda _region: s3)
     monkeypatch.setattr(publish_agens_health.metrics, "flush_metrics", lambda *_a, **_k: None)
+
+    def build(**fields: object) -> dict[str, object]:
+        return {**fields, "now": str(fields["now"])}
+
+    # nousergon_lib is a host extra, absent from some test interpreters.
+    monkeypatch.setattr(publish_agens_health, "import_module", lambda _name: SimpleNamespace(build=build))
     check_id = doc["live"]["worker"]["health_publish"]["check_id"]
     # Down fails the unit so its ExecStopPost writer pages, after the error envelope is published.
     assert publish_agens_health.main(["--config", str(config), "--agent", "worker"]) == (1 if down else 0)
