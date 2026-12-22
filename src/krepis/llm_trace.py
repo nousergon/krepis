@@ -76,6 +76,7 @@ __all__ = [
     "resolve_trace_context",
     "resolve_capture_mode",
     "build_trace_record",
+    "usage_unreported",
     "isoformat_utc",
     "emission_failures",
     "record_emission_failure",
@@ -505,6 +506,27 @@ def cited_cids(text: str, known: Iterable[str]) -> List[str]:
 # ── the record ─────────────────────────────────────────────────────────────
 
 
+def usage_unreported(usage: object) -> bool:
+    """Whether *usage* lacks a complete count, so its zeros mean "not reported".
+
+    The one definition, for a provider's own usage block and for the
+    :class:`krepis.llm.LLMUsage` accumulated from them. A block reports usage
+    when it carries both an input and an output count, zero included. An
+    accumulator that counted no response and holds no tokens measured nothing.
+    """
+    if usage is None or getattr(usage, "usage_unknown", None) is True:
+        return True
+    if getattr(usage, "attempts", None) == 0:
+        return not (getattr(usage, "input_tokens", 0) or getattr(usage, "output_tokens", 0))
+    return not any(
+        getattr(usage, given, None) is not None and getattr(usage, made, None) is not None
+        for given, made in (
+            ("input_tokens", "output_tokens"),
+            ("prompt_tokens", "completion_tokens"),
+        )
+    )
+
+
 def _usage_fields(usage: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     def _get(name: str) -> int:
         try:
@@ -523,7 +545,7 @@ def _usage_fields(usage: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         "attempts": _get("attempts"),
         "budget_escalations": _get("budget_escalations"),
         "web_search_requests": _get("web_search_requests"),
-        "usage_unknown": bool(getattr(usage, "usage_unknown", False)),
+        "usage_unknown": usage_unreported(usage),
     }
     return gen_ai, extension
 
@@ -687,6 +709,8 @@ def build_trace_record(
         )
 
     gen_usage, usage_ext = _usage_fields(getattr(result, "usage", None))
+    if input_sha is None:
+        usage_ext["usage_unknown"] = False  # nothing was sent: a true zero
     finish = getattr(result, "finish_reason", None)
     max_tokens = raw_request.get("max_tokens") if isinstance(raw_request, dict) else None
     response_id = getattr(result, "response_id", None)

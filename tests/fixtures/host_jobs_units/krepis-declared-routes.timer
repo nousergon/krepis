@@ -1,0 +1,10 @@
+[Unit]
+Description=Router declared routes: capabilities and fallbacks
+
+[Timer]
+OnCalendar=Mon *-*-* 07:00:00 UTC
+Persistent=true
+RandomizedDelaySec=90
+
+[Install]
+WantedBy=timers.target
