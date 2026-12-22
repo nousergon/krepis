@@ -105,10 +105,16 @@ def test_render_writes_exactly_the_reviewed_unit(tmp_path: Path) -> None:
     yaml.safe_dump(_set("systemd.restart_metric", namespace="X\nUser=root")),
     yaml.safe_dump(_set("systemd.restart_metric", dimensions={"Host": "a b"})),
     yaml.safe_dump(_set("systemd.restart_metric", dimensions={"Result": "ok"})),
+    yaml.safe_dump(_set("router", environment={"DISABLE_SCHEMA_UPDATE": "false"})),
+    yaml.safe_dump(_set("router.secrets", database_url=None)),
+    yaml.safe_dump(_set("systemd", restart_metric=None)),
+    yaml.safe_dump(_set("router.listen", host=0)),
+    yaml.safe_dump(_set("systemd", timeout_start_s=True)),
 ], ids=["shadowed-secret", "bad-key", "unknown-field", "literal-dsn", "broken-yaml", "wrong-int-tag",
         "wrong-timestamp-tag", "user-directive", "empty-user", "region-directive", "input-of-another-release",
         "input-outside-the-release", "metric-specifier", "namespace-directive", "dimension-space",
-        "dimension-collision"])
+        "dimension-collision", "migrations-back-on-at-start", "blank-key-store", "blank-metric",
+        "address-that-is-a-number", "time-that-is-not-a-number"])
 def test_config_check_refuses_a_bad_value_and_never_prints_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str,
 ) -> None:
@@ -218,8 +224,15 @@ def _repeated_groups(folder: Path) -> None:
         registry.write("model_groups: {low: [alpha]}\n")
 
 
-def _repeated_limit(folder: Path) -> None:
-    (folder / "provider-rpm.json").write_text('{"openai": 1, "openai": 2}')
+def _repeated(name: str) -> Callable[[Path], None]:
+    """The later value is good, so only the repetition is refused."""
+    def damage(folder: Path) -> None:
+        settings = json.loads((folder / name).read_text()) or {"openai": 1}
+        key, value = next(iter(settings.items()))
+        (folder / name).write_text(f"{{{json.dumps(key)}: 0, {json.dumps(settings)[1:]}")
+        assert json.loads((folder / name).read_text())[key] == value
+
+    return damage
 
 
 def _registry(
@@ -245,14 +258,17 @@ def _registry(
     _registry(lambda doc, _: doc["models"].append(doc["models"][0])),
     _registry(lambda doc, _: doc["models"][0].update(route="openrouter", provider="openrouter")),
     _repeated_groups,
-    _repeated_limit,
+    _repeated("provider-rpm.json"),
+    _repeated("proxy-settings.json"),
 ], ids=["missing-input", "bad-setting", "cut-off-registry", "unknown-member", "group-out-of-service", "row-without-id",
         "null-id", "repeated-id", "key-the-router-lacks", "groups-replaced-by-a-bad-merge",
-        "limit-given-twice"])
+        "limit-given-twice", "setting-given-twice"])
 def test_a_release_that_would_serve_fewer_models_is_not_qualified(
-    tmp_path: Path, capfd: pytest.CaptureFixture[str], damage: Callable[[Path], None],
+    tmp_path: Path, programs: Callable[..., Path], capfd: pytest.CaptureFixture[str], damage: Callable[[Path], None],
 ) -> None:
+    programs(litellm=0, python=0)
     config = release(tmp_path)
+    assert main(["qualify", "--config", str(config)]) == 0, "only the damage is refused"
     damage(config.parent)
     assert main(["qualify", "--config", str(config)]) == 1
     assert "LEAKED" not in capfd.readouterr().err
