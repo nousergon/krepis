@@ -51,6 +51,17 @@ SOURCES = {"app": {
     "src/prompts.py": "PROMPT_CALLSITE_ID = 'delegated-site'\n",
     "src/carved.py": "call({'callsite_id': 'unknown'})\n",
     "src/planned.py": "",
+    # Registered ids, and text that is no id: another scope's, a key, a description, or empty.
+    "src/reader.py": """SITE = 'not an id'
+def read(SITE, row, callsite_id: str = Field(min_length=1, description='Join key.')):
+    row['callsite_id'] = row['id']
+    call(callsite_id=SITE or row.get('callsite_id') or '')
+def write():
+    SITE = 'writer'
+    row = {'model': 'not an id', 'callsite_id': SITE}
+    callsite_id, model = SITE if live else row['callsite_id'] or row.get('callsite_id') or SITE, 'not an id'
+    for _, callsite_id in rows.items(): log(SITE)
+""",
     "tests/test_writer.py": "call(callsite_id='made-up')\n",
     "callsites.yaml": "callsites: [{id: delegated-site}]\n",
 }}
@@ -310,6 +321,35 @@ def _directory(root: Path) -> None:
     (root / "src/carved.py").mkdir()
 
 
+#: Each way code can state an id that is not a literal argument.
+STATED = {
+    "constant": "SITE = 'stray'\ncall(callsite_id=SITE)",
+    "local name": "def f():\n    site = 'stray'\n    call(callsite_id=site)",
+    "parameter default": "def f(site='stray'):\n    call(callsite_id=site)",
+    "keyword-only default": "def f(*, site='stray'):\n    call(callsite_id=site)",
+    "conditional": "self.callsite_id = 'writer' if live else name or 'stray'",
+    "annotated": "callsite_id: str = 'stray'",
+    "subscript": "kw['callsite_id'] = 'stray'",
+    "setdefault": "kw.setdefault('callsite_id', 'stray')",
+    "option default": "parser.add_argument('--callsite-id', default='stray')",
+    "tuple target": "callsite_id, x = 'stray', 1",
+    "unpacked": "callsite_id, x = pair('stray')",
+    "walrus": "f(callsite_id := 'stray')",
+    "walrus value": "f(callsite_id=(site := 'stray'))",
+    "augmented": "callsite_id = 'writer'\ncallsite_id += suffix",
+    "loop": "for site in ('writer', 'stray'):\n    call(callsite_id=site)",
+    "comprehension": "[call(callsite_id=site) for site in ('writer', 'stray')]",
+    "f-string": "call(callsite_id=f'writer-{arm}')",
+    "percent": "call(callsite_id='stray-%s' % arm)",
+    "format": "call(callsite_id='stray-{}'.format(arm))",
+    "join": "call(callsite_id='-'.join(['stray', arm]))",
+    "environment default": "call(callsite_id=os.environ.get('C', 'stray'))",
+    "str": "call(callsite_id=str('stray'))",
+    "bytes": "call(callsite_id=b'stray')",
+    "field default": "class A:\n    callsite_id: str = field(default='stray')",
+    "lookup": "SITES = {'a': 'stray'}\ncall(callsite_id=SITES[arm])",
+}
+
 #: What happens to the checkout, or the --repo-root options that replace it.
 ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
     "root missing": ["app=/nonexistent"],
@@ -330,9 +370,8 @@ ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
     "not UTF-8": lambda root: (root / "src/extra.py").write_bytes(b"\xff"),
     "too deep to parse": lambda root: (root / "src/extra.py").write_text("-" * 200_000 + "1"),
     "unregistered id": lambda root: (root / "src/extra.py").write_text("call(callsite_id='stray')"),
-    "unregistered id behind a condition": lambda root: (root / "src/extra.py").write_text(
-        "self.callsite_id = 'writer' if live else name or 'stray'"),
-    "id built from parts": lambda root: (root / "src/extra.py").write_text("call(callsite_id=f'writer-{arm}')"),
+    **{f"unregistered id: {form}": lambda root, code=code: (root / "src/extra.py").write_text(code)
+       for form, code in STATED.items()},
     "stale grandfathered id": lambda root: (root / "src/writer.py").write_text(""),
     "delegated registry missing": lambda root: (root / "callsites.yaml").unlink(),
     "delegated registry empty": lambda root: (root / "callsites.yaml").write_text("callsites: []"),

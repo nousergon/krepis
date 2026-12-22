@@ -171,6 +171,7 @@ class CallsiteRow(Strict):
         pin = (self.pinned_model, self.pin_reason, self.unpin_trigger)
         measurable = live and cache.bucket in (1, 2)
         _enforce([
+            (self.callsite_id in (None, self.id), "callsite_id differs from id: a row has one join key"),
             (live or None not in (self.retired_reason, self.retired_date),
              "a retired row needs retired_reason and retired_date"),
             (self.status != "pending" or self.pending_reason is not None,
@@ -203,7 +204,11 @@ class CallsiteRow(Strict):
 
 
 class CustodialException(Strict):
-    """One declared place that may hold a provider's own credential."""
+    """One declared place that may hold a provider's own credential.
+
+    These entries are checked for shape only: nothing compares ``re_exam`` with
+    today, or ``path`` with a checkout.
+    """
 
     id: CallsiteId
     repo: Name
