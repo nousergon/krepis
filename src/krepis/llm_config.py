@@ -137,6 +137,12 @@ PROVIDER_REGISTRY: dict = {
 }
 
 
+def provider_transport(provider: str) -> str:
+    """Which SDK drives *provider*; an unknown one is a custom OpenAI-compatible endpoint."""
+    defaults = cast("dict[str, ProviderDefaults]", PROVIDER_REGISTRY).get(provider)
+    return TRANSPORT_OPENAI if defaults is None else defaults.transport
+
+
 # ── Model spec ────────────────────────────────────────────────────────────
 
 
@@ -393,11 +399,7 @@ class ModelSpec:
     @property
     def transport(self) -> str:
         """``"anthropic"`` or ``"openai"`` — which SDK drives this spec."""
-        defaults = self._registry_defaults()
-        if defaults is not None:
-            return defaults.transport
-        # Unknown provider = custom OpenAI-compatible endpoint.
-        return TRANSPORT_OPENAI
+        return provider_transport(self.provider)
 
     def resolved_base_url(self) -> Optional[str]:
         if self.base_url is not None:
