@@ -41,13 +41,13 @@ run undoes any other change under way, and logs as ``rollback`` how the host was
 
 - ``not_run``: refused before the files were looked at. ``failed``: a file error.
 - ``served``: nginx reports the file in place. ``unconfirmed``: it does not, the reload
-  failed, or there is no file.
+  failed, or the file has no id to report (one that this module did not write, or none).
 - ``restored``: the earlier state is back and nginx reports it.
-- ``restored_unconfirmed``: it is back and reloaded, but has no id to report.
 - ``candidate_kept``: the test rejects the earlier state but passes the new file, which stays.
 - ``site_test_failed``: the test rejects both; the earlier state is back.
 
-The two ``restored`` ends also delete the journal; otherwise the next run settles it.
+The journal is deleted only once nginx reports the id of the file in place: a status page
+that does not answer proves nothing. Until then the next run settles it.
 
 Exit 2 means that the store's current secrets may not be the ones served; the unit
 fails, and its failure alarm is the signal. The log line holds fixed codes and a
@@ -56,7 +56,6 @@ consumer name, never exception, library or command output.
 
 from __future__ import annotations
 
-import argparse
 import fcntl
 import http.client
 import json
@@ -78,6 +77,7 @@ from pydantic import Field, StringConstraints, field_validator
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.host_cli import section
+from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
 
 #: RFC 6750 ``b64token``. No character in it can end or interpolate an nginx quoted
@@ -116,7 +116,7 @@ class Consumer(StrictModel):
 
 
 class Config(StrictModel):
-    """Names of secrets, never values. A list, because YAML drops a repeated mapping key silently."""
+    """Names of secrets, never values."""
 
     region: str
     consumers: tuple[Consumer, ...] = Field(min_length=1)
@@ -241,8 +241,8 @@ def _served(config: Config, timeout: float) -> str | None:
         connection.close()
 
 
-def _settles(config: Config, generation: str | None, seconds: float) -> bool:
-    """Whether, within ``seconds``, nginx starts to answer with this generation, or None, and no other."""
+def _settles(config: Config, generation: str, seconds: float) -> bool:
+    """Whether, within ``seconds``, nginx starts to answer with this generation and no other."""
     deadline, matched = time.monotonic() + seconds, 0
     while (left := deadline - time.monotonic()) > 0:
         matched = matched + 1 if _served(config, min(left, 2)) == generation else 0
@@ -253,9 +253,9 @@ def _settles(config: Config, generation: str | None, seconds: float) -> bool:
     return False
 
 
-def _serves(config: Config, content: bytes | None) -> bool:
+def _serves(config: Config, content: bytes | None, seconds: float = OVERLAP_SECONDS) -> bool:
     generation = _generation(content)
-    return generation is not None and _settles(config, generation, OVERLAP_SECONDS)
+    return generation is not None and _settles(config, generation, seconds)
 
 
 def _attempt(config: Config, live: Path, journal: Path) -> bool:
@@ -298,11 +298,10 @@ def _roll_back(config: Config, live: Path, journal: Path) -> str:
             return "site_test_failed"
         _write(live, kept)
         return "candidate_kept"
-    generation = _generation(previous)
-    if not (_run(config.reload_command) and _settles(config, generation, config.confirm_seconds)):
+    if not (_run(config.reload_command) and _serves(config, previous, config.confirm_seconds)):
         return "unconfirmed"
     _remove(journal)
-    return "restored" if generation else "restored_unconfirmed"
+    return "restored"
 
 
 def _update(config: Config) -> bool:
@@ -342,7 +341,7 @@ def _load(path: Path) -> Config:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m krepis.edge_secrets", description="Update the edge's tokens.")
+    parser = ArgumentParser(prog="python -m krepis.edge_secrets", description="Update the edge's tokens.")
     parser.add_argument("--config", type=Path, required=True)
     path = cast(Path, parser.parse_args(argv).config)
     start_logging(__spec__.name)  # library logs can quote a request
