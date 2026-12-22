@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ._registry_check import Ledger, fetch_text, parse, read_text, run_check
 from .cost import PriceCard, PriceTable, ToolFee, ToolFeeTable
 from .model_registry import Strict
+from .safe_errors import start_logging
 
 PRICES = "model_pricing.yaml"
 _RELEASE_URL = "https://pypi.org/pypi/krepis/json"
@@ -64,15 +65,15 @@ class _Release(BaseModel):
 
 def _installed(path: Optional[Path]) -> PricingDocument:
     text = read_text(path) if path else resources.files("krepis").joinpath(PRICES).read_text(encoding="utf-8")
-    return parse(path or "the installed prices", text, PricingDocument.model_validate)
+    return parse(path or "the installed prices", text, PricingDocument)
 
 
 def _latest(path: Optional[Path]) -> PricingDocument:
     if path:
-        return parse(path, read_text(path), PricingDocument.model_validate)
-    release = parse(_RELEASE_URL, fetch_text(_RELEASE_URL), _Release.model_validate, "json")
+        return parse(path, read_text(path), PricingDocument)
+    release = parse(_RELEASE_URL, fetch_text(_RELEASE_URL), _Release, "json")
     url = _TAG_URL.format(version=release.info.version)
-    return parse(url, fetch_text(url), PricingDocument.model_validate)
+    return parse(url, fetch_text(url), PricingDocument)
 
 
 def check(ledger: Ledger, installed_path: Optional[Path], latest_path: Optional[Path]) -> None:
@@ -101,4 +102,5 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    start_logging("krepis.check_installed_price_card_drift")
     raise SystemExit(main())

@@ -67,6 +67,11 @@ def _subjects(text: str) -> set[str]:
     return found
 
 
+def _named(text: str, registry: Any) -> str:
+    """A refused registry is described by place: put the row's id back."""
+    return re.sub(r"\bmodels\.(\d+)", lambda place: f"model {registry['models'][int(place[1])]['id']}", text)
+
+
 def test_every_capture_has_a_case() -> None:
     assert {path.stem for path in (FIXTURES / "predecessor").iterdir()} == set(CASES)
 
@@ -91,9 +96,10 @@ def test_check_flags_what_its_predecessor_flagged(
             del node[path[-1]]
     trees = {repo: {**files, **case.sources} for repo, files in cli.trees.items()}
     kept = {repo: {name: text for name, text in files.items() if text is not None} for repo, files in trees.items()}
+    rows = by_file["model_registry.yaml"]
     status = run(cli._replace(trees=kept), docs, tmp_path)
     now = capsys.readouterr()
     assert status == (capture["returncode"] if case.status is None else case.status), now.out + now.err
     before = _subjects(capture["stdout"] + "\n" + capture["stderr"]) if capture["returncode"] else set()
-    after = _subjects(now.out + now.err.replace("NOTE", "")) if status else set()
+    after = _subjects(_named(now.out + now.err.replace("NOTE", ""), rows)) if status else set()
     assert after == before | set(case.added)

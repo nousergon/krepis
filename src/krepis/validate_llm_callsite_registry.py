@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ._registry_check import InputError, Ledger, load, read_text, run_check
 from .callsite_registry import CallsiteId, CallsiteRegistryDocument, CallsiteRow, ExecutionHost
 from .model_registry import ModelRegistryDocument, Name, SchemaVersion, Strict, Text
+from .safe_errors import failure, start_logging
 
 #: Emitted when the caller names no call site; it is not one.
 _UNNAMED_CALLSITE = "unknown"
@@ -132,7 +133,7 @@ def _as_date(value: Union[date, str, None]) -> Optional[date]:
 
 
 def _check_baseline(ledger: Ledger, rows: List[CallsiteRow], path: Path, registry: Path) -> None:
-    baseline = load(path, NecessityBaseline.model_validate)
+    baseline = load(path, NecessityBaseline)
     source = PurePosixPath(baseline.generated_from).parts
     if registry.resolve().parts[-len(source):] != source:
         raise InputError(path, "generated_from does not name the registry being checked")
@@ -253,9 +254,9 @@ def _check_repository(
     if repo in policy.delegated_registries:
         manifest = policy.delegated_registries[repo]
         if not _inside(root, manifest):
-            raise InputError("delegated_registries", f"{repo}: the path leaves the checkout")
+            raise InputError(f"delegated_registries.{repo}", "the path leaves the checkout")
         try:
-            delegated = load(root / manifest, _DelegatedRegistry.model_validate).callsites
+            delegated = load(root / manifest, _DelegatedRegistry).callsites
         except InputError as exc:
             raise InputError(f"delegated_registries.{repo}", "names no readable callsite registry") from exc
         known |= set(delegated) if isinstance(delegated, dict) else {row.id for row in delegated}
@@ -264,7 +265,7 @@ def _check_repository(
     try:
         files = source_files(root)
     except (OSError, subprocess.SubprocessError) as exc:
-        ledger.leave(item, f"its files cannot be listed: {type(exc).__name__}")
+        ledger.leave(item, f"its files cannot be listed: {failure(exc)}")
         return
     code = [path for path in files if path.suffix == ".py" and not _is_test(path.relative_to(root))]
     if not code:
@@ -274,7 +275,7 @@ def _check_repository(
         try:
             ids = list(_emitted_ids(read_text(path)))
         except Exception as exc:  # also RecursionError and MemoryError from the parser
-            ledger.leave(item, f"{where} cannot be parsed: {type(exc).__name__}")
+            ledger.leave(item, f"{where} cannot be parsed: {failure(exc)}")
             continue
         emitted |= {name for _, name in ids if name is not None}
         built = sorted(line for line, name in ids if name is None)
@@ -284,17 +285,17 @@ def _check_repository(
         _ = ledger.expect(item, not strays, (
             f"{where} emits a callsite id with no row on lines {strays}: its spend and traces join to nothing"))
     if item not in ledger.unexamined:
-        stale = sorted(set(allowed) - emitted)
-        _ = ledger.expect(item, not stale, f"{repo} no longer emits the grandfathered ids {stale}; delete them")
+        stale = [number for number, name in enumerate(allowed) if name not in emitted]
+        _ = ledger.expect(item, not stale, f"{repo} no longer emits its grandfathered ids {stale}, counted from 0; delete them")
 
 
 def check(
     ledger: Ledger, registry_path: Path, models_path: Path, baseline_path: Path, inputs_path: Path,
     root_options: List[str],
 ) -> None:
-    rows = load(registry_path, CallsiteRegistryDocument.model_validate).callsites
-    models = load(models_path, ModelRegistryDocument.model_validate)
-    policy = load(inputs_path, CallsiteInputs.model_validate)
+    rows = load(registry_path, CallsiteRegistryDocument).callsites
+    models = load(models_path, ModelRegistryDocument)
+    policy = load(inputs_path, CallsiteInputs)
     for row in rows:
         ledger.owe(row.id)
         _check_row(ledger, row, models, policy)
@@ -303,9 +304,8 @@ def check(
         ledger.notes.append("no --repo-root was given, so no source was audited")
         return
     roots = repo_roots(root_options)
-    unchecked = sorted({*policy.delegated_registries, *policy.grandfathered_ids} - set(roots))
-    if unchecked:
-        raise InputError(inputs_path, f"names repositories with no --repo-root: {unchecked}")
+    if not {*policy.delegated_registries, *policy.grandfathered_ids} <= set(roots):
+        raise InputError(inputs_path, "delegated_registries or grandfathered_ids names a repository with no --repo-root")
     for row in rows:
         _check_files(ledger, row, roots)
     for repo, root in roots.items():
@@ -326,4 +326,5 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    start_logging("krepis.validate_llm_callsite_registry")
     raise SystemExit(main())

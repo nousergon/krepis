@@ -60,15 +60,19 @@ import logging
 import os
 from pathlib import Path
 from typing import (
-    Annotated, Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast, get_args,
+    TYPE_CHECKING, Annotated, Any, Dict, Iterator, List, Literal, Optional, Tuple, Union, cast, get_args,
 )
 from urllib.parse import urlsplit
 
 from pydantic import (
     AfterValidator, BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from krepis import thinking as _thinking
+
+if TYPE_CHECKING:
+    from typing_extensions import LiteralString
 
 logger = logging.getLogger(__name__)
 
@@ -549,6 +553,12 @@ def load_registry(path: Optional[Path] = None) -> Registry:
 # registry adds a field. The checks gate the file before it is published.
 
 
+def refused(rule: str) -> PydanticCustomError:
+    """A broken rule in our own words. They are the error's type, which is what
+    :func:`krepis.safe_errors.invalid_fields` prints, so they quote no input."""
+    return PydanticCustomError(cast("LiteralString", rule), "{rule}", {"rule": rule})
+
+
 class Strict(BaseModel):
     """No unknown field, no coercion, no input value in an error."""
 
@@ -564,7 +574,7 @@ def _url(value: str) -> str:
     except ValueError:  # its text quotes the URL
         valid = False
     if not valid:
-        raise ValueError("expected an absolute http or https URL")
+        raise refused("expected an absolute http or https URL")
     return value
 
 
@@ -625,7 +635,7 @@ class Endpoints(Strict):
     @model_validator(mode="after")
     def _one_wire(self) -> "Endpoints":
         if self.openai is None and self.anthropic is None:
-            raise ValueError("declare the base URL of at least one wire")
+            raise refused("declare the base URL of at least one wire")
         return self
 
 
@@ -638,7 +648,10 @@ class ThinkingLevels(Strict):
 
     @model_validator(mode="after")
     def _levels_are_closed(self) -> "ThinkingLevels":
-        _thinking.parse(self.model_dump())
+        try:
+            _ = _thinking.parse(self.model_dump())
+        except _thinking.ThinkingLevelError as exc:
+            raise refused("default, levels and params disagree") from exc
         return self
 
 
@@ -698,7 +711,7 @@ class DisjointnessExemption(Strict):
     @model_validator(mode="after")
     def _dates_are_ordered(self) -> "DisjointnessExemption":
         if self.expires < self.ruled:
-            raise ValueError("expires precedes ruled")
+            raise refused("expires precedes ruled")
         return self
 
 
@@ -738,7 +751,7 @@ class NativeMetadata(Strict):
     @model_validator(mode="after")
     def _lists_are_sets(self) -> "NativeMetadata":
         if _repeated(self.processors) or _repeated(self.served_models):
-            raise ValueError("processors and served_models must not repeat a value")
+            raise refused("processors and served_models must not repeat a value")
         return self
 
 
@@ -818,22 +831,21 @@ class AgentRegistry:
         self.groups: Dict[str, List[str]] = dict(body.agent_groups)
         #: Plan name (what is paid for) -> the agent or API name that serves it.
         self.plans: Dict[str, str] = dict(body.plans)
-        for mid in _repeated(row.id for row in body.agents):
-            raise ValueError(f"agent registry: duplicate agent id {mid!r}")
-        for group, ids in self.groups.items():
+        if len(self.agents) != len(body.agents):
+            raise refused("agent registry: duplicate agent id")
+        for index, ids in enumerate(self.groups.values()):
             if _repeated(ids) or not set(ids) <= set(self.agents):
-                raise ValueError(f"agent registry: group {group!r} needs unique known agent ids")
+                raise refused(f"agent registry: agent_groups <{index}> needs unique known agent ids")
         api_names = set(api.models) | set(api.groups)
         own_names = set(self.agents) | set(self.groups)
         if api_names & own_names:
-            raise ValueError(
-                f"agent registry: names also used by API models or groups: {sorted(api_names & own_names)}")
+            raise refused("agent registry: a name is also used by API models or groups")
         names = api_names | own_names
-        for plan, target in self.plans.items():
+        for index, (plan, target) in enumerate(self.plans.items()):
             if target not in names:
-                raise ValueError(f"agent registry: plan {plan!r} names an unknown target")
+                raise refused(f"agent registry: plans <{index}> names an unknown target")
             if plan != target and plan in names:
-                raise ValueError(f"agent registry: plan name {plan!r} is already another registry name")
+                raise refused(f"agent registry: plans <{index}> is already another registry name")
 
 
 def load_agents(registry: Registry) -> AgentRegistry:
@@ -859,19 +871,19 @@ class ModelRegistryDocument(Strict):
     @classmethod
     def _present_means_declared(cls, value: object) -> object:
         if value is None:
-            raise ValueError("must be a mapping when present")
+            raise refused("must be a mapping when present")
         return value
 
     @model_validator(mode="after")
     def _references_resolve(self) -> "ModelRegistryDocument":
         problems = _membership_problems(self.models, self.model_groups)
         ids = {row.id for row in self.models}
-        for group, visibility in self.group_visibility.items():
+        for index, (group, visibility) in enumerate(self.group_visibility.items()):
             if group not in self.model_groups or not {visibility.public, visibility.private} <= ids:
-                problems.append(f"group_visibility {group!r} names an unknown group or model")
-        for exemption in self.group_disjointness_exemptions:
+                problems.append(f"group_visibility <{index}> names an unknown group or model")
+        for index, exemption in enumerate(self.group_disjointness_exemptions):
             if not set(exemption.groups) <= set(self.model_groups):
-                problems.append("a disjointness exemption names an unknown group")
+                problems.append(f"group_disjointness_exemptions.{index} names an unknown group")
         if not set(self.provider_billing) <= {row.provider for row in self.models}:
             problems.append("provider_billing names a provider that no model row has")
         names = ids | set(self.model_groups)
@@ -879,12 +891,13 @@ class ModelRegistryDocument(Strict):
         if self.native_registry is not None:
             native_ids = [row.id for row in self.native_registry.models]
             native = set(native_ids) | set(self.native_registry.model_groups)
-            problems += [f"native id {mid!r} is declared twice" for mid in _repeated(native_ids)]
+            if _repeated(native_ids):
+                problems.append("native_registry declares an id twice")
             if names & native:
-                problems.append(f"API and native names overlap: {sorted(names & native)}")
-            for group, members in self.native_registry.model_groups.items():
+                problems.append("an API and a native name are the same")
+            for index, members in enumerate(self.native_registry.model_groups.values()):
                 if _repeated(members) or not set(members) <= set(native_ids):
-                    problems.append(f"native group {group!r} needs unique members from its own rows")
+                    problems.append(f"native_registry.model_groups <{index}> needs unique members from its own rows")
             names |= native
             groups.update(self.native_registry.model_groups)
         if self.agent_registry is not None:
@@ -893,7 +906,7 @@ class ModelRegistryDocument(Strict):
             })
             _ = AgentRegistry(self.agent_registry, taken)
         if problems:
-            raise ValueError("; ".join(problems))
+            raise refused("; ".join(problems))
         return self
 
 
@@ -906,32 +919,34 @@ def _membership_problems(rows: List[ModelRow], groups: Dict[str, List[str]]) -> 
 
     A row may serve several groups, so ``group`` names its home group: the home
     group lists the row, and every listed row has a home. A row left out on
-    purpose names the group and the reason instead, and is in no list.
+    purpose names the group and the reason instead, and is in no list. Problems
+    name places only: ``<n>`` is the nth key of a mapping, counted from 0.
     """
     by_id = {row.id: row for row in rows}
     listed = {mid for members in groups.values() for mid in members}
-    problems = [f"model id {mid!r} is declared twice" for mid in _repeated(row.id for row in rows)]
-    for group, members in groups.items():
-        problems += [f"group {group!r} lists {mid!r} twice" for mid in _repeated(members)]
+    problems = [
+        f"models.{index} repeats an id" for index, row in enumerate(rows) if by_id[row.id] is not row]
+    for number, members in enumerate(groups.values()):
+        where = f"model_groups <{number}>"
+        if _repeated(members):
+            problems.append(f"{where} lists a model twice")
         problems += [
-            f"group {group!r} lists an unknown model at {index}" if mid not in by_id
-            else f"group {group!r} lists {mid!r}, which declares no home group"
+            f"{where}.{index} is an unknown model" if mid not in by_id
+            else f"{where}.{index} declares no home group"
             for index, mid in enumerate(members) if mid not in by_id or by_id[mid].group is None
         ]
-    for row in rows:
+    for index, row in enumerate(rows):
         if row.group is not None and row.id not in groups.get(row.group, []):
-            problems.append(f"model {row.id!r} declares a group that does not list it")
+            problems.append(f"models.{index} declares a group that does not list it")
         if (row.group is None) != (row.group_role is None):
-            problems.append(f"model {row.id!r} needs both group and group_role, or neither")
+            problems.append(f"models.{index} needs both group and group_role, or neither")
         if (row.excluded_from_group is None) != (row.excluded_from_group_reason is None):
-            problems.append(
-                f"model {row.id!r} needs both excluded_from_group and its reason, or neither")
+            problems.append(f"models.{index} needs both excluded_from_group and its reason, or neither")
         if row.excluded_from_group is not None:
             if row.excluded_from_group not in groups:
-                problems.append(
-                    f"model {row.id!r} is excluded from an unknown group")
+                problems.append(f"models.{index} is excluded from an unknown group")
             if row.group is not None or row.id in listed:
-                problems.append(f"model {row.id!r} is excluded from its group and also a member")
+                problems.append(f"models.{index} is excluded from its group and also a member")
     return problems
 
 

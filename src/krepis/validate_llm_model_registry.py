@@ -29,8 +29,9 @@ from .callsite_registry import CallsiteRegistryDocument
 from .llm_config import PROVIDER_REGISTRY  # pyright: ignore[reportUnknownVariableType]  # Only its provider keys are used.
 from .model_registry import (
     ROUTABLE_CAPABILITIES, ExecContext, ModelRegistryDocument, ModelRow, Name, SchemaVersion,
-    Strict, api_key_env,
+    Strict, api_key_env, refused,
 )
+from .safe_errors import start_logging
 
 _CONSUMER_FLAG = {
     "tool_choice": "requires_forced_tool_call",
@@ -54,9 +55,9 @@ class ModelInputs(Strict):
     @model_validator(mode="after")
     def _names_are_distinct(self) -> ModelInputs:
         if self.disjoint_groups[0] == self.disjoint_groups[1]:
-            raise ValueError("disjoint_groups must name two different groups")
+            raise refused("disjoint_groups must name two different groups")
         if set(self.required_proxy_hosts) & set(self.conditional_proxy_hosts):
-            raise ValueError("a proxy host is either required or conditional")
+            raise refused("a proxy host is either required or conditional")
         return self
 
 
@@ -205,10 +206,10 @@ def _check_disjoint(ledger: Ledger, registry: ModelRegistryDocument, pair: List[
 
 
 def check(ledger: Ledger, registry_path: Path, inputs_path: Path, callsites_path: Path, ports_path: Path) -> None:
-    registry = load(registry_path, ModelRegistryDocument.model_validate)
-    inputs = load(inputs_path, ModelInputs.model_validate)
-    callsites = load(callsites_path, CallsiteRegistryDocument.model_validate).callsites
-    services = load(ports_path, _Ports.model_validate).services
+    registry = load(registry_path, ModelRegistryDocument)
+    inputs = load(inputs_path, ModelInputs)
+    callsites = load(callsites_path, CallsiteRegistryDocument).callsites
+    services = load(ports_path, _Ports).services
     groups, by_id = registry.model_groups, {row.id: row for row in registry.models}
     if not set(inputs.disjoint_groups) <= set(groups):
         raise InputError(inputs_path, "disjoint_groups names a group the registry does not declare")
@@ -265,4 +266,5 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    start_logging("krepis.validate_llm_model_registry")
     raise SystemExit(main())
