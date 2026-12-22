@@ -245,15 +245,16 @@ def test_a_check_that_was_not_stored_fails_the_run_so_an_old_ok_is_not_trusted(w
     assert world.run() == 1
 
 
-def test_missing_credentials_fail_the_run_without_a_traceback(world, monkeypatch, capfd):
-    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
-    for name in ("AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE"):
-        monkeypatch.setenv(name, "/dev/null")
-    monkeypatch.setattr(mod.boto3, "client", lambda _service: boto3.session.Session().client("s3"))
-    world.publisher.s3 = lambda: mod.boto3.client("s3")
-    assert world.run() == 1
+def test_missing_credentials_fail_the_run_without_a_traceback(world, capfd):
+    with pytest.MonkeyPatch.context() as patch:  # undone before moto takes its own credentials away
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+            patch.delenv(name, raising=False)
+        patch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+        for name in ("AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE"):
+            patch.setenv(name, "/dev/null")
+        patch.setattr(mod.boto3, "client", lambda _service: boto3.session.Session().client("s3"))
+        world.publisher.s3 = lambda: mod.boto3.client("s3")
+        assert world.run() == 1
     printed = "".join(capfd.readouterr())
     assert "NoCredentialsError" in printed
     assert "Traceback" not in printed

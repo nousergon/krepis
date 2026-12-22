@@ -19,6 +19,7 @@ from botocore.exceptions import BotoCoreError, ClientError  # pyright: ignore[re
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from yaml.nodes import MappingNode, ScalarNode
 
+from krepis import s3_surface
 from krepis.model_registry import Registry, entry_transport, load_agents
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields, start_logging
@@ -31,6 +32,10 @@ PRIVATE_SECTIONS = ("native_registry", "agent_registry")
 #: so "absent" and "refused" cannot be told apart, and neither one is a match.
 UNREADABLE = "absent or unreadable"
 SCHEDULE = "schedule"
+S3_SURFACE = (
+    s3_surface.caller_supplied("the published object is the settings' registry_uri; the shared check "
+                               + "publisher chooses the key of the record"),
+)
 
 
 class PublishSettings(BaseModel):
