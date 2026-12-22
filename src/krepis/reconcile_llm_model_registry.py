@@ -26,6 +26,7 @@ from .pricing._reconciler import (
     upstream_for,
     values_agree,
 )
+from .safe_errors import start_logging
 
 _CANONICAL = {registry: canonical for registry, canonical, _ in LITELLM_PRICE_FIELDS}
 
@@ -95,7 +96,7 @@ def check(
     ledger: Ledger, registry: Path, offline_litellm: Optional[str], offline_openrouter: Optional[str]
 ) -> None:
     rows = [
-        row for row in load(registry, ModelRegistryDocument.model_validate).models
+        row for row in load(registry, ModelRegistryDocument).models
         if row.status != "deprecated" and not row.chaos_probe
     ]
     litellm_db = load_litellm_prices(offline_litellm)
@@ -117,4 +118,5 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    start_logging("krepis.reconcile_llm_model_registry")
     raise SystemExit(main())

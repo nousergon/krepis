@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import importlib
 import json
+import re
 import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -83,6 +85,13 @@ CLIS = [
 
 
 _DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+@pytest.fixture(autouse=True)
+def _one_json_schema_per_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every refusal builds its model's JSON schema, and the table refuses thousands."""
+    build = functools.cache(BaseModel.model_json_schema.__func__)
+    monkeypatch.setattr(BaseModel, "model_json_schema", classmethod(build))
 
 
 def documents(cli: Cli) -> dict[str, Any]:
@@ -160,7 +169,7 @@ def _breaks(path: tuple[Any, ...], key: str, *, required: bool, enum: bool = Fal
 
     def rename(document: Any) -> None:
         node = _at(document, path)
-        node[f"{key}_x"] = node.pop(key)
+        node[_REJECTED] = node.pop(key)
 
     yield f"{where} renamed", rename
     yield f"{where} wrong type", lambda document: _at(document, path).update({key: _WRONG})
@@ -204,9 +213,14 @@ def from_document(document: Any, path: tuple[Any, ...] = ()) -> Iterator[Mutatio
 
 
 def foreign_values(document: Any, path: tuple[Any, ...] = ()) -> Iterator[Mutation]:
-    """Each text field but the name of the item itself, set to text that names nothing."""
+    """Each mapping key, and each text field but the name of the item itself, set to
+    text that names nothing."""
     pairs = document.items() if isinstance(document, dict) else enumerate(document)
     for key, value in pairs:
+        if isinstance(document, dict):
+            def rename(broken: Any, key: Any = key) -> None:
+                _at(broken, path)[_REJECTED] = _at(broken, path).pop(key)
+            yield ".".join(map(str, (*path, key, "renamed"))), rename
         if isinstance(value, (dict, list)):
             yield from foreign_values(value, (*path, key))
         elif isinstance(value, str) and key not in ("id", "model_name", "tool_name"):
@@ -280,7 +294,9 @@ def test_no_message_quotes_a_rejected_value(
 ) -> None:
     good = documents(cli)
     quoted: list[str] = []
-    for label, change in foreign_values(good[option]):
+    # One change per kind of place: the rows of a list share it.
+    kinds = {re.sub(r"\d+", "n", label): (label, change) for label, change in foreign_values(good[option])}
+    for label, change in kinds.values():
         broken = copy.deepcopy(good[option])
         change(broken)
         status, captured = run(cli, {**good, option: broken}, tmp_path), capsys.readouterr()
@@ -364,7 +380,7 @@ def test_a_crash_is_exit_2_names_only_its_type_and_keeps_findings(
     assert boundary.run_check("rows", check) == 2
     captured = capsys.readouterr()
     assert "FINDING: row is wrong" in captured.out
-    assert f"UNMEASURED: {error.__name__} stopped the check" in captured.err
+    assert f"UNMEASURED: {error.__name__} at " in captured.err
     assert "sk-secret" not in captured.out + captured.err
 
 
@@ -393,11 +409,11 @@ def test_only_a_comparison_settles_an_owed_item(steps: list[tuple[Any, ...]], st
 ])
 def test_an_input_error_never_quotes_a_value(text: str) -> None:
     with pytest.raises(boundary.InputError) as exc:
-        boundary.parse("file", text, ModelRegistryDocument.model_validate)
-    assert "sk-secret" not in str(exc.value).replace("sk-secret: Extra inputs", "")
+        boundary.parse("file", text, ModelRegistryDocument)
+    assert "sk-secret" not in str(exc.value)
 
 
-@pytest.mark.parametrize(("status", "problem"), [(302, "TooManyRedirects"), (404, "HTTP 404"), (500, "HTTP 500")])
+@pytest.mark.parametrize(("status", "problem"), [(302, "HttpRetryError from TooManyRedirects at "), (404, "HTTP 404"), (500, "HTTP 500")])
 def test_fetch_refuses_redirects_and_never_quotes_the_answer(
     monkeypatch: pytest.MonkeyPatch, status: int, problem: str
 ) -> None:
@@ -417,7 +433,7 @@ def test_fetch_refuses_redirects_and_never_quotes_the_answer(
     monkeypatch.setattr(boundary, "request_with_retry", lambda url, **kw: _once(url, **kw))
     with pytest.raises(boundary.InputError) as exc:
         boundary.fetch_text("https://example.com/prices")
-    assert str(exc.value) == f"https://example.com/prices: {problem}"
+    assert str(exc.value).startswith(f"https://example.com/prices: {problem}")
     assert asked == ["https://example.com/prices"]
 
 

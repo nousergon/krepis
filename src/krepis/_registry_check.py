@@ -24,12 +24,13 @@ from typing import Literal, NoReturn, Optional, TypeVar, cast
 
 import requests
 import yaml
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from yaml.nodes import MappingNode
 
 from .http_retry import HttpRetryError, request_with_retry
+from .safe_errors import failure, invalid_fields
 
-_T = TypeVar("_T")
+_Model = TypeVar("_Model", bound=BaseModel)
 Format = Literal["yaml", "json"]
 
 
@@ -38,23 +39,6 @@ class InputError(ValueError):
 
     def __init__(self, source: object, problem: str) -> None:
         super().__init__(f"{source}: {problem}")
-
-
-def _describe(error: Exception) -> str:
-    """Name what is wrong with an input, and where, without quoting it."""
-    if isinstance(error, ValidationError):
-        return "; ".join(
-            f"{'.'.join(map(str, item['loc'])) or 'document'}: {item['msg']}"
-            for item in error.errors(include_url=False, include_context=False, include_input=False)
-        )
-    if isinstance(error, yaml.MarkedYAMLError) and error.problem_mark is not None:
-        mark = error.problem_mark
-        return f"invalid YAML at line {mark.line + 1}, column {mark.column + 1}"
-    if isinstance(error, json.JSONDecodeError):
-        return f"invalid JSON at line {error.lineno}, column {error.colno}"
-    if isinstance(error, OSError) and error.strerror:
-        return error.strerror
-    return type(error).__name__
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -76,7 +60,14 @@ def _not_json(token: str) -> NoReturn:
     raise ValueError(token)
 
 
-def parse(source: object, text: str, schema: Callable[[object], _T], format: Format = "yaml") -> _T:
+def _line(error: Exception) -> str:
+    """The line of a file that is not YAML or JSON at all."""
+    mark = error.problem_mark if isinstance(error, yaml.MarkedYAMLError) else None
+    line = error.lineno if isinstance(error, json.JSONDecodeError) else mark and mark.line + 1
+    return f", input line {line}" if line else ""
+
+
+def parse(source: object, text: str, schema: type[_Model], format: Format = "yaml") -> _Model:
     """Decode *text* and validate it, refusing repeated keys and non-JSON numbers."""
     try:
         value: object = (
@@ -84,21 +75,21 @@ def parse(source: object, text: str, schema: Callable[[object], _T], format: For
             if format == "json"
             else yaml.load(text, Loader=_UniqueKeyLoader)
         )
-        return schema(value)
-    except InputError:
-        raise
+        return schema.model_validate(value)
+    except ValidationError as exc:
+        raise InputError(source, invalid_fields(exc, schema)) from exc
     except Exception as exc:
-        raise InputError(source, _describe(exc)) from exc
+        raise InputError(source, failure(exc) + _line(exc)) from exc
 
 
 def read_text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
     except Exception as exc:
-        raise InputError(path, _describe(exc)) from exc
+        raise InputError(path, failure(exc)) from exc
 
 
-def load(path: Path, schema: Callable[[object], _T], format: Format = "yaml") -> _T:
+def load(path: Path, schema: type[_Model], format: Format = "yaml") -> _Model:
     """Read, decode and validate one input file."""
     return parse(path, read_text(path), schema, format)
 
@@ -112,7 +103,7 @@ def fetch_text(url: str) -> str:
         try:
             response = request_with_retry(url, session=session, timeout=30)
         except HttpRetryError as exc:
-            raise InputError(url, type(exc.last_exc).__name__) from exc
+            raise InputError(url, failure(exc)) from exc
         if response.status_code != 200:
             raise InputError(url, f"HTTP {response.status_code}")
         try:
@@ -135,7 +126,7 @@ class Ledger:
     def owe(self, name: str) -> None:
         """Declare an item before examining it."""
         if name in self._comparisons:
-            raise InputError(self.item, f"{name!r} is given twice")
+            raise InputError(self.item, "one of them is given twice")
         self._comparisons[name] = 0
 
     def expect(self, name: str, agrees: bool, finding: str) -> bool:
@@ -201,7 +192,7 @@ def run_check(item: str, check: Callable[[Ledger], None]) -> int:
         check(ledger)
         ledger.settle()
     except Exception as exc:
-        stopped = str(exc) if isinstance(exc, InputError) else f"{type(exc).__name__} stopped the check"
+        stopped = str(exc) if isinstance(exc, InputError) else f"{failure(exc)} stopped the check"
     try:
         return _report(ledger, stopped)
     except Exception:  # a report nobody could read is not a pass
