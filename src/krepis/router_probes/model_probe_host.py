@@ -172,9 +172,10 @@ class LaneResult(State):
     reason: Optional[str]
     thinking: Literal["observed", "not_observed", "cli_internal"]
     error: Optional[Annotated[str, StringConstraints(pattern=r"^\w{1,100}$")]] = None
-    #: None: the lane reported no usage.
-    reasoning_tokens: Optional[Tokens] = None
-    output_tokens: Optional[Tokens] = None
+    reasoning_tokens: Tokens = 0
+    output_tokens: Tokens = 0
+    #: Whether the tokens above are only defaults. A result that does not say is one that does not know.
+    usage_unknown: bool = True
     elapsed_ms: Tokens
 
     @model_validator(mode="after")
@@ -188,8 +189,8 @@ class LaneResult(State):
         return "unavailable" if not self.measured else "fail" if self.reason else "ok"
 
     def probe_result(self) -> mp.ProbeResult:
-        call: Doc = {"measured": True, "stream": self.thinking != "cli_internal", "status": self.status, "reason": self.reason,
-                     **self.model_dump(include={"reasoning_tokens", "output_tokens", "elapsed_ms"}, exclude_none=True)}
+        call: Doc = {"measured": True, "stream": self.thinking != "cli_internal", "status": self.status,
+                     **self.model_dump(include={"reason", "reasoning_tokens", "output_tokens", "usage_unknown", "elapsed_ms"})}
         return mp.ProbeResult(self.lane, "agent", "subscription", self.status, reason=self.reason,
                               detail=self.error or "", thinking=self.thinking, calls=[call] if self.measured else [])
 
@@ -240,11 +241,12 @@ def grade_codex_events(stdout: bytes) -> Doc:
         return broken
     if not completed:
         return broken
-    reasoning = usage.get("reasoning_output_tokens")
+    reasoning = usage.get("reasoning_output_tokens") or 0
     return {"measured": True, "reason": mp.grade_text("\n".join(messages))[1],
             "thinking": "observed" if reasoning_items or reasoning else "not_observed",
             # A turn always has input: without any, the CLI filled in zeros for usage that its provider did not report.
-            "reasoning_tokens": reasoning, "output_tokens": usage.get("output_tokens") if usage.get("input_tokens") else None}
+            "reasoning_tokens": reasoning, "output_tokens": usage.get("output_tokens") or 0,
+            "usage_unknown": not usage.get("input_tokens") or usage.get("output_tokens") is None}
 
 
 def prepare(settings: RouterProbeSettings, *, resolve: Callable[[str], Mapping[str, object]],

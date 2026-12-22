@@ -733,6 +733,11 @@ def test_a_stored_row_says_whether_its_token_sums_are_complete(calls, unknown):
     assert dict(zip(host.COLUMNS, row))["detail"] == "stream: stream_broken"
 
 
+def _stored(lane_result):
+    published = mp.build_record([host.LaneResult.parse(lane_result).probe_result()])["results"]
+    return dict(zip(host.COLUMNS, host.store_rows(published, run_id="r", ran_at="t", context="ec2")[0]))
+
+
 def _turn(**usage):
     return host.grade_codex_events(_events(_message("391"), {"type": "turn.completed", "usage": usage}))
 
@@ -743,9 +748,16 @@ def _turn(**usage):
     (_turn(input_tokens=0, output_tokens=0, reasoning_output_tokens=0), True), (_turn(input_tokens=7, output_tokens=0), False)])
 def test_a_lane_that_reports_no_tokens_is_stored_as_unknown_usage(given, unknown):
     lane = host.LaneResult(cycle="c", lane="a", elapsed_ms=1, **given)
-    published = mp.build_record([host.LaneResult.parse(lane.model_dump_json()).probe_result()])["results"]
-    row = host.store_rows(published, run_id="r", ran_at="t", context="ec2")[0]
-    assert dict(zip(host.COLUMNS, row))["usage_unknown"] is unknown
+    assert _stored(lane.model_dump_json())["usage_unknown"] is unknown
+
+
+@pytest.mark.parametrize("thinking", ["cli_internal", "observed"])
+def test_a_lane_result_that_does_not_say_whether_usage_is_known_is_stored_as_unknown(thinking):
+    """A lane can end before an upgrade and be published after it."""
+    before = {"cycle": "c", "lane": "a", "measured": True, "reason": None, "thinking": thinking, "error": None,
+              "reasoning_tokens": 0, "output_tokens": 0, "elapsed_ms": 1}
+    row = _stored(json.dumps(before))
+    assert (row["status"], row["usage_unknown"]) == ("ok", True)
 
 
 @pytest.mark.parametrize(("stdout", "code"), [(RIGHT, 0), (NO_THINKING, EXIT_FINDING)])
