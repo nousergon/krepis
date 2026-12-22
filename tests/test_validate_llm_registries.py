@@ -58,12 +58,8 @@ SITE_CASES: dict[str, tuple[list[tuple[str, list[Any], Any]], str]] = {
         ([("--registry", ["callsites", 0, "provider"], "exmaple")], "provider is neither"),
     "a misspelled group is refused at run time":
         ([("--registry", ["callsites", 0, "model_group"], "hihg")], "model_group is not in"),
-    "a pin on a removed model fails every call":
-        ([("--registry", ["callsites", 0, "pinned_model"], "removed")], "pinned_model is not in"),
     "an undeclared OpenRouter call skips the shared client":
-        ([("--registry", ["callsites", 1, "openrouter_carveout"], None)], "openrouter_carveout belongs"),
-    "a carve-out left on a moved row hides the next one":
-        ([("--registry", ["callsites", 1, "provider"], "example-one")], "openrouter_carveout belongs"),
+        ([("--registry", ["callsites", 1, "provider"], "openrouter")], "may not use the openrouter provider"),
     "a Lambda row without a function name cannot be found":
         ([("--registry", ["callsites", 1, "dlp_coverage", "execution_host"], "lambda")], "must name what runs on"),
     "custody is claimed where no detector runs":
@@ -76,27 +72,14 @@ SITE_CASES: dict[str, tuple[list[tuple[str, list[Any], Any]], str]] = {
         ([("--necessity-baseline", ["unrecorded_ids"], ["writer", "gone"])], "delete entries [2]"),
     **{f"a lapsed {'.'.join(path)} is never examined again":
         ([("--registry", ["callsites", row, *path], PAST)], f"{'.'.join(path)} lapsed")
-       for row, path in [(0, ["unpin_trigger"]), (1, ["openrouter_carveout", "reexam"]),
-                         (1, ["inference_necessity", "reexam"]), (1, ["dlp_coverage", "establish_by"]),
-                         (1, ["dlp_coverage", "reexam"])]},
+       for row, path in [(1, ["inference_necessity", "reexam"]), (1, ["dlp_coverage", "reexam"])]},
 }
 
 
-@pytest.mark.parametrize(("field", "value", "status"), [
-    ("unpin_trigger", "when the group serves tool calls", 0),
-    ("unpin_trigger", "2020/01/01", 2),
-    ("unpin_trigger", "2020-1-1", 2),
-    ("unpin_trigger", "1/2/20", 2),
-    ("unpin_trigger", "20200101 or sooner", 2),
-    ("unpin_trigger", "2020-01-01 or sooner", 2),
-    ("callsite_id", "carved", 2),
-])
-def test_a_deadline_or_join_key_the_check_cannot_use_is_not_skipped(
-    field: str, value: str, status: int, tmp_path: Path
-) -> None:
+def test_a_row_with_two_join_keys_is_refused(tmp_path: Path) -> None:
     docs = documents(SITES)
-    docs["--registry"]["callsites"][0][field] = value
-    assert run(SITES, docs, tmp_path) == status
+    docs["--registry"]["callsites"][0]["callsite_id"] = "carved"
+    assert run(SITES, docs, tmp_path) == 2
 
 
 @pytest.mark.parametrize(

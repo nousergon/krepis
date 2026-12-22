@@ -20,7 +20,7 @@ from .model_registry import Name, SchemaVersion, Strict, Text, refused
 CallsiteId = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")]
 IssueRef = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]*-I[1-9][0-9]*$")]
 ExecutionHost = Literal[
-    "lambda", "gha", "ec2_spot", "ec2", "laptop", "cloud_run", "unknown", "n/a"
+    "lambda", "gha", "ec2_spot", "ec2", "laptop", "cloud_run", "n/a"
 ]
 #: Transports that go through ``krepis.llm.LLMClient``, the one trace writer.
 _TRACED_TRANSPORTS = ("krepis_llm", "krepis_router")
@@ -58,7 +58,6 @@ class DlpCoverage(Strict):
     tier: Optional[Literal["voluntary", "compelled", "custodial"]] = None
     execution_target: Optional[Text] = None
     execution_host_established: Optional[str] = None
-    establish_by: Optional[date] = None
     proxy_port: Optional[Annotated[int, Field(ge=1, le=65535)]] = None
     upstream_host: Optional[Name] = None
     exempt_reason: Optional[Text] = None
@@ -69,12 +68,6 @@ class DlpCoverage(Strict):
         return self.mechanism == "none" or (
             self.tier == "voluntary" and self.mechanism != "session_dlp"
         )
-
-
-class OpenRouterCarveout(Strict):
-    reason: Text
-    tracking_issue: Name
-    reexam: date
 
 
 class Alternative(Strict):
@@ -141,11 +134,6 @@ class CallsiteRow(Strict):
     retired_reason: Optional[Text] = None
     retired_date: Optional[date] = None
     pending_reason: Optional[Text] = None
-    pinned_model: Optional[Name] = None
-    pin_reason: Optional[Text] = None
-    #: A date the pin lapses on, or the condition that ends it.
-    unpin_trigger: Optional[Union[date, Text]] = None
-    openrouter_carveout: Optional[OpenRouterCarveout] = None
     inference_necessity: Optional[InferenceNecessity] = None
     trace_capture: Optional[Literal["full", "hash_only", "off"]] = None
     trace_capture_reason: Optional[Text] = None
@@ -168,7 +156,6 @@ class CallsiteRow(Strict):
     def _fields_agree(self) -> CallsiteRow:
         dlp, cache, live = self.dlp_coverage, self.cache, self.status != "retired"
         scanned = dlp.mechanism not in ("none", "session_dlp")
-        pin = (self.pinned_model, self.pin_reason, self.unpin_trigger)
         measurable = live and cache.bucket in (1, 2)
         _enforce([
             (self.callsite_id in (None, self.id), "callsite_id differs from id: a row has one join key"),
@@ -176,8 +163,6 @@ class CallsiteRow(Strict):
              "a retired row needs retired_reason and retired_date"),
             (self.status != "pending" or self.pending_reason is not None,
              "a pending row needs pending_reason: what must hold before the first call"),
-            (pin == (None, None, None) or None not in pin,
-             "pinned_model, pin_reason and unpin_trigger come together"),
             ((self.trace_capture in ("hash_only", "off")) == (self.trace_capture_reason is not None),
              "trace_capture_reason explains a capture below full, and only that"),
             (self.trace_capture not in ("full", "hash_only") or self.transport in _TRACED_TRANSPORTS,
@@ -197,8 +182,6 @@ class CallsiteRow(Strict):
              "dlp_coverage.exempt_reason is needed when nothing scans or coverage is voluntary"),
             (not live or not dlp.exempt or dlp.reexam is not None,
              "a live exemption needs dlp_coverage.reexam"),
-            (not live or dlp.execution_host != "unknown" or dlp.establish_by is not None,
-             "an unknown execution_host needs dlp_coverage.establish_by"),
         ])
         return self
 
