@@ -67,6 +67,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from krepis.llm_trace import usage_unreported
 from krepis.model_metadata import ModelMetadata
 
 # Anthropic SDK model IDs come in two forms: the family alias
@@ -1195,15 +1196,14 @@ def record_llm_call(
     if provider is not None:
         metadata.provider = provider
 
-    # UNKNOWN usage is never 0. A streamed call gets its token counts from a
-    # final chunk the client explicitly asks for; a route that omits it leaves
+    # UNKNOWN usage is never 0. A route that omits the usage block leaves
     # the counts incomplete, and pricing what did arrive would file a real call
     # at an understated cost with nothing on the row saying so. Refusing to
     # price it puts the gap in the ledger instead of hiding it there
     # (alpha-engine-config-I8164). Ahead of both pricing branches deliberately:
     # a provider-reported cost derived from the same absent usage is no more
     # trustworthy than a recomputed one.
-    if bool(getattr(getattr(result_or_msg, "usage", None), "usage_unknown", False)):
+    if usage_unreported(getattr(result_or_msg, "usage", None)):
         metadata.cost_usd = None
         cost_source = "usage_unreported"
     elif metadata.provider_reported_cost_usd is not None:

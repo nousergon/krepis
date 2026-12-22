@@ -54,6 +54,8 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, cast
 
+from .llm_trace import usage_unreported
+
 if TYPE_CHECKING:
     from .llm import LLMResult
     from .llm_config import ModelSpec
@@ -226,6 +228,7 @@ def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, 
             "thinking_level": result.thinking_level,
             "output_tokens": int(usage.output_tokens or 0),
             "reasoning_tokens": int(usage.reasoning_tokens or 0),
+            "usage_unknown": usage_unreported(usage),
             "elapsed_ms": int((time.monotonic() - started) * 1000)}
 
 
