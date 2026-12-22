@@ -35,14 +35,14 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from functools import partial
-from importlib import import_module
 from pathlib import Path
-from typing import NoReturn, Protocol, cast
+from typing import NoReturn, cast
 
 import yaml
 
 from krepis import generate_litellm_proxy_config, model_registry
 from krepis.agent_slot.secret_files import ssm_secret
+from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
 from .settings import Router
@@ -60,10 +60,6 @@ PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.uti
 LITELLM_LOADS = ("import sys, yaml; from litellm import Router; config = yaml.safe_load(sys.stdin);"
                  " Router(model_list=config['model_list'], ignore_invalid_deployments=False,"
                  " **config['router_settings'])")
-
-
-class _StrictYaml(Protocol):
-    def safe_load_unique(self, text: str) -> object: ...
 
 
 class Refused(Exception):
@@ -113,9 +109,7 @@ def prepare() -> None:
 
 def _check_groups(path: Path) -> None:
     """Refuse a registry that the generator would turn into a config with models or groups missing."""
-    # The router-tools extra: krepis itself cannot depend on nousergon-lib, which depends on it.
-    strict_yaml = cast(_StrictYaml, import_module("nousergon_lib.yaml_strict"))
-    document = strict_yaml.safe_load_unique(path.read_text(encoding="utf-8"))
+    document = yaml_document(path.read_text(encoding="utf-8"))
     registry = model_registry.Registry(path, cast("dict[str, object]", document))
     if len(registry.models) != len(registry.doc.get("models") or []) or not all(registry.models):
         raise Refused("a registry row has no id, or shares it with another row")
@@ -135,6 +129,8 @@ def proxy_config(router: Router, folder: Path) -> str:
     os.environ.update({"LITELLM_PROVIDER_RPM_PATH": str(folder / inputs.provider_rpm),
                        "LITELLM_PROXY_SETTINGS_PATH": str(folder / inputs.proxy_settings)})
     _check_groups(folder / inputs.registry)
+    for name in (inputs.provider_rpm, inputs.proxy_settings):
+        _ = json_document((folder / name).read_text(encoding="utf-8"))  # The generator would take a repeated key.
     # A release is not a Git checkout: an empty commit id stops the generator from asking git for one.
     config = generate_litellm_proxy_config.generate(folder / inputs.registry, git_sha="", registry_source="release")
     keys = {f"os.environ/{name}" for name in _litellm_environment(router)}

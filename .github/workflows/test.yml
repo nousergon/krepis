@@ -206,14 +206,6 @@ jobs:
           FLEET_DIR: ${{ github.workspace }}/.fleet
         run: python -m pytest -q --cov=krepis --cov-report=term-missing --cov-fail-under=90
 
-      # The run above has no nousergon-lib: it uses a stand-in YAML reader and skips what needs the real one.
-      - name: Router host tests, with its unit under a real systemd
-        if: matrix.python-version == '3.12'
-        run: |
-          set -euo pipefail
-          "$RUNNER_TEMP/router-tools/bin/python" -m pip install --quiet '.[dev,router-tools]'
-          "$RUNNER_TEMP/router-tools/bin/python" -m pytest -v tests/test_router_host.py tests/test_router_host_systemd.py
-
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
   # branch. PR-branch reds stay silent. Reusable workflow + transport
   # live in nousergon-lib. See alpha-engine-config#1128.

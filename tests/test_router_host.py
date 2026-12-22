@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import socket
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import NoReturn, cast
 
 import pytest
@@ -22,9 +20,6 @@ from krepis.router_host.settings import Deployment, Router
 UNITS = Path(__file__).with_name("fixtures") / "router_host_units"
 REGISTRY = Path(__file__).with_name("router_tools") / "fixtures" / "registry.yaml"
 MASTER_KEY = "sk-test-master-value"
-# The dev extra leaves nousergon-lib out. A CI step runs this file again with the real one.
-STRICT_YAML = (importlib.util.find_spec("nousergon_lib") is not None
-               and importlib.util.find_spec("nousergon_lib.yaml_strict") is not None)
 
 
 @pytest.fixture(autouse=True)
@@ -33,9 +28,6 @@ def restore_input_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("LITELLM_PROVIDER_RPM_PATH", "LITELLM_PROXY_SETTINGS_PATH"):
         monkeypatch.setenv(name, "")  # recorded, so teardown removes what the test exports
         monkeypatch.delenv(name)
-    if not STRICT_YAML:
-        monkeypatch.setitem(sys.modules, "nousergon_lib.yaml_strict",
-                            SimpleNamespace(safe_load_unique=yaml.safe_load))
 
 
 def document() -> dict[str, object]:
@@ -128,6 +120,29 @@ def test_config_check_refuses_a_bad_value_and_never_prints_it(
     assert "LEAKED" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("command", ["check", "deploy"])
+def test_a_config_that_gives_a_setting_twice_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str,
+) -> None:
+    """The last one would win: here, a router without the key store it was given."""
+    config = tmp_path / "config.yaml"
+    text = yaml.safe_dump(document())
+    at = "    master_key: "
+    assert at in text
+    config.write_text(text.replace(at, "    database_url: /LEAKED\n    database_url: null\n" + at))
+    argv = ["config", "check"] if command == "check" else ["deploy", "--render", str(tmp_path / "units")]
+    with pytest.raises(SystemExit) as stopped:
+        main([*argv, "--config", str(config)])
+    error = capsys.readouterr().err
+    assert (stopped.value.code, "a repeated key" in error, "LEAKED" in error) == (2, True, False)
+
+
+def test_a_refused_argument_is_not_repeated(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["LEAKED", "--config", "x"])
+    assert "LEAKED" not in capsys.readouterr().err
+
+
 def test_a_missing_field_is_refused_by_name(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -203,6 +218,10 @@ def _repeated_groups(folder: Path) -> None:
         registry.write("model_groups: {low: [alpha]}\n")
 
 
+def _repeated_limit(folder: Path) -> None:
+    (folder / "provider-rpm.json").write_text('{"openai": 1, "openai": 2}')
+
+
 def _registry(
     change: Callable[[dict[str, list[dict[str, object]]], dict[str, list[str]]], object],
 ) -> Callable[[Path], None]:
@@ -225,9 +244,11 @@ def _registry(
     _registry(lambda doc, _: doc["models"].append({"id": None})),
     _registry(lambda doc, _: doc["models"].append(doc["models"][0])),
     _registry(lambda doc, _: doc["models"][0].update(route="openrouter", provider="openrouter")),
-    pytest.param(_repeated_groups, marks=pytest.mark.skipif(not STRICT_YAML, reason="needs the router-tools extra")),
+    _repeated_groups,
+    _repeated_limit,
 ], ids=["missing-input", "bad-setting", "cut-off-registry", "unknown-member", "group-out-of-service", "row-without-id",
-        "null-id", "repeated-id", "key-the-router-lacks", "groups-replaced-by-a-bad-merge"])
+        "null-id", "repeated-id", "key-the-router-lacks", "groups-replaced-by-a-bad-merge",
+        "limit-given-twice"])
 def test_a_release_that_would_serve_fewer_models_is_not_qualified(
     tmp_path: Path, capfd: pytest.CaptureFixture[str], damage: Callable[[Path], None],
 ) -> None:

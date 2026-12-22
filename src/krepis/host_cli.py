@@ -15,6 +15,7 @@ from typing import Protocol, TypeVar, cast
 import yaml
 from pydantic import BaseModel, ValidationError
 
+from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields
 
 
@@ -30,9 +31,9 @@ D = TypeVar("D", bound=_Deployment)
 
 
 def arguments(prog: str, description: str | None, *, commands: Sequence[str] = (),
-              bare: Sequence[str] = ()) -> argparse.ArgumentParser:
+              bare: Sequence[str] = ()) -> ArgumentParser:
     """The parser. *commands* are extra ones that take only ``--config``; *bare* ones take nothing."""
-    parser = argparse.ArgumentParser(prog=f"python -m {prog}", description=description)
+    parser = ArgumentParser(prog=f"python -m {prog}", description=description)
     top = parser.add_subparsers(dest="command", required=True)
     config = top.add_parser("config").add_subparsers(dest="config_command", required=True)
     _ = config.add_parser("schema")
@@ -46,7 +47,7 @@ def arguments(prog: str, description: str | None, *, commands: Sequence[str] = (
     return parser
 
 
-def deployment(parser: argparse.ArgumentParser, args: argparse.Namespace, model: type[D],
+def deployment(parser: ArgumentParser, args: argparse.Namespace, model: type[D],
                render: Callable[[D, Path], object]) -> D | None:
     """Load the deployment, rendering it if asked; ``None`` after printing the schema. Exits 2 if invalid."""
     if args.command == "config" and args.config_command == "schema":
@@ -57,16 +58,16 @@ def deployment(parser: argparse.ArgumentParser, args: argparse.Namespace, model:
     except yaml.YAMLError as error:
         mark = cast("yaml.Mark | None", getattr(error, "problem_mark", None))
         # The error's own text quotes the line, which can hold a value that belongs in a secret store.
-        parser.error("invalid YAML" + (f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""))
+        parser.refuse("invalid YAML, or a repeated key," + (f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""))
     except ValidationError as error:
-        parser.error(f"invalid config: {invalid_fields(error, cast(type[BaseModel], model))}")
+        parser.refuse(f"invalid config: {invalid_fields(error, cast(type[BaseModel], model))}")
     except OSError as error:
-        parser.error(f"the config could not be read: {failure(error)}")
+        parser.refuse(f"the config could not be read: {failure(error)}")
     except (ValueError, TypeError, AttributeError):  # how PyYAML reports a value its explicit tag can't hold
-        parser.error("invalid YAML: a value does not fit its type tag")
+        parser.refuse("invalid YAML: a value does not fit its type tag")
     if args.command == "deploy":
         try:
             _ = render(loaded, cast(Path, args.render))
         except (ValueError, OSError) as error:
-            parser.error(f"the units could not be rendered: {failure(error)}")
+            parser.refuse(f"the units could not be rendered: {failure(error)}")
     return loaded

@@ -4,7 +4,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated
 
-import yaml
 from pydantic import (
     Field,
     IPvAnyAddress,
@@ -14,6 +13,7 @@ from pydantic import (
 )
 
 from krepis.agent_slot.settings import StrictModel, UnitPath
+from krepis.strict_config import yaml_document
 
 #: An SSM parameter NAME. The value is resolved at start and never stored.
 ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$")]
@@ -94,4 +94,4 @@ class Deployment(StrictModel):
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
-        return cls.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+        return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))

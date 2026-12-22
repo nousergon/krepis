@@ -12,6 +12,7 @@ import re
 import site
 import socket
 import subprocess
+import sys
 import threading
 import time
 import venv
@@ -22,10 +23,11 @@ from pathlib import Path
 
 import pytest
 
-from .test_router_host import STRICT_YAML, document, main, release
+from .test_router_host import document, main, release
 
-pytestmark = pytest.mark.skipif(not (STRICT_YAML and os.environ.get("GITHUB_ACTIONS")),
-                                reason="needs a disposable host with systemd, and the router-tools extra")
+# On one Python only: it tests the unit and the steps' commands, and takes most of a minute.
+pytestmark = pytest.mark.skipif(not os.environ.get("GITHUB_ACTIONS") or sys.version_info[:2] != (3, 12),
+                                reason="needs a disposable host with systemd")
 
 UNIT = "litellm-proxy.service"
 SECRET = "sk-stub-master-value"
