@@ -518,9 +518,10 @@ def test_a_rerun_after_the_sources_were_emptied_reports_that_nothing_was_written
     stored, _ = run(connection, settings)
     connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"; DELETE FROM usage.traces')
     connection.commit()
-    rows, error = run(connection, settings, since=DAY)
-    assert "stored days kept, a source now holds less of them: 2030-03-09" in error
-    assert day_rows(rows) == day_rows(stored)
+    for _ in range(2):  # the second one comes after a check record has named the day
+        rows, error = run(connection, settings, since=DAY)
+        assert "stored days kept, a source now holds less of them: 2030-03-09" in error
+        assert day_rows(rows) == day_rows(stored)
 
 
 def test_the_summary_names_the_days_written(connection, settings):

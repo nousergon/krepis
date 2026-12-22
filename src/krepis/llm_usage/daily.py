@@ -64,8 +64,8 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     """Recompute the last closed days, or every closed day from `since`, and export. The caller holds `lock`.
 
     Without `since`, days the table has missed since its first one are filled too. Raises Unmeasured, after
-    exporting, when the newest closed day is stored as `partial`, and for every other stored day that is partial, or
-    was kept because a source now holds less of it, until a check record has named it.
+    exporting, for every stored day that is partial, or was kept because a source now holds less of it: the newest
+    closed day in every run, an earlier one until a check record has named it.
     """
     cursor = connection.cursor()
     cursor.execute("SET application_name = 'krepis_llm_usage'")

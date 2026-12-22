@@ -138,9 +138,10 @@ GROUP BY GROUPING SETS ((s.day, day_start, day_end, s.source, category, model),
 HAVING GROUPING(category) = 1 OR category IS NOT NULL;
 
 -- The verdict: the newest closed day, the days written, and every stored day that no check record has named yet: those
--- kept, and those partial, by the sources that are. The newest day is named again for as long as it is partial.
+-- kept, and those partial, by the sources that are. The newest day is named again for as long as it is either.
 SELECT (SELECT max(day) FROM usage_days), ARRAY(SELECT DISTINCT day FROM usage_states ORDER BY day),
-       ARRAY(SELECT day FROM {table} WHERE source = 'ALL' AND kept_at IS NOT NULL AND reported_at IS NULL ORDER BY day),
+       ARRAY(SELECT day FROM {table} WHERE source = 'ALL' AND kept_at IS NOT NULL
+             AND (reported_at IS NULL OR day = (SELECT max(day) FROM usage_days)) ORDER BY day),
        (SELECT coalesce(jsonb_object_agg(sources, days), '{}')
         FROM (SELECT sources, array_agg(day ORDER BY day) AS days
               FROM (SELECT day, string_agg(source, ', ' ORDER BY source) AS sources FROM {table} JOIN (
