@@ -129,19 +129,55 @@ def _fetch_json(url: str) -> Any:
 
 
 def load_litellm_prices(offline: str | None = None) -> dict:
-    """Return the litellm price database keyed by litellm model name."""
+    """Return the litellm price database keyed by litellm model name.
+
+    Raises :exc:`ReconcileError` unless the document is a non-empty object of
+    models — whether it came from the network or from *offline*. An empty or
+    malformed list makes every lookup miss, which the comparison layer reads as
+    "hand-maintained, nothing to compare" and so silently compares nothing.
+    """
     if offline:
-        return json.loads(Path(offline).read_text())
-    return _fetch_json(_LITELLM_URL)
+        origin = offline
+        doc: object = json.loads(Path(offline).read_text())
+    else:
+        origin = _LITELLM_URL
+        doc = _fetch_json(_LITELLM_URL)
+    if not isinstance(doc, dict) or not doc:
+        raise ReconcileError(
+            f"litellm price list from {origin} is not a non-empty object of models"
+        )
+    return doc
 
 
 def load_openrouter_models(offline: str | None = None) -> dict:
-    """Return OpenRouter's model catalogue keyed by model id (slug)."""
+    """Return OpenRouter's model catalogue keyed by model id (slug).
+
+    Raises :exc:`ReconcileError` unless the document is an object whose
+    ``data`` is a list holding at least one object with an ``id`` — whether it
+    came from the network or from *offline*. An empty catalogue would instead
+    mark every OpenRouter model as dead.
+    """
     if offline:
-        doc = json.loads(Path(offline).read_text())
+        origin = offline
+        doc: object = json.loads(Path(offline).read_text())
     else:
+        origin = _OPENROUTER_URL
         doc = _fetch_json(_OPENROUTER_URL)
-    return {m["id"]: m for m in doc.get("data", []) if "id" in m}
+    data = doc.get("data") if isinstance(doc, dict) else None
+    if not isinstance(data, list):
+        raise ReconcileError(
+            f"openrouter catalogue from {origin} is not an object with a data list"
+        )
+    models = {
+        entry["id"]: entry
+        for entry in data
+        if isinstance(entry, dict) and "id" in entry
+    }
+    if not models:
+        raise ReconcileError(
+            f"openrouter catalogue from {origin} lists no model with an id"
+        )
+    return models
 
 
 # ── normalisation helpers ───────────────────────────────────────────────────

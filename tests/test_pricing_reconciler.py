@@ -10,6 +10,9 @@ from krepis.pricing._reconciler import (
     values_agree,
     upstream_for,
     check_card_against_upstream,
+    load_litellm_prices,
+    load_openrouter_models,
+    ReconcileError,
     UnknownOpenRouterModel,
     LITELLM_PREFIXES,
 )
@@ -198,3 +201,38 @@ class TestLitellmPrefixes:
         assert "deepseek" in LITELLM_PREFIXES
         assert "anthropic" in LITELLM_PREFIXES
         assert "openrouter" not in LITELLM_PREFIXES
+
+
+@pytest.mark.parametrize(
+    ("loader", "document"),
+    [
+        (load_litellm_prices, "{}"),
+        (load_litellm_prices, "[]"),
+        (load_litellm_prices, "null"),
+        (load_openrouter_models, "{}"),
+        (load_openrouter_models, "[]"),
+        (load_openrouter_models, '{"data": []}'),
+        (load_openrouter_models, '{"data": null}'),
+        (load_openrouter_models, '{"data": [{"name": "x"}]}'),
+    ],
+    ids=[
+        "litellm-empty-object",
+        "litellm-array",
+        "litellm-null",
+        "openrouter-empty-object",
+        "openrouter-array",
+        "openrouter-empty-data",
+        "openrouter-null-data",
+        "openrouter-entry-without-id",
+    ],
+)
+def test_a_price_list_without_models_is_refused(tmp_path, loader, document):
+    """A price list with no models is unknown, not an answer: refuse it."""
+    path = tmp_path / "prices.json"
+    path.write_text(document)
+    with pytest.raises(ReconcileError) as excinfo:
+        loader(offline=str(path))
+    message = str(excinfo.value)
+    expected_source = "litellm" if loader is load_litellm_prices else "openrouter"
+    assert expected_source in message.lower()
+    assert document not in message
