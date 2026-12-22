@@ -359,6 +359,15 @@ def lane_targets(registry: mr.Registry) -> list[mp.ProbeResult]:
                   for mid in source.live_models_for("native")]
 
 
+def lane_difference(settings: RouterProbeSettings, registry: mr.Registry) -> str:
+    """How the lanes and skipped lanes differ from the registry's live targets; empty if they agree.
+    It names only ids that the registry declares."""
+    targets, stated = {r.id for r in lane_targets(registry)}, {*settings.lanes, *settings.skipped_lanes}
+    missing, unknown = sorted(targets - stated), len(stated - targets)
+    return "; ".join([*([f"neither a lane nor skipped: {', '.join(missing)}"] if missing else []),
+                      *([f"{unknown} of the lanes and skipped lanes are no live target of the registry"] if unknown else [])])
+
+
 def account_result(account: Account, r: mp.ProbeResult) -> None:
     if r.status == "skipped":
         return

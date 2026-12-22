@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import re
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from pydantic import Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
@@ -25,6 +25,8 @@ from krepis.edge_secrets import Config as EdgeSettings
 from krepis.host_units import CONFINED, Account, Deploy, Units
 from krepis.llm_usage.settings import Settings as UsageSettings
 from krepis.router_host.render import PROXY_UNIT
+from krepis.router_probes._common import cause, load_registry
+from krepis.router_probes.model_probe_host import lane_difference
 from krepis.router_probes.settings import RouterProbeSettings
 from krepis.safe_errors import start_logging
 from krepis.strict_config import yaml_document
@@ -156,8 +158,21 @@ def render(deployment: Deployment, directory: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = host_cli.arguments("krepis.host_jobs", __doc__)
-    _ = host_cli.deployment(parser, parser.parse_args(argv), Deployment, render)
+    parser = host_cli.arguments("krepis.host_jobs", __doc__, check_files={
+        "registry": "the registry that the probes' lanes and skipped lanes must match"})
+    args = parser.parse_args(argv)
+    deployment = host_cli.deployment(parser, args, Deployment, render)
+    registry = cast("Path | None", getattr(args, "registry", None))
+    if deployment and registry:
+        probes = deployment.router_probes
+        if probes is None:
+            parser.refuse("--registry checks the router_probes section, which this config does not have")
+        try:
+            difference = lane_difference(probes, load_registry(probes.model_copy(update={"registry_path": registry})))
+        except Exception as error:  # noqa: BLE001 - a traceback would print the registry's own text
+            parser.refuse(f"the registry could not be examined: {cause(error)}")
+        if difference:
+            parser.refuse(difference)
     return 0
 
 

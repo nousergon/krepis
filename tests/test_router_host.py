@@ -267,14 +267,16 @@ def _registry(
 ], ids=["missing-input", "bad-setting", "cut-off-registry", "unknown-member", "group-out-of-service", "row-without-id",
         "null-id", "repeated-id", "key-the-router-lacks", "groups-replaced-by-a-bad-merge",
         "limit-given-twice", "setting-given-twice"])
-def test_a_release_that_would_serve_fewer_models_is_not_qualified(
+def test_a_release_that_would_serve_fewer_models_is_neither_valid_nor_qualified(
     tmp_path: Path, programs: Callable[..., Path], capfd: pytest.CaptureFixture[str], damage: Callable[[Path], None],
 ) -> None:
     programs(litellm=0, python=0)
     config = release(tmp_path)
-    assert main(["qualify", "--config", str(config)]) == 0, "only the damage is refused"
+    for step in ("qualify", "config check"):
+        assert main([*step.split(), "--config", str(config)]) == 0, "only the damage is refused"
     damage(config.parent)
-    assert main(["qualify", "--config", str(config)]) == 1
+    for step in ("qualify", "config check"):
+        assert main([*step.split(), "--config", str(config)]) == 1, step
     assert "LEAKED" not in capfd.readouterr().err
 
 

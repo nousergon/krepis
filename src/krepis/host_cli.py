@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, TypeVar, cast
 
@@ -40,14 +40,18 @@ def section(path: Path, name: str) -> object:
 
 
 def arguments(prog: str, description: str | None, *, commands: Sequence[str] = (),
-              bare: Sequence[str] = ()) -> ArgumentParser:
-    """The parser. *commands* are extra ones that take only ``--config``; *bare* ones take nothing."""
+              bare: Sequence[str] = (), check_files: Mapping[str, str] | None = None) -> ArgumentParser:
+    """The parser. *commands* are extra ones that take only ``--config``; *bare* ones take nothing.
+    *check_files* are optional files of ``config check``: option name to help."""
     parser = ArgumentParser(prog=f"python -m {prog}", description=description)
     top = parser.add_subparsers(dest="command", required=True)
     config = top.add_parser("config").add_subparsers(dest="config_command", required=True)
     _ = config.add_parser("schema")
     deploy = top.add_parser("deploy")
-    for command in (config.add_parser("check"), deploy, *(top.add_parser(name) for name in commands)):
+    check = config.add_parser("check")
+    for option, text in (check_files or {}).items():
+        _ = check.add_argument(f"--{option}", type=Path, help=text)
+    for command in (check, deploy, *(top.add_parser(name) for name in commands)):
         _ = command.add_argument("--config", type=Path, required=True)
     _ = deploy.add_argument("--render", type=Path, required=True, metavar="DIR",
                             help="write the systemd units and exit")

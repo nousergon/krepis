@@ -1,4 +1,4 @@
-"""Validate the router host config, render its systemd unit, and run the steps of a release and of the unit."""
+"""Validate the router host config and the proxy config it makes, render the systemd unit, and run the steps of a release and of the unit."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,7 @@ from krepis import host_cli
 from krepis.safe_errors import failure, start_logging
 
 from .render import render
-from .serve import VENV, Refused, log, migrate, prepare, qualify, ready, report, serve
+from .serve import VENV, Refused, log, migrate, prepare, proxy_config, qualify, ready, report, serve
 from .settings import Deployment
 
 
@@ -23,10 +23,12 @@ def main(argv: list[str] | None = None) -> int:
             prepare()
             return 0
         deployment = host_cli.deployment(parser, args, Deployment, render)
-        if deployment is None or step in ("config", "deploy"):
+        if deployment is None or step == "deploy":
             return 0
         router, folder = deployment.router, cast(Path, args.config).resolve().parent
-        if step == "qualify":
+        if step == "config":
+            _ = proxy_config(router, folder)  # what serve would run; needs no network and no secret
+        elif step == "qualify":
             qualify(router, folder)
         elif step == "migrate":
             migrate(router)

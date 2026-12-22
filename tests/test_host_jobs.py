@@ -146,6 +146,43 @@ def test_a_value_that_could_change_a_unit_or_lose_a_job_is_refused_and_not_repea
     assert refused.value.code == 2 and where in error and "LEAKED" not in error
 
 
+def lane_registry(path: Path, *live: str, retired: str = "retired-one") -> Path:
+    native = [{"id": lane, "status": "active", "execution_transport": "native"} for lane in live]
+    native.append({"id": retired, "status": "deprecated", "execution_transport": "native"})
+    path.write_text(yaml.safe_dump({"models": [{"id": "alpha", "status": "active"}], "model_groups": {"low": ["alpha"]},
+                                    "native_registry": {"models": native, "model_groups": {"all": [*live, retired]}}}))
+    return path
+
+
+@pytest.mark.parametrize("live, message", [
+    (("cli-one", "native-one", "new-one"), "neither a lane nor skipped: new-one"),
+    (("cli-one",), "1 of the lanes and skipped lanes are no live target"),  # its id is not the registry's: not named
+    ((), "the registry could not be examined"),
+])
+def test_a_lane_that_only_one_file_knows_is_refused_before_it_is_deployed(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], live: tuple[str, ...], message: str) -> None:
+    """A subscription that no probe asks, or a lane whose result is always missing: a check that is red on every run."""
+    config, registry = write(tmp_path, document()), tmp_path / "models.yaml"
+    argv = ["config", "check", "--config", str(config), "--registry", str(registry)]
+    assert main([*argv[:-1], str(lane_registry(registry, "cli-one", "native-one"))]) == 0
+    if live:
+        _ = lane_registry(registry, *live)
+    else:
+        registry.write_text("models: [{id: LEAKED")
+    with pytest.raises(SystemExit) as refused:
+        main(argv)
+    error = capsys.readouterr().err
+    assert refused.value.code == 2 and message in error
+    assert not any(text in error for text in ("LEAKED", "native-one", "retired-one"))
+
+
+def test_a_registry_given_to_a_folder_without_probes_is_refused(tmp_path: Path) -> None:
+    """A check that passes because it compared nothing."""
+    config, registry = write(tmp_path, only("llm_usage")), lane_registry(tmp_path / "models.yaml")
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(config), "--registry", str(registry)])
+
+
 def test_a_job_scheduled_twice_is_refused(tmp_path: Path) -> None:
     """The first of two schedules for one job silently lost."""
     path = write(tmp_path, document())
