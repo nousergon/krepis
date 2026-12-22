@@ -37,7 +37,7 @@ def run(key: str, publish: Callable[[bytes], None], *, now: datetime, get: Get =
     period = now.astimezone(timezone.utc).strftime("%Y.%m")
     response = get(period, key)
     if response.status_code != 200:
-        hint = "; the key lacks billing:read" if response.status_code in (401, 403) else ""
+        hint = {401: "; the key was refused", 403: "; the key may lack billing:read"}.get(response.status_code, "")
         raise Unmeasured(f"billed spend unknown: HTTP {response.status_code}{hint}")
     cents: object = None
     with suppress(ValueError, KeyError, TypeError, AttributeError, StopIteration):

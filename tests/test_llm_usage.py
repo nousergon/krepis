@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import types
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -104,13 +104,15 @@ def history(conn):
     steady(conn, "trace")
 
 
-def run(conn, settings, *, now=NOW, **kwargs):
-    """The exported rows by day, source, category and model, and the error."""
+def run(conn, settings, *, now=NOW, recorded=True, **kwargs):
+    """The exported rows by day, source, category and model, and the error, which a check record named if `recorded`."""
     published, error = [], None
     try:
         daily.run(conn, settings.daily, published.append, now=now, **kwargs)
     except daily.Unmeasured as exc:
         error = str(exc)
+        if recorded:
+            exc.confirm()
     rows = json.loads(published[-1])["rows"] if published else []
     return {(row["day"], row["source"], row["category"], row["model"]): row for row in rows}, error
 
@@ -217,17 +219,19 @@ def test_late_rows_are_absorbed_and_an_outage_is_resumed_from_the_table(connecti
     assert [calls(rows, DAY + timedelta(days=offset)) for offset in range(1, 11)] == [1] * 10
 
 
-def test_a_quiet_source_is_unknown_in_the_table_and_fails_only_the_newest_day(connection, settings):
+def test_a_quiet_source_is_unknown_in_the_table_and_named_with_every_day_it_touched(connection, settings):
     steady(connection, "router")
     steady(connection, "trace", end=START)
     steady(connection, "trace", start=END + timedelta(hours=1))
     rows, error = run(connection, settings)
-    assert error == "usage unknown for 2030-03-09: no complete record from trace"
+    assert error == "usage unknown for 2030-03-08, 2030-03-09: no complete record from trace"
     quiet = rows[str(DAY), "trace", "ALL", "ALL"]
     assert (quiet["calls"], quiet["calls_failed"], quiet["spend_usd"]) == (None, None, None)
     assert states(rows) == ["complete", "partial", "partial"]
     rows, error = run(connection, settings, now=NOW + timedelta(days=2))
-    assert (error, states(rows)) == (None, ["complete", "partial", "partial"])
+    assert error == "usage unknown for 2030-03-10: no complete record from trace"
+    assert states(rows) == ["complete", "partial", "partial"]
+    assert run(connection, settings, now=NOW + timedelta(days=2))[1] is None
 
 
 @pytest.mark.parametrize(("stopped", "resumed", "partial_days"), [
@@ -254,7 +258,7 @@ def test_an_outage_stays_visible_on_every_day_it_touches(connection, settings, s
 
 
 def day_rows(rows, day=DAY):
-    return {key: {**row, "written_at": None} for key, row in rows.items() if key[0] == str(day)}
+    return {key: {**row, "written_at": None, "kept_at": None} for key, row in rows.items() if key[0] == str(day)}
 
 
 @pytest.mark.parametrize("purged", ['"LiteLLM_SpendLogs"', "usage.traces"])
@@ -323,6 +327,121 @@ def test_a_run_that_dies_at_any_step_is_repaired_by_the_next(connection, setting
     assert (error, day_rows(again)) == (None, day_rows(first))
 
 
+@pytest.mark.parametrize("stops", [RuntimeError, SystemExit])  # A step that fails, and a run that is killed there.
+@pytest.mark.parametrize(("dies_at", "next_run", "times_named"), [
+    ("the lock", 1, 1), ("the schema commit", 1, 1), ("the table commit", 1, 1), ("the export", 1, 1),
+    ("the check record", 1, 1), ("the mark", 1, 2), (None, 1, 1), ("the start", 1, 1), ("the start", 6, 1)])
+def test_a_partial_day_is_named_by_a_later_run_when_its_own_died_or_was_missed(
+        connection, monkeypatch, tmp_path, dies_at, next_run, times_named, stops):
+    import psycopg2
+    history(connection)
+    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "startTime" BETWEEN %s AND %s',
+                                (START.replace(tzinfo=None), START.replace(tzinfo=None) + timedelta(hours=16)))
+    for hour in (1, 16):
+        router(connection, f"edge-{hour}", at=START + timedelta(hours=hour))
+    connection.commit()
+    path = tmp_path / "config.yaml"
+    path.write_text(CONFIG)
+    records, day, commits, dying = [], -1, [], None
+
+    def step(name):
+        if name == dying:
+            raise stops(name)
+
+    class Store:
+        def __init__(self):
+            self.real = psycopg2.connect(os.environ["KREPIS_TEST_DSN"])
+            self.cursor, self.close = self.real.cursor, self.real.close
+            commits.clear()
+
+        def commit(self):
+            commits.append(1)
+            step(["the lock", "the schema commit", "the table commit", "the mark"][len(commits) - 1])
+            self.real.commit()
+
+    def report(_id, _label, error, *_):
+        try:
+            step("the check record")
+        except RuntimeError:
+            return False
+        records.append(error or "")
+        return True
+
+    monkeypatch.setattr(cli, "datetime", type("Clock", (), {"now": staticmethod(lambda _: NOW + timedelta(days=day))}))
+    monkeypatch.setattr(cli, "connect_store", lambda *_, **__: Store())
+    monkeypatch.setattr(cli, "publisher", lambda *_: lambda _body: step("the export"))
+    monkeypatch.setattr(cli, "report", report)
+    assert cli.main(["daily", "--config", str(path)]) == 0
+    day, dying = 0, dies_at
+    if dies_at != "the start":
+        with suppress(SystemExit):
+            assert cli.main(["daily", "--config", str(path)]) == 2
+    dying = None
+    codes = []
+    for day in range(next_run, next_run + 3):
+        codes.append(cli.main(["daily", "--config", str(path)]))
+    named = [str(DAY) in record for record in records]
+    assert named.count(True) == times_named
+    assert (codes[1:], named[-2:]) == ([0, 0], [False, False])
+    assert not any("2030-03-10" in record for record in records)
+
+
+def test_a_day_that_was_complete_in_between_is_named_again(connection, settings):
+    steady(connection, "trace")
+    steady(connection, "router", end=START)
+    steady(connection, "router", start=END - timedelta(hours=1))
+    for _ in range(2):  # The newest day never passes while it is partial.
+        assert "2030-03-09: no complete record from router" in run(connection, settings)[1]
+    steady(connection, "router", start=START + timedelta(minutes=1), end=END)
+    assert (run(connection, settings, since=DAY)[1], run(connection, settings, now=NOW + timedelta(days=1))[1]) == (None, None)
+    strict = settings.model_copy(update={"daily": settings.daily.model_copy(update={"max_gap_hours": 5})})
+    assert "2030-03-09" in run(connection, strict, now=NOW + timedelta(days=1))[1]
+
+
+def test_a_kept_day_is_named_until_a_check_record_was_published(connection, settings):
+    history(connection)
+    run(connection, settings)
+    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "startTime" < %s', (MIDDAY.replace(tzinfo=None),))
+    kept = "stored days kept, a source now holds less of them: 2030-03-09"
+    assert run(connection, settings, since=DAY, recorded=False)[1] == kept
+    later = NOW + timedelta(days=9)
+    assert [run(connection, settings, now=later)[1] for _ in range(2)] == [kept, None]
+
+
+def test_late_calls_do_not_hide_as_many_purged_ones(connection, settings):
+    steady(connection, "trace")
+    for hour in (1, 2, 18):
+        router(connection, f"at-{hour}", at=START + timedelta(hours=hour))
+    stored, _ = run(connection, settings)
+    connection.cursor().execute("""DELETE FROM "LiteLLM_SpendLogs" WHERE request_id = 'at-1'""")
+    router(connection, "late", tokens=1)
+    rows, error = run(connection, settings, since=DAY)
+    assert day_rows(rows) == day_rows(stored)
+    assert "stored days kept" in error
+
+
+def test_a_long_backfill_is_summarised_as_a_range(connection, settings):
+    history(connection)
+    error = run(connection, settings, since=DAY - timedelta(days=400))[1]
+    assert "2029-02-02 to 2030-03-04 (396 days)" in error
+    assert len(error) < 200
+
+
+@pytest.mark.parametrize(("status", "failed", "unknown"), [
+    ("completed", 0, 0), ("settled", 0, 0), ("overrun", 0, 0), ("error", 1, 0), ("new-status", 0, 1)])
+def test_an_answered_call_is_not_counted_as_unknown(connection, settings, status, failed, unknown):
+    history(connection)
+    trace(connection, "a", status=status)
+    row = run(connection, settings)[0][str(DAY), "trace", "drafts", "model-b"]
+    assert (row["calls_failed"], row["calls_unknown"]) == (failed, unknown)
+
+
+@pytest.mark.parametrize(("status", "why"), [(401, "the key was refused"), (403, "the key may lack billing:read")])
+def test_a_refused_billing_key_is_not_reported_as_a_missing_scope(status, why):
+    with pytest.raises(daily.Unmeasured, match=f"HTTP {status}; {why}"):
+        provider_spend.run("key", lambda _: None, now=NOW, get=lambda *_: Reply({}, status))
+
+
 def test_a_purge_of_the_day_before_does_not_turn_a_complete_day_partial(connection, settings):
     history(connection)
     router(connection, "first", at=START + timedelta(minutes=1))
@@ -371,7 +490,7 @@ def test_a_stored_day_is_rewritten_only_when_its_source_can_still_hold_all_of_it
                    (stored_state, {"more": 1, "same": 0, "fewer": -1}[stored_calls], start, end, DAY))
     cursor.execute("UPDATE usage.calls_day SET runs = 99 WHERE day = %s AND source = 'ALL'", (DAY,))
     rows, error = run(connection, starting_at(settings, hour), since=DAY)
-    kept = cut if hour != 19 else stored_calls == "more" or (cut and stored_state == "complete")
+    kept = cut or (hour == 19 and stored_calls == "more")
     assert (total(rows)["runs"] == 99, "stored days kept" in (error or "")) == (kept, kept)
 
 
@@ -565,6 +684,7 @@ def test_the_billed_total_is_published_for_the_current_month_only(monkeypatch, t
     ("daily", CONFIG.replace("usage.traces", "usage.traces; DROP TABLE x"), None),
     ("daily", CONFIG.replace("region-1", "[hidden-value"), None),
     ("check-config", "other: {}", None),
+    ("check-config", CONFIG.replace("day_start_hour: 19", "check_id: a/hidden-value"), None),
     ("check-config", CONFIG.replace("reviews:", "ALL:"), None),
     ("check-config", CONFIG.replace("recompute_days: 3", "max_gap_hours: 23"), None),
 ])

@@ -85,6 +85,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     error: str | None = None
+    confirm: Callable[[], None] = lambda: None
     with ExitStack() as held:
         try:
             summary = measure(command, settings, held, cast("date | None", args.since))
@@ -92,8 +93,15 @@ def main(argv: list[str] | None = None) -> int:
             print(exc, file=sys.stderr)
             return 2
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the check and in the exit status
-            summary = error = str(exc) if isinstance(exc, daily.Unmeasured) else f"{command} failed: {failure(exc)}"
+            summary = error = f"{command} failed: {failure(exc)}"
+            if isinstance(exc, daily.Unmeasured):
+                summary, error, confirm = str(exc), str(exc), exc.confirm
         published = report(section.check_id, f"LLM usage: {command}", error, summary, section.cadence_minutes)
+        try:
+            if published:
+                confirm()
+        except Exception as exc:  # noqa: BLE001 - the next run reports the same days again
+            print(f"{command} could not record what it reported: {failure(exc)}", file=sys.stderr)
     print(summary if published else f"{summary}; check record not published", file=sys.stderr if error else sys.stdout)
     return 0 if error is None and published else 2
 

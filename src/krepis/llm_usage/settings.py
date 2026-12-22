@@ -13,6 +13,7 @@ from krepis.agent_slot.settings import StrictModel
 
 Relation = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$")]
 Name = Annotated[str, StringConstraints(min_length=1)]
+CheckId = Annotated[str, StringConstraints(pattern=r"^[^/]+$")]  # One path segment, as the publisher requires.
 
 
 class S3Object(StrictModel):
@@ -37,7 +38,7 @@ class DailySettings(StrictModel):
         "Only a daily run judges the patterns: check-config accepts one PostgreSQL would refuse.")
     export: S3Object
     export_days: PositiveInt = 60
-    check_id: Name = "llm_usage_daily"
+    check_id: CheckId = "llm_usage_daily"
     cadence_minutes: PositiveInt = 1440
 
     @field_validator("categories")
@@ -58,7 +59,7 @@ class DailySettings(StrictModel):
 class ProviderSpendSettings(StrictModel):
     key_parameter: Name = Field(description="Parameter holding a DeepInfra key with the billing:read scope.")
     reading: S3Object
-    check_id: Name = "llm_usage_provider_spend"
+    check_id: CheckId = "llm_usage_provider_spend"
     cadence_minutes: PositiveInt = 60
 
 

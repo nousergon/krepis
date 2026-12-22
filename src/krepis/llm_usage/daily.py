@@ -11,7 +11,14 @@ from .settings import DailySettings
 
 
 class Unmeasured(Exception):
-    """An input was missing or empty; the message names what was not measured."""
+    """An input was missing or empty; the message names what was not measured.
+
+    `confirm` records that a check record with this message was published. Until then every run raises it again.
+    """
+
+    def __init__(self, message: str, confirm: Callable[[], None] = lambda: None) -> None:
+        super().__init__(message)
+        self.confirm: Callable[[], None] = confirm
 
 
 class Busy(Exception):
@@ -48,13 +55,17 @@ def lock(connection: Connection, settings: DailySettings) -> None:
     raise Busy("another run holds the usage table; nothing was measured")
 
 
+def _span(days: Sequence[object]) -> str:
+    return ", ".join(map(str, days)) if len(days) <= 10 else f"{days[0]} to {days[-1]} ({len(days)} days)"
+
+
 def run(connection: Connection, settings: DailySettings, publish: Callable[[bytes], None], *,
         now: datetime, since: date | None = None) -> str:
     """Recompute the last closed days, or every closed day from `since`, and export. The caller holds `lock`.
 
     Without `since`, days the table has missed since its first one are filled too. Raises Unmeasured, after
-    exporting, when the newest closed day is stored as `partial`, or when a source now holds less of a day than
-    it did and the stored day was kept. Older gaps stay visible in the table.
+    exporting, when the newest closed day is stored as `partial`, and for every other stored day that is partial, or
+    was kept because a source now holds less of it, until a check record has named it.
     """
     cursor = connection.cursor()
     cursor.execute("SET application_name = 'krepis_llm_usage'")
@@ -65,17 +76,24 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
         "now": now, "since": since, "recompute": settings.recompute_days, "gap": settings.max_gap_hours,
         "zone": settings.timezone, "hour": settings.day_start_hour,
         "categories": json.dumps(list(settings.categories.items()))})
-    last, written, kept, gaps = cast("tuple[date | None, list[date] | None, list[date] | None, list[str]]", cursor.fetchall()[0])
+    last, written, kept, gaps = cast(
+        "tuple[date | None, list[date], list[date], dict[str, list[str]]]", cursor.fetchall()[0])
     if last is None:
         raise Unmeasured("the requested day has not closed; nothing was measured")
-    cursor.execute(f"SELECT to_jsonb(t) FROM {settings.table} t WHERE day > %s::date - %s "
+    cursor.execute(f"SELECT to_jsonb(t) - 'reported_at' FROM {settings.table} t WHERE day > %s::date - %s "
                    "ORDER BY day DESC, source, category, model", (last, settings.export_days))
     rows = [row[0] for row in cursor.fetchall()]
     connection.commit()
     publish(json.dumps({"schema_version": 1, "generated_utc": now.isoformat(), "rows": rows}).encode())
-    problems = [f"usage unknown for {last}: no complete record from " + ", ".join(gaps)] if gaps else []
+    problems = [f"usage unknown for {_span(days)}: no complete record from {sources}" for sources, days in gaps.items()]
     if kept:
-        problems.append("stored days kept, a source now holds less of them: " + ", ".join(map(str, kept)))
-    if problems:
-        raise Unmeasured("; ".join(problems))
-    return f"wrote {', '.join(map(str, written or ()))}; {len(rows)} row(s) exported"
+        problems.append("stored days kept, a source now holds less of them: " + _span(kept))
+    if not problems:
+        return f"wrote {_span(written)}; {len(rows)} row(s) exported"
+
+    def confirm() -> None:
+        cursor.execute(f"UPDATE {settings.table} SET reported_at = now() WHERE source = 'ALL' AND day = ANY(%s::date[])",
+                       ([str(day) for days in (kept, *gaps.values()) for day in days],))
+        connection.commit()
+
+    raise Unmeasured("; ".join(problems), confirm)
