@@ -387,6 +387,7 @@ ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
     **{f"a removed function still named in {name}": lambda root, name=name: plant(root, {name: "ask_gone"})
        for name in ("bin/start", "Dockerfile", "app.service", "src/app.js", "schema.sql", "archive/old.py")},
     "a unit still starts a removed module": lambda root: plant(root, {"app.service": "ExecStart=python -m app.gone"}),
+    "a script still starts a removed file": lambda root: plant(root, {"bin/start": "python /opt/app/gone.py"}),
     "a removed helper still called": lambda root: (root / "src/a.py").write_text("gone_helper()"),
     "a NUL byte in code": lambda root: (root / "src/a.py").write_bytes(b"\0"),
     "a second removed function still called": lambda root: (root / "docs.md").write_text("Use `Asker`."),
@@ -425,13 +426,15 @@ def test_no_broken_repository_passes(name: str, tmp_path: Path) -> None:
 @pytest.mark.parametrize(("file", "function", "sources", "status", "words"), [
     ("src/gone.py", "run", {"src/a.py": "from app import gone"}, 1, "still names ['gone'], gone with the removal of gone, on lines [1]"),
     ("src/gone/__init__.py", "run", {"src/a.py": "from src.gone import run"}, 1, "['gone']"),
+    ("bin/old-job.py", "start_job", {"app.service": "ExecStart=/srv/app/old-job.py"}, 1, "['old-job.py']"),
+    ("bin/planned.py", "start_job", {"app.service": "ExecStart=/srv/app/planned.py"}, 0, "OK"),
     ("bin/job", "run", {"bin/job": "run() {"}, 1, "['run']"),
     ("src/planned.py", "run", {}, 0, "OK"),
     ("src/a.py", "run", {"src/a.py": "def ("}, 2, "removal of gone: app/src/a.py cannot be parsed"),
     ("n/a", "ask_gone", {"src/a.py": "ask_gone()"}, 1, "['ask_gone']"),
     ("n/a", "ask_gone / run", {}, 2, "names no function of its own, or no file"),
     ("src/gone.py", "shared_helper", {}, 2, "names no function of its own, or no file"),
-], ids=["its module", "its package", "a script that still defines it", "a kept file that only calls another run",
+], ids=["its module", "its package", "its file", "another file of that name", "a script that still defines it", "a kept file that only calls another run",
         "a kept file beyond the parser", "no file", "a plain name without a file", "only a shared helper"])
 def test_a_removal_is_searched_by_what_the_row_names(
     file: str, function: str, sources: dict[str, str], status: int, words: str, tmp_path: Path,

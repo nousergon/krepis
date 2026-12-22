@@ -356,18 +356,20 @@ class _Removal:
 
     A plain word such as ``run`` is everywhere. While the row's file remains,
     the file must not define it; once the file is gone, nothing may name the
-    file's module.
+    file's module. A unit or script starts a file, so the name of a file that is
+    gone is looked for too.
     """
 
-    def __init__(self, row: CallsiteRow, root: Path, shared: Iterable[str]) -> None:
+    def __init__(self, row: CallsiteRow, root: Path, files: Iterable[Path], shared: Iterable[str]) -> None:
         names = _retired_names(row, shared)
         plain = {name for name in names if "_" not in name and name == name.lower()}
         kept = {name for name in row.paths if (root / name).is_file()}
         modules = {_module(name) for name in row.paths} - {""} if plain and not kept else set[str]()
+        gone = {PurePosixPath(name).name for name in row.paths} - {path.name for path in files}
         self.item: str = f"removal of {row.id}"
         self.complete: bool = bool(names) and (not plain or bool(kept or modules))
         self.defined: Dict[str, List[str]] = {name: sorted(plain) for name in kept}
-        self.words: List[str] = sorted({*names} - plain | modules)
+        self.words: List[str] = sorted({*names} - plain | modules | gone)
 
     def uses(self, where: str, text: str) -> List[Tuple[int, str]]:
         """The line and word of every use in one file, but for a guarded test of the removal."""
@@ -427,7 +429,7 @@ def _check_repository(
     removals: List[_Removal] = []
     for row in rows:
         if row.repo == repo and row.status == "retired":
-            removal = _Removal(row, root, policy.shared_symbols)
+            removal = _Removal(row, root, files, policy.shared_symbols)
             if removal.complete:
                 removals.append(removal)
             else:
