@@ -14,6 +14,7 @@ from . import image, live, metrics, slot
 from .image import Release
 from .settings import Settings
 from .swap import (
+    ROLLBACK_FAILED,
     Refused,
     atomic_json,
     digest_of,
@@ -54,7 +55,7 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
         error = queue_metrics(record)
         if error:
             record["store_error"] = error
-    status = "error" if result["outcome"] in ("rolled_back", "down") else (
+    status = "error" if result["outcome"] in ("rolled_back", "down", ROLLBACK_FAILED) else (
         "ok" if result["outcome"] in ("kept", "unchanged") else "attention")
     if record.get("store_error") and status == "ok":  # a store failure never hides an error
         status = "attention"
@@ -83,7 +84,7 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
     if changed and not record.get("store_error"):
         atomic_json(root / "published.json", record)
     if not record.get("store_error"):
-        if result["outcome"] in ("kept", "rolled_back"):
+        if result["outcome"] in ("kept", "rolled_back", ROLLBACK_FAILED):
             atomic_json(root / "last-swap-published.json", result)
         pending.unlink(missing_ok=True)
     print(json.dumps({k: record.get(k) for k in
@@ -153,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
                 print('{"event":"agent_swap","outcome":"deploy_in_progress"}')
                 return False, None
             result = step()
-            if result is not None and result.get("outcome") in ("kept", "rolled_back"):
+            if result is not None and result.get("outcome") in ("kept", "rolled_back", ROLLBACK_FAILED):
                 retain_images(runtime, root, release)
             return True, result
 
