@@ -82,6 +82,23 @@ SITE_CASES: dict[str, tuple[list[tuple[str, list[Any], Any]], str]] = {
 }
 
 
+@pytest.mark.parametrize(("field", "value", "status"), [
+    ("unpin_trigger", "when the group serves tool calls", 0),
+    ("unpin_trigger", "2020/01/01", 2),
+    ("unpin_trigger", "2020-1-1", 2),
+    ("unpin_trigger", "1/2/20", 2),
+    ("unpin_trigger", "20200101 or sooner", 2),
+    ("unpin_trigger", "2020-01-01 or sooner", 2),
+    ("callsite_id", "carved", 2),
+])
+def test_a_deadline_or_join_key_the_check_cannot_use_is_not_skipped(
+    field: str, value: str, status: int, tmp_path: Path
+) -> None:
+    docs = documents(SITES)
+    docs["--registry"]["callsites"][0][field] = value
+    assert run(SITES, docs, tmp_path) == status
+
+
 @pytest.mark.parametrize(
     ("cli", "changes", "words"),
     [(cli, *case) for cli, cases in ((MODELS, MODEL_CASES), (SITES, SITE_CASES)) for case in cases.values()],

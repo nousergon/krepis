@@ -16,6 +16,7 @@ import importlib
 import json
 import re
 import shutil
+import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, Optional, Union, get_args, get_origin
@@ -51,9 +52,24 @@ SOURCES = {"app": {
     "src/writer.py": "def write(callsite_id='writer'):\n    call(callsite_id='unlisted-site')\n",
     "src/prompts.py": "PROMPT_CALLSITE_ID = 'delegated-site'\n",
     "src/carved.py": "call({'callsite_id': 'unknown'})\n",
-    "src/planned.py": "shared_helper()\nrun()\nask_gone_again()\n",
-    "tests/test_gone.py": "# retired-callsite-guard: gone\nassert not hasattr(app, 'ask_gone')\n",
-    "archive/old.py": "ask_gone()\n",
+    "src/planned.py": "LLMClient().shared_helper()\nrun()\nask_gone_again()\nre_ask_gone()\n",
+    "logo.png": "\0ask_gone",
+    "tests/test_gone.py": """# retired-callsite-guard: gone
+assert not hasattr(app, 'ask_gone')
+
+assert not hasattr(app, 'Asker')  # retired-callsite-guard
+""",
+    # Registered ids, and text that is no id: another scope's, a key, a description, or empty.
+    "src/reader.py": """SITE = 'not an id'
+def read(SITE, row, callsite_id: str = Field(min_length=1, description='Join key.')):
+    row['callsite_id'] = row['id']
+    call(callsite_id=SITE or row.get('callsite_id') or '')
+def write():
+    SITE = 'writer'
+    row = {'model': 'not an id', 'callsite_id': SITE}
+    callsite_id, model = SITE if live else row['callsite_id'] or row.get('callsite_id') or SITE, 'not an id'
+    for _, callsite_id in rows.items(): log(SITE)
+""",
     "tests/test_writer.py": "call(callsite_id='made-up')\n",
     "callsites.yaml": "callsites: [{id: delegated-site}]\n",
 }}
@@ -130,6 +146,8 @@ def run(cli: Cli, docs: dict[str, Any], tmp_path: Path, roots: Optional[list[str
 
 Mutation = tuple[str, Callable[[Any], None]]
 _REJECTED = "sk-rejected-value"
+#: A mapping key may be a number, such as an account's.
+_REJECTED_NUMBER = 987654321
 _WRONG = [[_REJECTED]]
 
 
@@ -213,14 +231,15 @@ def from_document(document: Any, path: tuple[Any, ...] = ()) -> Iterator[Mutatio
 
 
 def foreign_values(document: Any, path: tuple[Any, ...] = ()) -> Iterator[Mutation]:
-    """Each mapping key, and each text field but the name of the item itself, set to
-    text that names nothing."""
+    """Each mapping key as text and as a number, and each text field but the name
+    of the item itself, set to text that names nothing."""
     pairs = document.items() if isinstance(document, dict) else enumerate(document)
     for key, value in pairs:
         if isinstance(document, dict):
-            def rename(broken: Any, key: Any = key) -> None:
-                _at(broken, path)[_REJECTED] = _at(broken, path).pop(key)
-            yield ".".join(map(str, (*path, key, "renamed"))), rename
+            for name in (_REJECTED, _REJECTED_NUMBER):
+                def rename(broken: Any, key: Any = key, name: Any = name) -> None:
+                    _at(broken, path)[name] = _at(broken, path).pop(key)
+                yield ".".join(map(str, (*path, key, "renamed", type(name).__name__))), rename
         if isinstance(value, (dict, list)):
             yield from foreign_values(value, (*path, key))
         elif isinstance(value, str) and key not in ("id", "model_name", "tool_name"):
@@ -300,7 +319,7 @@ def test_no_message_quotes_a_rejected_value(
         broken = copy.deepcopy(good[option])
         change(broken)
         status, captured = run(cli, {**good, option: broken}, tmp_path), capsys.readouterr()
-        if status and _REJECTED in captured.out + captured.err:
+        if status and any(str(name) in captured.out + captured.err for name in (_REJECTED, _REJECTED_NUMBER)):
             quoted.append(label)
     assert not quoted
 
@@ -314,6 +333,35 @@ def _directory(root: Path) -> None:
     (root / "src/carved.py").unlink()
     (root / "src/carved.py").mkdir()
 
+
+#: Each way code can state an id that is not a literal argument.
+STATED = {
+    "constant": "SITE = 'stray'\ncall(callsite_id=SITE)",
+    "local name": "def f():\n    site = 'stray'\n    call(callsite_id=site)",
+    "parameter default": "def f(site='stray'):\n    call(callsite_id=site)",
+    "keyword-only default": "def f(*, site='stray'):\n    call(callsite_id=site)",
+    "conditional": "self.callsite_id = 'writer' if live else name or 'stray'",
+    "annotated": "callsite_id: str = 'stray'",
+    "subscript": "kw['callsite_id'] = 'stray'",
+    "setdefault": "kw.setdefault('callsite_id', 'stray')",
+    "option default": "parser.add_argument('--callsite-id', default='stray')",
+    "tuple target": "callsite_id, x = 'stray', 1",
+    "unpacked": "callsite_id, x = pair('stray')",
+    "walrus": "f(callsite_id := 'stray')",
+    "walrus value": "f(callsite_id=(site := 'stray'))",
+    "augmented": "callsite_id = 'writer'\ncallsite_id += suffix",
+    "loop": "for site in ('writer', 'stray'):\n    call(callsite_id=site)",
+    "comprehension": "[call(callsite_id=site) for site in ('writer', 'stray')]",
+    "f-string": "call(callsite_id=f'writer-{arm}')",
+    "percent": "call(callsite_id='stray-%s' % arm)",
+    "format": "call(callsite_id='stray-{}'.format(arm))",
+    "join": "call(callsite_id='-'.join(['stray', arm]))",
+    "environment default": "call(callsite_id=os.environ.get('C', 'stray'))",
+    "str": "call(callsite_id=str('stray'))",
+    "bytes": "call(callsite_id=b'stray')",
+    "field default": "class A:\n    callsite_id: str = field(default='stray')",
+    "lookup": "SITES = {'a': 'stray'}\ncall(callsite_id=SITES[arm])",
+}
 
 #: What happens to the checkout, or the --repo-root options that replace it.
 ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
@@ -336,20 +384,29 @@ ROOT_BREAKS: dict[str, Union[Callable[[Path], Any], list[str]]] = {
     "too deep to parse": lambda root: (root / "src/extra.py").write_text("-" * 200_000 + "1"),
     "unregistered id": lambda root: (root / "src/extra.py").write_text("call(callsite_id='stray')"),
     "a removed function still called": lambda root: (root / "src/extra.sh").write_text("python -c 'ask_gone()'"),
+    **{f"a removed function still named in {name}": lambda root, name=name: plant(root, {name: "ask_gone"})
+       for name in ("bin/start", "Dockerfile", "app.service", "src/app.js", "schema.sql", "archive/old.py")},
+    "a unit still starts a removed module": lambda root: plant(root, {"app.service": "ExecStart=python -m app.gone"}),
+    "a removed helper still called": lambda root: (root / "src/a.py").write_text("gone_helper()"),
+    "a NUL byte in code": lambda root: (root / "src/a.py").write_bytes(b"\0"),
     "a second removed function still called": lambda root: (root / "docs.md").write_text("Use `Asker`."),
     "a removed function with a plain name still called": lambda root: (root / "src/a.py").write_text(
         "from gone import (\n    run,\n)"),
     "a removed function with a plain name still defined": lambda root: (root / "src/gone.py").write_text("run = 1"),
     "a file that may name a removed function is unreadable": lambda root: (root / "a.md").write_bytes(b"\xff"),
-    "unregistered id behind a condition": lambda root: (root / "src/extra.py").write_text(
-        "self.callsite_id = 'writer' if live else name or 'stray'"),
-    "id built from parts": lambda root: (root / "src/extra.py").write_text("call(callsite_id=f'writer-{arm}')"),
+    **{f"unregistered id: {form}": lambda root, code=code: (root / "src/extra.py").write_text(code)
+       for form, code in STATED.items()},
     "stale grandfathered id": lambda root: (root / "src/writer.py").write_text(""),
     "delegated registry missing": lambda root: (root / "callsites.yaml").unlink(),
     "delegated registry empty": lambda root: (root / "callsites.yaml").write_text("callsites: []"),
     "delegated registry renamed": lambda root: (root / "callsites.yaml").write_text("sites: [{id: delegated-site}]"),
-    "not this repository's Git": lambda root: (root / ".git").mkdir(),
+    "a broken Git folder inside another repository": lambda root: (_track(root.parent), (root / ".git").mkdir()),
 }
+
+
+def _track(root: Path) -> None:
+    for command in (["init", "-q"], ["add", "-A"]):
+        subprocess.run(["git", *command], cwd=root, check=True)
 
 
 @pytest.mark.parametrize("name", ROOT_BREAKS)
@@ -363,6 +420,45 @@ def test_no_broken_repository_passes(name: str, tmp_path: Path) -> None:
     change(root)
     root.mkdir(exist_ok=True)
     assert run(cli, documents(cli), tmp_path, [f"app={root}"]) != 0
+
+
+@pytest.mark.parametrize(("file", "function", "sources", "status", "words"), [
+    ("src/gone.py", "run", {"src/a.py": "from app import gone"}, 1, "still names ['gone'], gone with the removal of gone, on lines [1]"),
+    ("src/gone/__init__.py", "run", {"src/a.py": "from src.gone import run"}, 1, "['gone']"),
+    ("bin/job", "run", {"bin/job": "run() {"}, 1, "['run']"),
+    ("src/planned.py", "run", {}, 0, "OK"),
+    ("src/a.py", "run", {"src/a.py": "def ("}, 2, "removal of gone: app/src/a.py cannot be parsed"),
+    ("n/a", "ask_gone", {"src/a.py": "ask_gone()"}, 1, "['ask_gone']"),
+    ("n/a", "ask_gone / run", {}, 2, "names no function of its own, or no file"),
+    ("src/gone.py", "shared_helper", {}, 2, "names no function of its own, or no file"),
+], ids=["its module", "its package", "a script that still defines it", "a kept file that only calls another run",
+        "a kept file beyond the parser", "no file", "a plain name without a file", "only a shared helper"])
+def test_a_removal_is_searched_by_what_the_row_names(
+    file: str, function: str, sources: dict[str, str], status: int, words: str, tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cli = next(cli for cli in CLIS if cli.trees)
+    docs = documents(cli)
+    docs["--registry"]["callsites"][3].update(file=file, function=function)
+    root = plant(tmp_path / "app", {**cli.trees["app"], **sources})
+    assert run(cli, docs, tmp_path, [f"app={root}"]) == status
+    captured = capsys.readouterr()
+    assert words in captured.out + captured.err
+
+
+def test_a_registry_kept_in_the_checkout_does_not_accuse_itself(tmp_path: Path) -> None:
+    cli = next(cli for cli in CLIS if cli.trees)
+    plant(tmp_path, cli.trees["app"])
+    assert run(cli, documents(cli), tmp_path, [f"app={tmp_path}"]) == 0
+
+
+def test_a_checkout_is_listed_by_its_own_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cli = next(cli for cli in CLIS if cli.trees)
+    root = plant(tmp_path / "app", cli.trees["app"])
+    _track(root)
+    (root / "untracked.py").write_text("def (")
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "another index"))
+    assert run(cli, documents(cli), tmp_path, [f"app={root}"]) == 0
 
 
 # ── The boundary itself ─────────────────────────────────────────────────────

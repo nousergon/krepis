@@ -92,7 +92,7 @@ callsites:
     retired_date: 2026-01-01
     repo: app
     file: src/gone.py
-    function: ask_gone / Asker / run -> shared_helper
+    function: ask_gone / Asker / run -> LLMClient.shared_helper / gone_helper
     provider: none
     model: none
     transport: none
