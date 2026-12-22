@@ -206,6 +206,23 @@ def test_a_call_traced_and_routed_on_two_sides_of_a_boundary_is_counted_once(
     assert not [key for key in rows if key[1] == "trace" and key[2] == "drafts"]
 
 
+@pytest.mark.parametrize(("later", "kept"), [
+    (timedelta(0), "2030-03-08, 2030-03-09"), (timedelta(days=2), "2030-03-09")], ids=["both days", "one left"])
+@pytest.mark.parametrize("identity", [{"edge": "straddle"}, {}])
+def test_a_router_row_lost_from_the_day_before_does_not_count_its_call_twice(
+        connection, settings, identity, later, kept):
+    history(connection)
+    router(connection, "straddle", at=START - timedelta(seconds=1), spend=5,
+           caller=None if identity else {"trace_id": "t", "span_id": "s"})
+    trace(connection, "s", at=START + timedelta(seconds=1), cost=5, **identity)
+    stored, _ = run(connection, settings)
+    assert [calls(stored, day) for day in (DAY - timedelta(days=1), DAY)] == [1, 0]
+    connection.cursor().execute("DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'straddle'")
+    rows, error = run(connection, settings, now=NOW + later)
+    assert error == f"stored days kept, a source has fewer calls for them than before: {kept}"
+    assert day_rows(rows) == day_rows(stored)
+
+
 def test_a_day_is_the_configured_local_window(connection, settings):
     history(connection)
     for name, at in {"before": START - timedelta(seconds=1), "first": START,
