@@ -23,6 +23,10 @@ JOBS = {
 }
 
 
+def memory(high: int) -> dict[str, str]:
+    return {"high": f"{high}M", "max": f"{high + 5}M"}
+
+
 def document() -> Doc:
     return {
         "deploy": {"product": "example", "root": "/srv/example", "source": {"config": "example/config.yaml"},
@@ -30,16 +34,17 @@ def document() -> Doc:
                    "health": {"commands": [["/usr/bin/systemctl", "start", "krepis-edge-secrets.service"]]}},
         "systemd": {
             "path": ["/usr/local/bin", "/usr/bin", "/bin"],
+            "deploy_memory": memory(90),
             "jobs": {
-                "llm-usage-daily": {"user": "metrics", "on_calendar": "*-*-* 01:15:00 Europe/Paris"},
-                "funded-depth": {"user": "probe", "on_calendar": "*-*-* 11:30:00 UTC"},
-                "model-probe": {"user": "probe", "on_calendar": "*-*-* 12:00:00 UTC"},
-                "spend-export": {"user": "export", "on_calendar": "*-*-* 06:20:00 UTC"},
-                "declared-routes": {"user": "probe", "on_calendar": "Mon *-*-* 07:00:00 UTC"},
-                "edge-secrets": {"user": "root", "on_calendar": "daily"},
+                "llm-usage-daily": {"user": "metrics", "on_calendar": "*-*-* 01:15:00 Europe/Paris", "memory": memory(10)},
+                "funded-depth": {"user": "probe", "on_calendar": "*-*-* 11:30:00 UTC", "memory": memory(20)},
+                "model-probe": {"user": "probe", "on_calendar": "*-*-* 12:00:00 UTC", "memory": memory(30)},
+                "spend-export": {"user": "export", "on_calendar": "*-*-* 06:20:00 UTC", "memory": memory(40)},
+                "declared-routes": {"user": "probe", "on_calendar": "Mon *-*-* 07:00:00 UTC", "memory": memory(50)},
+                "edge-secrets": {"user": "root", "on_calendar": "daily", "memory": memory(60)},
             },
-            "lanes": {"cli-one": {"user": "lane-one", "writable": ["/var/lib/lane-one"]},
-                      "native-one": {"user": "lane-two", "groups": ["native-clients"]}},
+            "lanes": {"cli-one": {"user": "lane-one", "memory": memory(70), "writable": ["/var/lib/lane-one"]},
+                      "native-one": {"user": "lane-two", "memory": memory(80), "groups": ["native-clients"]}},
         },
         "llm_usage": {
             "region": "example-region-1",
@@ -124,15 +129,21 @@ INJECTED = "x\nExecStartPre=+/bin/LEAKED"
     (changed(f"a/{INJECTED}", "deploy", "source", "config"), "deploy.source.config"),
     (changed([f"/bin:{INJECTED}"], "systemd", "path"), "systemd.path"),
     (changed(["/bin/%LEAKED"], "systemd", "path"), "systemd.path"),
-    (changed({"user": INJECTED, "on_calendar": "daily"}, "systemd", "jobs", "edge-secrets"), "user"),
-    (changed({"user": "root", "on_calendar": f"daily {INJECTED}"}, "systemd", "jobs", "edge-secrets"), "on_calendar"),
-    (changed({"user": "a", "groups": [f"b {INJECTED}"]}, "systemd", "lanes", "cli-one"), "groups"),
-    (changed({"user": "a", "writable": ["/LEAKED /etc"]}, "systemd", "lanes", "cli-one"), "writable"),
+    (changed(INJECTED, "systemd", "jobs", "edge-secrets", "user"), "user"),
+    (changed(f"daily {INJECTED}", "systemd", "jobs", "edge-secrets", "on_calendar"), "on_calendar"),
+    (changed([f"b {INJECTED}"], "systemd", "lanes", "cli-one", "groups"), "groups"),
+    (changed(["/LEAKED /etc"], "systemd", "lanes", "cli-one", "writable"), "writable"),
     (changed(f"/var/lib/{INJECTED}", "router_probes", "state_dir"), "state_directory"),
     (changed("/var/lib/LEAKED/../../etc", "router_probes", "state_dir"), "state_directory"),
     (changed("/tmp/LEAKED", "router_probes", "state_dir"), "state_directory"),
     (changed({INJECTED: ["--json"]}, "router_probes", "cli_lanes"), "string_pattern_mismatch"),
     (changed("LEAKED", "systemd", "user"), "extra_forbidden"),
+    (changed(None, "systemd", "jobs", "edge-secrets", "memory"), "jobs.<key>.memory: missing"),
+    (changed(None, "systemd", "lanes", "cli-one", "memory"), "lanes.<key>.memory: missing"),
+    (changed(None, "systemd", "deploy_memory"), "systemd.deploy_memory: missing"),
+    (changed(None, "systemd", "deploy_memory", "high"), "systemd.deploy_memory.high: missing"),
+    (changed("infinity", "systemd", "deploy_memory", "max"), "systemd.deploy_memory.max"),
+    (changed({"high": "2G", "max": "2047M"}, "systemd", "deploy_memory"), "high_above_max"),
     (changed(None, "systemd", "jobs", "spend-export"), "jobs_differ_from_sections"),
     (changed(None, "edge_secrets"), "jobs_differ_from_sections"),
     (changed(None, "systemd", "lanes", "native-one"), "lanes_differ_from_probes"),

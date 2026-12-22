@@ -14,3 +14,7 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 SuccessExitStatus=3
 StateDirectory=router-probes/requests
 StateDirectoryMode=0755
+MemoryHigh=30M
+MemoryMax=35M
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'g=$$(cut -d: -f3 /proc/self/cgroup); echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"'

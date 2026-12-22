@@ -17,3 +17,7 @@ Environment=HOME=/var/cache/example-router-deploy
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/srv/example /etc/systemd/system
+MemoryHigh=90M
+MemoryMax=95M
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'g=$$(cut -d: -f3 /proc/self/cgroup); echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"'

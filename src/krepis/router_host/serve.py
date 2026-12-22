@@ -4,7 +4,7 @@ Nothing here keeps state. ``nousergon_lib.host_release`` installs a release when
 inputs change, restarts the proxy, proves it and rolls back. systemd starts, stops and
 retries the process. A release calls these in order:
 
-- ``prepare`` (root, while its environment is built) generates litellm's Prisma client.
+- ``prepare`` (root, while its environment is built) generates and compiles litellm's Prisma client.
 - ``qualify`` (the router's user, before activation) proves what the start will need.
 - ``migrate`` (the router's user, before activation) brings the key store to this release's schema.
 - ``serve`` (the unit's process) resolves the secrets by SSM name, generates the proxy
@@ -102,7 +102,8 @@ def _run(step: str, argv: list[str], env: Mapping[str, str], *, given: str = "")
 def prepare() -> None:
     """Generate litellm's Prisma client if this environment holds Prisma, whatever the config says:
     a key store can be configured later without a new environment. Safe to repeat."""
-    if importlib.util.find_spec("prisma") is None:
+    prisma = importlib.util.find_spec("prisma")
+    if prisma is None or not prisma.submodule_search_locations:
         log("generate_prisma_client", str(VENV), "not_installed")
         return
     litellm = importlib.util.find_spec("litellm")
@@ -112,6 +113,10 @@ def prepare() -> None:
     _ = os.umask(0o022)  # the router's user reads what root writes here
     _run("generate_prisma_client", [str(VENV / "bin" / "prisma"), "generate", "--schema", str(schema)],
          {**os.environ, **base_environment(tuple(os.environ.get("PATH", os.defpath).split(":")))})
+    # pip can't compile what did not exist yet, and the router's user can't store the result here: without this,
+    # every start compiles the client again and needs far more memory.
+    _run("compile_prisma_client", [sys.executable, "-I", "-m", "compileall", "-q", prisma.submodule_search_locations[0]],
+         os.environ)
 
 
 def _check_groups(path: Path) -> None:

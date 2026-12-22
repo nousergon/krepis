@@ -49,6 +49,7 @@ def document() -> dict[str, object]:
         },
         "systemd": {
             "config_path": "/srv/example/current/config/config.yaml",
+            "deploy_memory": {"high": "90M", "max": "95M"},
             "restart_metric": {
                 "aws": "/usr/bin/aws",
                 "namespace": "Example/Router",
@@ -91,6 +92,13 @@ def test_render_writes_exactly_the_reviewed_units(tmp_path: Path) -> None:
     }
 
 
+def test_a_restart_metric_without_dimensions_is_a_command_that_aws_takes(tmp_path: Path) -> None:
+    """An empty --dimensions: refused at each restart, and nobody sees it, because a failed emit fails nothing."""
+    config = release(tmp_path, _set("systemd.restart_metric", dimensions={}))
+    assert main(["deploy", "--config", str(config), "--render", str(tmp_path / "units")]) == 0
+    assert "--unit Count --region" in (tmp_path / "units" / "litellm-proxy.service").read_text()
+
+
 @pytest.mark.parametrize("text", [
     yaml.safe_dump(_set("router", environment={"LITELLM_MASTER_KEY": "LEAKED"})),
     yaml.safe_dump(_set("router", environment={"leaked key LEAKED": "x"})),
@@ -107,7 +115,6 @@ def test_render_writes_exactly_the_reviewed_units(tmp_path: Path) -> None:
     yaml.safe_dump(_set("systemd.restart_metric", name="A B %n")),
     yaml.safe_dump(_set("systemd.restart_metric", namespace="X\nUser=root")),
     yaml.safe_dump(_set("systemd.restart_metric", dimensions={"Host": "a b"})),
-    yaml.safe_dump(_set("systemd.restart_metric", dimensions={"Result": "ok"})),
     yaml.safe_dump(_set("router", environment={"DISABLE_SCHEMA_UPDATE": "false"})),
     yaml.safe_dump(_set("router.secrets", database_url=None)),
     yaml.safe_dump(_set("systemd", restart_metric=None)),
@@ -116,7 +123,7 @@ def test_render_writes_exactly_the_reviewed_units(tmp_path: Path) -> None:
 ], ids=["shadowed-secret", "bad-key", "unknown-field", "literal-dsn", "broken-yaml", "wrong-int-tag",
         "wrong-timestamp-tag", "user-directive", "empty-user", "region-directive", "input-of-another-release",
         "input-outside-the-release", "metric-specifier", "namespace-directive", "dimension-space",
-        "dimension-collision", "migrations-back-on-at-start", "blank-key-store", "blank-metric",
+        "migrations-back-on-at-start", "blank-key-store", "blank-metric",
         "address-that-is-a-number", "time-that-is-not-a-number"])
 def test_config_check_refuses_a_bad_value_and_never_prints_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str,
@@ -152,15 +159,16 @@ def test_a_refused_argument_is_not_repeated(capsys: pytest.CaptureFixture[str]) 
     assert "LEAKED" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("section, field", [("router", "user"), ("systemd", "deploy_memory")])
 def test_a_missing_field_is_refused_by_name(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], section: str, field: str,
 ) -> None:
     doc = document()
-    del cast("dict[str, object]", doc["router"])["user"]
+    del cast("dict[str, object]", doc[section])[field]
     config = release(tmp_path, doc)
     with pytest.raises(SystemExit):
         main(["config", "check", "--config", str(config)])
-    assert "router.user: missing" in capsys.readouterr().err
+    assert f"{section}.{field}: missing" in capsys.readouterr().err
 
 
 class Exec(Exception):
@@ -341,6 +349,8 @@ def test_prepare_generates_the_client_inside_the_environment_and_reports_a_failu
     monkeypatch.syspath_prepend(tmp_path / "lib")
     assert main(["prepare"]) == exit_code
     assert calls.read_text() == f"prisma generate {tmp_path / 'prisma' / 'binaries'}\n"
+    # Compiled here: the router's user can't, and would do it again in memory at each start.
+    assert len(list((tmp_path / "lib" / "prisma" / "__pycache__").glob("*.pyc"))) == int(exit_code == 0)
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])
