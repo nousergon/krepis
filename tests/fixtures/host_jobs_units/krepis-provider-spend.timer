@@ -1,0 +1,10 @@
+[Unit]
+Description=LLM provider's billed month
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=90
+
+[Install]
+WantedBy=timers.target

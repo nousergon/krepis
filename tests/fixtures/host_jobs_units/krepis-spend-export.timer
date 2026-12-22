@@ -1,0 +1,10 @@
+[Unit]
+Description=Router spend export
+
+[Timer]
+OnCalendar=*-*-* 06:20:00 UTC
+Persistent=true
+RandomizedDelaySec=90
+
+[Install]
+WantedBy=timers.target

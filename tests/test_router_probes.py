@@ -121,7 +121,7 @@ def _settings(tmp_path, registry=REGISTRY, **over):
            "spend_export_prefix": "spend", "state_dir": str(tmp_path / "state"), "request_timeout_s": 5,
            **over}
     path = tmp_path / "settings.yaml"
-    path.write_text(yaml.safe_dump(doc))
+    path.write_text(yaml.safe_dump({"router_probes": doc}))
     lanes = [*over.get("cli_lanes", {}), *([over["native_lane"]["agent_id"]] if "native_lane" in over else [])]
     for name in ("requests", "results", "spend", *(f"results/{lane}" for lane in lanes)):
         (tmp_path / "state" / name).mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -245,7 +245,7 @@ def _export_case(spend, **kw):
 def _bad_config(module):
     def run(tmp_path):
         bad = tmp_path / "bad.yaml"
-        bad.write_text(yaml.safe_dump({"region": "us-east-1"}))
+        bad.write_text(yaml.safe_dump({"router_probes": {"region": "us-east-1"}}))
         argv = ["--config", str(bad)] + (["publish"] if module is host else [])
         return module.main(argv, io=Recorder().io())
     return run

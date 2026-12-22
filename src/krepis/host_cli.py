@@ -17,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields
+from krepis.strict_config import yaml_document
 
 
 class _Deployment(Protocol):
@@ -28,6 +29,14 @@ class _Deployment(Protocol):
 
 
 D = TypeVar("D", bound=_Deployment)
+
+
+def section(path: Path, name: str) -> object:
+    """One package's section of a host configuration file, whose others it does not read."""
+    document = yaml_document(path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict) or name not in document:
+        raise ValueError(f"the config has no {name} section")
+    return cast("dict[str, object]", document)[name]
 
 
 def arguments(prog: str, description: str | None, *, commands: Sequence[str] = (),

@@ -52,11 +52,11 @@ row = {"status": "active", "reachable_from": ["ec2"], "model": "m", "route": "eg
 (root / "registry.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one", "two"]}, "models": [
     {**row, "id": "one", "provider": "p1", "upstream_host": "localhost"},
     {**row, "id": "two", "provider": "anthropic", "endpoints": {"anthropic": proxy}}]}))
-(root / "settings.yaml").write_text(yaml.safe_dump({
+(root / "settings.yaml").write_text(yaml.safe_dump({"router_probes": {
     "region": "us-east-1", "exec_context": "ec2", "registry_path": str(root / "registry.yaml"),
     "router_url": "https://localhost:1", "router_credential_secret": "SMOKE_KEY", "metrics_dsn_parameter": "/x/DSN",
     "results_bucket": "bucket-x", "funded_depth_prefix": "fd", "spend_export_prefix": "spend", "state_dir": str(root),
-    "request_timeout_s": 5}))
+    "request_timeout_s": 5}}))
 for name in ("requests", "spend"):
     (root / name).mkdir(mode=0o755)
 environment = {"PATH": os.environ["PATH"], "HOME": str(root), "SMOKE_KEY": "x", "ALPHA_ENGINE_SECRETS_SOURCE": "env",

@@ -21,7 +21,9 @@ The site needs::
 
 Run it as root from one oneshot unit, on a timer and at each deploy::
 
-    python -m krepis.edge_secrets --config edge-secrets.yaml   # 0 served, 2 refused
+    python -m krepis.edge_secrets --config config.yaml   # 0 served, 2 refused
+
+The config is the file's ``edge_secrets`` section. ``krepis.host_jobs`` renders the unit.
 
 ``reload_command`` should also start a stopped nginx: ``systemctl reload-or-restart
 nginx``. Keep the site's ``error_log`` at ``warn`` or above: at ``info`` nginx logs the
@@ -71,11 +73,11 @@ from secrets import token_hex
 from typing import Annotated, TypeVar, cast
 from urllib.parse import urlsplit
 
-import yaml
 from pydantic import Field, StringConstraints, field_validator
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel, UnitPath
+from krepis.host_cli import section
 from krepis.safe_errors import start_logging
 
 #: RFC 6750 ``b64token``. No character in it can end or interpolate an nginx quoted
@@ -336,7 +338,7 @@ def apply(path: Path) -> bool:
 
 
 def _load(path: Path) -> Config:
-    return Config.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    return Config.model_validate(section(path, "edge_secrets"))
 
 
 def main(argv: list[str] | None = None) -> int:

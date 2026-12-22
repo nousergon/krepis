@@ -101,7 +101,7 @@ class Edge:
         return edge_secrets.main(["--config", str(self.path)])
 
     def configure(self, **changes):
-        self.path.write_text(yaml.safe_dump({**self.document, **changes}))
+        self.path.write_text(yaml.safe_dump({"edge_secrets": {**self.document, **changes}}))
 
     def run(self, command):
         self.calls.append(command[0])
@@ -520,7 +520,7 @@ def test_a_second_run_waits_for_the_first_and_reads_its_config_then(edge, monkey
     threads[1].join(0.2)
     assert threads[1].is_alive()
     newer = edge.root / "newer.yaml"
-    newer.write_text(yaml.safe_dump({**edge.document, "consumers": edge.document["consumers"][:1]}))
+    newer.write_text(yaml.safe_dump({"edge_secrets": {**edge.document, "consumers": edge.document["consumers"][:1]}}))
     newer.replace(edge.path)
     release.set()
     for thread in threads:

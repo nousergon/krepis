@@ -1,0 +1,188 @@
+"""The units of the scheduled host jobs, rendered from one configuration file per product."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from krepis.host_jobs import main
+
+UNITS = Path(__file__).with_name("fixtures") / "host_jobs_units"
+Doc = dict[str, Any]
+DEPLOY = {"example-deploy.service", "example-deploy.timer"}
+JOBS = {
+    "llm_usage": {"llm-usage-daily", "provider-spend"},
+    "router_probes": {"funded-depth", "model-probe", "spend-export"},
+    "edge_secrets": {"edge-secrets"},
+}
+
+
+def document() -> Doc:
+    return {
+        "deploy": {"product": "example", "root": "/srv/example", "source": {"config": "example/config.yaml"},
+                   "enable": ["not read here"],
+                   "health": {"commands": [["/usr/bin/systemctl", "start", "krepis-edge-secrets.service"]]}},
+        "systemd": {
+            "path": ["/usr/local/bin", "/usr/bin", "/bin"],
+            "jobs": {
+                "llm-usage-daily": {"user": "metrics", "on_calendar": "*-*-* 01:15:00 Europe/Paris"},
+                "provider-spend": {"user": "billing", "on_calendar": "hourly"},
+                "funded-depth": {"user": "probe", "on_calendar": "*-*-* 11:30:00 UTC"},
+                "model-probe": {"user": "probe", "on_calendar": "*-*-* 12:00:00 UTC"},
+                "spend-export": {"user": "export", "on_calendar": "*-*-* 06:20:00 UTC"},
+                "edge-secrets": {"user": "root", "on_calendar": "daily"},
+            },
+            "lanes": {"cli-one": {"user": "lane-one", "writable": ["/var/lib/lane-one"]},
+                      "native-one": {"user": "lane-two", "groups": ["native-clients"]}},
+        },
+        "llm_usage": {
+            "region": "example-region-1",
+            "daily": {"dsn_parameter": "/example/dsn", "table": "x.day", "trace_table": "x.trace", "timezone": "UTC",
+                      "retention_days": 30, "export": {"bucket": "example", "key": "table.json"}},
+            "provider_spend": {"key_parameter": "/example/key", "reading": {"bucket": "example", "key": "spend.json"},
+                               "lock_file": "/var/lib/provider-spend/lock"},
+        },
+        "router_probes": {
+            "region": "us-east-1", "exec_context": "ec2", "registry_path": "/srv/example/current/config/models.yaml",
+            "router_url": "https://example.net:8443", "router_credential_secret": "PROBE",
+            "metrics_dsn_parameter": "/example/dsn", "results_bucket": "example", "funded_depth_prefix": "depth",
+            "spend_export_prefix": "spend", "state_dir": "/var/lib/router-probes", "request_timeout_s": 60,
+            "cli_lanes": {"cli-one": ["--json"]},
+            "native_lane": {"agent_id": "native-one", "client_root": "/srv/native", "client": "client:Client",
+                            "socket": "/run/native.sock"},
+        },
+        "edge_secrets": {
+            "region": "example-region-1", "consumers": [{"name": "alpha", "parameter": "/example/alpha"}],
+            "upstream_parameter": "/example/up", "directory": "/etc/nginx/edge",
+            "status_url": "http://127.0.0.1:81/generation", "test_command": ["nginx", "-t"],
+            "reload_command": ["systemctl", "reload-or-restart", "nginx"],
+        },
+    }
+
+
+def changed(value: object, *where: str) -> Doc:
+    """The document with one value replaced, or removed when *value* is None."""
+    doc = document()
+    target = doc
+    for key in where[:-1]:
+        target = target[key]
+    if value is None:
+        del target[where[-1]]
+    else:
+        target[where[-1]] = value
+    return doc
+
+
+def only(section: str) -> Doc:
+    """The file of a folder that holds one package."""
+    doc = document()
+    for other in JOBS.keys() - {section}:
+        del doc[other]
+        for job in JOBS[other]:
+            del doc["systemd"]["jobs"][job]
+    if section != "router_probes":
+        del doc["systemd"]["lanes"]
+    return doc
+
+
+def write(tmp_path: Path, doc: Doc) -> Path:
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    return path
+
+
+def render(tmp_path: Path, doc: Doc) -> dict[str, str]:
+    units = tmp_path / "units"
+    assert main(["deploy", "--config", str(write(tmp_path, doc)), "--render", str(units)]) == 0
+    return {path.name: path.read_text() for path in units.iterdir()}
+
+
+def test_a_changed_unit_is_seen_in_review(tmp_path: Path) -> None:
+    """A wrong user, limit, order or missing timer that nobody looked at."""
+    assert render(tmp_path, document()) == {path.name: path.read_text() for path in UNITS.iterdir()}
+
+
+@pytest.mark.parametrize("section", JOBS)
+def test_a_folder_with_one_package_gets_its_own_jobs_and_a_deployer(tmp_path: Path, section: str) -> None:
+    """A second product rendering, and so taking over, the units of the first."""
+    names = render(tmp_path, only(section)).keys()
+    steps = {name for name in names if name.startswith("krepis-model-probe-")}
+    assert names - steps == DEPLOY | {f"krepis-{job}.{kind}" for job in JOBS[section] for kind in ("service", "timer")}
+    assert bool(steps) == (section == "router_probes")
+
+
+INJECTED = "x\nExecStartPre=+/bin/LEAKED"
+
+
+@pytest.mark.parametrize("doc, where", [
+    (changed(INJECTED, "deploy", "product"), "deploy.product"),
+    (changed(f"/srv/{INJECTED}", "deploy", "root"), "deploy.root"),
+    (changed(f"a/{INJECTED}", "deploy", "source", "config"), "deploy.source.config"),
+    (changed([f"/bin:{INJECTED}"], "systemd", "path"), "systemd.path"),
+    (changed(["/bin/%LEAKED"], "systemd", "path"), "systemd.path"),
+    (changed({"user": INJECTED, "on_calendar": "daily"}, "systemd", "jobs", "edge-secrets"), "user"),
+    (changed({"user": "root", "on_calendar": f"daily {INJECTED}"}, "systemd", "jobs", "edge-secrets"), "on_calendar"),
+    (changed({"user": "a", "groups": [f"b {INJECTED}"]}, "systemd", "lanes", "cli-one"), "groups"),
+    (changed({"user": "a", "writable": ["/LEAKED /etc"]}, "systemd", "lanes", "cli-one"), "writable"),
+    (changed(f"/var/lib/{INJECTED}", "router_probes", "state_dir"), "state_directory"),
+    (changed("/var/lib/LEAKED/../../etc", "router_probes", "state_dir"), "state_directory"),
+    (changed("/tmp/LEAKED", "llm_usage", "provider_spend", "lock_file"), "state_directory"),
+    (changed("/var/lib/LEAKED", "llm_usage", "provider_spend", "lock_file"), "state_directory"),
+    (changed({INJECTED: ["--json"]}, "router_probes", "cli_lanes"), "string_pattern_mismatch"),
+    (changed("LEAKED", "systemd", "user"), "extra_forbidden"),
+    (changed(None, "systemd", "jobs", "spend-export"), "jobs_differ_from_sections"),
+    (changed(None, "edge_secrets"), "jobs_differ_from_sections"),
+    (changed(None, "systemd", "lanes", "native-one"), "lanes_differ_from_probes"),
+    (changed([["/usr/bin/true"]], "deploy", "health", "commands"), "edge_not_started_at_deploy"),
+])
+def test_a_value_that_could_change_a_unit_or_lose_a_job_is_refused_and_not_repeated(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], doc: Doc, where: str) -> None:
+    with pytest.raises(SystemExit) as refused:
+        main(["config", "check", "--config", str(write(tmp_path, doc))])
+    error = capsys.readouterr().err
+    assert refused.value.code == 2 and where in error and "LEAKED" not in error
+
+
+def test_a_job_scheduled_twice_is_refused(tmp_path: Path) -> None:
+    """The first of two schedules for one job silently lost."""
+    path = write(tmp_path, document())
+    path.write_text(path.read_text().replace("    spend-export:", "    spend-export: {user: a, on_calendar: daily}\n    spend-export:"))
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(path)])
+
+
+def test_a_mistyped_command_line_is_refused_and_not_repeated(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as refused:
+        main(["config", "check", "--config", "x", "sk-LEAKED"])
+    assert refused.value.code == 2 and "LEAKED" not in capsys.readouterr().err
+
+
+def test_every_rendered_command_is_one_its_program_takes(tmp_path: Path) -> None:
+    """A package renaming a command that a unit still calls, seen only as a failed unit on the host."""
+    commands = [line.split(" -m ")[1].split() for text in render(tmp_path, document()).values()
+                for line in text.splitlines() if line.startswith("ExecStart=")]
+    ours = [argv for argv in commands if argv[0].startswith("krepis.")]
+    assert len(ours) == len(commands) - 1  # the deployer is nousergon-lib's
+    for argv in ours:  # the configuration does not exist here: refused after the command line, not at it
+        done = subprocess.run([sys.executable, "-m", *argv], capture_output=True, text=True, check=False)
+        assert done.returncode == 2 and "usage:" not in done.stderr, argv
+
+
+@pytest.mark.skipif(not shutil.which("systemd-analyze"), reason="needs systemd")
+def test_systemd_accepts_every_unit_without_a_warning(tmp_path: Path) -> None:
+    """A misspelt setting or schedule, which systemd skips with only a log line."""
+    root = tmp_path / "root"
+    python = root / "current/venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(shutil.which("true") or "/bin/true")
+    units = render(tmp_path, changed(str(root), "deploy", "root"))
+    done = subprocess.run(["systemd-analyze", "verify", *(str(tmp_path / "units" / name) for name in units)],
+                          capture_output=True, text=True, check=False, env={**os.environ, "SYSTEMD_LOG_LEVEL": "warning"})
+    ours = [line for line in done.stderr.splitlines() if "krepis-" in line or "example-" in line]
+    assert (done.returncode, ours) == (0, []), done.stderr

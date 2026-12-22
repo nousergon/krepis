@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 from typing import Annotated, Optional
 
-import yaml
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -20,6 +19,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+from krepis.host_cli import section
 
 #: An https origin with no path: the router's authenticated edge.
 Origin = Annotated[str, StringConstraints(pattern=r"^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$")]
@@ -98,7 +99,7 @@ class RouterProbeSettings(_Strict):
 
     @classmethod
     def load(cls, path: Path) -> RouterProbeSettings:
-        return cls.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+        return cls.model_validate(section(path, "router_probes"))
 
     def export_router_env(self) -> None:
         """Point :mod:`krepis.router` and :mod:`krepis.llm` at this deployment.
