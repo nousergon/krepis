@@ -30,9 +30,11 @@ from pydantic import BaseModel
 from krepis import _registry_check as boundary
 from krepis.callsite_registry import CallsiteRegistryDocument
 from krepis.check_installed_price_card_drift import PricingDocument
+from krepis.check_lambda_custody import CustodyInputs
 from krepis.model_registry import ModelRegistryDocument, NativeMetadata
 from krepis.validate_llm_callsite_registry import CallsiteInputs, NecessityBaseline
 from krepis.validate_llm_model_registry import ModelInputs
+from tests.test_check_lambda_custody import GOOD, stub_lambda
 
 FIXTURES = Path(__file__).parent / "fixtures" / "registry_checks"
 
@@ -103,6 +105,7 @@ CLIS = [
         "--installed": ("price_installed.yaml", PricingDocument),
         "--latest": ("price_latest.yaml", PricingDocument),
     }),
+    Cli("check_lambda_custody", {"--inputs": ("custody_inputs.yaml", CustodyInputs)}),
 ]
 
 
@@ -114,6 +117,11 @@ def _one_json_schema_per_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every refusal builds its model's JSON schema, and the table refuses thousands."""
     build = functools.cache(BaseModel.model_json_schema.__func__)
     monkeypatch.setattr(BaseModel, "model_json_schema", classmethod(build))
+
+
+@pytest.fixture(autouse=True)
+def _lambda_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_lambda(monkeypatch, GOOD)
 
 
 def documents(cli: Cli) -> dict[str, Any]:
