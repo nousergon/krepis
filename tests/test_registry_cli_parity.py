@@ -96,7 +96,7 @@ def test_check_flags_what_its_predecessor_flagged(
             del node[path[-1]]
     trees = {repo: {**files, **case.sources} for repo, files in cli.trees.items()}
     kept = {repo: {name: text for name, text in files.items() if text is not None} for repo, files in trees.items()}
-    rows = by_file["model_registry.yaml"]
+    rows = by_file.get("model_registry.yaml")
     status = run(cli._replace(trees=kept), docs, tmp_path)
     now = capsys.readouterr()
     assert status == (capture["returncode"] if case.status is None else case.status), now.out + now.err
