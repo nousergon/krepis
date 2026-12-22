@@ -628,6 +628,8 @@ class RequestParams(Strict):
     reasoning: Optional[Reasoning] = None
     thinking: Optional[ThinkingSwitch] = None
     cache_control: Optional[bool] = None
+    #: False: the provider keeps no copy of a Responses call. Only for a ``responses/`` model.
+    store: Optional[Literal[False]] = None
 
 
 class ThinkingLevels(Strict):
@@ -1024,8 +1026,8 @@ def api_key_for(entry: RegistryEntryArg, style: str = "value", overrides: Option
 
 
 def extra_body(entry: RegistryEntryArg) -> Optional[RegistryMapping]:  # pyright: ignore[reportExplicitAny]  # see RegistryEntryArg
-    """Extract ``params.reasoning`` and OpenRouter provider pinning into
-    litellm's ``extra_body``, or None.
+    """Extract ``params.reasoning``, ``thinking``, ``store`` and OpenRouter provider
+    pinning into litellm's ``extra_body``, or None.
 
     The string ``"null"`` is treated as absent: it is what a YAML author writes
     meaning "no reasoning", and forwarding it verbatim sends the literal four
@@ -1069,6 +1071,10 @@ def extra_body(entry: RegistryEntryArg) -> Optional[RegistryMapping]:  # pyright
     thinking = params.get("thinking")
     if thinking and thinking != "null":
         result["thinking"] = thinking
+    # A caller may send a whole answer back, with the id of a reasoning item the provider did
+    # not keep: a 404 unless the item also carries its encrypted content.
+    if params.get("store") is False:
+        result.update(store=False, include=["reasoning.encrypted_content"])
     targets_openrouter = (
         entry.get("route") == "openrouter"
         or entry.get("upstream_host") == "openrouter.ai"
