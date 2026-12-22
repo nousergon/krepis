@@ -23,10 +23,10 @@ its own host user, so each lane runs as a separate step under that user:
 ``prepare`` and ``publish`` each hold one lock for the whole step. A repeated
 ``publish`` returns the recorded exit code; one that was killed, or that could
 not measure or deliver everything, is done again under the same cycle id. That
-costs a few small API calls per model and never asks a lane. If one that is run again after a
-success cannot read its input, its check stays an error until the next cycle's publish. A lane step claims its cycle with an
-exclusive file before it sends anything, so a second run, a crash or a restart
-never sends twice. With no cycle, or one older than :data:`CYCLE_MAX_AGE`,
+costs a few small API calls per model and never asks a lane. One that refuses
+its input forgets that the cycle was published, so the next one measures again.
+A lane step claims its cycle with an exclusive file before it sends anything,
+so a second run, a crash or a restart never sends twice. With no cycle, or one older than :data:`CYCLE_MAX_AGE`,
 nothing is sent and the check is an error. Each state file is a typed
 document bound to its cycle and lane, in a directory the host gives to that
 lane's user alone.
@@ -47,6 +47,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
@@ -398,6 +399,8 @@ def publish(settings: RouterProbeSettings, io: HostIO, *, api: Callable[..., mp.
             raise Unmeasured("a lane is named like an API model")
         models = [r for r in mp.probe_all(registry, exec_context=context, kinds=("api",), api=api) if r.id not in lanes]
     except Exception as exc:  # noqa: BLE001 - what is owed is unknown: unmeasurable, reported
+        with suppress(OSError, Unmeasured):  # its check turns to error, so no later run may replay a success
+            (_requests(settings) / "published").unlink(missing_ok=True)
         return Account.refused(logger, run_id, exc).finish(io, check_id=mp.CHECK_ID, label=LABEL)
     # A target that gave no answer to grade is unavailable, not failing.
     results = [replace(r, status="unavailable") if r.status == "fail" and not r.measured else r

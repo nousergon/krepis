@@ -362,8 +362,8 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
 
     import boto3  # pyright: ignore[reportMissingTypeStubs]
 
+    from krepis import alert_tiers
     from krepis.agent_slot.metrics import connect_store
-    from krepis.alert_tiers import TIER_PAGE, TIER_TRACKED_ONLY
     from krepis.alerts import publish
     from krepis.secrets import get_secret
 
@@ -385,17 +385,19 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
             raise Unmeasured("the check store did not confirm the write")
 
     def alert(message: str, *, severity: str, source: str, condition: str, details_url: str | None) -> None:
-        # The key's date lets a lasting condition reach the chat once each UTC day. Only the chat's own
-        # receipt holds a repeat: the publish window (0) would also hold one that nobody was told of.
+        # A lasting condition is told once each UTC day, and again when its declared tier changes.
+        tier = alert_tiers.resolve_tier(source, severity).tier
         sent = publish(message, severity=severity, source=source, identity_key=condition, chat_cooldown="key",
-                       dedup_key=f"{condition}:{datetime.now(timezone.utc):%Y-%m-%d}", dedup_window_min=0,
-                       details_url=details_url)
-        # Held by that receipt: the chat has it, or another run is sending it. Taken down: a person closed
-        # this kind while its incident is open. Tracked-only reports telegram.ok but sends no message, and
-        # below the page tier the topic has no reader.
-        if not (sent.chat_cooldown_held or sent.taken_down
-                or (sent.telegram.ok and sent.tier != TIER_TRACKED_ONLY)
-                or (sent.digest is not None and sent.digest.ok) or (sent.sns.ok and sent.tier == TIER_PAGE)):
+                       dedup_key=f"{condition}:{tier}:{datetime.now(timezone.utc):%Y-%m-%d}",
+                       dedup_window_min=CADENCE_MINUTES, details_url=details_url)
+        # With this key the library calls a repeat a duplicate only once the chat has the message, or
+        # when it was tracked-only, which reports telegram.ok but sends none. Cooldown: the chat has it,
+        # or another run is sending it. Taken down: a person closed this kind while its incident is open.
+        # Below the page tier the topic has no reader.
+        chat = sent.tier != alert_tiers.TIER_TRACKED_ONLY and (sent.telegram.ok or sent.dedup_skipped)
+        if not (chat or sent.chat_cooldown_held or sent.taken_down
+                or (sent.digest is not None and sent.digest.ok)
+                or (sent.sns.ok and sent.tier == alert_tiers.TIER_PAGE)):
             raise Unmeasured("no channel a person reads accepted the alert")
 
     def secret(name: str) -> str:

@@ -389,7 +389,8 @@ def test_a_check_the_store_did_not_confirm_is_not_published(tmp_path, monkeypatc
     ({"digest": False}, False),
     ({"telegram": True, "tier": "tracked-only"}, False),  # the library's ok for a message it did not send
     ({"telegram": True, "tier": "tracked-only", "taken_down": True}, True),  # a person closed this kind
-    ({"dedup_skipped": True}, False),  # a publish receipt does not say that a person was told
+    ({"dedup_skipped": True, "tier": "page"}, True),
+    ({"dedup_skipped": True, "tier": "tracked-only"}, False),
     ({"sns": True, "chat_cooldown_held": True}, True),  # a repeat of what a person already has
     ({"event_emitted": True}, False),
 ])
@@ -397,6 +398,7 @@ def test_an_alert_no_person_can_read_is_not_delivered(tmp_path, monkeypatch, sen
     result = alerts.PublishResult(**{k: alerts.ChannelResult(ok=v) if k in ("sns", "telegram", "digest") else v
                                      for k, v in sent.items()})
     monkeypatch.setattr(alerts, "publish", lambda *a, **k: result)
+    monkeypatch.setattr(alerts.alert_tiers, "resolve_tier", lambda *a: alerts.alert_tiers.TierDecision(tier="page", reason="r"))
     account = Account(logging.getLogger("t"), "r")
     live = live_io(RouterProbeSettings.load(_settings(tmp_path)), "x")
     account.deliver("alert", lambda: live.alert("m", severity="warning", source="s", condition="k", details_url=None))
@@ -412,15 +414,15 @@ class _Tomorrow(datetime):
 
 @pytest.mark.chat_cooldown
 @pytest.mark.no_action_gate
-@pytest.mark.parametrize(("tier", "topic_up", "codes", "chats"), [
-    ("page", True, [3, 3, 3], [0, 1, 1]),  # the page topic has a reader, so the first run did tell someone
-    ("page", False, [2, 3, 3], [0, 1, 1]),
-    ("notify-silent", True, [2, 3, 3], [0, 1, 1]),
-    ("tracked-only", True, [2, 2, 2], [0, 0, 0]),
+@pytest.mark.parametrize(("tier", "topic_up", "codes", "chats", "pages"), [
+    ("page", True, [3, 3, 3, 3], [0, 0, 1, 1], 1),  # the page topic has a reader, so the first run did tell someone
+    ("page", False, [2, 2, 3, 3], [0, 0, 1, 1], 0),
+    ("notify-silent", True, [2, 2, 3, 3], [0, 0, 1, 1], 0),
+    ("tracked-only", True, [2, 2, 2, 2], [0, 0, 0, 0], 0),
 ])
 def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_next_day(
-        tmp_path, monkeypatch, fake_boto3_with_s3, tier, topic_up, codes, chats):  # noqa: F811
-    """Through the real publisher: the chat is down for the first run only."""
+        tmp_path, monkeypatch, fake_boto3_with_s3, tier, topic_up, codes, chats, pages):  # noqa: F811
+    """Through the real publisher: the chat is down for the first two runs."""
     fake, _, sns, _, _ = fake_boto3_with_s3
     chat_up, sent, seen = [False], [], []
 
@@ -431,9 +433,11 @@ def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_nex
     monkeypatch.setitem(sys.modules, "boto3", fake)
     monkeypatch.setattr(alerts, "_publish_telegram", chat)
     monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
+    monkeypatch.setattr(alerts, "_muted_topic_arn", lambda arn: "muted")
     monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+    declared = [tier]
     monkeypatch.setattr(alerts.alert_tiers, "resolve_tier",
-                        lambda *a, **k: alerts.alert_tiers.TierDecision(tier=tier, reason="r"))
+                        lambda *a, **k: alerts.alert_tiers.TierDecision(tier=declared[0], reason="r"))
     if not topic_up:
         sns.publish.side_effect = RuntimeError("down")
     settings = RouterProbeSettings.load(_settings(tmp_path))
@@ -442,12 +446,17 @@ def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_nex
     def run():
         io = dataclasses.replace(Recorder().io(), alert=live.alert)
         code = fd.run(settings, io, _router(["alpha", "beta"], {"beta": "unfunded"}), dry_run=False)[1]
-        chat_up[0] = True
         seen.append(len(sent))
+        chat_up[0] = len(seen) > 1
         return code
-    assert ([run() for _ in range(3)], seen) == (codes, chats)
+    paged = lambda: sum(c.kwargs["TopicArn"] != "muted" for c in sns.publish.call_args_list) if topic_up else 0
+    assert ([run() for _ in range(4)], seen, paged()) == (codes, chats, pages)
+    if tier == "tracked-only":  # told once the tier says so, the same day
+        declared[0] = "page"
+        assert (run(), seen[-1], paged()) == (EXIT_FINDING, 1, 1)
+        return
     monkeypatch.setattr(_common, "datetime", _Tomorrow)
-    assert (run(), seen[-1]) == (codes[-1], 2 * chats[-1])
+    assert (run(), seen[-1], paged()) == (codes[-1], 2 * chats[-1], 2 * pages)
 
 
 @pytest.mark.parametrize("cli", ["funded_depth", "spend_export"])
@@ -746,6 +755,15 @@ def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path, cli):
     # A probe cycle has one check; the export publishes the same one again.
     assert len(rec.checks) == (1 if cli == "model_probe" else 2)
     assert len({(c["status"], c["summary"]) for c in rec.checks}) == 1
+
+
+def test_a_publish_refused_after_a_success_is_followed_by_one_that_measures(tmp_path, monkeypatch):
+    lanes, client = Lanes(tmp_path), Native()
+    assert (lanes.prepare(), lanes.agent(), lanes.native(client), lanes.publish()[0]) == (0, 0, 0, 0)
+    with monkeypatch.context() as broken:
+        broken.setattr(host, "read_state", _raise)
+        _input_error(lanes)
+    assert lanes.publish()[:2] == (0, "ok") and len(client.sent) == 1
 
 
 @pytest.mark.parametrize("lane", ["published", "cycle", "lock"])
