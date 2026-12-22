@@ -103,7 +103,7 @@ def test_every_declared_prerequisite_is_still_executed_and_names_its_users():
 
 def test_every_consumer_answers_for_every_prerequisite():
     doc = _manifest()
-    required = {name for name, spec in doc["runtime_prerequisites"].items() if not spec.get("host_only")}
+    required = set(doc["runtime_prerequisites"])
     assert doc["consumers"], "consumers.yaml declares no consumers — the consumer suite would run nothing"
     for consumer in doc["consumers"]:
         missing = required - set(consumer["provides"])
@@ -114,13 +114,6 @@ def test_every_consumer_answers_for_every_prerequisite():
         )
         for key in ("repo", "python", "requirements", "test"):
             assert consumer.get(key), f"{consumer.get('repo')} is missing `{key}`"
-
-
-def test_a_host_only_prerequisite_is_run_by_host_packages_alone():
-    for name, spec in _manifest()["runtime_prerequisites"].items():
-        if spec.get("host_only"):
-            outside = [m for m in spec["used_by"] if not m.startswith(("krepis.agent_slot.", "krepis.router_host."))]
-            assert not outside, f"{name} is host_only but {outside} can run in a consumer"
 
 
 def test_a_prerequisite_is_pinned_or_explicitly_preinstalled():

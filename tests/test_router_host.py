@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -15,7 +14,6 @@ import pytest
 import yaml
 
 from krepis import reconcile_litellm_config
-from krepis.check_router_config_provenance import ProvenanceError
 from krepis.router_host import serve as host
 from krepis.router_host.__main__ import main
 from krepis.router_host.settings import Deployment
@@ -129,7 +127,8 @@ def capture_exec(calls: list[tuple[str, list[str], dict[str, str]]]) -> Callable
 
 
 def stub_generation(monkeypatch: pytest.MonkeyPatch, root: Path, *, ok: bool) -> None:
-    def regenerate() -> bool:
+    def regenerate(*, installed: bool) -> bool:
+        assert installed  # a release has no Git repository to read a committed registry from
         if ok:
             target = root / "litellm"
             target.mkdir(parents=True, exist_ok=True)
@@ -177,19 +176,22 @@ def test_serve_refuses_when_a_configured_secret_does_not_resolve(
     assert refused.value.__cause__ is None and refused.value.__context__ is None
 
 
-def test_serve_degrades_only_to_the_last_stamped_config_when_generation_fails(
+def test_serve_degrades_only_to_a_complete_generated_config_when_generation_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stub_generation(monkeypatch, tmp_path, ok=False)
     deployment = router(tmp_path)
-    with pytest.raises(host.Refused, match="no stamped config"):
+    with pytest.raises(host.Refused, match="can be reused"):
         host.serve(deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec([]))
     last = tmp_path / "litellm" / reconcile_litellm_config.CONFIG_FILENAME
     last.parent.mkdir(parents=True)
-    last.write_text("general_settings: {}\n")
-    with pytest.raises(host.Refused, match="no stamped config"):  # its age could not be told
-        host.serve(deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec([]))
-    last.write_text("general_settings: {x_registry_provenance: {registry_sha256: abc}}\n")
+    for unusable in ("", "model_list: [{}]\ngeneral_settings: {}", "model_list: [{}]\ngeneral_settings: {x_registry_provenance: true}",
+                     "model_list: [{}]\ngeneral_settings: {x_registry_provenance: {git_sha: abc}}",
+                     "general_settings: {x_registry_provenance: {registry_sha256: abc}}", "[broken"):
+        last.write_text(unusable)
+        with pytest.raises(host.Refused, match="can be reused"):
+            host.serve(deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec([]))
+    last.write_text("model_list: [{}]\ngeneral_settings: {x_registry_provenance: {registry_sha256: abc}}\n")
     calls: list[tuple[str, list[str], dict[str, str]]] = []
     with pytest.raises(Exec):
         host.serve(deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec(calls))
@@ -249,16 +251,17 @@ def test_serve_refuses_a_key_store_that_litellm_could_not_open(
 
 
 class Host:
-    """A host whose systemd, provenance check and generator are scripted."""
+    """A host with the reconcile unit's three commands; systemd and the generator are scripted."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
         self.deployment = router(root)
-        self.pid = os.getpid()
-        self.listens = True
         self.freshness = 0
-        self.stopped: list[int] = []
-        self.killed: list[int] = []
-        self.on_stop: Callable[[], None] = lambda: None
+        self.restarts = 0
+        self.on_restart: Callable[[], None] = self.start
+        self.directory = root / "litellm"
+        self.runtime = root / "runtime"
+        self.runtime.mkdir()
+        monkeypatch.setenv("RUNTIME_DIRECTORY", str(self.runtime))
         stub_generation(monkeypatch, root, ok=True)
         for name in ("models.yaml", "provider-rpm.json", "proxy-settings.json"):
             source = root / "release" / name
@@ -268,25 +271,28 @@ class Host:
         def freshness(_path: Path) -> int:
             return self.freshness
 
-        def owns_port(pid: int, port: int) -> bool:
-            return self.listens and (pid, port) == (self.pid, self.deployment.router.listen.port)
+        def new_invocation() -> None:
+            monkeypatch.setattr(host, "RUN_ID", f"start-{self.restarts}")
 
-        def kill(pid: int, number: int) -> None:
-            (self.killed if number == signal.SIGKILL else self.stopped).append(pid)
-            self.on_stop()
-
-        monkeypatch.setattr(host, "main_pid", lambda: self.pid)
-        monkeypatch.setattr(host, "owns_port", owns_port)
-        monkeypatch.setattr(host.os, "kill", kill)
+        self.new_invocation = new_invocation
         monkeypatch.setattr(reconcile_litellm_config, "run_provenance_check", freshness)
 
     def start(self) -> None:
+        self.new_invocation()
         with pytest.raises(Exec):
             host.serve(self.deployment.router, fetch=lambda _name: MASTER_KEY, execve=capture_exec([]))
-        self.pid = os.getpid()
 
-    def reconcile(self) -> int:
-        return host.reconcile(self.deployment, sleep=lambda _s: None)
+    def tick(self) -> int:
+        """One run of the unit: a failed line ends it, and systemd empties the RuntimeDirectory."""
+        request = self.runtime / "restart"
+        try:
+            code = host.reconcile(self.deployment.router)
+            if code == 0 and request.exists():
+                self.restarts += 1
+                self.on_restart()
+            return code or host.reconcile(self.deployment.router, confirm=True)
+        finally:
+            request.unlink(missing_ok=True)
 
 
 def _new_release(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
@@ -294,8 +300,7 @@ def _new_release(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
 
 
 def _new_config(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
-    config = Path(box.deployment.router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME
-    config.write_text("model_list: [changed]\n")
+    (box.directory / reconcile_litellm_config.CONFIG_FILENAME).write_text("model_list: [changed]\n")
 
 
 def _new_port(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
@@ -304,38 +309,63 @@ def _new_port(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
     box.deployment = box.deployment.model_copy(update={"router": moved})
 
 
-@pytest.mark.parametrize("drift", [_new_release, _new_config, _new_port])
-def test_reconcile_stops_an_older_process_and_succeeds_only_on_the_installed_one(
+def _damaged_record(monkeypatch: pytest.MonkeyPatch, box: Host) -> None:
+    (box.directory / host.STARTED_WITH).write_text("")
+
+
+@pytest.mark.parametrize("drift", [_new_release, _new_config, _new_port, _damaged_record])
+def test_reconcile_restarts_once_for_what_is_installed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: Callable[[pytest.MonkeyPatch, Host], None],
 ) -> None:
     box = Host(monkeypatch, tmp_path)
     box.start()
-    assert (box.reconcile(), box.stopped) == (0, [])
+    assert (box.tick(), box.restarts) == (0, 0)
     drift(monkeypatch, box)
-    assert (box.reconcile(), box.stopped) == (1, [box.pid])  # it never ends, not even when killed
-    assert set(box.killed) == {box.pid}
-    box.on_stop = box.start
-    box.killed.clear()
-    assert (box.reconcile(), box.stopped, box.killed) == (0, [box.pid, box.pid], [])
+    assert (box.tick(), box.restarts) == (0, 1)
+    assert (box.tick(), box.restarts) == (0, 1)
 
 
-@pytest.mark.parametrize("recorded", [True, False])
-def test_reconcile_waits_for_a_starting_process_and_never_stops_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: bool,
+def test_a_restart_that_did_not_apply_is_reported_and_never_repeated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The timer starts a stopped proxy and reconciles at once, before serve has written its record."""
+    """The restarted proxy is healthy but still differs; cycling it every tick would be the outage."""
     box = Host(monkeypatch, tmp_path)
-    if recorded:
-        box.start()
-        box.pid += 1  # the record is the previous process's
-    assert (box.reconcile(), box.stopped) == (1, [])
-    waits: list[float] = []
+    box.start()
+    old = box.deployment
+    _new_port(monkeypatch, box)
+    new = box.deployment
 
-    def sleep(seconds: float) -> None:
-        waits.append(seconds)
+    def starts_the_old_settings() -> None:
+        box.deployment = old
         box.start()
+        box.deployment = new
 
-    assert (host.reconcile(box.deployment, sleep=sleep), box.stopped, len(waits)) == (0, [], 1)
+    box.on_restart = starts_the_old_settings
+    assert [box.tick() for _ in range(3)] == [1, 1, 1]
+    assert box.restarts == 1
+    box.on_restart = box.start
+    _new_config(monkeypatch, box)  # what is installed changed, so it is worth another try
+    assert (box.tick(), box.restarts) == (0, 2)
+
+
+def test_a_restart_that_was_interrupted_is_requested_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    box = Host(monkeypatch, tmp_path)
+    box.start()
+    _new_port(monkeypatch, box)
+    assert host.reconcile(box.deployment.router) == 0
+    (box.runtime / "restart").unlink()  # the unit was stopped before it restarted the proxy
+    assert (box.tick(), box.restarts) == (0, 1)
+
+
+def test_a_release_installed_during_a_run_is_not_reported_as_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    box = Host(monkeypatch, tmp_path)
+    box.start()
+    assert host.reconcile(box.deployment.router) == 0
+    _new_release(monkeypatch, box)  # confirm starts from the new one
+    assert host.reconcile(box.deployment.router, confirm=True) == 1
+    assert (box.tick(), box.restarts) == (0, 1)
 
 
 def test_reconcile_restores_a_deleted_config_without_a_restart(
@@ -343,100 +373,85 @@ def test_reconcile_restores_a_deleted_config_without_a_restart(
 ) -> None:
     box = Host(monkeypatch, tmp_path)
     box.start()
-    (Path(box.deployment.router.config_dir) / reconcile_litellm_config.CONFIG_FILENAME).unlink()
-    assert (box.reconcile(), box.stopped) == (0, [])
+    (box.directory / reconcile_litellm_config.CONFIG_FILENAME).unlink()
+    assert (box.tick(), box.restarts) == (0, 0)
 
 
-def test_reconcile_keeps_the_running_process_when_a_stale_config_cannot_be_regenerated(
+def test_reconcile_keeps_the_running_proxy_when_a_stale_config_cannot_be_regenerated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     box = Host(monkeypatch, tmp_path)
     box.start()
     box.freshness = 1
     stub_generation(monkeypatch, tmp_path, ok=False)
-    assert (box.reconcile(), box.stopped) == (1, [])
+    assert (box.tick(), box.restarts) == (1, 0)
 
 
-def test_the_supervised_process_is_the_one_systemd_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    systemctl = tmp_path / "systemctl"
-    systemctl.write_text('#!/bin/sh\n[ "$*" = "show litellm-proxy.service -p MainPID --value" ] && echo 4242\n')
-    systemctl.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
-    assert host.main_pid() == 4242
-
-
-@pytest.mark.parametrize("fault, code", [
-    ({"listens": False}, 1),  # another process holds the port, or litellm is still starting or failing to
-    ({"pid": 0}, 1),
-    ({"freshness": 2}, 2),
-])
-def test_reconcile_never_reports_success_or_restarts_when_litellm_does_not_serve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: dict[str, object], code: int,
-) -> None:
-    box = Host(monkeypatch, tmp_path)
-    box.start()
-    for name, value in fault.items():
-        setattr(box, name, value)
-    assert (box.reconcile(), box.stopped) == (code, [])
-
-
-@pytest.mark.parametrize("error", [
-    FileNotFoundError("systemctl"), subprocess.TimeoutExpired("systemctl", 15), ProvenanceError("denied")])
-def test_reconcile_reports_unknown_when_the_process_cannot_be_examined(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: Exception,
-) -> None:
-    box = Host(monkeypatch, tmp_path)
-    box.start()
-
-    def main_pid() -> int:
-        raise error
-
-    monkeypatch.setattr(host, "main_pid", main_pid)
-    assert (box.reconcile(), box.stopped) == (2, [])
-    assert json.loads(capsys.readouterr().err.splitlines()[-1])["outcome"] == "could_not_run"
-
-
-def test_a_port_counts_only_for_the_process_that_listens_on_it() -> None:
-    with socket.create_server(("127.0.0.1", 0)) as server:
-        port = cast(int, server.getsockname()[1])
-        assert host.owns_port(os.getpid(), port)
-        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as other:
-            assert not host.owns_port(other.pid, port)
-            _ = other.communicate(b"\n")
-        assert not host.owns_port(other.pid, port)  # it exited
-    assert not host.owns_port(os.getpid(), port)
-
-
-def test_reconcile_applies_a_new_release_without_a_git_repository(
+def test_a_degraded_start_fails_every_run_until_generation_works(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A release directory has no Git repository; generation must not need one to pick up new inputs."""
+    """The reused config can match its inputs exactly, so its freshness never shows the failure."""
+    box = Host(monkeypatch, tmp_path)
+    (box.directory).mkdir()
+    (box.directory / reconcile_litellm_config.CONFIG_FILENAME).write_text(
+        "model_list: [{}]\ngeneral_settings: {x_registry_provenance: {registry_sha256: abc}}\n")
+    stub_generation(monkeypatch, tmp_path, ok=False)
+    box.start()
+    assert [box.tick(), box.tick()] == [1, 1]
+    assert box.restarts == 0
+    stub_generation(monkeypatch, tmp_path, ok=True)
+    assert (box.tick(), box.restarts) == (0, 1)  # generation now gives another config
+
+
+def test_reconcile_reads_the_installed_registry_without_a_git_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     regenerate = reconcile_litellm_config.regenerate_config
     box = Host(monkeypatch, tmp_path)
     box.start()
     monkeypatch.setattr(reconcile_litellm_config, "regenerate_config", regenerate)
-    registry = Path(box.deployment.router.inputs.registry)
-    registry.write_text("models: []\n")
+    fixture = Path(__file__).with_name("router_tools") / "fixtures" / "registry.yaml"
+    Path(box.deployment.router.inputs.registry).write_bytes(fixture.read_bytes())
     box.freshness = 1
-    generated: list[list[str]] = []
-
-    def generate(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        generated.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, "model_list: [new]\n", "")
-
-    monkeypatch.setattr(reconcile_litellm_config.subprocess, "run", generate)
-    box.on_stop = box.start
-    assert (box.reconcile(), box.stopped) == (0, [os.getpid()])
-    assert generated[0][-1] == "--working-tree"  # the installed file; there is no commit to read
+    assert (box.tick(), box.restarts) == (0, 1)
+    config = cast("dict[str, object]", yaml.safe_load(
+        (box.directory / reconcile_litellm_config.CONFIG_FILENAME).read_text()))
+    assert config["model_list"]
 
 
-@pytest.mark.parametrize("config_exists", [True, False])
-def test_reconcile_reports_unknown_when_an_input_is_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_exists: bool,
+@pytest.mark.parametrize("config_exists, fault", [(True, "registry"), (False, "registry"), (True, "provenance")])
+def test_reconcile_reports_unknown_when_it_cannot_examine_its_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], config_exists: bool, fault: str,
 ) -> None:
     box = Host(monkeypatch, tmp_path)
-    if config_exists:
-        box.start()
-    Path(box.deployment.router.inputs.registry).unlink()
-    assert (box.reconcile(), box.stopped) == (2, [])
+    box.start()
+    if fault == "registry":
+        Path(box.deployment.router.inputs.registry).unlink()
+        if not config_exists:
+            (box.directory / reconcile_litellm_config.CONFIG_FILENAME).unlink()
+    box.freshness = 2
+    assert (box.tick(), box.restarts) == (2, 0)
     assert json.loads(capsys.readouterr().err.splitlines()[-1])["outcome"] == "could_not_run"
+
+
+def test_the_proxy_is_ready_only_once_it_listens_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    polls: list[float] = []
+    with socket.create_server(("127.0.0.1", 0)) as server:  # another process holds the port
+        listen = document()["router"]
+        assert isinstance(listen, dict)
+        listen["listen"] = {"host": "127.0.0.1", "port": cast(int, server.getsockname()[1])}
+        settings = Deployment.model_validate({**document(), "router": listen}).router
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as other:
+            monkeypatch.setenv("MAINPID", str(other.pid))
+
+            def sleep(seconds: float) -> None:
+                polls.append(seconds)
+                if len(polls) == 2:
+                    _ = other.communicate(b"\n")
+
+            with pytest.raises(host.Refused, match="exited"):  # so systemd fails the start at once
+                host.ready(settings, sleep=sleep)
+        assert len(polls) == 2
+        monkeypatch.setenv("MAINPID", str(os.getpid()))
+        host.ready(settings, sleep=sleep)
+        assert len(polls) == 2

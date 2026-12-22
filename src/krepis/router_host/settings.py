@@ -96,11 +96,13 @@ class Systemd(StrictModel):
     start_limit_interval_s: PositiveInt = 300
     start_limit_burst: PositiveInt = 5
     restart_s: PositiveInt = 10
-    timeout_start_s: PositiveInt = 30
+    timeout_start_s: PositiveInt = Field(
+        default=600, description="Until litellm listens. Covers a first start, which generates the Prisma client."
+    )
     timeout_stop_s: PositiveInt = Field(default=300, description="How long a stop may drain before litellm is killed.")
     reconcile_minutes: Annotated[int, Field(strict=True, ge=1, le=59)] = 10
     reconcile_dead_man_minutes: PositiveInt = 30
-    reconcile_timeout_s: PositiveInt = Field(default=60, description="Beyond the time a full restart may take.")
+    reconcile_timeout_s: PositiveInt = Field(default=120, description="For its own checks, beyond a full restart.")
     restart_metric: RestartMetric | None = None
 
     @model_validator(mode="after")
@@ -110,13 +112,9 @@ class Systemd(StrictModel):
         return self
 
     @property
-    def restart_window_s(self) -> int:
-        """The longest a restart takes: stop, systemd's delay, start."""
-        return self.timeout_stop_s + self.restart_s + self.timeout_start_s
-
-    @property
     def reconcile_run_s(self) -> int:
-        return self.restart_window_s + self.reconcile_timeout_s
+        """The longest run: a full stop and start of the proxy, plus the checks around it."""
+        return self.timeout_stop_s + self.timeout_start_s + self.reconcile_timeout_s
 
 
 class Deployment(StrictModel):

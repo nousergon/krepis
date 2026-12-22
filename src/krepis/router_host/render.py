@@ -9,6 +9,8 @@ from .settings import Deployment
 
 PROXY_UNIT = "litellm-proxy.service"
 RECONCILE_UNIT = "litellm-config-reconcile"
+#: Written by reconcile to its unit's RuntimeDirectory, which systemd empties after each run.
+RESTART_REQUEST = "restart"
 
 
 def _restart_metric(deployment: Deployment) -> str:
@@ -39,6 +41,7 @@ StartLimitBurst={unit.start_limit_burst}
 Type=simple
 User={router.user}
 ExecStart={command} serve {config}
+ExecStartPost={command} ready {config}
 Restart=always
 RestartSec={unit.restart_s}
 TimeoutStartSec={unit.timeout_start_s}
@@ -47,6 +50,8 @@ TimeoutStopSec={unit.timeout_stop_s}
 [Install]
 WantedBy=multi-user.target
 """
+    # The checks run as the router's user; `+` runs only the restart itself with privileges. Not ExecCondition:
+    # it reads exit codes 1 to 254 as "nothing to do", and a Python crash exits 1.
     reconcile = f"""[Unit]
 Description=LiteLLM config reconcile: regenerate and restart on input change
 After={PROXY_UNIT}
@@ -55,6 +60,9 @@ Wants={PROXY_UNIT}
 [Service]
 Type=oneshot
 ExecStart={command} reconcile {config}
+ExecStart=+/bin/sh -c 'test ! -e "$RUNTIME_DIRECTORY/{RESTART_REQUEST}" || exec systemctl restart {PROXY_UNIT}'
+ExecStart={command} confirm {config}
+RuntimeDirectory={RECONCILE_UNIT}
 User={router.user}
 Group={router.user}
 PrivateTmp=true

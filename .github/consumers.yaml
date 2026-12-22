@@ -20,8 +20,7 @@
 # so tests/test_consumer_suite_manifest.py fails until it is declared here AND
 # every consumer below declares it `provides` it. That is the authoring-time
 # question I738 never asked: "does every consumer's test job and deploy image
-# carry this?" `host_only` answers it for a program that only a krepis host
-# package runs: consumers do not provide it, and a use anywhere else fails.
+# carry this?"
 runtime_prerequisites:
   gitleaks:
     # session_dlp: LLMClient's outbound DLP scan. Absent -> DLP_SCAN_ERROR ->
@@ -38,12 +37,6 @@ runtime_prerequisites:
     # nothing undeclared, not because it needs installing.
     preinstalled: true
     used_by: [krepis.rss_budget]
-  systemctl:
-    # router_host asks systemd which process it supervises. It runs only as a
-    # systemd unit on the router's own host; no consumer runs it.
-    preinstalled: true
-    host_only: true
-    used_by: [krepis.router_host.serve]
 
 # Each consumer's suite runs exactly the way its own CI runs it, with the
 # krepis candidate installed OVER its pinned krepis. `provides` lists the

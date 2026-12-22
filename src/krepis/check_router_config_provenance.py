@@ -78,10 +78,9 @@ def read_stamp(config_path: Path) -> dict[str, str | int | None]:
     except Exception as exc:  # noqa: BLE001
         raise ProvenanceError(f"config is not parseable YAML: {exc}") from exc
 
-    config = cast("dict[str, object]", doc or {})
-    settings = cast("dict[str, object]", config.get("general_settings", {}))
-    stamp = settings.get("x_registry_provenance")
-    if not stamp:
+    settings = cast("dict[str, object]", doc).get("general_settings") if isinstance(doc, dict) else None
+    stamp = cast("dict[str, object]", settings).get("x_registry_provenance") if isinstance(settings, dict) else None
+    if not isinstance(stamp, dict) or not stamp:
         raise ProvenanceError(
             f"{config_path} carries no x_registry_provenance stamp — it predates "
             "provenance stamping, so staleness cannot be determined. Restart the "

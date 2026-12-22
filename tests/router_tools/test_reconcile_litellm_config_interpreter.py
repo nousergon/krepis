@@ -40,8 +40,6 @@ def test_regenerate_config_invokes_gen_python_not_sys_executable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
-    registry = Path(__file__).with_name("fixtures") / "registry.yaml"
-    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry))
     monkeypatch.setattr(r, "GEN_PYTHON", "/fixture/venv/bin/python")
 
     captured_cmd: list[str] = []
@@ -63,8 +61,6 @@ def test_regenerate_config_names_a_missing_interpreter_loudly(
 ) -> None:
     """A missing declared interpreter is a DIFFERENT, louder failure than a"""
     monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
-    registry = Path(__file__).with_name("fixtures") / "registry.yaml"
-    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry))
     monkeypatch.setattr(r, "GEN_PYTHON", "/nonexistent/python")
 
     def _raise_not_found(cmd, **kwargs):  # noqa: ANN001

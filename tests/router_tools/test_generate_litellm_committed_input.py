@@ -123,17 +123,19 @@ def test_provenance_names_the_canonical_path_and_the_committed_sha(
     assert prov["registry_sha256"] != hashlib.sha256(canonical.read_bytes()).hexdigest()
 
 
-def test_reconcile_in_a_checkout_never_reads_local_edits(repo_with_dirty_registry, tmp_path_factory, monkeypatch):
-    """Production regeneration inside a checkout must use the committed registry."""
+def test_the_reconcile_command_refuses_a_registry_outside_git(tmp_path, monkeypatch):
+    """Reading an installed file is a mode a host package asks for; the command keeps the committed default."""
     from krepis import reconcile_litellm_config
 
-    registry = repo_with_dirty_registry / "fixtures" / "LLM_MODEL_REGISTRY.yaml"
-    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry))
-    assert reconcile_litellm_config._registry_args() == []
-    link = tmp_path_factory.mktemp("elsewhere") / "linked.yaml"  # outside any checkout, but its target is a committed file with local edits
-    link.symlink_to(registry)
-    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(link))
-    assert reconcile_litellm_config._registry_args() == []
+    registry = Path(__file__).with_name("fixtures") / "registry.yaml"
+    installed = tmp_path / "LLM_MODEL_REGISTRY.yaml"
+    installed.write_bytes(registry.read_bytes())
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(installed))
+    monkeypatch.setenv("CONFIG_DIR", str(tmp_path / "out"))
+    monkeypatch.setattr("sys.argv", ["reconcile"])
+    assert reconcile_litellm_config.main() == 1
+    assert not (tmp_path / "out" / reconcile_litellm_config.CONFIG_FILENAME).exists()
+    assert reconcile_litellm_config.regenerate_config(installed=True)
 
 
 def test_a_registry_without_models_is_refused(tmp_path, monkeypatch, capsys):

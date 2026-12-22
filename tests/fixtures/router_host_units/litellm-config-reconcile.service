@@ -6,9 +6,12 @@ Wants=litellm-proxy.service
 [Service]
 Type=oneshot
 ExecStart=/srv/example/venv/bin/python -I -m krepis.router_host reconcile --config /etc/example/router.yaml
+ExecStart=+/bin/sh -c 'test ! -e "$RUNTIME_DIRECTORY/restart" || exec systemctl restart litellm-proxy.service'
+ExecStart=/srv/example/venv/bin/python -I -m krepis.router_host confirm --config /etc/example/router.yaml
+RuntimeDirectory=litellm-config-reconcile
 User=router
 Group=router
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=/srv/example/litellm
-TimeoutStartSec=400
+TimeoutStartSec=1020
