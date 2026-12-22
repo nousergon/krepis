@@ -8,6 +8,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import re
 import site
 import socket
 import subprocess
@@ -15,6 +16,7 @@ import threading
 import time
 import venv
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -109,8 +111,11 @@ def store(tmp_path: Path) -> Iterator[Store]:
     router, systemd = doc["router"], doc["systemd"]
     assert isinstance(router, dict) and isinstance(systemd, dict)
     router.update(user=getpass.getuser(), venv=str(environment), listen={"host": "127.0.0.1", "port": port})
-    systemd.update(config_path=str(tmp_path / "config" / "config.yaml"), restart_s=1, timeout_start_s=60)
-    del systemd["restart_metric"]
+    systemd.update(config_path=str(tmp_path / "config" / "config.yaml"), restart_s=1)
+    aws = tmp_path / "aws"
+    aws.write_text(f'#!/bin/sh\necho "$@" >> {tmp_path / "metrics"}\nexit 1\n')  # a refused metric changes nothing
+    aws.chmod(0o755)
+    systemd["restart_metric"].update(aws=str(aws))
     config = release(tmp_path, doc)
     assert main(["deploy", "--config", str(config), "--render", str(tmp_path / "units")]) == 0
 
@@ -137,13 +142,10 @@ def test_the_unit_starts_restarts_recovers_and_stops_cleanly(store: Store, tmp_p
     assert started.returncode == 0, journal()
     assert listening(port)  # start returned only once litellm listened
 
-    # Two restarts at once are one running proxy, and each returned only once it listened.
+    # Two restarts at once end as one new, listening proxy.
     first = show("MainPID")
-    threads = [threading.Thread(target=systemctl, args=("restart", UNIT)) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    with ThreadPoolExecutor() as pool:
+        _ = list(pool.map(lambda _: systemctl("restart", UNIT), range(2)))
     assert show("ActiveState") == "active" and listening(port) and show("MainPID") != first
     assert "drained" in (tmp_path / "drained").read_text()  # litellm was asked to stop, not killed
 
@@ -170,5 +172,7 @@ def test_the_unit_starts_restarts_recovers_and_stops_cleanly(store: Store, tmp_p
     assert systemctl("stop", UNIT).returncode == 0
     assert (show("ActiveState"), show("Result")) == ("inactive", "success")
     assert not listening(port) and not Path("/run/litellm-proxy").exists()
+    results = set(re.findall(r"Result=[a-z-]+", (tmp_path / "metrics").read_text()))
+    assert {"Result=success", "Result=exit-code", "Result=signal"} <= results
     logged = journal()
     assert '"outcome": "failed", "reason": "AccessDeniedException at' in logged and SECRET not in logged

@@ -11,13 +11,21 @@ retries the process. A release calls these in order:
 - ``ready`` (the unit's start) returns once litellm itself listens on its port.
 
 Each key step writes one JSON line to stderr: ``step``, ``target``, ``outcome`` and
-``run_id`` (systemd's ``INVOCATION_ID``). Values are never logged.
+``run_id`` (systemd's ``INVOCATION_ID``). Values are never logged, nor is the output of a
+program run here, which can quote its input: run the logged ``command`` by hand to see it.
+
+One thing outlives a start: the key store, which litellm migrates while it starts. A start
+killed in the middle of a migration (a stop, a crash of the host) leaves that migration marked
+unfinished, and litellm then refuses every start, because it cannot tell whether the change was
+applied. Its log names the migration and the ``prisma migrate resolve`` command to run once a
+person has checked the database.
 """
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -29,9 +37,8 @@ from typing import NoReturn
 
 import yaml
 
-from krepis import generate_litellm_proxy_config
+from krepis import generate_litellm_proxy_config, model_registry
 from krepis.agent_slot.secret_files import ssm_secret
-from krepis.model_registry import EGRESS_PLACEHOLDER_DEFAULT, EGRESS_PLACEHOLDER_ENV
 
 from .render import PROXY_UNIT
 from .settings import Router
@@ -44,6 +51,11 @@ READY_POLL_S = 1.0
 #: Fails unless the generated client loads and its engine runs. An import alone passes with no engine.
 PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.utils import ensure;"
                  " ensure(BINARY_PATHS.query_engine)")
+#: Fails on a deployment litellm refuses. The proxy itself drops such a deployment, and every alias
+#: that points at it, and starts without them.
+LITELLM_LOADS = ("import sys, yaml; from litellm import Router; config = yaml.safe_load(sys.stdin);"
+                 " Router(model_list=config['model_list'], ignore_invalid_deployments=False,"
+                 " **config['router_settings'])")
 
 
 class Refused(Exception):
@@ -67,11 +79,12 @@ def base_environment(path: tuple[str, ...]) -> dict[str, str]:
     return {"HOME": os.path.expanduser("~"), "PATH": ":".join((str(VENV / "bin"), *path)), **prisma_environment()}
 
 
-def _run(step: str, argv: list[str], env: Mapping[str, str]) -> None:
-    """Its output is not kept from the log: neither step that runs a program has resolved a secret."""
-    code = subprocess.run(argv, check=False, stdout=sys.stderr, env=env).returncode
-    log(step, Path(argv[0]).name, "ok" if code == 0 else "failed", exit=code)
-    if code != 0:
+def _run(step: str, argv: list[str], env: Mapping[str, str], *, given: str = "") -> None:
+    done = subprocess.run(argv, check=False, input=given.encode(), stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, env=env)
+    detail = {} if done.returncode == 0 else {"command": shlex.join(argv)}
+    log(step, Path(argv[0]).name, "failed" if detail else "ok", exit=done.returncode, **detail)
+    if detail:
         raise Refused(f"{step} failed")
 
 
@@ -90,23 +103,50 @@ def prepare() -> None:
          {**os.environ, **base_environment(tuple(os.environ.get("PATH", os.defpath).split(":")))})
 
 
+def _check_groups(path: Path) -> None:
+    """Refuse a registry that the generator would turn into a config with models or groups missing."""
+    registry = model_registry.load_registry(path)
+    if len(registry.models) != len(registry.doc.get("models") or []):
+        raise Refused("a registry row has no id, or shares it with another row")
+    if not registry.groups:
+        raise Refused("the registry has no model group")
+    live = registry.live_models_for("api")
+    for number, members in enumerate(registry.groups.values(), 1):
+        if not all(member in registry.models for member in members):
+            raise Refused(f"model group {number} names a model that the registry does not have")
+        if not any(member in live for member in members):
+            raise Refused(f"model group {number} has no model that is in service")
+
+
 def proxy_config(router: Router, folder: Path) -> str:
     """The proxy config that the files in *folder* generate."""
     inputs = router.inputs
     os.environ.update({"LITELLM_PROVIDER_RPM_PATH": str(folder / inputs.provider_rpm),
                        "LITELLM_PROXY_SETTINGS_PATH": str(folder / inputs.proxy_settings)})
-    config = generate_litellm_proxy_config.generate(folder / inputs.registry)
-    if not config["model_list"]:
-        raise Refused("the registry yields no model for the router")
+    _check_groups(folder / inputs.registry)
+    # A release is not a Git checkout: an empty commit id stops the generator from asking git for one.
+    config = generate_litellm_proxy_config.generate(folder / inputs.registry, git_sha="", registry_source="release")
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
+def _litellm_environment(router: Router) -> dict[str, str]:
+    """litellm's environment, apart from its secrets."""
+    return {
+        model_registry.EGRESS_PLACEHOLDER_ENV: model_registry.EGRESS_PLACEHOLDER_DEFAULT,
+        **router.environment,
+        **base_environment(router.path),
+        "AWS_DEFAULT_REGION": router.region,
+    }
+
+
 def qualify(router: Router, folder: Path) -> None:
-    _ = proxy_config(router, folder)
+    config = proxy_config(router, folder)
     log("generate_config", router.inputs.registry, "ok")
+    env, python = _litellm_environment(router), str(VENV / "bin" / "python")
+    _run("check_litellm", [str(VENV / "bin" / "litellm"), "--version"], env)
+    _run("check_litellm_config", [python, "-I", "-c", LITELLM_LOADS], env, given=config)
     if router.secrets.database_url is not None:
-        env = base_environment(router.path)
-        _run("check_prisma_engine", [str(VENV / "bin" / "python"), "-c", PRISMA_ENGINE], env)
+        _run("check_prisma_engine", [python, "-I", "-c", PRISMA_ENGINE], env)
         _run("check_prisma_cli", [str(VENV / "bin" / "prisma"), "--version"], env)
 
 
@@ -132,10 +172,7 @@ def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = 
     _ = config.write_text(proxy_config(router, folder), encoding="utf-8")
     log("generate_config", str(config), "ok")
     env = {
-        EGRESS_PLACEHOLDER_ENV: EGRESS_PLACEHOLDER_DEFAULT,
-        **router.environment,
-        **base_environment(router.path),
-        "AWS_DEFAULT_REGION": router.region,
+        **_litellm_environment(router),
         # litellm copies its migrations here: it may have to add one, and its own package is read-only.
         "LITELLM_MIGRATION_DIR": str(runtime / "migrations"),
         **secrets,

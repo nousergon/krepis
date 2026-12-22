@@ -190,19 +190,35 @@ def _malformed(folder: Path) -> None:
     (folder / "proxy-settings.json").write_text('{"LEAKED": 1}')
 
 
-def _no_models(folder: Path) -> None:
-    (folder / "models.yaml").write_text("model_groups: {}\nmodels: []\n")
+def _registry(
+    change: Callable[[dict[str, list[dict[str, object]]], dict[str, list[str]]], object],
+) -> Callable[[Path], None]:
+    def damage(folder: Path) -> None:
+        path = folder / "models.yaml"
+        doc = yaml.safe_load(path.read_text())
+        change(doc, doc["model_groups"])
+        path.write_text(yaml.safe_dump(doc))
+
+    return damage
 
 
-@pytest.mark.parametrize("damage", [_missing, _malformed, _no_models])
-def test_a_release_whose_config_cannot_be_generated_is_not_qualified(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], damage: Callable[[Path], None],
+@pytest.mark.parametrize("damage", [
+    _missing,
+    _malformed,
+    _registry(lambda doc, _: doc.pop("model_groups")),
+    _registry(lambda _, groups: groups["low"].append("LEAKED")),
+    _registry(lambda _, groups: groups.update(LEAKED=["unavailable-model"])),
+    _registry(lambda doc, _: doc["models"].append({"name": "LEAKED"})),
+    _registry(lambda doc, _: doc["models"].append(doc["models"][0])),
+], ids=["missing-input", "bad-setting", "cut-off-registry", "unknown-member", "group-out-of-service", "row-without-id",
+        "repeated-id"])
+def test_a_release_that_would_serve_fewer_models_is_not_qualified(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], damage: Callable[[Path], None],
 ) -> None:
     config = release(tmp_path)
-    assert main(["qualify", "--config", str(config)]) == 0
     damage(config.parent)
     assert main(["qualify", "--config", str(config)]) == 1
-    assert "LEAKED" not in capsys.readouterr().err
+    assert "LEAKED" not in capfd.readouterr().err
 
 
 @pytest.fixture
@@ -224,12 +240,30 @@ def programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., P
     return install
 
 
-@pytest.mark.parametrize("python, prisma, code", [(0, 0, 0), (1, 0, 1), (0, 1, 1)])
-def test_a_release_with_a_key_store_qualifies_only_if_prisma_runs(
-    tmp_path: Path, programs: Callable[..., Path], python: int, prisma: int, code: int,
+@pytest.mark.parametrize("damage, code", [
+    (lambda _: None, 0),
+    (_registry(lambda doc, _: doc["models"][0].update(rpm="LEAKED")), 1),
+], ids=["good", "row-litellm-refuses"])
+def test_the_real_litellm_must_accept_every_deployment(
+    tmp_path: Path, programs: Callable[..., Path], capfd: pytest.CaptureFixture[str],
+    damage: Callable[[Path], None], code: int,
 ) -> None:
-    programs(python=python, prisma=prisma)
-    assert main(["qualify", "--config", str(release(tmp_path, KEY_STORE))]) == code
+    """The proxy starts without a deployment it refuses, and without every alias of it."""
+    programs(litellm=0, python=0)
+    (tmp_path / "bin" / "python").write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    config = release(tmp_path)
+    damage(config.parent)
+    assert main(["qualify", "--config", str(config)]) == code
+    err = capfd.readouterr().err
+    assert "LEAKED" not in err and '"step": "check_litellm_config"' in err
+
+
+@pytest.mark.parametrize("failing", [None, "litellm", "python", "prisma"])
+def test_a_release_qualifies_only_if_its_programs_run(
+    tmp_path: Path, programs: Callable[..., Path], failing: str | None,
+) -> None:
+    programs(**{name: int(name == failing) for name in ("litellm", "python", "prisma")})
+    assert main(["qualify", "--config", str(release(tmp_path, KEY_STORE))]) == int(failing is not None)
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])

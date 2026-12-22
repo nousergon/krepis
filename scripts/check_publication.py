@@ -14,7 +14,7 @@ PATTERNS = {
     "private key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     "access key identifier": r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
     "Slack identifier": r"\b[CDGTUW][A-Z0-9]{8,13}\b",
-    "deployment hostname": r"https?://(?!example\.(?:com|net|org)(?:[/:]|$))[a-z0-9-]+(?:\.[a-z0-9-]+)+",
+    "deployment hostname": r"https?://(?!(?:example\.(?:com|net|org)|127\.0\.0\.1)(?:[/:]|$))[a-z0-9-]+(?:\.[a-z0-9-]+)+",
     "deployment checkout or software path": r"/(?:home|opt)/[A-Za-z0-9_.-]+",
 }
 
@@ -22,7 +22,8 @@ PATTERNS = {
 def main() -> int:
     tracked = subprocess.check_output([
         "git", "ls-files", "-z", "--", "src/krepis/agent_slot", "tests/test_agent_slot*.py",
-        "src/krepis/host_cli.py", "src/krepis/router_host", "tests/test_router_host.py", "tests/fixtures/router_host_units",
+        "src/krepis/host_cli.py", "src/krepis/router_host", "tests/test_router_host*.py",
+        "tests/fixtures/router_host_units",
     ])
     findings = 0
     for name in tracked.decode().split("\0"):

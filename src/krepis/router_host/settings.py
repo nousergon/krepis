@@ -81,9 +81,6 @@ class RestartMetric(StrictModel):
 class Systemd(StrictModel):
     config_path: UnitPath = Field(description="This file in the active release.")
     restart_s: PositiveInt = 10
-    timeout_start_s: PositiveInt = Field(
-        default=600, description="Until litellm listens, which includes its database migrations."
-    )
     timeout_stop_s: PositiveInt = Field(default=300, description="How long a stop may drain before litellm is killed.")
     restart_metric: RestartMetric | None = None
 

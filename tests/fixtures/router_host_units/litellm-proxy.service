@@ -13,7 +13,7 @@ ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_host serve --
 ExecStartPost=/srv/example/current/venv/bin/python -I -m krepis.router_host ready --config /srv/example/current/config/config.yaml
 Restart=always
 RestartSec=10
-TimeoutStartSec=600
+TimeoutStartSec=90min
 TimeoutStopSec=300
 ExecStopPost=-/usr/bin/aws cloudwatch put-metric-data --namespace Example/Router --metric-name RouterRestart --value 1 --unit Count --dimensions Result=${SERVICE_RESULT},Host=example --region example-region-1
 
