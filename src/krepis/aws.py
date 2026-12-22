@@ -47,7 +47,7 @@ import json as _json
 import logging as _logging
 import random as _random
 import time as _time
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 _DEFAULT_LOGGER = _logging.getLogger(__name__)
 
@@ -155,7 +155,7 @@ def invoke_lambda_with_retry(
     backoff_base: float = _DEFAULT_BACKOFF_BASE,
     backoff_cap: float = _DEFAULT_BACKOFF_CAP,
     retryable_codes: Iterable[str] = DEFAULT_RETRYABLE_INVOKE_CODES,
-    client=None,
+    client: Any = None,  # pyright: ignore[reportExplicitAny] — untyped boto3 SDK boundary
     logger: "_logging.Logger | None" = None,
     label: str = "",
     sleep: Callable[[float], None] = _time.sleep,
@@ -309,10 +309,16 @@ def merge_lambda_environment(
     variables = dict((config.get("Environment") or {}).get("Variables") or {})
     variables.update(updates)
 
+    # AWS's own optimistic concurrency control: passing the RevisionId we just
+    # read makes update_function_configuration REJECT a write if the function
+    # changed in between, so a concurrent environment change is never
+    # overwritten by this read-modify-write. No second concurrency mechanism.
+    write_kwargs = {"RevisionId": config["RevisionId"]} if "RevisionId" in config else {}
     try:
         client.update_function_configuration(
             FunctionName=function_name,
             Environment={"Variables": variables},
+            **write_kwargs,
         )
     except Exception as exc:  # noqa: BLE001
         raise LambdaEnvMergeError(
@@ -495,10 +501,16 @@ def remove_lambda_environment_keys(
             f"{', '.join(unknown)}"
         )
 
+    # AWS's own optimistic concurrency control: supplying the RevisionId we
+    # just read makes update_function_configuration REJECT a write if the
+    # function changed in between, so a concurrent environment change is never
+    # overwritten by this read-modify-write. No second concurrency mechanism.
+    write_kwargs = {"RevisionId": config["RevisionId"]} if "RevisionId" in config else {}
     try:
         client.update_function_configuration(
             FunctionName=function_name,
             Environment={"Variables": variables},
+            **write_kwargs,
         )
     except Exception as exc:  # noqa: BLE001
         raise LambdaEnvMergeError(

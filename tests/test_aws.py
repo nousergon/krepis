@@ -229,7 +229,9 @@ class FakeLambda:
         self.calls.append(("read", FunctionName))
         return {"Environment": {"Variables": dict(self.variables)}}
 
-    def update_function_configuration(self, FunctionName, Environment):  # noqa: N803
+    def update_function_configuration(
+        self, FunctionName, Environment, RevisionId=None  # noqa: N803
+    ):
         if self.write_error:
             raise self.write_error
         self.calls.append(("write", FunctionName))
@@ -249,6 +251,112 @@ class FakeLambda:
         for a in self.aliases:
             if a["Name"] == Name:
                 a["FunctionVersion"] = FunctionVersion
+
+
+class _RevisionAwareLambda(FakeLambda):
+    """A FakeLambda that models AWS's optimistic-concurrency revision check.
+
+    ``get_function_configuration`` returns a COPY (snapshot) of the variables
+    and the revision as of the read; ``update_function_configuration`` records
+    every attempted write and its supplied revision, and rejects a stale
+    revision before mutating — an omitted revision overwrites normally.
+    """
+
+    def __init__(self, variables=None, revision=None, **kwargs):
+        super().__init__(variables, **kwargs)
+        self.revision = revision
+        self.writes = []
+
+    def get_function_configuration(self, FunctionName):  # noqa: N803
+        if self.read_error:
+            raise self.read_error
+        self.calls.append(("read", FunctionName))
+        config = {"Environment": {"Variables": dict(self.variables)}}
+        if self.revision is not None:
+            config["RevisionId"] = self.revision
+        return config
+
+    def update_function_configuration(self, FunctionName, Environment, **kwargs):  # noqa: N803
+        supplied = kwargs.get("RevisionId")
+        self.writes.append({"FunctionName": FunctionName, "RevisionId": supplied})
+        if self.write_error:
+            raise self.write_error
+        if supplied is not None and supplied != self.revision:
+            raise RuntimeError(
+                f"PreconditionFailedException: revision {supplied} is not the "
+                f"current revision {self.revision}"
+            )
+        self.calls.append(("write", FunctionName))
+        self.variables = dict(Environment["Variables"])
+
+
+def _run_env_operation(op, client):
+    """Drive one of the two environment helpers for the concurrency tests."""
+    if op == "merge":
+        return merge_lambda_environment("f", {"A": "new"}, client=client)
+    return remove_lambda_environment_keys("f", ["A"], client=client)
+
+
+_CONCURRENT_OPS = pytest.mark.parametrize(
+    "op",
+    ["merge", "remove"],
+    ids=["merge_lambda_environment", "remove_lambda_environment_keys"],
+)
+
+
+@_CONCURRENT_OPS
+def test_an_environment_changed_since_it_was_read_is_not_overwritten(op):
+    """A concurrent environment change landing between our read and our write
+    must be rejected, not silently overwritten: the stale RevisionId fails."""
+    client = _RevisionAwareLambda({"A": "old"}, revision="r1")
+    original_get = client.get_function_configuration
+    reads = []
+
+    def _racing_get(FunctionName):  # noqa: N803
+        # First (and only) read returns the r1 snapshot; the concurrent
+        # writer then lands OTHER=preserved and advances to r2 before our
+        # write supplies the now-stale r1.
+        config = original_get(FunctionName)
+        reads.append(config)
+        client.variables["OTHER"] = "preserved"
+        client.revision = "r2"
+        return config
+
+    client.get_function_configuration = _racing_get  # type: ignore[method-assign]
+
+    with pytest.raises(LambdaEnvMergeError):
+        _run_env_operation(op, client)
+
+    assert len(reads) == 1
+    assert len(client.writes) == 1
+    assert client.writes[0]["RevisionId"] == "r1"
+    assert client.variables == {"A": "old", "OTHER": "preserved"}
+
+
+@_CONCURRENT_OPS
+def test_an_unchanged_revision_allows_environment_update(op):
+    client = _RevisionAwareLambda({"A": "old"}, revision="r1")
+    _run_env_operation(op, client)
+    assert len(client.writes) == 1
+    assert client.writes[0]["RevisionId"] == "r1"
+    expected = {"A": "new"} if op == "merge" else {}
+    assert client.variables == expected
+
+
+@_CONCURRENT_OPS
+def test_an_absent_revision_allows_environment_update(op):
+    client = _RevisionAwareLambda({"A": "old"}, revision=None)
+    attempted = []
+
+    def _write(function_name, environment):  # accepts only the two args
+        attempted.append((function_name, dict(environment["Variables"])))
+        client.variables = dict(environment["Variables"])
+
+    client.update_function_configuration = _write  # type: ignore[method-assign]
+    _run_env_operation(op, client)
+    assert len(attempted) == 1
+    expected = {"A": "new"} if op == "merge" else {}
+    assert client.variables == expected
 
 
 class TestMergeLambdaEnvironment:
