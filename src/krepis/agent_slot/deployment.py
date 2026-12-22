@@ -15,6 +15,7 @@ from pydantic import (
 )
 
 from krepis.strict_config import yaml_document
+from krepis.unit_memory import Memory
 
 from .context import Layout
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath
@@ -29,6 +30,10 @@ class SystemdSettings(StrictModel):
     ip_address_deny: tuple[IPvAnyNetwork, ...] = ()
     timer_offset_minutes: Annotated[int, Field(strict=True, ge=0, le=4)]
     slot_dead_man_minutes: PositiveInt
+    slot_memory: Memory = Field(description="The slot service, its benched container included (Delegate=yes).")
+    swap_memory: Memory
+    health_memory: Memory
+    deploy_memory: Memory
 
 
 class Deployment(StrictModel):
