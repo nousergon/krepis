@@ -13,9 +13,9 @@ retries the process. A release calls these in order:
 
 Migrating apart from serving is litellm's own way to run several proxies on one key store. No
 start of the router migrates, so no stop, crash or rollback of it can interrupt a migration. If
-``migrate`` itself is killed, litellm refuses to migrate again until a person has checked the
-database and run ``prisma migrate resolve``. Until then no new release goes live, and the running
-one keeps serving.
+``migrate`` is killed, or a migration fails in its SQL, litellm refuses to migrate again until a
+person has checked the database and run ``prisma migrate resolve``. Until then no new release
+goes live, and the running one keeps serving, on a key store that may be partly newer.
 
 Each key step writes one JSON line to stderr: ``step``, ``target``, ``outcome`` and
 ``run_id`` (systemd's ``INVOCATION_ID``). No secret or refused input is logged, nor the output of
@@ -180,7 +180,7 @@ def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, st
 
 
 def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> None:
-    """Safe to repeat: litellm takes its own lock and applies only what the key store lacks."""
+    """litellm takes its own lock and applies only what the key store lacks."""
     if router.secrets.database_url is None:
         log("migrate_key_store", PROXY_UNIT, "no_key_store")
         return

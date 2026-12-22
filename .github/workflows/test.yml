@@ -212,7 +212,9 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/router-tools/bin/python" -m pip install --quiet '.[dev,router-tools]'
-          "$RUNNER_TEMP/router-tools/bin/python" -m pytest -v tests/test_router_host.py tests/test_router_host_systemd.py
+          # /dev/null: without the setting that leaves this package out of the run above.
+          "$RUNNER_TEMP/router-tools/bin/python" -m pytest -v tests/test_router_host.py tests/test_router_host_systemd.py \
+            --cov=krepis.router_host --cov-config=/dev/null --cov-report=term-missing --cov-fail-under=90
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
   # branch. PR-branch reds stay silent. Reusable workflow + transport
