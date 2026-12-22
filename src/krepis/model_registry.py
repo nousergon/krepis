@@ -585,6 +585,8 @@ Name = Annotated[str, Field(max_length=512, pattern=r"^\S(.*\S)?$")]
 #: Any text that is not blank.
 Text = Annotated[str, Field(pattern=r"\S")]
 Url = Annotated[str, AfterValidator(_url)]
+#: A bare hostname, in the one spelling that two rows can be compared by.
+Host = Annotated[str, Field(pattern=r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")]
 #: The integer 1; ``true`` and ``1.0`` are refused.
 SchemaVersion = Annotated[int, Field(ge=1, le=1)]
 _Count = Annotated[int, Field(gt=0)]
@@ -664,7 +666,7 @@ class ModelRow(Strict):
     chaos_probe: Optional[bool] = None
     api_key_env: Optional[Name] = None
     api_base: Optional[Url] = None
-    upstream_host: Optional[Name] = None
+    upstream_host: Optional[Host] = None
     openrouter_provider_pinning: Optional[Dict[str, JsonValue]] = None
     rpm: Optional[_Count] = None
     tpm: Optional[_Count] = None

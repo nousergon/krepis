@@ -182,6 +182,8 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         with_extra("endpoints: {openai: 'https://example.com', anthropic: null}"), "models.<key>.endpoints.<key>: string_type"),
     "address with a blank before it": (
         with_extra("endpoints: {openai: ' https://example.com'}"), "expected an absolute http or https URL"),
+    "host written as an address, which the direct route cannot use": (
+        with_extra("upstream_host: 'https://example.com'"), "models.<key>.upstream_host: string_pattern_mismatch"),
     "row without any wire": (with_extra("endpoints: {}"), "models.<key>.endpoints: too_short"),
     "group with an unknown model": (
         edited("high: [alpha, beta]", "high: [alpha, beta, LEAKED]"), "model_groups <0>.2 is an unknown model"),
