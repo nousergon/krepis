@@ -307,12 +307,19 @@ def merge_lambda_environment(
             f"could not read the current environment of {function_name}: {exc}"
         ) from exc
     variables = dict((config.get("Environment") or {}).get("Variables") or {})
+    # AWS revision checking: echoing the RevisionId we just read makes the
+    # write fail with PreconditionFailedException instead of silently
+    # overwriting an environment another writer changed since our read.
+    write_kwargs: "dict[str, object]" = {}
+    if "RevisionId" in config:
+        write_kwargs["RevisionId"] = config["RevisionId"]
     variables.update(updates)
 
     try:
         client.update_function_configuration(
             FunctionName=function_name,
             Environment={"Variables": variables},
+            **write_kwargs,
         )
     except Exception as exc:  # noqa: BLE001
         raise LambdaEnvMergeError(
@@ -428,6 +435,12 @@ def remove_lambda_environment_keys(
             f"could not read the current environment of {function_name}: {exc}"
         ) from exc
     variables = dict((config.get("Environment") or {}).get("Variables") or {})
+    # AWS revision checking: echoing the RevisionId we just read makes the
+    # write fail with PreconditionFailedException instead of silently
+    # overwriting an environment another writer changed since our read.
+    write_kwargs: "dict[str, object]" = {}
+    if "RevisionId" in config:
+        write_kwargs["RevisionId"] = config["RevisionId"]
 
     absent = sorted(k for k in names if k not in variables)
     if absent and not missing_ok:
@@ -499,6 +512,7 @@ def remove_lambda_environment_keys(
         client.update_function_configuration(
             FunctionName=function_name,
             Environment={"Variables": variables},
+            **write_kwargs,
         )
     except Exception as exc:  # noqa: BLE001
         raise LambdaEnvMergeError(

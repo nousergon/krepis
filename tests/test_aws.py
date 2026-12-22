@@ -229,7 +229,9 @@ class FakeLambda:
         self.calls.append(("read", FunctionName))
         return {"Environment": {"Variables": dict(self.variables)}}
 
-    def update_function_configuration(self, FunctionName, Environment):  # noqa: N803
+    def update_function_configuration(  # noqa: N803
+        self, FunctionName, Environment, RevisionId=None
+    ):
         if self.write_error:
             raise self.write_error
         self.calls.append(("write", FunctionName))
@@ -584,3 +586,104 @@ class TestRemoveLambdaEnvCli:
         ])
         assert rc == 1
         assert "pinned" in capsys.readouterr().err
+
+
+_ENV_OPERATIONS = [
+    pytest.param(
+        lambda client: merge_lambda_environment("f", {"A": "new"}, client=client),
+        id="merge_lambda_environment",
+    ),
+    pytest.param(
+        lambda client: remove_lambda_environment_keys("f", ["A"], client=client),
+        id="remove_lambda_environment_keys",
+    ),
+]
+
+
+class _RevisionedLambda(FakeLambda):
+    """FakeLambda whose configuration response carries a top-level RevisionId
+    and whose write enforces the AWS revision precondition: a stale supplied
+    RevisionId is rejected BEFORE mutation, while an omitted RevisionId
+    overwrites normally (as AWS does, and as the pre-fix code did)."""
+
+    def __init__(self, variables=None, revision="r1"):
+        super().__init__(variables)
+        self.revision = revision
+        self.write_attempts = []
+
+    def get_function_configuration(self, FunctionName):  # noqa: N803
+        if self.read_error:
+            raise self.read_error
+        self.calls.append(("read", FunctionName))
+        return {
+            "Environment": {"Variables": dict(self.variables)},
+            "RevisionId": self.revision,
+        }
+
+    def update_function_configuration(  # noqa: N803
+        self, FunctionName, Environment, RevisionId=None
+    ):
+        self.write_attempts.append(RevisionId)
+        if RevisionId is not None and RevisionId != self.revision:
+            raise RuntimeError(
+                f"PreconditionFailedException: supplied revision {RevisionId!r} "
+                f"is not the current revision {self.revision!r}"
+            )
+        self.variables = dict(Environment["Variables"])
+        self.revision = self.revision + "-written"
+
+
+class _ConcurrentWriterLambda(_RevisionedLambda):
+    """Another writer lands a change between the helper's read and its write:
+    the read snapshot is stamped RevisionId='r1', then the live function gains
+    OTHER='preserved' and advances its current revision to 'r2'."""
+
+    def get_function_configuration(self, FunctionName):  # noqa: N803
+        snapshot = super().get_function_configuration(FunctionName)
+        self.variables = {**self.variables, "OTHER": "preserved"}
+        self.revision = "r2"
+        return snapshot
+
+
+class _NoRevisionLambda(FakeLambda):
+    """A response with no top-level RevisionId. Its write override has no
+    RevisionId parameter, so the helpers must omit the keyword entirely —
+    passing it would raise TypeError instead of writing."""
+
+    def get_function_configuration(self, FunctionName):  # noqa: N803
+        if self.read_error:
+            raise self.read_error
+        self.calls.append(("read", FunctionName))
+        return {"Environment": {"Variables": dict(self.variables)}}
+
+    def update_function_configuration(self, FunctionName, Environment):  # noqa: N803
+        self.calls.append(("write", FunctionName))
+        self.variables = dict(Environment["Variables"])
+
+
+@pytest.mark.parametrize("operation", _ENV_OPERATIONS)
+def test_an_environment_changed_since_it_was_read_is_not_overwritten(operation):
+    """Read-modify-write must not clobber a concurrent change: the write
+    carries the RevisionId from the same response that supplied the
+    variables, so AWS rejects it instead of overwriting another writer."""
+    client = _ConcurrentWriterLambda({"A": "old"})
+    with pytest.raises(LambdaEnvMergeError):
+        operation(client)
+    assert client.write_attempts == ["r1"]
+    assert client.variables == {"A": "old", "OTHER": "preserved"}
+
+
+@pytest.mark.parametrize("operation", _ENV_OPERATIONS)
+def test_an_unchanged_revision_permits_the_write(operation):
+    client = _RevisionedLambda({"A": "old", "KEEP": "x"}, revision="r1")
+    operation(client)
+    assert client.write_attempts == ["r1"]
+    assert client.variables["KEEP"] == "x"
+    assert client.revision != "r1"
+
+
+@pytest.mark.parametrize("operation", _ENV_OPERATIONS)
+def test_a_response_without_a_revision_id_omits_the_keyword(operation):
+    client = _NoRevisionLambda({"A": "old"})
+    operation(client)
+    assert any(c[0] == "write" for c in client.calls)
