@@ -9,16 +9,17 @@ import subprocess
 from pathlib import Path
 from typing import cast
 
-import yaml
 from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass as validated_dataclass
+
+from krepis.strict_config import json_document, yaml_document
 
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
 MAX_SOURCE = 4 * 1024 * 1024
 
 
-@validated_dataclass(frozen=True, config=ConfigDict(extra="forbid"))
+@validated_dataclass(frozen=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
 class Layout:
     agents_dir: str
     policies_repo: str
@@ -80,7 +81,7 @@ def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tu
         raise ValueError(f"agent name {agent!r} refused")
     path = f"{layout.agents_dir}/{agent}/agent.yaml"
     raw = show(repo, commit, path)
-    doc = mapping(yaml.safe_load(raw), path)
+    doc = mapping(yaml_document(raw.decode()), path)
     if doc.get("name") != agent:
         raise ValueError(f"{path}: name must be {agent!r}")
     return raw, doc
@@ -93,7 +94,7 @@ def policies_pin(doc: dict[str, object]) -> str | None:
 
 
 def pinned_policies(repo: Path, commit: str, pin_path: str, layout: Layout) -> bytes:
-    pin = mapping(json.loads(show(repo, commit, pin_path)), pin_path)
+    pin = mapping(json_document(show(repo, commit, pin_path).decode()), pin_path)
     row = mapping(pin.get("policies"), f"{pin_path}: policies")
     if row.get("repo") != layout.policies_repo:
         raise ValueError(f"{pin_path}: policies must name a file in the configured repository")

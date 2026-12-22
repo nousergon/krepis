@@ -1,7 +1,6 @@
 """Bench the pinned, signed agent image with the inputs at an exact commit."""
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
@@ -18,6 +17,9 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Protocol, cast
+
+from krepis.safe_arguments import ArgumentParser
+from krepis.strict_config import json_document
 
 from . import context as ctx
 from . import image as signed
@@ -321,7 +323,7 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     role = (role_dir / "CONTEXT.md").read_bytes()
     policies_path = role_dir / "pinned-policies.md"
     policies = policies_path.read_bytes() if policies_path.is_file() else None
-    committed = ctx.mapping(json.loads(ctx.show(repo, sha, slot.config)), slot.config)
+    committed = ctx.mapping(json_document(ctx.show(repo, sha, slot.config).decode()), slot.config)
     config = slot_config(committed, role=role, policies=policies)
     events = script_events(sha, prompts)
     run_dir = work / "run"
@@ -494,14 +496,14 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("run",))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--repo", type=Path)
     args = parser.parse_args(argv)
     if not ctx.AGENT.fullmatch(args.agent):
-        parser.error("agent name refused")
+        parser.refuse("agent name refused")
     settings, _ = Settings.load(args.config)
     repo = args.repo or Path(settings.repo)
     state_dir = Path(settings.state_root) / args.agent

@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 from pathlib import Path
 
 import yaml
+
+from krepis.safe_arguments import ArgumentParser
 
 from .deployment import Deployment
 from .render import render
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     config = commands.add_parser("config")
     config_commands = config.add_subparsers(dest="config_command", required=True)
@@ -34,8 +35,12 @@ def main(argv: list[str] | None = None) -> int:
         deployment = Deployment.load(args.config)
         if args.command == "deploy":
             render(deployment, args.render)
+    except yaml.MarkedYAMLError as error:
+        # PyYAML's str() quotes the document around the mark; say only what and where.
+        line = error.problem_mark.line + 1 if error.problem_mark else "?"
+        parser.refuse(f"{args.config} line {line}: {error.problem}")
     except (ValueError, OSError, yaml.YAMLError) as error:
-        parser.error(str(error))
+        parser.refuse(str(error))
     return 0
 
 

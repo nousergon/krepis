@@ -4,8 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
+
+from krepis.strict_config import yaml_document
 
 from .context import Layout
 
@@ -77,7 +78,8 @@ class Settings(SlotSettings):
 
 class HealthPublishSettings(StrictModel):
     check_id: str
-    label: Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f]+$")]
+    # Written into Description=, where % is a specifier and a quote or backslash is an escape.
+    label: Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f%\"'\\]+$")]
     cadence_minutes: PositiveInt
     stale_after_s: PositiveInt
     record_key: str
@@ -135,4 +137,4 @@ class Runtime(BaseModel):
 
     @classmethod
     def read(cls, path: Path) -> Runtime:
-        return cls.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+        return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))

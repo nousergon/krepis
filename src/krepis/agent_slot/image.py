@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
 
+from krepis.strict_config import json_document
+
 from .settings import PLACEHOLDER_DIGEST, ImagePin, Runtime
 
 #: Reason codes. Each one is the first word of the run's `reason` and is counted in `slot_runs`.
@@ -23,7 +25,7 @@ PULL_FAILED = "image_pull_failed"
 SIGNATURE_UNVERIFIED = "image_signature_unverified"
 TOOL_MISSING = "verify_tool_missing"
 COSIGN_MINIMUM = (3, 0, 1)
-#: cosign's name for the SLSA v1 provenance predicate (https://slsa.dev/provenance/v1).
+#: cosign's name for the SLSA v1 provenance predicate type.
 PROVENANCE = "slsaprovenance1"
 #: The role brief beside the deployment file in its release; mounted as /etc/agent/role/CONTEXT.md.
 ROLE_BRIEF = "CONTEXT.md"
@@ -85,7 +87,7 @@ def pull(run: Runner, pin: ImagePin, *, podman: str) -> None:
 def cosign_version(run: Runner, cosign: str) -> str:
     proc = _run(run, [cosign, "version", "--json"], TOOL_MISSING, "cosign version", 60)
     try:
-        version: object = cast(dict[str, object], json.loads(proc.stdout)).get("gitVersion")
+        version: object = cast(dict[str, object], json_document(proc.stdout)).get("gitVersion")
     except (ValueError, AttributeError):
         version = None
     match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", version) if isinstance(version, str) else None
@@ -96,7 +98,7 @@ def cosign_version(run: Runner, cosign: str) -> str:
 
 def _cached(path: Path) -> dict[str, object] | None:
     try:
-        value: object = json.loads(path.read_text())
+        value: object = json_document(path.read_text())
     except (OSError, ValueError):
         return None  # absent, torn or unreadable: verified again, never trusted
     return cast(dict[str, object], value) if isinstance(value, dict) else None

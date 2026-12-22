@@ -37,21 +37,42 @@ def test_config_check_rejects_a_misspelled_host_setting(
     assert "systemd.pth" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(("key", "value"), [("root", "/srv/ex ample"), ("home", "/srv/50%h")])
-def test_config_check_refuses_a_deploy_path_with_a_space_or_percent(
+@pytest.mark.parametrize(("keys", "value", "message"), [
+    (("deploy", "root"), "/srv/ex ample", "deploy.root is not safe to write into a systemd unit"),
+    (("deploy", "home"), "/srv/50%h", "deploy.home is not safe to write into a systemd unit"),
+    (("live", "assistant", "health_publish", "label"), 'Gen 100%q "x"', "health_publish.label"),
+])
+def test_config_check_refuses_a_unit_value_with_a_space_percent_or_quote(
     tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
-    key: str, value: str,
+    keys: tuple[str, ...], value: str, message: str,
 ) -> None:
     document = test_agent_slot.config_document(settings, deployment)
-    document["deploy"][key] = value
+    section = document
+    for key in keys[:-1]:
+        section = section[key]
+    section[keys[-1]] = value
     config = tmp_path / "agent.yaml"
     config.write_text(yaml.safe_dump(document))
     with pytest.raises(SystemExit) as error:
         main(["config", "check", "--config", str(config)])
     assert error.value.code == 2
     err = capsys.readouterr().err
-    assert f"deploy.{key} is not safe to write into a systemd unit" in err
+    assert message in err
     assert value not in err
+
+
+def test_config_check_refuses_a_repeated_key_without_quoting_it(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
+) -> None:
+    text = yaml.safe_dump(test_agent_slot.config_document(settings, deployment))
+    config = tmp_path / "agent.yaml"
+    config.write_text(text + "deploy:\n  home: /srv/hidden-value\n")
+    with pytest.raises(SystemExit) as error:
+        main(["config", "check", "--config", str(config)])
+    assert error.value.code == 2
+    err = capsys.readouterr().err
+    assert f"line {text.count(chr(10)) + 1}: a mapping repeats a key" in err
+    assert "hidden-value" not in err
 
 
 def test_render_keeps_the_committed_systemd_directives(

@@ -8,6 +8,8 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Callable, cast
 
+from krepis.safe_arguments import ArgumentParser
+
 from . import image, live, metrics, slot
 from .image import Release
 from .settings import Settings
@@ -97,9 +99,7 @@ def retain_images(runtime: live.BoxRuntime, root: Path, release: Callable[[], Re
 
 
 def main(argv: list[str] | None = None) -> int:
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("run", "recover"))
     parser.add_argument("--agent", required=True)
     parser.add_argument("--config", required=True, type=Path)
@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     settings, agents = Settings.load(args.config)
     deployment = agents.get(args.agent)
     if deployment is None:
-        parser.error("agent has no live deployment")
+        parser.refuse("agent has no live deployment")
     repo = args.repo or Path(settings.repo)
     queue = partial(metrics.queue_metrics, outbox=Path(settings.state_root) / "metrics-outbox")
     root = Path(deployment.root)

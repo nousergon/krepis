@@ -13,6 +13,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import cast
 
+from krepis.strict_config import json_document
+
 from . import context, secret_files, slot, swap
 from .image import Release
 from .settings import LiveSettings as LiveSettings
@@ -198,7 +200,7 @@ class BoxRuntime:
         if object_file(Path(self.deployment.activation_config)).get("enabled") is not True:
             raise swap.Refused("live agent is not activated")
         manifest = slot.slot_manifest(self.repo, str(record["ops_sha"]), self.agent, self.settings.layout)
-        config = cast(dict[str, object], json.loads(context.show(self.repo, str(record["ops_sha"]), manifest.config)))
+        config = cast(dict[str, object], json_document(context.show(self.repo, str(record["ops_sha"]), manifest.config).decode()))
         if not isinstance(config.get("health_path"), str):
             raise swap.Refused("candidate config has no health_path")
         self.health_path = Path(cast(str, config["health_path"]))
