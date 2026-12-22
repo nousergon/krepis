@@ -3423,3 +3423,20 @@ class TestLiteLLMLogsStayOffStdout:
         finally:
             for h in list(logger.handlers):
                 logger.removeHandler(h)
+
+
+def test_a_groups_direct_route_names_its_upstream_to_the_egress_proxy(monkeypatch, pinned_registry):
+    """Without the header the proxy answers 400, so with the router down every call of the group failed."""
+    openai = pytest.importorskip("openai")
+    from krepis.llm import LLMClient
+
+    seen = {}
+    monkeypatch.setattr(openai, "OpenAI", lambda **kwargs: seen.update(kwargs))
+    monkeypatch.setattr(_router, "_router", None)
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(pinned_registry))
+    monkeypatch.setattr(_router, "_litellm_edge_admission", lambda: (False, "", []))
+    spec, route = _router.resolve_group_spec("low", exec_context="ec2", wire="openai")
+    assert route["route"] == "egress_proxy"
+    LLMClient(spec, callsite_id="test.direct-group", api_key="placeholder")._transport_client()
+    assert seen["base_url"] == "http://127.0.0.1:8990"
+    assert seen["default_headers"] == {"X-Upstream-Host": "api.deepseek.com"}
