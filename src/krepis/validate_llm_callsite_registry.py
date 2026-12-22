@@ -12,8 +12,8 @@ it names, and every ``callsite_id`` that repository's ``.py`` files state must
 have a row. Test files are skipped: a ``test``, ``tests`` or ``testing``
 folder, ``test_*.py``, ``*_test.py`` and ``conftest.py``. An id is read where
 the code states it, as :func:`_emitted_ids` lists. One that arrives through a
-bare parameter, an import, an attribute, a positional argument or a call that
-is given no text is not followed. A repository without a checkout, a checkout
+parameter, an import, a positional argument, a pair in a list, or an attribute
+or call whose parts state no text is not followed. A repository without a checkout, a checkout
 without Python source, a file that cannot be parsed and an id computed from
 text are unexamined, never clean. Without ``--repo-root`` the run says that no
 source was audited. Exit status follows :mod:`krepis._registry_check`.
@@ -27,11 +27,10 @@ import os
 import re
 import shutil
 import subprocess
-from collections import ChainMap
 from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Dict, List, Optional, Tuple, Union, cast
+from typing import Annotated, Dict, List, Optional, Set, Tuple, Union, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -42,10 +41,10 @@ from .safe_errors import failure, start_logging
 
 #: Emitted when the caller names no call site; it is not one.
 _UNNAMED_CALLSITE = "unknown"
-#: What each name of a function or module is bound to, innermost scope first.
-_Scope = ChainMap[str, List[ast.expr]]
-#: A name, the expression that gives it a value, and the scope to read that in.
-_Given = Tuple[object, ast.expr, _Scope]
+#: The value of a name that states no id itself.
+_NOTHING = ast.Constant(None)
+#: The fields of a syntax node that hold text but bind no name.
+_NOT_BOUND = {"value", "attr", "arg", "module"}
 #: A year, or two numbers around a third: text that may be a date.
 _DATE_LIKE = re.compile(r"(?<!\d)(?:19|20)\d\d(?:\d{4})?(?!\d)|\d[-/]\d+[-/]\d")
 
@@ -207,6 +206,34 @@ def _is_id(name: object) -> bool:
     return isinstance(name, str) and name.lower().replace("-", "_").endswith("callsite_id")
 
 
+class _Scope:
+    """The names one part of a module binds, each with every value it is given.
+
+    A function's own names hide the outer ones. Those of a *loose* scope, a class
+    or a comprehension, may not reach the code that reads them, so both count.
+    """
+
+    def __init__(self, parent: Optional[_Scope] = None, function: str = "", loose: bool = False) -> None:
+        self.parent: Optional[_Scope] = parent
+        self.function: str = function
+        self.loose: bool = loose
+        self.names: Dict[str, List[Tuple[ast.AST, _Scope]]] = {}
+
+    def chain(self) -> Iterator[_Scope]:
+        scope: Optional[_Scope] = self
+        while scope is not None:
+            yield scope
+            scope = scope.parent
+
+    def values(self, name: str) -> List[Tuple[ast.AST, _Scope]]:
+        found: List[Tuple[ast.AST, _Scope]] = []
+        for scope in self.chain():
+            found += scope.names.get(name, [])
+            if name in scope.names and not scope.loose:
+                break
+        return found
+
+
 def _target_name(target: ast.AST) -> object:
     """What an assignment sets: a name, an attribute, or the key in ``x["key"]``."""
     if isinstance(target, ast.Subscript):
@@ -214,87 +241,128 @@ def _target_name(target: ast.AST) -> object:
     return getattr(target, "id", getattr(target, "attr", None))
 
 
-def _bind(target: ast.expr, value: ast.expr, scope: _Scope, given: List[_Given]) -> None:
-    if isinstance(target, (ast.Tuple, ast.List)):
-        paired = isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
-        for index, part in enumerate(target.elts):
-            _bind(part, cast(ast.Tuple, value).elts[index] if paired else value, scope, given)
-        return
-    if isinstance(target, ast.Name):
-        scope.maps[0].setdefault(target.id, []).append(value)
-    given.append((_target_name(target), value, scope))
+def _resolved(tree: ast.AST) -> Dict[ast.AST, ast.AST]:
+    """Each assignment target and parameter whose value can be read, with that value."""
+    found: Dict[ast.AST, ast.AST] = {}
+    for node in ast.walk(tree):
+        pairs: List[Tuple[ast.AST, Optional[ast.AST]]] = []
+        if isinstance(node, ast.Assign):
+            pairs = [(target, node.value) for target in node.targets]
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+            pairs = [(node.target, node.value or _NOTHING)]
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            pairs = [(node.target, node.iter)]
+        elif isinstance(node, ast.arguments):
+            named = [*node.posonlyargs, *node.args]
+            pairs = [*zip(reversed(named), reversed(node.defaults)), *zip(node.kwonlyargs, node.kw_defaults)]
+        while pairs:
+            target, value = pairs.pop()
+            if isinstance(target, (ast.Tuple, ast.List)):
+                paired = (isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
+                          and not any(isinstance(part, ast.Starred) for part in value.elts))
+                pairs += zip(target.elts, cast(ast.Tuple, value).elts if paired else [value] * len(target.elts))
+            elif value is not None:
+                found[target] = value
+    return found
 
 
-def _collect(node: ast.AST, scope: _Scope, given: List[_Given]) -> None:
-    """Every value the code gives to a name, with the scope that value is read in."""
-    if isinstance(node, ast.Assign):
-        for target in node.targets:
-            _bind(target, node.value, scope, given)
-    elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
-        if node.value is not None:
-            _bind(node.target, node.value, scope, given)
-    elif isinstance(node, ast.AugAssign):
-        _bind(node.target, ast.copy_location(ast.JoinedStr([]), node), scope, given)
-    elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
-        _bind(node.target, node.iter, scope, given)
-    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-        scope, args = scope.new_child(), node.args
-        named = [*args.posonlyargs, *args.args]
-        missing: List[Optional[ast.expr]] = [None] * (len(named) - len(args.defaults))
-        for arg, default in zip([*named, *args.kwonlyargs], [*missing, *args.defaults, *args.kw_defaults]):
-            _bind(ast.Name(arg.arg), default or ast.Constant(None), scope, given)
-    elif isinstance(node, ast.Dict):
-        given += [(key.value, value, scope) for key, value in zip(node.keys, node.values)
-                  if isinstance(key, ast.Constant)]
-    elif isinstance(node, ast.Call):
-        given += [(keyword.arg, keyword.value, scope) for keyword in node.keywords]
-        # setdefault("callsite_id", value), add_argument("--callsite-id", default=value)
-        defaults = [keyword.value for keyword in node.keywords if keyword.arg == "default"]
-        given += [(key.value, value, scope) for index, key in enumerate(node.args) if isinstance(key, ast.Constant)
-                  for value in (*node.args[index + 1:index + 2], *defaults)]
-    for child in ast.iter_child_nodes(node):
-        _collect(child, scope, given)
+def _bindings(node: ast.AST, resolved: Dict[ast.AST, ast.AST]) -> List[Tuple[object, ast.AST]]:
+    """Every name a node binds, with its value.
+
+    A parameter and an import bind a value stated elsewhere. Any other form that
+    is not resolved is unexamined, so a form nobody thought of is too: whatever
+    name a node holds counts as bound, unless ``_NOT_BOUND`` lists its field.
+    """
+    unexamined = ast.JoinedStr([], lineno=getattr(node, "lineno", 0))
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        binds = isinstance(node.ctx, ast.Store) or isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del)
+        return [(_target_name(node), resolved.get(node, unexamined))] if binds else []
+    if isinstance(node, ast.arg):
+        return [(node.arg, resolved.get(node, _NOTHING))]
+    if isinstance(node, ast.alias):
+        return [((node.asname or node.name).split(".")[0], _NOTHING)]
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return [(node.name, _NOTHING)]  # and what it returns
+    if isinstance(node, ast.NamedExpr):
+        return [(node.target.id, node.value)]
+    fields = [cast(object, value) for name, value in ast.iter_fields(node) if name not in _NOT_BOUND]
+    return [(name, unexamined) for value in fields
+            for name in (cast("List[object]", value) if isinstance(value, list) else [value]) if isinstance(name, str)]
 
 
-def _stated(value: ast.AST, scope: _Scope, seen: Tuple[str, ...] = ()) -> Iterator[Tuple[int, Optional[str]]]:
-    """The line and text of each id an expression states, None where only a run can tell."""
-    parts: List[ast.AST] = []
-    if isinstance(value, ast.IfExp):
-        parts = [value.body, value.orelse]
-    elif isinstance(value, ast.BoolOp):
-        parts = [*value.values]
-    elif isinstance(value, ast.Name) and value.id not in seen:
-        parts, seen = [*scope.get(value.id, [])], (*seen, value.id)
-    elif isinstance(value, ast.Constant):
-        if value.value and isinstance(value.value, (str, bytes)):
-            yield value.lineno, value.value if isinstance(value.value, str) else None
-    else:
-        inner = [*ast.iter_child_nodes(value)]
-        if isinstance(value, ast.Subscript):
-            inner = [] if _is_id(_target_name(value)) else [value.value]
-        elif isinstance(value, ast.Call) and _target_name(value.func) == "get" and value.args:
-            key, *rest = value.args
-            inner = rest if isinstance(key, ast.Constant) and _is_id(key.value) else [value.func, *rest]
-        elif isinstance(value, ast.keyword) and value.arg == "description":
-            inner = []
-        built = isinstance(value, (ast.JoinedStr, ast.BinOp))
-        if built or any(True for part in inner for _ in _stated(part, scope, seen)):
-            yield getattr(value, "lineno", 0), None
-    for part in parts:
-        yield from _stated(part, scope, seen)
+def _given(tree: ast.AST) -> Iterator[Tuple[ast.AST, _Scope]]:
+    """Every value the code gives to a ``callsite_id``, with the scope to read it in."""
+    resolved, todo = _resolved(tree), [(tree, _Scope())]
+    while todo:
+        node, scope = todo.pop()
+        given, outside = _bindings(node, resolved), scope
+        within = scope.chain() if isinstance(node, (ast.Global, ast.Nonlocal, ast.NamedExpr)) else [scope]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            scope = _Scope(scope, getattr(node, "name", ""))
+        elif isinstance(node, (ast.ClassDef, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            scope = _Scope(scope, loose=True)
+        elif isinstance(node, (ast.arg, ast.arguments)) and scope.parent is not None:
+            outside = scope.parent  # a default is read where the function is defined
+        elif isinstance(node, (ast.Return, ast.Yield, ast.YieldFrom)) and scope.parent is not None:
+            given, within = [(scope.function, node.value or _NOTHING)], [scope.parent]
+        for target in within:
+            for name, value in given:
+                target.names.setdefault(str(name), []).append((value, outside))
+        if isinstance(node, ast.Dict):
+            given = [(key.value, value) for key, value in zip(node.keys, node.values) if isinstance(key, ast.Constant)]
+        elif isinstance(node, ast.Call):
+            # setdefault("callsite_id", value), add_argument("--callsite-id", default=value)
+            defaults = [keyword.value for keyword in node.keywords if keyword.arg == "default"]
+            given = [(key.value, value) for index, key in enumerate(node.args) if isinstance(key, ast.Constant)
+                     for value in (*node.args[index + 1:index + 2], *defaults)]
+        elif isinstance(node, ast.keyword):
+            given = [(node.arg, node.value)]
+        yield from ((value, outside) for name, value in given if _is_id(name))
+        for child in ast.iter_child_nodes(node):
+            decorates = child in getattr(node, "decorator_list", [])
+            defaults_to = isinstance(node, ast.arguments) and isinstance(child, ast.expr)
+            todo.append((child, outside if decorates or defaults_to else scope))
 
 
 def _emitted_ids(source: str) -> List[Tuple[int, Optional[str]]]:
     """The line and text of every id the code gives to a name ending in ``callsite_id``.
 
-    The name may be a keyword, a parameter with a default, a dict key, an option
-    or an assignment's target. A plain name stands for whatever its function or
-    module binds it to. Any other expression that holds text is marked None,
-    except for text that is a key (``row["id"]``) or a field's description.
+    The name may be a keyword, a parameter with a default, a dict key, an option,
+    a function that returns it or an assignment's target. A plain name stands for
+    every value its function or module gives it. An expression that computes with
+    text or with an unexamined name is marked None, except where the text is a
+    key (``row["id"]``) or a field's description.
     """
-    given: List[_Given] = []
-    _collect(ast.parse(source), ChainMap(), given)
-    return sorted({found for name, value, scope in given if _is_id(name) for found in _stated(value, scope)}, key=str)
+    found: Set[Tuple[int, Optional[str]]] = set()
+    read: Set[Tuple[str, int, bool]] = set()
+    # An expression, its scope, and the line of the expression that computes with it.
+    todo = [(value, scope, 0) for value, scope in [*_given(ast.parse(source))]]
+    while todo:
+        value, scope, line = todo.pop()
+        if isinstance(value, ast.Name):
+            name = (value.id, id(scope), line > 0)
+            if name not in read:
+                read.add(name)
+                todo += [(given, where, line) for given, where in scope.values(value.id)]
+        elif isinstance(value, ast.Constant):
+            if value.value and isinstance(value.value, (str, bytes)):
+                found.add((line or value.lineno, value.value if isinstance(value.value, str) and not line else None))
+        elif isinstance(value, (ast.IfExp, ast.BoolOp)):
+            parts = [value.body, value.orelse] if isinstance(value, ast.IfExp) else value.values
+            todo += [(part, scope, line) for part in parts]
+        else:
+            line, inner = line or cast(int, getattr(value, "lineno", 0)), [*ast.iter_child_nodes(value)]
+            if isinstance(value, (ast.JoinedStr, ast.BinOp)):
+                found.add((line, None))
+            elif isinstance(value, ast.Subscript):
+                inner = [] if _is_id(_target_name(value)) else [value.value]
+            elif isinstance(value, ast.Call) and _target_name(value.func) == "get" and value.args:
+                key, *rest = value.args
+                inner = rest if isinstance(key, ast.Constant) and _is_id(key.value) else [value.func, *rest]
+            elif isinstance(value, ast.keyword) and value.arg == "description":
+                inner = []
+            todo += [(part, scope, line) for part in inner]
+    return sorted(found, key=str)
 
 
 def _check_files(ledger: Ledger, row: CallsiteRow, roots: Dict[str, Path]) -> None:
