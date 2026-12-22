@@ -265,6 +265,9 @@ WIRE_ANTHROPIC = "anthropic"
 WIRE_OPENAI = "openai"
 WIRE_FORMATS = (WIRE_ANTHROPIC, WIRE_OPENAI)
 DEFAULT_WIRE = WIRE_ANTHROPIC
+#: What a ``*_spec`` resolver asks for: ``krepis.llm.LLMClient`` speaks OpenAI
+#: to every provider but Anthropic itself.
+DEFAULT_SPEC_WIRE = WIRE_OPENAI
 
 # The `(route, provider) -> URL` table this module used to carry
 # (`_CLI_COMPATIBLE_ENDPOINTS`, later the `_LEGACY_CLI_ENDPOINTS` migration
@@ -2551,6 +2554,14 @@ def _route_to_spec(
             else None
         ),
     )
+    # The router serves the client's format whatever the caller stated. A direct
+    # endpoint serves only the one it was picked for.
+    if _route.get("route") != "litellm_proxy" and _route.get("wire", spec.transport) != spec.transport:
+        raise ValueError(
+            f"{requested}: the direct route to {provider!r} was resolved for the "
+            f"{_route['wire']!r} wire format, but LLMClient speaks {spec.transport!r} "
+            f"to that provider. Pass wire={spec.transport!r}."
+        )
     logger.info(
         "resolved %s -> model=%s provider=%s route=%s exec_context=%s "
         "wire=%s degraded=%s (primary=%s)",
@@ -2565,7 +2576,7 @@ def resolve_group_spec(
     group: str,
     *,
     exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
+    wire: str = DEFAULT_SPEC_WIRE,
     max_tokens: int | None = None,
     structured_outputs: bool | None = None,
     requires: tuple[str, ...] = (),
@@ -2718,7 +2729,7 @@ def resolve_tier_spec(
     tier: str,
     *,
     exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
+    wire: str = DEFAULT_SPEC_WIRE,
     max_tokens: int | None = None,
     structured_outputs: bool | None = None,
     requires: tuple[str, ...] = (),
@@ -3251,7 +3262,7 @@ def resolve_model_spec(
     model_id: str,
     *,
     exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
+    wire: str = DEFAULT_SPEC_WIRE,
     max_tokens: int | None = None,
     structured_outputs: bool | None = None,
     thinking: str | None = None,

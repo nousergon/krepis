@@ -3052,6 +3052,36 @@ def pinned_registry(tmp_path):
     return p
 
 
+class TestASpecSpeaksTheClientsWire:
+    """The proxies serve one provider on two ports, one per format, and LLMClient speaks only one of them."""
+
+    @pytest.fixture(autouse=True)
+    def router_down(self, monkeypatch, tmp_path):
+        both = _PINNED_REGISTRY.replace(
+            "openai: http://127.0.0.1:8990", "openai: http://127.0.0.1:8990\n      anthropic: http://127.0.0.1:8971")
+        path = tmp_path / "registry.yaml"
+        path.write_text(both, encoding="utf-8")
+        monkeypatch.setattr(_router, "_router", None)
+        monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(path))
+        monkeypatch.setattr(_router, "_litellm_edge_admission", lambda: (False, "", []))
+
+    @pytest.mark.parametrize("resolve", [_router.resolve_group_spec, _router.resolve_tier_spec])
+    def test_a_caller_that_names_no_wire_gets_the_clients_port(self, resolve):
+        """The default was Anthropic, so with the router down every such call went to the wrong port."""
+        spec, route = resolve("low", exec_context="ec2")
+        assert (route["route"], route["wire"], spec.transport) == ("egress_proxy", "openai", "openai")
+        assert spec.base_url == "http://127.0.0.1:8990"
+
+    def test_the_other_wire_is_refused_on_a_direct_route(self):
+        with pytest.raises(ValueError, match="Pass wire='openai'"):
+            _router.resolve_group_spec("low", exec_context="ec2", wire="anthropic")
+
+    def test_the_other_wire_is_served_by_the_router(self, monkeypatch):
+        monkeypatch.setattr(_router, "_litellm_edge_admission", lambda: (True, "https://router.example:8443", []))
+        spec, _ = _router.resolve_group_spec("low", exec_context="ec2", wire="anthropic")
+        assert spec.base_url == "https://router.example:8443"
+
+
 class TestResolveModel:
     """`resolve_model_structured` / `resolve_model_spec` — the pinned-model
     path (alpha-engine-config-I7878).
