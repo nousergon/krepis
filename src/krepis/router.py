@@ -1797,11 +1797,7 @@ def _resolve_group_json(
         _group_tool_choice = _mr.entry_declares_capability(
             _primary_entry, "tool_choice"
         )
-        _cache_pricing = {}
-        for _key in ("cost_per_1m_input", "cost_per_1m_output",
-                      "cost_per_1m_cache_read", "cost_per_1m_cache_write"):
-            if _key in _primary_entry:
-                _cache_pricing[_key] = _primary_entry[_key]
+        _cache_pricing = {k: _primary_entry[k] for k in _mr.ROW_PRICE_KEYS if k in _primary_entry}
 
         # Derive max_tokens from the primary entry's params
         _params = dict(_primary_entry.get("params", {}))
@@ -2055,11 +2051,7 @@ def _resolve_group_json(
             auth_token_type = "placeholder"
 
         # Extract cache pricing for the clauder script to decide caching config
-        cache_pricing = {}
-        for key in ("cost_per_1m_input", "cost_per_1m_output",
-                     "cost_per_1m_cache_read", "cost_per_1m_cache_write"):
-            if key in entry:
-                cache_pricing[key] = entry[key]
+        cache_pricing = {k: entry[k] for k in _mr.ROW_PRICE_KEYS if k in entry}
 
         _entry_pc, _entry_apc = _caching_flags(entry)
 
@@ -2941,11 +2933,7 @@ def _resolve_model_json(
             break
 
     _pc, _apc = _caching_flags(entry)
-    _cache_pricing = {}
-    for _key in ("cost_per_1m_input", "cost_per_1m_output",
-                 "cost_per_1m_cache_read", "cost_per_1m_cache_write"):
-        if _key in entry:
-            _cache_pricing[_key] = entry[_key]
+    _cache_pricing = {k: entry[k] for k in _mr.ROW_PRICE_KEYS if k in entry}
 
     _params = dict(entry.get("params", {}) or {})
     if "max_tokens" not in _params:
@@ -3033,12 +3021,6 @@ def resolve_model_structured(
     )
 
 
-#: Registry price fields a native egress answer carries, so a consumer bounds and meters
-#: each call from the registry rather than from a copy of its own.
-_NATIVE_PRICE_KEYS = ("cost_per_1m_input", "cost_per_1m_output",
-                      "cost_per_1m_cache_read", "cost_per_1m_cache_write")
-
-
 def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryMapping, dict[str, object]]:
     """Return ``(entry, route)`` for an explicitly opted-in native egress entry.
 
@@ -3083,7 +3065,7 @@ def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryM
                    "api_base_url": endpoint, "deployment_id": entry["model"], "wire": wire,
                    "upstream_host": upstream_host,
                    "thinking_levels": declared.as_dict() if declared else _th.UNKNOWN,
-                   "cache_pricing": {k: entry[k] for k in _NATIVE_PRICE_KEYS if k in entry}}
+                   "cache_pricing": {k: entry[k] for k in mr.ROW_PRICE_KEYS if k in entry}}
 
 
 def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[ModelSpec, dict[str, object]]:

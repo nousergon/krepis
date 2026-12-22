@@ -673,6 +673,18 @@ def test_a_partial_card_emits_only_the_declared_fields(tmp_path):
     assert "cache_read_input_token_cost" not in params
 
 
+def test_a_long_prompt_and_a_cache_write_are_not_priced_at_the_standard_rate(tmp_path):
+    long_prompt = {"above_tokens": 272_000, "cost_per_1m_input": 4, "cost_per_1m_output": 15,
+                   "cost_per_1m_cache_write": 5}
+    row = _model(cost_per_1m_input=2, cost_per_1m_output=10, cost_per_1m_cache_write=2.5, long_prompt=long_prompt)
+    cfg = g.generate(_write(tmp_path, [row], {}))
+    params = next(m["litellm_params"] for m in cfg["model_list"] if m["model_name"] == "alpha")
+    assert {k: round(v * 1_000_000, 9) for k, v in params.items() if "_cost" in k} == {
+        "input_cost_per_token": 2, "input_cost_per_token_above_272k_tokens": 4,
+        "output_cost_per_token": 10, "output_cost_per_token_above_272k_tokens": 15,
+        "cache_creation_input_token_cost": 2.5, "cache_creation_input_token_cost_above_272k_tokens": 5}
+
+
 def test_no_live_model_list_entry_lacks_a_price_when_its_registry_row_has_one():
     from krepis import generate_litellm_proxy_config as gen
     from krepis import model_registry as mr

@@ -50,17 +50,6 @@ def _extra_body(entry: _mr.RegistryEntryArg) -> _mr.RegistryMapping | None:
     return _mr.extra_body(entry)
 
 
-def _cost_params(entry: _mr.RegistryEntryArg) -> dict[str, float]:
-    """Per-token ``litellm_params`` pricing derived from the registry's"""
-    params: dict[str, float] = {}
-    for registry_key, _, litellm_key in _mr.LITELLM_PRICE_FIELDS:
-        value = entry.get(registry_key)
-        if value is None:
-            continue
-        params[litellm_key] = float(value) / 1_000_000.0
-    return params
-
-
 def _rpm_tpm(
     entry: _mr.RegistryEntryArg,
     provider_rpm: Mapping[str, int],
@@ -341,7 +330,7 @@ def generate(
         if "deployment_timeout" in proxy_settings:
             params["timeout"] = proxy_settings["deployment_timeout"]
 
-        params.update(_cost_params(entry))
+        params.update(_mr.litellm_prices(entry))
         return params
 
     for mid, entry in live_models.items():

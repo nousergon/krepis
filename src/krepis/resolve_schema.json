@@ -51,6 +51,17 @@
           ],
           "default": null,
           "title": "Cost Per 1M Cache Write"
+        },
+        "long_prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResolveLongPrompt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "title": "ResolveCachePricing",
@@ -134,6 +145,55 @@
         }
       },
       "title": "ResolveCapabilities",
+      "type": "object"
+    },
+    "ResolveLongPrompt": {
+      "additionalProperties": true,
+      "description": "The rates of a whole call whose prompt is longer than ``above_tokens``, in USD per 1M tokens.",
+      "properties": {
+        "above_tokens": {
+          "title": "Above Tokens",
+          "type": "integer"
+        },
+        "cost_per_1m_input": {
+          "title": "Cost Per 1M Input",
+          "type": "number"
+        },
+        "cost_per_1m_output": {
+          "title": "Cost Per 1M Output",
+          "type": "number"
+        },
+        "cost_per_1m_cache_read": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Per 1M Cache Read"
+        },
+        "cost_per_1m_cache_write": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Per 1M Cache Write"
+        }
+      },
+      "required": [
+        "above_tokens",
+        "cost_per_1m_input",
+        "cost_per_1m_output"
+      ],
+      "title": "ResolveLongPrompt",
       "type": "object"
     },
     "SkippedEntry": {
