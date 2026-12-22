@@ -139,13 +139,15 @@ TEXT = "Sample worker is down.\nImpact: Replies stop.\nAuto-fix: The unit retrie
 
 
 def stop_post(tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
-              unit: str, s3: test_agent_slot.ObjectStore, page_file: str | None) -> list[tuple[str, str]]:
+              unit: str, s3: test_agent_slot.ObjectStore, page_file: str | None,
+              raw: str | None = None) -> list[tuple[str, str]]:
     config = tmp_path / "config.json"
     config.write_text(json.dumps(test_agent_slot.config_document(settings, deployment, agent="worker")))
     registry = tmp_path / "registry"
     registry.mkdir()
     if page_file is not None:
-        (registry / f"{page_file}.yaml").write_text(json.dumps({"component_id": "x", "unit_failure_alert": PAGE}))
+        (registry / f"{page_file}.yaml").write_text(
+            raw if raw is not None else json.dumps({"component_id": "x", "unit_failure_alert": PAGE}))
     for key, value in {"SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "1",
                        "UNIT_FAILURE_ALERT_REGISTRY": str(registry)}.items():
         monkeypatch.setenv(key, value)
@@ -180,3 +182,12 @@ def test_missing_page_file_logs_and_does_not_page(tmp_path: Path, settings: Sett
                                                   capsys: pytest.CaptureFixture[str]) -> None:
     assert stop_post(tmp_path, settings, deployment, monkeypatch, "health", test_agent_slot.ObjectStore(), None) == []
     assert json.loads(capsys.readouterr().out)["outcome"] == "no_page_file"
+
+
+def test_malformed_page_file_logs_without_crashing_or_quoting_it(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    assert stop_post(tmp_path, settings, deployment, monkeypatch, "health", test_agent_slot.ObjectStore(),
+                     "sample_check", raw="unit_failure_alert: [secret-looking-line") == []
+    out = capsys.readouterr().out
+    assert json.loads(out)["outcome"].startswith("page_file_invalid:") and "secret-looking-line" not in out

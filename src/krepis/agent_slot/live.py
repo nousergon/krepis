@@ -19,9 +19,8 @@ from krepis.strict_config import json_document
 from . import context, secret_files, slot, swap
 from . import image as signed
 from .image import Release, present
-from .settings import ImagePin
+from .settings import ImagePin, Settings
 from .settings import LiveSettings as LiveSettings
-from .settings import Settings
 
 
 def _checked(run: slot.Runner, argv: list[str], timeout: float = 60) -> str:
@@ -73,7 +72,8 @@ def hook_command(python: str, module: str, *args: str) -> str:
 
 
 #: The image hook's worst case (verify, then pull, by their own timeouts) plus the container's start.
-START_TIMEOUT_S = signed.VERIFY_TIMEOUT_S + signed.PULL_TIMEOUT_S + 60
+# cosign version, two cosign checks, the pull, two presence checks, then the container start.
+START_TIMEOUT_S = 2 * signed.VERIFY_TIMEOUT_S + signed.PULL_TIMEOUT_S + 4 * 60
 
 
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,

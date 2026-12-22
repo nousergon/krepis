@@ -232,7 +232,7 @@ def test_live_unit_restores_a_pruned_image_before_start(tmp_path, settings, depl
     assert f"Image={PIN.reference}\nPull=never\n" in unit and hook in unit
     assert unit.index(hook) < unit.index("krepis.agent_slot.secret_files write")
     values = dict(line.split("=", 1) for line in unit.splitlines() if "=" in line)
-    assert int(values["TimeoutStartSec"]) > image.PULL_TIMEOUT_S + image.VERIFY_TIMEOUT_S
+    assert int(values["TimeoutStartSec"]) > image.PULL_TIMEOUT_S + 2 * image.VERIFY_TIMEOUT_S + 3 * 60
 
 
 class Podman:

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO, cast
 
+import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from krepis.safe_arguments import ArgumentParser
@@ -113,7 +114,7 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
         event["envelope"] = f"error:{type(error).__name__}"
     try:
         message = page_text(env.get("UNIT_FAILURE_ALERT_REGISTRY"), check_id)
-    except (OSError, ValueError, ValidationError) as error:
+    except (OSError, ValueError, ValidationError, yaml.YAMLError) as error:
         return {**event, "outcome": f"page_file_invalid:{type(error).__name__}"}
     if message is None:
         return {**event, "outcome": "no_page_file"}
