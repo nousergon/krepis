@@ -2,6 +2,8 @@
 
 from pathlib import Path, PurePosixPath
 
+from nousergon_lib.host_release import BUSY, Deployer
+
 from .deployment import Deployment
 
 
@@ -141,7 +143,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart={python} -m nousergon_lib.host_deploy --config {config_file} deploy
-SuccessExitStatus=75
+SuccessExitStatus={BUSY}
 Environment=HOME=/var/cache/{deploy_base}
 Environment={path}
 CacheDirectory={deploy_base}
@@ -153,7 +155,7 @@ ProtectHome=yes
 ProtectKernelModules=yes
 LockPersonality=yes
 RestrictRealtime=yes
-ReadWritePaths={release.root} /etc/systemd/system
+ReadWritePaths={release.root} {Deployer.units_dir}
 StandardOutput=journal
 StandardError=journal
 """

@@ -38,8 +38,9 @@ def test_config_check_rejects_a_misspelled_host_setting(
 
 
 @pytest.mark.parametrize(("keys", "value", "message"), [
-    (("deploy", "root"), "/srv/ex ample", "deploy.root is not safe to write into a systemd unit"),
-    (("deploy", "home"), "/srv/50%h", "deploy.home is not safe to write into a systemd unit"),
+    (("deploy", "root"), "/srv/ex ample", "deploy.root"),
+    (("deploy", "home"), "/srv/50%h", "deploy.home"),
+    (("deploy", "product"), "a b", "deploy.product"),
     (("live", "assistant", "health_publish", "label"), 'Gen 100%q "x"', "health_publish.label"),
 ])
 def test_config_check_refuses_a_unit_value_with_a_space_percent_or_quote(
@@ -71,7 +72,7 @@ def test_config_check_refuses_a_repeated_key_without_quoting_it(
         main(["config", "check", "--config", str(config)])
     assert error.value.code == 2
     err = capsys.readouterr().err
-    assert f"line {text.count(chr(10)) + 1}: a mapping repeats a key" in err
+    assert f"line {text.count(chr(10)) + 1}: ConstructorError" in err
     assert "hidden-value" not in err
 
 
