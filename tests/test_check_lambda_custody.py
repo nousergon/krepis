@@ -83,16 +83,39 @@ def test_each_failure_has_its_status_and_no_value_is_shown(
     assert status != 2 or "matches nothing" not in shown
 
 
-def test_a_second_region_without_a_function_is_not_a_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+#: Failure -> what the second region lists, its allowed functions, the exit status, and words the output must say.
+REGIONS: dict[str, tuple[list[Any], list[str], int, str]] = {
+    "nothing wrong": ([[function("other", "EXAMPLE_API_KEY")]], ["other"], 0, "OK:"),
+    "a wrong region name lists nothing": ([[]], [], 2, "eu-west-1: no function came back"),
+    "an entry covers a function of the same name elsewhere":
+        ([[function("writer", "EXAMPLE_API_KEY")]], [], 1, "function writer in eu-west-1 holds EXAMPLE_API_KEY"),
+    "an entry looks used because the other region uses it": ([[function("writer")]], ["writer"], 1, "allowed entry 1"),
+}
+
+
+@pytest.mark.parametrize(("pages", "allowed", "status", "words"), REGIONS.values(), ids=REGIONS)
+def test_each_region_is_judged_by_its_own_entries(
+    pages: list[Any], allowed: list[str], status: int, words: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A region that lists nothing, as with a wrong name, hides behind one that lists some."""
-    stub_lambda(monkeypatch, GOOD)
-    answer = boto3.client
-    stub_lambda(monkeypatch, [[]])
-    empty = boto3.client
-    monkeypatch.setattr(boto3, "client", lambda service, region_name: (answer if region_name == "us-east-1" else empty)(service, region_name))
+    clients = {}
+    for region, answer in (("us-east-1", GOOD), ("eu-west-1", pages)):
+        stub_lambda(monkeypatch, answer)
+        clients[region] = boto3.client
+    monkeypatch.setattr(boto3, "client", lambda service, region_name: clients[region_name](service, region_name))
+    policy = yaml.safe_load(INPUTS.read_text())
+    policy["regions"].append("eu-west-1")
+    policy["allowed"] += [{**policy["allowed"][0], "region": "eu-west-1", "function": name} for name in allowed]
     path = tmp_path / "inputs.yaml"
-    _ = path.write_text(yaml.safe_dump({**yaml.safe_load(INPUTS.read_text()), "regions": ["us-east-1", "eu-west-1"]}))
+    _ = path.write_text(yaml.safe_dump(policy))
+    result, shown = main(["--inputs", str(path)]), "".join(capsys.readouterr())
+    assert (result, words in shown) == (status, True), shown
+
+
+def test_an_entry_for_a_region_nobody_reads_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    policy = yaml.safe_load(INPUTS.read_text())
+    policy["allowed"][0]["region"] = "eu-west-1"
+    path = tmp_path / "inputs.yaml"
+    _ = path.write_text(yaml.safe_dump(policy))
     assert main(["--inputs", str(path)]) == 2
-    assert "eu-west-1: no function came back" in capsys.readouterr().err
+    assert "not in regions" in capsys.readouterr().err

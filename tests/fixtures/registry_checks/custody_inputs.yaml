@@ -3,4 +3,4 @@ account_id: "000000000000"  # synthetic
 regions: [us-east-1]
 credential_names: [EXAMPLE_API_KEY, OTHER_API_KEY]
 allowed:
-  - {function: writer, variable: EXAMPLE_API_KEY, reason: Synthetic.}
+  - {region: us-east-1, function: writer, variable: EXAMPLE_API_KEY, reason: Synthetic.}
