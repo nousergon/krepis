@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import os
 import shutil
 import socket
@@ -40,6 +41,15 @@ def serve(answer, status=200):
     return server
 
 
+@pytest.fixture(autouse=True)
+def root_logger():
+    """main() replaces the root logger's handlers and level; put them back."""
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    yield
+    root.handlers[:], root.level = handlers, level
+
+
 @pytest.fixture
 def store(monkeypatch):
     """Secrets by parameter name; a missing one raises like the SDK, with the request in its text."""
@@ -47,7 +57,11 @@ def store(monkeypatch):
 
     def fetch(parameter, *, region):
         if parameter not in values:
-            raise LookupError("request text")
+            try:
+                raise LookupError("request text")
+            except LookupError:
+                logging.getLogger("sdk").exception("request text")
+                raise
         return values[parameter]
 
     monkeypatch.setattr(edge_secrets, "ssm_secret", fetch)
@@ -57,16 +71,17 @@ def store(monkeypatch):
 class Edge:
     """Runs the CLI against a modelled nginx.
 
-    ``reload`` loads edge.conf, ``once`` only the first time in a run, and ``ignored`` returns 0
-    without loading it. ``test`` fails if the
-    site includes a missing file, ``picky`` also for any candidate, and ``false`` always fails.
+    ``reload`` loads edge.conf and ``ignored`` returns 0 without loading it. ``dark`` loads it, but
+    nginx reports nothing until the next reload; ``dark-once`` ignores that next one. ``test`` fails
+    if a documented site finds no $router_generation, ``picky`` also for any candidate, and
+    ``false`` always fails.
     """
 
     def __init__(self, root):
         self.root, self.directory = root, root / "secrets"
         self.live, self.journal = self.directory / "edge.conf", self.directory / "previous.conf"
         self.loaded, self.calls, self.now, self.request_seconds = root / "loaded", [], 0.0, 0.0
-        self.includes = True
+        self.documented, self.dark = True, False
         self.path = root / "config.yaml"
         self.document = {
             "region": "example-region-1",
@@ -91,19 +106,21 @@ class Edge:
     def run(self, command):
         self.calls.append(command[0])
         content = edge_secrets._read(self.live)
-        if command[0] == "reload" or command[0] == "once" and self.calls.count("once") == 1:
+        again = self.calls.count(command[0]) > 1
+        self.dark = command[0].startswith("dark") and not again
+        if command[0] in ("reload", "dark") or self.dark:
             if content is not None:
                 self.loaded.write_bytes(content)
             elif self.loaded.exists():
                 os.remove(self.loaded)  # os.unlink is where Fault counts steps
-        if command[0] in ("test", "picky") and content is None:
-            return not self.includes
-        return command[0] != "false" and not (command[0] == "picky" and b"fresh" in content)
+        if command[0] in ("test", "picky") and self.documented and not edge_secrets._generation(content):
+            return False
+        return command[0] != "false" and not (command[0] == "picky" and b"fresh" in (content or b""))
 
     def served(self, config, timeout):
         self.timeout = timeout
         self.now += self.request_seconds
-        return edge_secrets._generation(edge_secrets._read(self.loaded))
+        return None if self.dark else edge_secrets._generation(edge_secrets._read(self.loaded))
 
     def sleep(self, seconds):
         self.now += seconds
@@ -126,11 +143,11 @@ def edge(tmp_path, store, monkeypatch):
 
 
 def refusal(capfd, store):
-    """The one log line of a refused run, which holds no secret and no foreign text."""
+    """The last log line of a refused run. The whole output holds no secret and no foreign text."""
     output = "".join(capfd.readouterr())
     for text in [*store.values(), *STORE.values(), "request text", "pasted-secret", "Traceback"]:
         assert not text or text not in output
-    record = json.loads(output)
+    record = json.loads(output.splitlines()[-1])
     assert record["outcome"] == "refused"
     return record
 
@@ -270,7 +287,7 @@ def test_unusable_secret_changes_nothing(edge, store, capfd, parameter, value, c
     capfd.readouterr()
     assert edge() == 2
     record = refusal(capfd, store)
-    assert (record["code"], record["rollback"]) == (code, "none")
+    assert (record["code"], record["rollback"]) == (code, "served")
     assert record["consumer"] == ("beta" if parameter == "/example/beta" else "(upstream)")
     assert edge.settled() == before
     assert edge.calls == []
@@ -393,55 +410,73 @@ def test_confirmation_never_outlasts_its_window(edge, store, window):
         assert 0 < edge.timeout <= window + 1e-9
 
 
-@pytest.mark.parametrize("start, includes, changes, code, rollback", [
+@pytest.mark.parametrize("start, documented, changes, code, rollback", [
     ("confirmed", True, {"test_command": ["picky"]}, "nginx_test_failed", "restored"),
     ("confirmed", True, {"test_command": ["false"]}, "nginx_test_failed", "site_test_failed"),
     ("confirmed", True, {"reload_command": ["false"]}, "nginx_reload_failed", "unconfirmed"),
     ("confirmed", True, {"reload_command": ["ignored"]}, "generation_not_served", "restored"),
-    ("foreign", True, {"test_command": ["picky"]}, "nginx_test_failed", "restored"),
-    ("foreign", True, {"reload_command": ["ignored"]}, "generation_not_served", "restored"),
+    ("foreign", True, {"test_command": ["picky"]}, "nginx_test_failed", "site_test_failed"),
+    ("foreign", True, {"reload_command": ["ignored"]}, "generation_not_served", "candidate_kept"),
+    ("foreign", False, {"test_command": ["picky"]}, "nginx_test_failed", "restored_unconfirmed"),
+    ("foreign", False, {"reload_command": ["ignored"]}, "generation_not_served", "restored_unconfirmed"),
     ("absent", True, {"test_command": ["picky"]}, "nginx_test_failed", "site_test_failed"),
     ("absent", True, {"reload_command": ["ignored"]}, "generation_not_served", "candidate_kept"),
-    ("absent", False, {"test_command": ["picky"]}, "nginx_test_failed", "restored"),
-    ("absent", False, {"reload_command": ["ignored"]}, "generation_not_served", "restored"),
+    ("absent", False, {"test_command": ["picky"]}, "nginx_test_failed", "restored_unconfirmed"),
+    ("absent", False, {"reload_command": ["ignored"]}, "generation_not_served", "restored_unconfirmed"),
 ])
-def test_refused_activation_reports_how_it_was_undone(edge, store, capfd, start, includes, changes, code, rollback):
+def test_refused_activation_reports_how_it_was_undone(edge, store, capfd, start, documented, changes, code, rollback):
     """A fault elsewhere in the site read as a bad secret, or a rollback claimed that nginx never loaded."""
-    original = begin(edge, store, start, includes)
+    original = begin(edge, store, start, documented)
     capfd.readouterr()
     assert edge(**changes) == 2
     record = refusal(capfd, store)
     assert (record["code"], record["rollback"]) == (code, rollback)
     left = edge_secrets._read(edge.live)
     assert left == original or rollback == "candidate_kept" and b"fresh" in left
-    assert edge.journal.exists() is (rollback != "restored")
-    if rollback == "restored":
+    assert edge.journal.exists() is not rollback.startswith("restored")
+    if rollback.startswith("restored"):
         assert edge.calls[-1] == changes.get("reload_command", ["reload"])[0]
         assert edge_secrets._read(edge.loaded) == original
     assert edge() == 0
     assert b"fresh" in edge.settled()
 
 
-@pytest.mark.parametrize("reload, rollback", [("reload", "restored"), ("once", "unconfirmed")])
+@pytest.mark.parametrize("reload, rolled_back", [("dark", True), ("dark-once", False)])
 @pytest.mark.parametrize("start", ["confirmed", "foreign", "absent"])
-def test_rollback_reloads_nginx_that_loaded_the_candidate(edge, store, capfd, monkeypatch, start, reload, rollback):
-    """A rollback on disk only, while nginx goes on with a candidate that was never committed."""
-    original = begin(edge, store, start, includes=False)
-    unlink, loaded = os.unlink, []
+def test_rollback_reloads_nginx_that_loaded_the_candidate(edge, store, capfd, start, reload, rolled_back):
+    """A rollback on disk only, while nginx goes on with a candidate that was never confirmed."""
+    original = begin(edge, store, start, documented=False)
+    capfd.readouterr()
+    assert edge(reload_command=[reload]) == 2
+    ended = "restored" if start == "confirmed" else "restored_unconfirmed"
+    assert refusal(capfd, store)["rollback"] == (ended if rolled_back else "unconfirmed")
+    assert edge_secrets._read(edge.live) == original
+    assert (edge_secrets._read(edge.loaded) == original) is rolled_back
+    assert edge.journal.exists() is not rolled_back
 
-    def commit_fails_once(path):
-        if path == edge.journal and not loaded:
-            loaded.append(edge.loaded.read_bytes())
+
+@pytest.mark.parametrize("start", ["confirmed", "foreign", "absent"])
+def test_failed_commit_keeps_the_file_that_nginx_confirmed(edge, store, capfd, start):
+    """A full or read-only disk at the last step undoing a rotation that nginx already serves."""
+    begin(edge, store, start)
+    unlink = os.unlink
+
+    def full(path):
+        if path == edge.journal:
             raise OSError("injected")
         unlink(path)
 
-    monkeypatch.setattr(edge_secrets.os, "unlink", commit_fails_once)
-    capfd.readouterr()
-    assert edge(reload_command=[reload]) == 2
-    assert refusal(capfd, store)["rollback"] == rollback
-    assert b"fresh" in loaded[0]
-    assert edge_secrets._read(edge.live) == original
-    assert (edge_secrets._read(edge.loaded) == original) is not edge.journal.exists()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(edge_secrets.os, "unlink", full)
+        capfd.readouterr()
+        assert edge() == 2
+    record = refusal(capfd, store)
+    assert (record["code"], record["rollback"]) == ("files_unusable", "served")
+    assert edge.live.read_bytes() == edge.loaded.read_bytes()
+    assert edge.journal.exists()
+    assert edge() == 0
+    assert edge.calls == [], "the next run only commits"
+    assert b"fresh" in edge.settled()
 
 
 def test_half_written_files_are_private_ignored_and_removed(edge, store, monkeypatch):
@@ -497,11 +532,11 @@ def test_a_second_run_waits_for_the_first_and_reads_its_config_then(edge, monkey
 FOREIGN = b"# written by hand, with no generation id\n"
 
 
-def begin(edge, store, start, includes=True):
+def begin(edge, store, start, documented=True):
     """Reset to a starting state, then put a new token in the store. Returns the live file."""
     shutil.rmtree(edge.directory, ignore_errors=True)
     edge.loaded.unlink(missing_ok=True)
-    edge.includes = includes
+    edge.documented = documented
     if start == "confirmed":
         store["/example/alpha"] = "alpha-old"
         assert edge() == 0
@@ -581,14 +616,15 @@ def faulted(edge, point, kind, when, **changes):
 @pytest.mark.parametrize("changes", [{}, {"test_command": ["picky"]}, {"test_command": ["false"]},
                                      {"reload_command": ["ignored"]}],
                          ids=["activates", "rejected", "broken-site", "not-loaded"])
-@pytest.mark.parametrize("start, includes", [("confirmed", True), ("foreign", True), ("absent", True), ("absent", False)])
+@pytest.mark.parametrize("start, documented", [
+    ("confirmed", True), ("foreign", True), ("foreign", False), ("absent", True), ("absent", False)])
 def test_faulted_run_then_refused_run_then_healthy_run(
-        edge, store, start, includes, changes, kind, when, refusal_changes):
+        edge, store, start, documented, changes, kind, when, refusal_changes):
     """Any interruption or write failure losing the file nginx last ran with, or leaving no way back to health."""
     point, reached = 0, True
     while reached:
         point += 1
-        original = begin(edge, store, start, includes)
+        original = begin(edge, store, start, documented)
         reached = faulted(edge, point, kind, when, **changes)
 
         live, journal = edge_secrets._read(edge.live), edge_secrets._read(edge.journal)
@@ -599,8 +635,8 @@ def test_faulted_run_then_refused_run_then_healthy_run(
         after = edge_secrets._read(edge.live)
         if served:
             assert after == live, "a file that nginx serves is never lost"
-        elif original is None and includes and not refusal_changes:
-            assert after == live, "a site that needs the file keeps the tested one"
+        elif start != "confirmed" and documented and not refusal_changes:
+            assert after == live, "a site that rejects the earlier state keeps the tested file"
         else:
             assert after == original
         if not refusal_changes and not edge.journal.exists():

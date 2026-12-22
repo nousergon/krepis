@@ -35,21 +35,20 @@ deleting the journal. No new file is written until config and secrets are valid,
 nothing is reloaded when the store, the file and the served id agree.
 
 A run that finds a journal first commits a file that nginx already reports. A refused
-run undoes what the journal still covers, and logs how that ended as ``rollback``:
+run undoes any other change under way, and logs as ``rollback`` how the host was left:
 
-- ``not_run``: refused before the files were looked at. ``none``: nothing to undo.
-- ``restored``: the earlier file, or its absence, passed the test and nginx serves it.
-- ``candidate_kept``: there was no earlier file and the site needs one, so the new file,
-  which passed the test, stays.
-- ``site_test_failed``: the earlier file is back, but the test fails with it too, so the
-  fault is elsewhere in the site.
-- ``unconfirmed``: nginx does not report the file now in place. ``failed``: a file error.
+- ``not_run``: refused before the files were looked at. ``failed``: a file error.
+- ``served``: nginx reports the file in place. ``unconfirmed``: it does not.
+- ``restored``: the earlier state is back and nginx reports it.
+- ``restored_unconfirmed``: it is back and reloaded, but has no id to report.
+- ``candidate_kept``: the test rejects the earlier state but passes the new file, which stays.
+- ``site_test_failed``: the test rejects both; the earlier state is back.
 
-Of these only ``restored`` deletes the journal; otherwise the next run settles it.
+The two ``restored`` ends also delete the journal; otherwise the next run settles it.
 
 Exit 2 means that the store's current secrets may not be the ones served; the unit
 fails, and its failure alarm is the signal. The log line holds fixed codes and a
-consumer name, never exception or command output.
+consumer name, never exception, library or command output.
 """
 
 from __future__ import annotations
@@ -63,8 +62,8 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from secrets import token_hex
@@ -76,6 +75,7 @@ from pydantic import Field, StringConstraints, field_validator
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel, UnitPath
+from krepis.safe_errors import start_logging
 
 #: RFC 6750 ``b64token``. No character in it can end or interpolate an nginx quoted
 #: string, and the length keeps an escaped token far below nginx's parameter limit.
@@ -88,7 +88,7 @@ ABSENT = b"# krepis.edge_secrets: there was no file\n"
 #: nothing: this many in a row, this far apart, do.
 ANSWERS, INTERVAL = 5, 0.05
 #: How long a generation loaded just before this run may take to be the only one answering.
-OVERLAP_SECONDS = 0.5
+OVERLAP_SECONDS = 2
 
 ConsumerName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]
 ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$")]
@@ -250,16 +250,20 @@ def _settles(config: Config, generation: str | None, seconds: float) -> bool:
     return False
 
 
+def _serves(config: Config, content: bytes | None) -> bool:
+    generation = _generation(content)
+    return generation is not None and _settles(config, generation, OVERLAP_SECONDS)
+
+
 def _attempt(config: Config, live: Path, journal: Path) -> bool:
     for path in (live, journal):
         _remove(path.with_suffix(".new"))
     found = _read(live)
-    current = _generation(found)
-    serving = current is not None and _settles(config, current, OVERLAP_SECONDS)
+    serving = _serves(config, found)
     if serving:
         _remove(journal)  # nginx confirms the file, so a killed run missed only this commit
     owners = resolve(config)
-    if serving and current and found == render(owners, current):
+    if serving and found == render(owners, _generation(found) or ""):
         return False
     live.parent.mkdir(mode=0o700, exist_ok=True)
     if not journal.exists():
@@ -278,12 +282,11 @@ def _attempt(config: Config, live: Path, journal: Path) -> bool:
 
 def _roll_back(config: Config, live: Path, journal: Path) -> str:
     previous, candidate = _read(journal), _read(live)
-    if previous is None:
-        current = _generation(candidate)
-        return "none" if current is None or _settles(config, current, OVERLAP_SECONDS) else "unconfirmed"
-    kept = None
+    serving = _serves(config, candidate)
+    if serving or previous is None:
+        return "served" if serving else "unconfirmed"
+    kept = candidate if candidate and _run(config.test_command) else None
     if previous == ABSENT:
-        kept = candidate if candidate and _run(config.test_command) else None
         _remove(live)
     else:
         _write(live, previous)
@@ -292,10 +295,11 @@ def _roll_back(config: Config, live: Path, journal: Path) -> str:
             return "site_test_failed"
         _write(live, kept)
         return "candidate_kept"
-    if not (_run(config.reload_command) and _settles(config, _generation(previous), config.confirm_seconds)):
+    generation = _generation(previous)
+    if not (_run(config.reload_command) and _settles(config, generation, config.confirm_seconds)):
         return "unconfirmed"
     _remove(journal)
-    return "restored"
+    return "restored" if generation else "restored_unconfirmed"
 
 
 def _update(config: Config) -> bool:
@@ -314,26 +318,20 @@ def _update(config: Config) -> bool:
         raise
 
 
-@contextmanager
-def _locked(directory: Path) -> Generator[None]:
-    """One run at a time. A lock on a directory leaves no file behind."""
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
-
-
 def apply(path: Path) -> bool:
     """Make nginx serve the store's secrets. True if it was reloaded, False if it already did."""
     waiting = _guard("config_unusable", partial(_load, path))
-    with _locked(Path(waiting.directory).parent):
+    # One run at a time. A lock on a directory leaves no file behind.
+    parent = os.open(Path(waiting.directory).parent, os.O_RDONLY)
+    try:
+        fcntl.flock(parent, fcntl.LOCK_EX)
         # The run this one waited for may have used a newer config.
         config = _guard("config_unusable", partial(_load, path))
         if config.directory != waiting.directory:
             raise Refused("config_unusable")
         return _update(config)
+    finally:
+        os.close(parent)
 
 
 def _load(path: Path) -> Config:
@@ -344,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m krepis.edge_secrets", description="Update the edge's tokens.")
     parser.add_argument("--config", type=Path, required=True)
     path = cast(Path, parser.parse_args(argv).config)
+    start_logging(__spec__.name)  # library logs can quote a request
     record: dict[str, object] = {"event": "edge_secrets", "run_id": os.environ.get("INVOCATION_ID")}
     try:
         record["outcome"] = "reloaded" if _guard("files_unusable", partial(apply, path)) else "unchanged"
