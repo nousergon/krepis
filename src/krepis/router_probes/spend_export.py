@@ -199,9 +199,9 @@ def _jsonable(value: object) -> object:
 
 
 def export_table(conn: Connection, table: str, fields: Mapping[str, str],
-                 attribution_columns: Sequence[str] = ()) -> Iterator[Record]:
+                 attribution_columns: Sequence[str] = (), *, empty_ok: bool = False) -> Iterator[Record]:
     """Every row of *table* under our field names, as the server sends it. Raises :class:`Unmeasured` for
-    an absent or empty table or a mapped column the live schema no longer has."""
+    an absent table, a mapped column the live schema no longer has or, unless *empty_ok*, an empty table."""
     with closing(conn.cursor()) as cur:
         _ = cur.execute("select column_name from information_schema.columns "
                         "where table_schema = 'public' and table_name = %s", (table,))
@@ -238,7 +238,7 @@ def export_table(conn: Connection, table: str, fields: Mapping[str, str],
             for column, name in fields.items():
                 rec[name] = _jsonable(values[column])
             yield rec
-        if empty:
+        if empty and not empty_ok:
             raise Unmeasured(f"{table} has no rows")
 
 
@@ -484,7 +484,11 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
                 grades.add(r)
                 _ = gz.write((opening + _dumps(r)).encode())
                 opening = ","
-            keys = list(export_table(conn, TOKEN_TABLE, TOKEN_FIELDS))
+            # A router whose callers share its master key has no keys: true, worth saying, no reason to lose the spend.
+            keys = list(export_table(conn, TOKEN_TABLE, TOKEN_FIELDS, empty_ok=True))
+            if not keys:
+                account.owe("consumer keys")
+                account.find("consumer keys", f"{TOKEN_TABLE} has no rows: no call can be told apart by its key")
             graded = grades.close(account)
             given_up = (start - since).days - 1
             if given_up:

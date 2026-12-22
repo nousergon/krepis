@@ -334,7 +334,7 @@ CASES_NOT_MEASURED = {
     "model_probe_prepare/partial": _prepare_partial,
     "spend_export/table absent": _export_case(None),
     "spend_export/spend empty": _export_case([]),
-    "spend_export/keys empty": _export_case([_spend()], keys=[]),
+    "spend_export/keys absent": _export_case([_spend()], keys=None),
     "spend_export/column gone": _export_case([_spend()], columns={se.TOKEN_TABLE: set(se.TOKEN_FIELDS) - {"expires"}}),
     "spend_export/bad timestamp": _export_case([_spend(), _spend(startTime="not a time")]),
     "spend_export/no call that day": _export_case([_spend(startTime=YESTERDAY - timedelta(days=1))]),
@@ -350,6 +350,13 @@ CASES_NOT_MEASURED = {
         [_spend(startTime=YESTERDAY.replace(hour=23, tzinfo=timezone(timedelta(hours=-5))))]),
     "spend_export/config": _bad_config(se),
 }
+
+
+def test_a_router_without_consumer_keys_still_delivers_its_spend_and_says_so(tmp_path):
+    payload, code, findings, rec = _export(tmp_path, [_spend()], keys=[])
+    assert (code, rec.checks[-1]["status"], [*findings]) == (3, "attention", ["consumer keys"])
+    assert payload["consumer_records"] == [] and len(payload["spend_records"]) == 1
+    assert rec.alerts == []  # nobody has to act on it, and the unit counts 3 as success
 
 
 @pytest.mark.parametrize("case", sorted(CASES_NOT_MEASURED))
