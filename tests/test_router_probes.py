@@ -15,6 +15,7 @@ import sys
 import threading
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,11 +24,13 @@ import yaml
 
 from krepis import alerts
 from krepis import model_probe as mp
+from krepis.router_probes import _common
 from krepis.router_probes import funded_depth as fd
 from krepis.router_probes import model_probe_host as host
 from krepis.router_probes import spend_export as se
 from krepis.router_probes._common import Account, HostIO, live_io
 from krepis.router_probes.settings import RouterProbeSettings
+from tests.test_alerts import fake_boto3_with_s3  # noqa: F401 - the alert library's own fake of its stores
 
 EXIT_FINDING = 3
 
@@ -211,9 +214,12 @@ COLUMNS = {se.SPEND_TABLE: {*se.SPEND_FIELDS, *se.ATTRIBUTION_COLUMNS, "api_key"
 YESTERDAY = datetime(2026, 12, 20, 12, 0)  # LiteLLM stores its times without a zone
 
 
-def _spend(kind="served", **over):
-    """A captured row, moved to the last closed day."""
-    return {"api_key": None, **CAPTURED[kind], "startTime": YESTERDAY, **over}
+def _spend(kind="served", asked=None, meta=None, **over):
+    """A captured row, moved to the last closed day; *asked* for that name, with *meta* in its metadata."""
+    row = {"api_key": None, **CAPTURED[kind], "startTime": YESTERDAY, **over}
+    if asked:
+        row["model_group"], meta = asked, {"original_model_group": asked, **(meta or {})}
+    return {**row, "metadata": json.dumps({**json.loads(row["metadata"]), **(meta or {})})}
 
 
 KEYS = [{c: None for c in COLUMNS[se.TOKEN_TABLE]}]
@@ -309,11 +315,13 @@ CASES_NOT_MEASURED = {
     "spend_export/column gone": _export_case([_spend()], columns={se.TOKEN_TABLE: set(se.TOKEN_FIELDS) - {"expires"}}),
     "spend_export/bad timestamp": _export_case([_spend(), _spend(startTime="not a time")]),
     "spend_export/no call that day": _export_case([_spend(startTime=YESTERDAY - timedelta(days=1))]),
-    "spend_export/served under an unrouted name": _export_case([_spend(), _spend(model_group="nobody")]),
+    "spend_export/served under an unrouted name": _export_case([_spend(), _spend(asked="nobody")]),
     "spend_export/unknown served model": _export_case([_spend(), _spend(model="openai/unknown-x")]),
     "spend_export/no price card": _export_case([_spend(), _spend(model="openai/m-chaos")]),
     **{f"spend_export/no {column}": _export_case([_spend(), _spend(**{column: None})])
-       for column in ("status", "model", "model_group", "spend", "prompt_tokens", "completion_tokens")},
+       for column in ("status", "model", "spend", "prompt_tokens", "completion_tokens")},
+    **{f"spend_export/no word on {what}": _export_case([_spend(), _spend("fallback_served", meta=meta)]) for what, meta in {
+        "a fallback": {"attempted_fallbacks": None}, "which group a fallback answered for": {"original_model_group": None}}.items()},
     "spend_export/spend not finite": _export_case([_spend(), _spend(spend=float("inf"))]),
     "spend_export/a zoned time of the next UTC day": _export_case(
         [_spend(startTime=YESTERDAY.replace(hour=23, tzinfo=timezone(timedelta(hours=-5))))]),
@@ -379,7 +387,9 @@ def test_a_check_the_store_did_not_confirm_is_not_published(tmp_path, monkeypatc
     ({"telegram": True}, True),
     ({"digest": True}, True),
     ({"digest": False}, False),
-    ({"dedup_skipped": True}, True),
+    ({"telegram": True, "tier": "tracked-only"}, False),  # the library's ok for a message it did not send
+    ({"telegram": True, "tier": "tracked-only", "taken_down": True}, True),  # a person closed this kind
+    ({"dedup_skipped": True}, False),  # a publish receipt does not say that a person was told
     ({"sns": True, "chat_cooldown_held": True}, True),  # a repeat of what a person already has
     ({"event_emitted": True}, False),
 ])
@@ -389,9 +399,55 @@ def test_an_alert_no_person_can_read_is_not_delivered(tmp_path, monkeypatch, sen
     monkeypatch.setattr(alerts, "publish", lambda *a, **k: result)
     account = Account(logging.getLogger("t"), "r")
     live = live_io(RouterProbeSettings.load(_settings(tmp_path)), "x")
-    account.deliver("alert", lambda: live.alert("m", severity="warning", source="s", dedup_key="k", details_url=None))
+    account.deliver("alert", lambda: live.alert("m", severity="warning", source="s", condition="k", details_url=None))
     assert account.coverage["unmeasured"].get("delivery of alert") == (
         None if delivered else "no channel a person reads accepted the alert")
+
+
+class _Tomorrow(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.now(tz) + timedelta(days=1)
+
+
+@pytest.mark.chat_cooldown
+@pytest.mark.no_action_gate
+@pytest.mark.parametrize(("tier", "topic_up", "codes", "chats"), [
+    ("page", True, [3, 3, 3], [0, 1, 1]),  # the page topic has a reader, so the first run did tell someone
+    ("page", False, [2, 3, 3], [0, 1, 1]),
+    ("notify-silent", True, [2, 3, 3], [0, 1, 1]),
+    ("tracked-only", True, [2, 2, 2], [0, 0, 0]),
+])
+def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_next_day(
+        tmp_path, monkeypatch, fake_boto3_with_s3, tier, topic_up, codes, chats):  # noqa: F811
+    """Through the real publisher: the chat is down for the first run only."""
+    fake, _, sns, _, _ = fake_boto3_with_s3
+    chat_up, sent, seen = [False], [], []
+
+    def chat(text, **_):
+        sent.extend([text] * chat_up[0])
+        return alerts.ChannelResult(ok=chat_up[0], detail="x")
+    monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
+    monkeypatch.setitem(sys.modules, "boto3", fake)
+    monkeypatch.setattr(alerts, "_publish_telegram", chat)
+    monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
+    monkeypatch.setattr(alerts.alert_tiers, "resolve_tier",
+                        lambda *a, **k: alerts.alert_tiers.TierDecision(tier=tier, reason="r"))
+    if not topic_up:
+        sns.publish.side_effect = RuntimeError("down")
+    settings = RouterProbeSettings.load(_settings(tmp_path))
+    live = live_io(settings, "x")
+
+    def run():
+        io = dataclasses.replace(Recorder().io(), alert=live.alert)
+        code = fd.run(settings, io, _router(["alpha", "beta"], {"beta": "unfunded"}), dry_run=False)[1]
+        chat_up[0] = True
+        seen.append(len(sent))
+        return code
+    assert ([run() for _ in range(3)], seen) == (codes, chats)
+    monkeypatch.setattr(_common, "datetime", _Tomorrow)
+    assert (run(), seen[-1]) == (codes[-1], 2 * chats[-1])
 
 
 @pytest.mark.parametrize("cli", ["funded_depth", "spend_export"])
@@ -535,6 +591,7 @@ NO_THINKING = _events(_message("391"), {"type": "turn.completed", "usage": {}})
     (_events({"type": "error", "message": "Reconnecting... 1/5"}, _message("391"), {"type": "turn.completed"}), True, None),
     (_events({"type": "error", "message": "gave up"}), False, "stream_broken"),
     (RIGHT, True, None),
+    (RIGHT.replace(b"391", "391\u2028".encode()), True, None),  # JSON may hold it unescaped; it ends no line
 ])
 def test_codex_stream_is_graded_only_when_complete(stdout, measured, reason):
     graded = host.grade_codex_events(stdout)
@@ -609,7 +666,7 @@ def test_a_repeated_publish_keeps_the_first_result_and_exit_code(tmp_path, stdou
     assert (rec.checks, rec.sql, probed) == ([], [], [])
 
 
-PUBLISH_STEPS = ("load_registry", "probe", "connect", "check", "published.json")
+PUBLISH_STEPS = ("load_registry", "probe", "connect", "check", "published")
 
 
 def _break_at(monkeypatch, step, error):
@@ -619,7 +676,7 @@ def _break_at(monkeypatch, step, error):
     real = host.atomic_text
     if step == "load_registry":
         monkeypatch.setattr(host, "load_registry", fail)
-    if step == "published.json":
+    if step == "published":
         monkeypatch.setattr(host, "atomic_text", lambda path, text: fail() if path.name == step else real(path, text))
     return {"connect": {"connect": fail}, "check": {"publish_check": fail}}.get(step, {}), fail if step == "probe" else _answers()
 
@@ -637,7 +694,7 @@ def test_a_publish_that_died_or_failed_at_any_step_is_done_again_under_the_same_
                 first()
         else:
             assert first() == 2 and all(c["status"] == "error" for c in rec.checks[-1:])
-    assert not (lanes.state / "requests" / "published.json").exists()
+    assert not (lanes.state / "requests" / "published").exists()
     later = datetime.now(timezone.utc) + timedelta(seconds=5)
     assert host.publish(RouterProbeSettings.load(lanes.cfg), rec.io(), api=_answers(), now=later) == 0
     assert rec.checks[-1]["status"] == "ok" and len(client.sent) == 1
@@ -689,6 +746,15 @@ def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path, cli):
     # A probe cycle has one check; the export publishes the same one again.
     assert len(rec.checks) == (1 if cli == "model_probe" else 2)
     assert len({(c["status"], c["summary"]) for c in rec.checks}) == 1
+
+
+@pytest.mark.parametrize("lane", ["published", "cycle", "lock"])
+def test_a_lane_may_be_named_like_a_state_file(tmp_path, lane):
+    cfg, io = str(_settings(tmp_path, cli_lanes={lane: ["--json"]})), Recorder().io()
+    for _ in range(2):  # each cycle: every step, and publish again
+        assert host.main(["--config", cfg, "prepare"], resolve=lambda a: {"argv": ["codex", "exec"], "prompt": "arg"}) == 0
+        assert host.main(["--config", cfg, "agent", lane], run_cli=lambda a, s: RIGHT) == 0
+        assert [host.main(["--config", cfg, "publish"], io=io, api=_answers()) for _ in range(2)] == [0, 0]
 
 
 def test_a_second_cycle_within_hours_never_gets_the_first_ones_result(tmp_path):
@@ -772,7 +838,7 @@ def test_an_old_cycle_is_neither_sent_nor_published(tmp_path, published_before):
     if published_before:
         host.run_lane(settings, "claude-sub", lambda q: host.ask_native(q, Native()), now=old)
         host.publish(settings, Recorder().io(), api=_answers(), now=old)
-        assert (lanes.state / "requests" / "published.json").exists()
+        assert (lanes.state / "requests" / "published").exists()
     assert lanes.native(client) == 2 and client.sent == []
     assert _input_error(lanes) == "the cycle is too old: prepare did not run"
 
@@ -799,12 +865,15 @@ def test_a_result_not_bound_to_this_lane_and_cycle_is_unmeasured(tmp_path, damag
 def test_a_native_cycle_is_submitted_once_whatever_the_first_run_did(tmp_path, client, first):
     lanes = Lanes(tmp_path)
     assert lanes.prepare() == 0
+    claims = lanes.state / "results" / "claude-sub"
+    for stamp in ("20200101T000000Z", "20990101T000000Z"):  # the last by an overlapping run of a later cycle
+        (claims / f"{stamp}-{'0' * 32}.claim").touch()
     assert lanes.native(client) == first
     assert lanes.native(client) == 2 and len(client.sent) == 1
     lanes.agent()
     assert lanes.publish()[0] == first  # the first run's result stands
     assert lanes.prepare() == 0 and lanes.native(client) == first and len(client.sent) == 2
-    assert len(list((lanes.state / "results" / "claude-sub").glob("*.claim"))) == 1
+    assert {p.name[:4] for p in claims.glob("*.claim")} == {"2099", f"{datetime.now(timezone.utc):%Y}"}
 
 
 def test_a_submit_killed_before_it_wrote_a_result_is_not_repeated(tmp_path):
@@ -870,8 +939,8 @@ def _leak_model_probe(tmp_path, rec):
 
 def _leak_export(tmp_path, rec):
     key = hashlib.sha256(SENTINEL.encode()).hexdigest()
-    meta = json.dumps({"user_api_key_alias": "probe", "user_api_key": key})
-    rows = [_spend(api_key=key, metadata=meta)]
+    meta = {"user_api_key_alias": "probe", "user_api_key": key}
+    rows = [_spend(api_key=key, meta=meta)]
     keys = [{**KEYS[0], "token": key, "key_name": f"sk-...{SENTINEL[-4:]}", "key_alias": "probe"}]
     payload, code, _, ok = _export(tmp_path, rows, keys)
     assert code == 0 and payload["spend_records"][0]["consumer"] == payload["consumer_records"][0]["consumer"] == "probe"
@@ -901,7 +970,7 @@ def test_no_secret_reaches_a_log_row_artifact_check_or_state_file(tmp_path, leak
 # --- spend export ------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", ["low", "low-alpha", "low-cap-streaming", "low-cap-streaming-tool_choice", "alpha"])
-@pytest.mark.parametrize("failed", [lambda name: _spend("upstream_failed", model_group=name),
+@pytest.mark.parametrize("failed", [lambda name: _spend("upstream_failed", asked=name),
                                     lambda name: _spend("budget_refused", model=name)])
 def test_failed_calls_are_found_whatever_wire_name_asked_and_wherever_litellm_put_it(tmp_path, name, failed):
     capable = {"capabilities": {"streaming": True, "tool_choice": True}}
@@ -913,11 +982,11 @@ def test_failed_calls_are_found_whatever_wire_name_asked_and_wherever_litellm_pu
     assert rec.alerts == []  # nobody has to act on it today, so it is a check only
 
 
-@pytest.mark.parametrize("kind", ["name_not_offered", "name_not_offered_prose", "budget_refused_name_not_offered"])
+@pytest.mark.parametrize("kind", ["name_not_offered", "name_not_offered_prose", "no_name", "budget_refused_name_not_offered"])
 @pytest.mark.parametrize(("calls", "code"), [(9, 0), (10, EXIT_FINDING)])
 def test_calls_for_a_name_the_router_lacks_are_counted_and_the_callers_text_is_not_kept(tmp_path, kind, calls, code):
     payload, got, found, rec = _export(tmp_path, [_spend(), *[_spend(kind)] * calls])
-    detail = "10 calls refused for a name the router does not offer"
+    detail = "10 calls refused: no model name, or one the router does not offer"
     assert (got, found) == (code, {"not_offered:2026-12-20": detail} if code else {})
     day = payload["days"][0]
     assert (day["rejected_requests"], day["calls_read"], day["calls_graded"]) == (calls, calls + 1, 1)
@@ -942,21 +1011,36 @@ def test_a_group_with_too_few_calls_is_listed_not_graded(tmp_path, calls, code):
     assert "low" not in day["groups_without_calls"] and bool(found) == bool(code)
 
 
-def test_a_capability_name_is_graded_against_its_first_capable_member(tmp_path):
-    models = [REGISTRY["models"][0], {**REGISTRY["models"][1], "capabilities": {"streaming": True}}, *REGISTRY["models"][2:]]
-    calls = [_spend(model="openai/m-beta", model_group="low-cap-streaming")] * 10
-    assert _export(tmp_path, calls, registry={**REGISTRY, "models": models})[1] == 0
+@pytest.mark.parametrize("name", ["low", "low-alpha", "low-cap-streaming"])
+@pytest.mark.parametrize(("fallback", "code"), [(5, 0), (6, EXIT_FINDING), (10, EXIT_FINDING)])
+def test_a_group_mostly_answered_by_a_fallback_is_found_under_the_name_asked_for(tmp_path, name, fallback, code):
+    """LiteLLM files the answer under the fallback's own group, where it looks like a call for that one."""
+    assert CAPTURED["fallback_served"]["model_group"] == "beta"
+    models = [{**m, "capabilities": {"streaming": True}} for m in REGISTRY["models"]]
+    calls = [_spend("fallback_served", meta={"original_model_group": name})] * fallback + [_spend(asked=name)] * (10 - fallback)
+    payload, got, found, _ = _export(tmp_path, calls, registry={**REGISTRY, "models": models})
+    detail = f"0 of 10 calls failed; a fallback answered {fallback} of 10"
+    assert (got, found) == (code, {"traffic:low:2026-12-20": detail} if code else {})
+    day, first = payload["days"][0], payload["spend_records"][0]
+    assert list(day["groups"]) == ["low"] and day["groups_without_calls"] == ["chaos_probe"]
+    assert (first["model_group_requested"], first["attempted_fallbacks"], first["model_served"]) == (name, 1, "openai/m-beta")
+
+
+def test_a_spend_that_is_not_a_number_leaves_the_export_valid_json(tmp_path):
+    _, code, _, rec = _export(tmp_path, [_spend(), _spend(spend=float("nan")), _spend(spend=Decimal("Infinity"))])
+    doc = json.loads(gzip.decompress(*rec.objects.values()), parse_constant=pytest.fail)
+    assert (code, [r["spend_usd"] for r in doc["spend_records"][1:]]) == (2, [None, None])
 
 
 def test_a_chaos_target_fails_by_design(tmp_path):
-    calls = [_spend("upstream_failed", model_group=name) for name in ("chaos", "chaos_probe")] * 10
+    calls = [_spend("upstream_failed", asked=name) for name in ("chaos", "chaos_probe")] * 10
     assert _export(tmp_path, calls)[1] == 0
 
 
 @pytest.mark.parametrize("served", ["openai/m-alpha", "m-alpha", "openai/M-Alpha"])
 def test_a_zero_priced_call_is_found_beside_paid_ones_however_the_model_is_spelled(tmp_path, served):
     zero = _spend(spend=0, model=served, request_tags=["callsite:cs-1"],
-                  metadata=json.dumps({"spend_logs_metadata": {"trace_id": "t1"}}))
+                  meta={"spend_logs_metadata": {"trace_id": "t1"}})
     payload, code, found, _ = _export(tmp_path, [zero, _spend(), _spend(spend=0, cache_hit="True")])
     assert (code, list(found)) == (EXIT_FINDING, ["zero_priced:openai/m-alpha:2026-12-20"])
     assert payload["days"][0]["zero_priced"]["openai/m-alpha"]["calls"] == 1
@@ -977,15 +1061,7 @@ def _alpha(**over):
 ])
 def test_a_price_is_every_rows_price_or_the_call_is_ungraded(tmp_path, models, code):
     registry = {**REGISTRY, "models": [*models, *REGISTRY["models"][1:]]}
-    assert _export(tmp_path, [_spend(spend=0, model_group="alpha")], registry=registry)[1] == code
-
-
-@pytest.mark.parametrize("wrong", ["not_primary", "excluded_primary"])
-def test_the_primary_is_the_first_live_member(tmp_path, wrong):
-    models = [_alpha(status="deprecated" if wrong == "excluded_primary" else "active"),
-              {**REGISTRY["models"][1]}, *REGISTRY["models"][2:]]
-    _, code, found, _ = _export(tmp_path, [_spend(model="openai/m-beta", model_group="low")] * 10, registry={**REGISTRY, "models": models})
-    assert (code, list(found)) == ((0, []) if wrong == "excluded_primary" else (3, ["traffic:low:2026-12-20"]))
+    assert _export(tmp_path, [_spend(spend=0, asked="alpha")], registry=registry)[1] == code
 
 
 DAY = timedelta(days=1)

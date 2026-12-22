@@ -23,7 +23,8 @@ its own host user, so each lane runs as a separate step under that user:
 ``prepare`` and ``publish`` each hold one lock for the whole step. A repeated
 ``publish`` returns the recorded exit code; one that was killed, or that could
 not measure or deliver everything, is done again under the same cycle id. That
-costs a few small API calls per model and never asks a lane. A lane step claims its cycle with an
+costs a few small API calls per model and never asks a lane. If one that is run again after a
+success cannot read its input, its check stays an error until the next cycle's publish. A lane step claims its cycle with an
 exclusive file before it sends anything, so a second run, a crash or a restart
 never sends twice. With no cycle, or one older than :data:`CYCLE_MAX_AGE`,
 nothing is sent and the check is an error. Each state file is a typed
@@ -200,7 +201,7 @@ def grade_codex_events(stdout: bytes) -> Doc:
     completed = False
     broken: Doc = {"measured": False, "reason": "stream_broken", "thinking": "not_observed"}
     try:
-        for line in stdout.decode("utf-8").splitlines():
+        for line in stdout.decode("utf-8").split("\n"):
             if not line.strip():
                 continue
             event: object = json.loads(line)
@@ -234,7 +235,7 @@ def prepare(settings: RouterProbeSettings, *, resolve: Callable[[str], Mapping[s
             now: datetime) -> Account:
     """Write a new cycle's requests, then the cycle. Owes every configured lane a request."""
     cycle = Cycle(id=f"{run_stamp(now)}-{uuid4().hex}", prepared_at=now)
-    account = Account(logger, cycle.id, ["cycle", *settings.lanes])
+    account = Account(logger, cycle.id, ["cycle marker", *settings.lanes])
     requests = _requests(settings)
     (requests / "cycle").unlink(missing_ok=True)  # killed before the end: no cycle, never the last one
     prompt = f"{mp.PROMPT_SYSTEM} {mp.PROMPT_USER}"
@@ -249,7 +250,7 @@ def prepare(settings: RouterProbeSettings, *, resolve: Callable[[str], Mapping[s
         except Exception as exc:  # noqa: BLE001 - this lane goes unmeasured; publish reports it
             account.unmeasured(lane, cause(exc))
     atomic_text(requests / "cycle", cycle.model_dump_json())
-    account.ok("cycle")
+    account.ok("cycle marker")
     return account
 
 
@@ -265,8 +266,8 @@ def run_lane(settings: RouterProbeSettings, lane: str, ask: Callable[[LaneReques
         claim.touch(exist_ok=False)
     except FileExistsError:
         raise Unmeasured("the lane was already asked this cycle") from None
-    for old in own.glob("*.claim"):
-        if old != claim:
+    for old in own.glob("*.claim"):  # of earlier cycles only: a newer one may already be claimed
+        if old.name.partition("-")[0] < claim.name.partition("-")[0]:
             old.unlink(missing_ok=True)
     started = time.monotonic()
 
@@ -378,7 +379,7 @@ def publish(settings: RouterProbeSettings, io: HostIO, *, api: Callable[..., mp.
     context = settings.exec_context
     run_id = f"{context}/{run_stamp(ran_at)}"
     try:
-        cycle, last = read_state(_requests(settings) / "cycle", Cycle), _requests(settings) / "published.json"
+        cycle, last = read_state(_requests(settings) / "cycle", Cycle), _requests(settings) / "published"  # no suffix: a lane may have any name
         if not cycle.fresh(ran_at):
             raise Unmeasured("the cycle is too old: prepare did not run")
         run_id = f"{context}/{cycle.id}"  # done again, a cycle keeps its rows' key

@@ -15,14 +15,15 @@ and delivered. A missed, unmeasured or undelivered day is graded again by the
 next run until it is :data:`MAX_DAYS` old, and is then reported once as given
 up (:class:`Covered`). Per day it owes every call: one is graded only when its
 requested name resolves through the generated proxy config, its served model
-matches one registry row and that row has a price card. A failed call for a
-name the router does not offer is counted in ``rejected_requests``, a finding
-at :data:`TRAFFIC_MIN_CALLS` a day. Any other call is ungraded with a reason.
+matches one registry row, that row has a price card and LiteLLM recorded
+whether a fallback answered. A failed call that named no model, or one the
+router does not offer, is counted in ``rejected_requests``, a finding at
+:data:`TRAFFIC_MIN_CALLS` a day. Any other call is ungraded with a reason.
 The three counts must equal the rows read, and a day with no graded call is
-unmeasured. It also owes every group with :data:`TRAFFIC_MIN_CALLS` graded calls, a finding
-when callers got errors or mostly a fallback; a smaller one is listed in
-``low_traffic``, neither owed nor healthy. A model is a finding when calls
-were priced $0 against a non-zero card.
+unmeasured. It also owes every group asked for in :data:`TRAFFIC_MIN_CALLS`
+graded calls, a finding when callers got errors or mostly a fallback's answer;
+a smaller one is listed in ``low_traffic``, neither owed nor healthy. A model
+is a finding when calls were priced $0 against a non-zero card.
 :class:`~krepis.router_probes._common.Account` turns that into the check
 status and the exit code.
 """
@@ -33,14 +34,16 @@ import gzip
 import io as _io
 import json
 import logging
+import math
 import os
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Literal, NamedTuple, Protocol, cast
+from typing import Annotated, Literal, NamedTuple, Optional, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -68,7 +71,8 @@ logger = logging.getLogger("krepis.router_probes.spend_export")
 
 CHECK_ID = "router-spend-export"
 LABEL = "Router spend export"
-#: 4: no key-derived field; a spend record names its caller in ``consumer``, the key's alias.
+#: 4: no key-derived field; a spend record names its caller in ``consumer``, the key's alias,
+#: the group it asked for whoever answered, and ``attempted_fallbacks``.
 SCHEMA_VERSION = 4
 SPEND_TABLE = "LiteLLM_SpendLogs"
 TOKEN_TABLE = "LiteLLM_VerificationToken"
@@ -94,12 +98,12 @@ ATTRIBUTION_MAX_CHARS = 200
 #: Fewer calls than this in a day say too little to grade a group, or to call refused names a finding.
 TRAFFIC_MIN_CALLS = 10
 TRAFFIC_ERROR_SHARE = 0.10
-TRAFFIC_PRIMARY_SHARE = 0.50
+TRAFFIC_FALLBACK_SHARE = 0.50
 #: A day is graded once its last calls have had time to be written.
 SETTLE = timedelta(hours=1)
 #: A closed day is graded, or graded again, until it is this old.
 MAX_DAYS = 7
-#: LiteLLM's own ``model`` for a request it refused because it offers no such name.
+#: LiteLLM's own ``model`` for a request it refused because it named none or one it does not offer.
 NOT_OFFERED = "unknown-model"
 
 Record = dict[str, object]
@@ -155,7 +159,9 @@ def _jsonable(value: object) -> object:
     if isinstance(value, datetime):
         # LiteLLM's timestamps carry no zone and are UTC.
         return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
-    return float(cast(float, value)) if hasattr(value, "quantize") else value
+    if isinstance(value, (float, Decimal)):
+        return float(value) if math.isfinite(value) else None  # JSON has no NaN or infinity
+    return value
 
 
 def export_table(cur: Cursor, table: str, fields: Mapping[str, str],
@@ -178,7 +184,15 @@ def export_table(cur: Cursor, table: str, fields: Mapping[str, str],
         rec: Record = {}
         if attribution_columns:
             rec.update(attribution(values["metadata"], values["request_tags"]))
-            cached = cached_tokens(values["metadata"])
+            metadata = _mapping(values["metadata"])
+            fallbacks = metadata.get("attempted_fallbacks")
+            rec["attempted_fallbacks"] = fallbacks if type(fallbacks) is int and fallbacks >= 0 else None
+            # LiteLLM overwrites ``model_group`` with the group that answered; what the caller asked for
+            # is in its metadata. A call refused before routing has neither, and no fallback.
+            asked = _bounded(metadata.get("original_model_group"))
+            if asked or fallbacks:
+                values["model_group"] = asked
+            cached = cached_tokens(metadata)
             if cached is not None:
                 rec["tokens_cached"] = cached
         for column, name in fields.items():
@@ -212,6 +226,7 @@ class Call(BaseModel):
     status: Literal["success", "failure"]
     model_group_requested: str
     model_served: str
+    attempted_fallbacks: Optional[Count]
     spend_usd: Annotated[float, Field(ge=0, allow_inf_nan=False)]
     tokens_prompt: Count
     tokens_completion: Count
@@ -252,6 +267,8 @@ def ungraded(call: Call, routes: Mapping[str, Route], models: ServedModels) -> s
         return "requested a name the proxy config does not have"
     if call.status == "failure":
         return None
+    if call.attempted_fallbacks is None:
+        return "served without saying whether by a fallback"
     card = models.match(call.model_served)
     if card is None:
         return "served by a model no registry row matches"
@@ -281,7 +298,7 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
     account.tally(f"calls:{day}", read=len(rows), graded=len(calls), ungraded=reasons, refused=rejected)
     if rejected >= TRAFFIC_MIN_CALLS:  # more than a typo: a consumer may depend on a dropped group
         account.owe(f"not_offered:{day}")
-        account.find(f"not_offered:{day}", f"{rejected} calls refused for a name the router does not offer")
+        account.find(f"not_offered:{day}", f"{rejected} calls refused: no model name, or one the router does not offer")
     groups: dict[str, Counter[str]] = {}
     chaos: set[str] = set()
     zero: dict[str, Counter[str]] = {}
@@ -295,7 +312,7 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
             seen["failed"] += 1
             continue
         card = cast(Card, models.match(c.model_served))
-        seen["on_primary"] += card == models.match(route.primary)
+        seen["by_fallback"] += bool(c.attempted_fallbacks)
         usd_in, usd_out = cast("tuple[float, float]", card.usd_per_1m)
         if c.spend_usd == 0 and str(c.cache_hit).lower() != "true" and usd_in * c.tokens_prompt + usd_out * c.tokens_completion > 0:
             zero.setdefault(card.model, Counter()).update(calls=1, tokens=c.tokens_prompt + c.tokens_completion)
@@ -306,9 +323,9 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
         item, served = f"traffic:{group}:{day}", seen["calls"] - seen["failed"]
         account.owe(item)
         if group not in chaos and (seen["failed"] >= TRAFFIC_ERROR_SHARE * seen["calls"]
-                                   or seen["on_primary"] < TRAFFIC_PRIMARY_SHARE * served):
+                                   or seen["by_fallback"] > TRAFFIC_FALLBACK_SHARE * served):
             account.find(item, f"{seen['failed']} of {seen['calls']} calls failed; "
-                               f"the primary answered {seen['on_primary']} of {served}")
+                               f"a fallback answered {seen['by_fallback']} of {served}")
         else:
             account.ok(item)
     for model, seen in sorted(zero.items()):

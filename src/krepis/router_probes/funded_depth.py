@@ -255,7 +255,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
             severity, message = alert_text(unfunded, empty, groups)
             account.deliver("alert", lambda: io.alert(
                 message, severity=severity, source=COMPONENT_ID, details_url=settings.details_url or location,
-                dedup_key=f"{COMPONENT_ID}:{severity}:{','.join(sorted(unfunded + empty))}"))
+                condition=f"{COMPONENT_ID}:{severity}:{','.join(sorted(unfunded + empty))}"))
     record: dict[str, object] = {
         "schema_version": 3, "component": COMPONENT_ID, "exec_context": context, "ran_at": ran_at.isoformat(),
         "run_id": run_id, "status": account.status, "summary": account.summary, "findings": account.findings(),

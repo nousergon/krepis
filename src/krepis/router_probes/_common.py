@@ -11,7 +11,7 @@ import stat
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
 from typing import NamedTuple, Protocol, TypeVar, cast
@@ -23,7 +23,7 @@ from krepis.generate_litellm_proxy_config import (
     capability_subsets,
     generate,
 )
-from krepis.model_registry import Registry, entry_transport, litellm_model
+from krepis.model_registry import Registry, entry_transport
 from krepis.model_registry import load_registry as _load_registry
 from krepis.safe_errors import failure, invalid_fields
 
@@ -85,8 +85,6 @@ class Route(NamedTuple):
 
     #: A group, or a model's own id.
     group: str
-    #: The LiteLLM string of the deployment that should answer it.
-    primary: str
     #: A chaos probe target: its calls fail by design.
     chaos: bool
 
@@ -94,21 +92,19 @@ class Route(NamedTuple):
 def wire_routes(registry: Registry) -> dict[str, Route]:
     """Every name the generated proxy config serves, and every API model by its own id."""
     config = generate(registry.path)
-    served = {str(d["model_name"]): str(cast("dict[str, object]", d["litellm_params"])["model"])
-              for d in cast("list[dict[str, object]]", config["model_list"])}
-    aliases = cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"]
-    served.update({group: served[name] for group, name in aliases.items()})
+    served = {str(d["model_name"]) for d in cast("list[dict[str, object]]", config["model_list"])}
+    served |= set(cast("dict[str, dict[str, str]]", config["router_settings"])["model_group_alias"])
     owner = {mid: mid for mid in registry.models}
     for group, members in registry.groups.items():
         for name in (group, *(f"{group}-{mid}" for mid in members),
                      *(capability_group_name(group, caps) for caps in capability_subsets())):
             _ = owner.setdefault(name, group)
-    if not set(served) <= set(owner):
+    if not served <= set(owner):
         raise Unmeasured("the generated proxy config has a name outside every model and group")
-    own = {mid: litellm_model(row) for mid, row in registry.models.items() if entry_transport(row) == "api"}
+    own = {mid for mid, row in registry.models.items() if entry_transport(row) == "api"}
     chaos = {mid for mid, row in registry.models.items() if row.get("chaos_probe") is True}
     chaos |= {group for group, members in registry.groups.items() if set(members) <= chaos}
-    return {name: Route(owner[name], primary, owner[name] in chaos) for name, primary in {**own, **served}.items()}
+    return {name: Route(owner[name], owner[name] in chaos) for name in own | served}
 
 
 def checked_dir(path: Path, owners: Collection[int] | None = None) -> Path:
@@ -342,7 +338,7 @@ class PublishCheck(Protocol):
 
 
 class Alert(Protocol):
-    def __call__(self, message: str, *, severity: str, source: str, dedup_key: str,
+    def __call__(self, message: str, *, severity: str, source: str, condition: str,
                  details_url: str | None) -> None: ...
 
 
@@ -367,7 +363,7 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
     import boto3  # pyright: ignore[reportMissingTypeStubs]
 
     from krepis.agent_slot.metrics import connect_store
-    from krepis.alert_tiers import TIER_PAGE
+    from krepis.alert_tiers import TIER_PAGE, TIER_TRACKED_ONLY
     from krepis.alerts import publish
     from krepis.secrets import get_secret
 
@@ -388,11 +384,17 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
         if fcr.emit(envelope) is None:
             raise Unmeasured("the check store did not confirm the write")
 
-    def alert(message: str, *, severity: str, source: str, dedup_key: str, details_url: str | None) -> None:
-        sent = publish(message, severity=severity, source=source, dedup_key=dedup_key,
-                       dedup_window_min=60 * 12, details_url=details_url)
-        # A repeat is held because a person already has it. Below the page tier the topic has no reader.
-        if not (sent.dedup_skipped or sent.chat_cooldown_held or sent.telegram.ok
+    def alert(message: str, *, severity: str, source: str, condition: str, details_url: str | None) -> None:
+        # The key's date lets a lasting condition reach the chat once each UTC day. Only the chat's own
+        # receipt holds a repeat: the publish window (0) would also hold one that nobody was told of.
+        sent = publish(message, severity=severity, source=source, identity_key=condition, chat_cooldown="key",
+                       dedup_key=f"{condition}:{datetime.now(timezone.utc):%Y-%m-%d}", dedup_window_min=0,
+                       details_url=details_url)
+        # Held by that receipt: the chat has it, or another run is sending it. Taken down: a person closed
+        # this kind while its incident is open. Tracked-only reports telegram.ok but sends no message, and
+        # below the page tier the topic has no reader.
+        if not (sent.chat_cooldown_held or sent.taken_down
+                or (sent.telegram.ok and sent.tier != TIER_TRACKED_ONLY)
                 or (sent.digest is not None and sent.digest.ok) or (sent.sns.ok and sent.tier == TIER_PAGE)):
             raise Unmeasured("no channel a person reads accepted the alert")
 
