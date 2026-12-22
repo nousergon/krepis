@@ -610,8 +610,6 @@ def config_document(settings, deployment, *, agent=AGENT):
             "agent": agent,
             "path": ["/usr/bin", "/bin"],
             "failure_registry": "/srv/example/registry",
-            "slot_failure_writer": "/srv/example/slot-failure.py",
-            "health_failure_writer": "/srv/example/health-failure.py",
             "ip_address_deny": ["192.0.2.0/24", "2001:db8::/32"],
             "timer_offset_minutes": 2,
             "slot_dead_man_minutes": 60,

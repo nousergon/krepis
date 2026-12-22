@@ -42,6 +42,8 @@ def render(deployment: Deployment, directory: Path) -> None:
     config = f"--config {config_file}"
     slot = f"{python} -m krepis.agent_slot.slot"
     promote = f"{python} -m krepis.agent_slot.promote"
+    # Pages a failed run with the operator's registry text (UNIT_FAILURE_ALERT_REGISTRY).
+    failure_page = f"{python} -m krepis.agent_slot.failure_page"
     publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {unit.agent}"
     address_deny = " ".join(map(str, unit.ip_address_deny))
     slot_service = f"""[Unit]
@@ -66,7 +68,7 @@ MemoryMax=1G
 IPAddressDeny={address_deny}
 TasksMax=256
 TimeoutStartSec=50min
-ExecStopPost=-{interpreter} {unit.slot_failure_writer} agent-slot-%i {deployment.slot.slot_cadence} Staging slot - agent %i image at the latest main commit
+ExecStopPost=-{failure_page} slot {config} --agent %i
 StandardOutput=journal
 StandardError=journal
 """
@@ -117,7 +119,7 @@ After=network-online.target
 Type=oneshot
 ExecStart={publish}
 Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
-ExecStopPost=-{publish} --emit-stop-post {unit.health_failure_writer}
+ExecStopPost=-{failure_page} health {config} --agent {unit.agent}
 TimeoutStartSec=90
 StandardOutput=journal
 StandardError=journal

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import runpy
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
@@ -100,17 +99,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--emit-stop-post", type=Path, metavar="WRITER")
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
     deployment = agents.get(args.agent)
     if deployment is None or deployment.health_publish is None:
         parser.refuse("agent health publication settings are required")
     health = deployment.health_publish
-    if args.emit_stop_post:
-        writer = cast(Callable[[list[str]], int], runpy.run_path(str(args.emit_stop_post))["main"])
-        return writer([health.check_id, str(health.cadence_minutes), health.label])
-
     if not deployment.health_path:
         parser.refuse("heartbeat path is required")
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
@@ -121,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
             build=cast(BuildEnvelope, envelope.build), write_window=metrics.metrics_write_window,
             write_health=partial(metrics.write_health_record, connect=connect, health=health))
-    # A down agent fails the unit after publishing, so its ExecStopPost failure writer pages.
+    # A down agent fails the unit after publishing, so its ExecStopPost (failure_page) pages.
     return 1 if record["down"] else 0
 
 
