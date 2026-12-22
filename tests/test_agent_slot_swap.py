@@ -309,3 +309,26 @@ def test_pointer_naming_no_release_is_refused_not_treated_as_first_cutover(tmp_p
     (tmp_path / "pointer.json").write_text(json.dumps({"current": current, "pending": False}))
     with pytest.raises(swap.Refused, match="pointer"):
         swap.read_pointer(tmp_path)
+
+
+class NoOldUnit(Runtime):
+    """The previous release kept no unit file (an older layout): activating it changes nothing."""
+
+    def activate(self, release: str | None) -> None:
+        if release == OLD:
+            raise swap.UnitMissing("no unit file for the previous release")
+        super().activate(release)
+
+
+def test_rollback_to_a_release_without_a_unit_keeps_the_candidate_running(tmp_path: Path) -> None:
+    (tmp_path / "pointer.json").write_text(json.dumps({
+        "current": NEW, "previous": OLD, "pending": True, "slot_run_id": "example/test",
+        "rejected": [], "started_at": 1000,
+    }))
+    runtime = NoOldUnit()
+    result = swap.recover(root=tmp_path, runtime=runtime)
+    assert result is not None and result["outcome"] == swap.ROLLBACK_FAILED
+    # The transaction is closed, so no later recover stops the agent again.
+    assert runtime.running == NEW and pointer(tmp_path)["pending"] is False
+    assert pointer(tmp_path)["current"] == NEW and NEW not in pointer(tmp_path)["rejected"]
+    assert swap.recover(root=tmp_path, runtime=runtime) is None and runtime.starts == [NEW]

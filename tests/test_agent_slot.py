@@ -469,6 +469,11 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     runtime.activate(None)
     assert paths[2].read_text().startswith("[Service]") and not Path(deployment.quadlet_path).exists()
     assert sum("start" in argv for argv in calls) == 2
+    # A release with no unit file is refused before the running unit is stopped.
+    stops = sum("stop" in argv for argv in calls)
+    with pytest.raises(swap.UnitMissing):
+        runtime.activate("rel:" + "0" * 64)
+    assert sum("stop" in argv for argv in calls) == stops and paths[2].read_text().startswith("[Service]")
 
 
 def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settings, deployment, monkeypatch):
