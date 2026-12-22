@@ -97,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the check and in the exit status
             summary = error = failure(exc)
-        published = report(section.check_id, f"LLM usage: {command}", error, summary, 1440 if command == "daily" else 60)
+        published = report(section.check_id, f"LLM usage: {command}", error, summary, section.cadence_minutes)
     print(summary if published else f"{summary}; check record not published", file=sys.stderr if error else sys.stdout)
     return 0 if error is None and published else 2
 

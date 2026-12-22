@@ -38,6 +38,7 @@ class DailySettings(StrictModel):
     export: S3Object
     export_days: PositiveInt = 60
     check_id: Name = "llm_usage_daily"
+    cadence_minutes: PositiveInt = 1440
 
     @field_validator("categories")
     @classmethod
@@ -58,6 +59,7 @@ class ProviderSpendSettings(StrictModel):
     key_parameter: Name = Field(description="Parameter holding a DeepInfra key with the billing:read scope.")
     reading: S3Object
     check_id: Name = "llm_usage_provider_spend"
+    cadence_minutes: PositiveInt = 60
 
 
 class Settings(StrictModel):

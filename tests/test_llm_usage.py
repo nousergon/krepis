@@ -270,6 +270,54 @@ def test_a_day_is_kept_whole_when_either_source_holds_fewer_calls(connection, se
     assert "stored days kept, a source now holds less of them: " in error and "2030-03-09" in error
 
 
+@pytest.mark.parametrize("identity", [{"edge": "straddle"}, {}])
+@pytest.mark.parametrize("beats", [True, False])
+def test_a_purged_router_row_from_the_day_before_does_not_count_its_trace_again(connection, settings, identity, beats):
+    """On a complete and on a partial stored day, whose own calls are all still there."""
+    if beats:
+        history(connection)
+    router(connection, "first", at=START)
+    router(connection, "straddle", at=START - timedelta(seconds=1), caller={"trace_id": "t", "span_id": "straddle"})
+    trace(connection, "straddle", at=START + timedelta(seconds=1), **identity)
+    stored, _ = run(connection, settings)
+    assert (calls(stored), states(stored)[0]) == (1, "complete" if beats else "partial")
+    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "startTime" < %s', (START.replace(tzinfo=None),))
+    rows, error = run(connection, settings, since=DAY)
+    assert day_rows(rows) == day_rows(stored)
+    assert "stored days kept" in error
+
+
+@pytest.mark.parametrize("dies_at", ["the lock", "the schema commit", "the table commit", "the export"])
+def test_a_run_that_dies_at_any_step_is_repaired_by_the_next(connection, settings, dies_at):
+    history(connection)
+    connection.commit()
+
+    class Dying:
+        commits = 0
+
+        def cursor(self):
+            return connection.cursor()
+
+        def commit(self):
+            self.commits += 1
+            if self.commits == ["the lock", "the schema commit", "the table commit"].index(dies_at) + 1:
+                connection.rollback()
+                raise RuntimeError(dies_at)
+            connection.commit()
+
+    def refused(_body):
+        raise RuntimeError(dies_at)
+
+    victim = connection if dies_at == "the export" else Dying()
+    with pytest.raises(RuntimeError, match=dies_at):
+        daily.lock(victim, settings.daily)
+        daily.run(victim, settings.daily, refused, now=NOW)
+    first, error = run(connection, settings)
+    assert (error, states(first)) == (None, ["complete"] * 3)
+    again, error = run(connection, settings)
+    assert (error, day_rows(again)) == (None, day_rows(first))
+
+
 def test_a_purge_of_the_day_before_does_not_turn_a_complete_day_partial(connection, settings):
     history(connection)
     router(connection, "first", at=START + timedelta(minutes=1))
