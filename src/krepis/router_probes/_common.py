@@ -161,6 +161,25 @@ def run_stamp(when: datetime) -> str:
 class _End(NamedTuple):
     outcome: str  # "ok" | "attention" | "error" | "unmeasured"
     detail: str = ""
+    #: The lasting condition that a person is told about; "" for one that only the check shows.
+    condition: str = ""
+
+
+class Notice(NamedTuple):
+    """What an alert says of a run's findings, beside what they are."""
+
+    impact: str
+    action: str
+    auto_fix: str = "none"
+    severity: str = "WARNING"
+    #: Empty lists the findings themselves.
+    issue: str = ""
+    #: Also send it when something else was not measured. Without this, only the failed unit reports such a run.
+    whatever_else: bool = False
+
+
+DEFAULT_NOTICE = Notice(impact="calls that depend on these are refused or answered wrongly",
+                        action="open the check and repair what it names")
 
 
 class Account:
@@ -172,6 +191,9 @@ class Account:
     never count as one. Exit 0: all ok. 3: all measured, with a finding (not 1, so a
     unit with ``SuccessExitStatus=3`` still fails on a crash). 2: something
     owed was not measured, whatever else was found; the check is ``error``.
+
+    A unit that counts 3 as success tells nobody, so :meth:`finish` does: one alert for
+    the findings that are failing or that name a condition. 2 fails the unit, which reports it.
     """
 
     def __init__(self, logger: logging.Logger, run_id: str, owed: Iterable[str] = ()) -> None:
@@ -203,8 +225,10 @@ class Account:
     def ok(self, item: str) -> None:
         self._end(item, _End("ok"))
 
-    def find(self, item: str, detail: str, *, failing: bool = False) -> None:
-        self._end(item, _End("error" if failing else "attention", detail))
+    def find(self, item: str, detail: str, *, failing: bool = False, condition: str = "") -> None:
+        """End *item* as a finding. A failing one, or one with a *condition*, is alerted; *condition* is
+        its name in the alert's key, for an item whose own name changes from run to run."""
+        self._end(item, _End("error" if failing else "attention", detail, condition or (item if failing else "")))
 
     def unmeasured(self, item: str, reason: str) -> None:
         self._end(item, _End("unmeasured", reason))
@@ -279,9 +303,28 @@ class Account:
         return [{"key": item, "detail": detail[:500]} for outcomes in (("unmeasured",), ("error",), ("attention",))
                 for item, detail in self._ended(*outcomes).items()]
 
+    def _alert(self, io: HostIO, notice: Notice, *, source: str, label: str, details_url: str | None) -> None:
+        told = {item: end for item, end in self._ends.items() if end and end.condition}
+        if not told or (self.code != 3 and not notice.whatever_else):
+            return
+        named = [f"{item} ({' '.join(end.detail.split())[:200]})" for item, end in told.items()]
+        more = [f"{len(named) - SUMMARY_ITEMS} more"] if len(named) > SUMMARY_ITEMS else []
+        issue = notice.issue or f"{label}: {', '.join(named[:SUMMARY_ITEMS] + more)}"
+        conditions = sorted({end.condition for end in told.values()})
+        self.deliver("alert", lambda: io.alert(
+            f"{issue}.\nImpact: {notice.impact}.\nAuto-fix: {notice.auto_fix}.\nYou: {notice.action}.",
+            severity=notice.severity, source=source, condition=f"{source}:{notice.severity}:{','.join(conditions)}",
+            details_url=details_url))
+
     def finish(self, io: HostIO | None = None, *, check_id: str = "", label: str = "", deep_link: str | None = None,
-               extra: Mapping[str, object] | None = None, cadence_minutes: int = CADENCE_MINUTES) -> int:
-        """Publish the check (*io* is None for a step or a dry run that has none), log the end, return the exit code."""
+               extra: Mapping[str, object] | None = None, cadence_minutes: int = CADENCE_MINUTES,
+               notice: Notice = DEFAULT_NOTICE, record: Callable[[], None] | None = None) -> int:
+        """Send the alert, if one is due, and publish the check (*io* is None for a step or a dry run that has
+        neither), log the end, return the exit code. *record* makes the writes that say whether the alert went out."""
+        if io is not None:
+            self._alert(io, notice, source=check_id, label=label, details_url=deep_link)
+        if record is not None:
+            record()
         if io is not None:
             def publish() -> None:
                 io.publish_check(check_id=check_id, label=label, status=self.status, summary=self.summary,
@@ -393,11 +436,12 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
             raise Unmeasured("the check store did not confirm the write")
 
     def alert(message: str, *, severity: str, source: str, condition: str, details_url: str | None) -> None:
+        # The console page is the same for every probe; without one the alert links to the run's record.
         # A lasting condition is told once each UTC day, and again when its declared tier changes.
         tier = alert_tiers.resolve_tier(source, severity).tier
         sent = publish(message, severity=severity, source=source, identity_key=condition, chat_cooldown="key",
                        dedup_key=f"{condition}:{tier}:{datetime.now(timezone.utc):%Y-%m-%d}",
-                       dedup_window_min=CADENCE_MINUTES, details_url=details_url)
+                       dedup_window_min=CADENCE_MINUTES, details_url=settings.details_url or details_url)
         # With this key the library calls a repeat a duplicate only once the chat has the message, or
         # when it was tracked-only, which reports telegram.ok but sends none. A held chat claim proves
         # nothing: a run killed while sending leaves one behind for a few minutes. Taken down: a person

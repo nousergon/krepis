@@ -59,6 +59,7 @@ from krepis.strict_config import json_document
 from ._common import (
     Account,
     HostIO,
+    Notice,
     Route,
     State,
     Unmeasured,
@@ -81,6 +82,11 @@ LABEL = "Router spend export"
 #: are null unless well-formed, and a failed call names only a group, model or provider we know and
 #: has no ``call_type`` or ``cache_hit``.
 SCHEMA_VERSION = 5
+#: Of the findings, these two kinds are alerted, though the check stays ``attention``.
+NOTICE = Notice(impact="callers in a traffic item got errors or another model than they asked for; "
+                       "the spend of a zero_priced item is missing from every total",
+                auto_fix="the router falls back within each group; a missing price has none",
+                action="repair that group's first model, or its price in the registry")
 SPEND_TABLE = "LiteLLM_SpendLogs"
 TOKEN_TABLE = "LiteLLM_VerificationToken"
 #: LiteLLM column -> our field. Their schema is theirs to change; ours is the contract.
@@ -350,12 +356,13 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
         if group not in chaos and (seen["failed"] >= TRAFFIC_ERROR_SHARE * seen["calls"]
                                    or seen["by_fallback"] > TRAFFIC_FALLBACK_SHARE * served):
             account.find(item, f"{seen['failed']} of {seen['calls']} calls failed; "
-                               f"a fallback answered {seen['by_fallback']} of {served}")
+                               f"a fallback answered {seen['by_fallback']} of {served}", condition=f"traffic:{group}")
         else:
             account.ok(item)
     for model, seen in sorted(zero.items()):
         account.owe(f"zero_priced:{model}:{day}")
-        account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card")
+        account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card",
+                     condition=f"zero_priced:{model}")
     return {"day": str(day), "calls_read": len(rows), "calls_graded": len(calls), "calls_ungraded": dict(reasons),
             "rejected_requests": rejected,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
@@ -448,7 +455,7 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
             _ = gz.write(json.dumps(payload, separators=(",", ":"), default=str).encode())
         account.deliver("export", lambda: io.put_object(settings.results_bucket, key, body.getvalue(), "gzip"))
     code = account.finish(published, check_id=CHECK_ID, label=LABEL, deep_link=f"s3://{settings.results_bucket}/{key}",
-                          extra={"days": graded})
+                          extra={"days": graded}, notice=NOTICE)
     if account.delivered:
         unmeasured = next((day for day in days if not account.measured(f"calls:{day}")), closed + timedelta(days=1))
         atomic_text(state, Covered(since=since, through=unmeasured - timedelta(days=1), closed=closed).model_dump_json())

@@ -517,12 +517,13 @@ def test_a_dry_run_writes_nothing_and_logs_no_error(cli, tmp_path, caplog):
     caplog.set_level("INFO")
     cfg, rec = str(_settings(tmp_path)), Recorder()
     if cli == "funded_depth":
-        code = fd.main(["--config", cfg, "--dry-run"], io=rec.io(), router=_router(["alpha", "beta"], {}))
+        code = fd.main(["--config", cfg, "--dry-run"], io=rec.io(), router=_router(["alpha", "beta"], {"beta": "unfunded"}))
     else:
         cur = Cur({se.SPEND_TABLE: [_spend()], se.TOKEN_TABLE: KEYS})
         io = dataclasses.replace(rec.io(), connect=lambda: SimpleNamespace(cursor=lambda: cur, close=lambda: None))
         _, code = se.run(RouterProbeSettings.load(Path(cfg)), io, dry_run=True, now=NOW)
-    assert (code, rec.objects, rec.checks, rec.alerts, rec.sql) == (0, {}, [], [], [])
+    found = EXIT_FINDING if cli == "funded_depth" else 0  # a finding that a real run would alert
+    assert (code, rec.objects, rec.checks, rec.alerts, rec.sql) == (found, {}, [], [], [])
     assert "error" not in caplog.text and list((tmp_path / "state" / "spend").iterdir()) == []
 
 
@@ -554,6 +555,30 @@ def test_only_what_every_owed_item_came_to_decides_status_and_exit(owed, act, ex
     assert _account(owed, act) == expected
 
 
+@pytest.mark.parametrize(("act", "code", "alerted"), [
+    (lambda a: (a.find("x", "d", failing=True), a.ok("y")), 3, "p:WARNING:x"),
+    (lambda a: (a.find("x", "d", condition="lasting"), a.find("y", "d")), 3, "p:WARNING:lasting"),
+    (lambda a: (a.find("x", "d"), a.ok("y")), 3, None),
+    (lambda a: a.find("x", "d", failing=True), 2, None),  # y was not measured: the unit fails, and that is reported
+])
+def test_a_failure_in_a_run_its_unit_counts_as_success_is_told_to_a_person(act, code, alerted):
+    rec, account = Recorder(), Account(logging.getLogger("t"), "r", ["x", "y"])
+    act(account)
+    assert account.finish(rec.io(), check_id="p", label="Probe") == code
+    assert [kw["condition"] for _, kw in rec.alerts] == ([alerted] if alerted else [])
+    for text, _ in rec.alerts:
+        lines = text.splitlines()
+        assert lines[0] == "Probe: x (d)." and [line.partition(":")[0] for line in lines[1:]] == ["Impact", "Auto-fix", "You"]
+        assert alerts.declares_operator_action(text, None)  # the library keeps an alert without one off the chat
+
+
+def test_an_alert_that_was_not_delivered_fails_the_run_and_shows_on_its_check():
+    rec, account = Recorder(), Account(logging.getLogger("t"), "r", ["x"])
+    account.find("x", "d", failing=True)
+    assert account.finish(dataclasses.replace(rec.io(), alert=_raise), check_id="p") == 2
+    assert "delivery of alert" in rec.checks[0]["extra"]["coverage"]["unmeasured"]
+
+
 @pytest.mark.parametrize("act", [lambda a: (a.ok("x"), a.find("x", "d")), lambda a: a.ok("not owed"), lambda a: a.owe("x")])
 def test_an_item_is_owed_once_and_ends_once(act):
     with pytest.raises((KeyError, ValueError)):
@@ -578,7 +603,7 @@ def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
     assert {s["model"] for s in record["skipped"]} == {"low", "low-alpha", "chaos_probe", "credit"}
     assert [g["group"] for g in record["groups"]] == ["low"]  # the chaos group never reads as an empty group
     assert {f["key"] for f in rec.checks[0]["findings"]} == {"beta", "group:low"}
-    assert rec.alerts and rec.alerts[0][1]["severity"] == "WARNING"
+    assert [(kw["severity"], kw["condition"]) for _, kw in rec.alerts] == [("WARNING", "router-funded-depth:WARNING:beta")]
     insert = rec.sql[-1]
     assert "INSERT INTO praxis.router_funded_depth" in insert[0] and "chaos_probe" in insert[1]
     assert f"fd/hosts/ec2/runs/{NOW:%Y%m%dT%H%M%SZ}.json" in rec.objects
@@ -587,7 +612,13 @@ def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
 def test_group_with_no_servable_member_is_critical(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta"], {"alpha": "unauthorized", "beta": "unfunded"})
     assert (record["status"], code) == ("error", EXIT_FINDING)
-    assert rec.alerts[0][1]["severity"] == "CRITICAL" and "funding fixes only" in rec.alerts[0][0]
+    [(text, sent)] = rec.alerts
+    assert sent["condition"] == "router-funded-depth:CRITICAL:beta,low" and "funding fixes only" in text
+
+
+def test_money_that_ran_out_is_alerted_though_another_model_was_not_measured(tmp_path):
+    _, code, rec = _funded(tmp_path, ["alpha", "beta"], {"alpha": RuntimeError("no answer"), "beta": "unfunded"})
+    assert code == 2 and [kw["severity"] for _, kw in rec.alerts] == ["WARNING"]
 
 
 def test_a_failed_alert_is_on_the_record_as_well_as_the_check(tmp_path):
@@ -701,7 +732,7 @@ class Lanes:
 
     def publish(self, api=_answers()):
         """``(exit code, check status, {id: result})``."""
-        rec = Recorder()
+        rec = self.rec = Recorder()
         code = self.step("publish", io=rec.io(), api=api)
         check = rec.checks[0]
         return code, check["status"], {r["id"]: r for r in check["extra"].get("results", [])}
@@ -875,6 +906,7 @@ def test_a_second_cycle_within_hours_never_gets_the_first_ones_result(tmp_path):
     assert (lanes.prepare(), lanes.agent(), lanes.native(), lanes.publish()[0]) == (0, 0, 0, 0)
     assert (lanes.prepare(), lanes.agent(), lanes.native(Native(text="392"))) == (0, 0, EXIT_FINDING)
     assert lanes.publish()[0] == EXIT_FINDING
+    assert [kw["source"] for _, kw in lanes.rec.alerts] == [mp.CHECK_ID]  # the wrong answer, once
 
 
 def test_a_prepare_killed_before_its_end_leaves_no_cycle_to_publish(tmp_path):
@@ -1194,7 +1226,9 @@ def test_failed_calls_are_found_whatever_wire_name_asked_and_wherever_litellm_pu
     payload, code, found, rec = _export(tmp_path, [failed(name)] * 10, registry=registry)
     assert (code, list(found)) == (EXIT_FINDING, [f"traffic:{group}:2026-12-20"])
     assert payload["spend_records"][0]["model_group_requested"] == name
-    assert rec.alerts == []  # nobody has to act on it today, so it is a check only
+    assert rec.checks[0]["status"] == "attention"
+    # the day is not part of the key, or a lasting fault would open a new incident each day
+    assert [kw["condition"] for _, kw in rec.alerts] == [f"router-spend-export:WARNING:traffic:{group}"]
 
 
 @pytest.mark.parametrize("kind", ["name_not_offered", "name_not_offered_prose", "no_name", "budget_refused_name_not_offered"])
@@ -1282,8 +1316,9 @@ def test_a_chaos_target_fails_by_design(tmp_path):
 def test_a_zero_priced_call_is_found_beside_paid_ones_however_the_model_is_spelled(tmp_path, served):
     zero = _spend(spend=0, model=served, request_tags=["callsite:research.rank-v1"],
                   meta={"spend_logs_metadata": {"trace_id": "0af7651916cd43dd8448eb211c80319c"}})
-    payload, code, found, _ = _export(tmp_path, [zero, _spend(), _spend(spend=0, cache_hit="True")])
+    payload, code, found, rec = _export(tmp_path, [zero, _spend(), _spend(spend=0, cache_hit="True")])
     assert (code, list(found)) == (EXIT_FINDING, ["zero_priced:openai/m-alpha:2026-12-20"])
+    assert [kw["condition"] for _, kw in rec.alerts] == ["router-spend-export:WARNING:zero_priced:openai/m-alpha"]
     assert payload["days"][0]["zero_priced"]["openai/m-alpha"]["calls"] == 1
     row = payload["spend_records"][0]
     assert "metadata" not in row and (row["callsite_id"], row["trace_id"]) == (
@@ -1634,8 +1669,9 @@ def test_a_setting_only_one_group_sends_is_asked_though_another_group_shares_its
     declared.tool["params"] = {"reasoning": {"effort": "low"}}
     declared.json.update({k: declared.tool[k] for k in ("provider", "model")}, params={"reasoning": {"effort": "max"}})
     declared.proxy.answer = lambda body: (400, {}) if '"max"' in json.dumps(body) else (200, _message_of(body))
-    code, found, _ = declared.run()
+    code, found, rec = declared.run()
     assert (code, list(found)) == (EXIT_FINDING, ["fallback:high:ec2"])
+    assert [kw["condition"] for _, kw in rec.alerts] == ["router-declared-routes:WARNING:fallback:high:ec2"]
 
 
 def test_a_run_that_is_out_of_time_says_so_before_systemd_ends_it(declared, monkeypatch):
