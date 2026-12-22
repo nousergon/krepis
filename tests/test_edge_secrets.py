@@ -314,6 +314,25 @@ def test_unusable_config_exits_2_before_any_write(edge, store, capfd, changes):
     assert os.listdir(edge.root) == ["config.yaml"]
 
 
+@pytest.mark.parametrize("again", ["upstream_parameter: /example/beta\n", "- {name: gamma, name: delta, parameter: /example/up}\n"])
+def test_a_config_that_gives_a_setting_twice_is_refused(edge, store, capfd, again):
+    """The other of two credentials served, with exit 0 on every run."""
+    edge.configure()
+    text = edge.path.read_text()
+    edge.path.write_text(text + again if again[0] != "-" else text.replace("consumers:\n", "consumers:\n" + again))
+    assert edge_secrets.main(["--config", str(edge.path)]) == 2
+    assert refusal(capfd, store)["code"] == "config_unusable"
+    assert os.listdir(edge.root) == ["config.yaml"]
+
+
+def test_a_refused_argument_is_not_repeated(capfd):
+    """A token typed into the command, kept by the journal of the unit."""
+    with pytest.raises(SystemExit) as ended:
+        edge_secrets.main(["--config", "x", "pasted-secret"])
+    assert ended.value.code == 2
+    assert "pasted-secret" not in "".join(capfd.readouterr())
+
+
 @pytest.mark.parametrize("value", ["", None])
 def test_unusable_secret_leaves_no_trace_on_a_first_run(edge, store, value):
     """A half-made directory that later looks like an installed edge."""
@@ -417,12 +436,12 @@ def test_confirmation_never_outlasts_its_window(edge, store, window):
     ("confirmed", True, {"reload_command": ["ignored"]}, "generation_not_served", "restored"),
     ("foreign", True, {"test_command": ["picky"]}, "nginx_test_failed", "site_test_failed"),
     ("foreign", True, {"reload_command": ["ignored"]}, "generation_not_served", "candidate_kept"),
-    ("foreign", False, {"test_command": ["picky"]}, "nginx_test_failed", "restored_unconfirmed"),
-    ("foreign", False, {"reload_command": ["ignored"]}, "generation_not_served", "restored_unconfirmed"),
+    ("foreign", False, {"test_command": ["picky"]}, "nginx_test_failed", "unconfirmed"),
+    ("foreign", False, {"reload_command": ["ignored"]}, "generation_not_served", "unconfirmed"),
     ("absent", True, {"test_command": ["picky"]}, "nginx_test_failed", "site_test_failed"),
     ("absent", True, {"reload_command": ["ignored"]}, "generation_not_served", "candidate_kept"),
-    ("absent", False, {"test_command": ["picky"]}, "nginx_test_failed", "restored_unconfirmed"),
-    ("absent", False, {"reload_command": ["ignored"]}, "generation_not_served", "restored_unconfirmed"),
+    ("absent", False, {"test_command": ["picky"]}, "nginx_test_failed", "unconfirmed"),
+    ("absent", False, {"reload_command": ["ignored"]}, "generation_not_served", "unconfirmed"),
 ])
 def test_refused_activation_reports_how_it_was_undone(edge, store, capfd, start, documented, changes, code, rollback):
     """A fault elsewhere in the site read as a bad secret, or a rollback claimed that nginx never loaded."""
@@ -434,7 +453,7 @@ def test_refused_activation_reports_how_it_was_undone(edge, store, capfd, start,
     left = edge_secrets._read(edge.live)
     assert left == original or rollback == "candidate_kept" and b"fresh" in left
     assert edge.journal.exists() is not rollback.startswith("restored")
-    if rollback.startswith("restored"):
+    if rollback.startswith("restored") or not documented:
         assert edge.calls[-1] == changes.get("reload_command", ["reload"])[0]
         assert edge_secrets._read(edge.loaded) == original
     assert edge() == 0
@@ -448,11 +467,34 @@ def test_rollback_reloads_nginx_that_loaded_the_candidate(edge, store, capfd, st
     original = begin(edge, store, start, documented=False)
     capfd.readouterr()
     assert edge(reload_command=[reload]) == 2
-    ended = "restored" if start == "confirmed" else "restored_unconfirmed"
-    assert refusal(capfd, store)["rollback"] == (ended if rolled_back else "unconfirmed")
+    confirmed = rolled_back and start == "confirmed"
+    assert refusal(capfd, store)["rollback"] == ("restored" if confirmed else "unconfirmed")
     assert edge_secrets._read(edge.live) == original
     assert (edge_secrets._read(edge.loaded) == original) is rolled_back
-    assert edge.journal.exists() is not rolled_back
+    assert edge.journal.exists() is not confirmed
+
+
+@pytest.mark.parametrize("start", ["confirmed", "foreign", "absent"])
+def test_a_status_page_that_does_not_answer_never_ends_a_rollback(edge, store, capfd, start):
+    """The way back deleted while nginx, unseen, still serves the candidate."""
+    original = begin(edge, store, start, documented=False)
+    with pytest.MonkeyPatch.context() as patch:  # the run ends as soon as nginx has loaded the candidate
+        patch.setattr(edge_secrets, "_settles", lambda *_: edge.calls.count("reload") and sys.exit(9))
+        with pytest.raises(SystemExit):
+            edge()
+    assert b"fresh" in edge.loaded.read_bytes() and edge.journal.exists()
+    store["/example/alpha"] = ""
+    for _ in range(2):
+        capfd.readouterr()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(edge_secrets, "_served", lambda config, timeout: None)
+            assert edge(reload_command=["ignored"]) == 2
+        assert refusal(capfd, store)["rollback"] == "unconfirmed"
+        assert edge_secrets._read(edge.live) == original
+        assert edge.journal.read_bytes() == (edge_secrets.ABSENT if original is None else original)
+    store["/example/alpha"] = "fresh-2"
+    assert edge() == 0
+    assert b"fresh\\-2" in edge.settled()
 
 
 @pytest.mark.parametrize("start", ["confirmed", "foreign", "absent"])
