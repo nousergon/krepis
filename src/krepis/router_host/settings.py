@@ -24,7 +24,7 @@ EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")]
 FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")]
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
-                          "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE",
+                          "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
                           "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
 
 Seconds = Annotated[PositiveInt, Field(strict=True)]

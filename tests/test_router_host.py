@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import sys
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import Any, NoReturn, cast
 
 import pytest
 import yaml
@@ -198,7 +200,8 @@ def test_serve_starts_litellm_on_its_own_inputs_and_logs_no_secret(
     # No DATABASE_URL: an empty DSN crashes Prisma; unset runs keyless. Nothing of the caller's environment.
     assert set(env) == {"EGRESS_PROXY_PLACEHOLDER", "LITELLM_MASTER_KEY", "HOME", "PATH", "AWS_DEFAULT_REGION",
                         "PRISMA_HEALTH_WATCHDOG_INTERVAL_SECONDS", "DISABLE_SCHEMA_UPDATE",
-                        "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"}
+                        "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR", host.FOLDER}
+    assert env[host.FOLDER] == str(config.parent / "config")
     err = capsys.readouterr().err
     assert MASTER_KEY not in err
     assert [json.loads(line)["step"] for line in err.splitlines()] == [
@@ -378,7 +381,105 @@ def test_the_proxy_is_ready_only_once_it_listens_itself(monkeypatch: pytest.Monk
             host.ready(_settings(client_port), sleep=waits)  # it uses the port but does not listen on it
 
 
-@pytest.mark.parametrize("step", ["serve", "ready", "qualify", "migrate"])
+#: Stands in for litellm: waits, listens, and answers the one request that the report makes.
+PROXY = """
+import http.server, os, sys, time
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        right = self.headers["Authorization"] == "Bearer " + os.environ["KEY"] and self.path == "/v1/models"
+        answer = os.environ["ANSWER"]
+        if answer == "hang up":
+            return
+        self.send_response(int(os.environ["STATUS"]) if right else 401)
+        self.end_headers()
+        self.wfile.write(answer.encode())
+time.sleep(float(sys.argv[1]))
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[2])), Handler).serve_forever()
+"""
+MODELS = '{"data": [{"id": "m"}]}'
+
+
+@pytest.fixture
+def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., tuple[int, Path]]]:
+    """A router as systemd's main process, and the config of the current release. Returns both."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = cast(int, server.getsockname()[1])
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    # What would send the request, or another credential, elsewhere if the report read it.
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
+    (tmp_path / "netrc").write_text("machine 127.0.0.1 login a password b\n")
+    started: list[subprocess.Popen[bytes]] = []
+
+    def start(*, delay: float = 0, started_from: str = "old", key: str = MASTER_KEY, stored: str = MASTER_KEY,
+              status: int = 200, answer: str = MODELS, main_pid: str = "{pid}", listens: bool = True) -> tuple[int, Path]:
+        env = {"KEY": key, "STATUS": str(status), "ANSWER": answer,
+               **({host.FOLDER: f"/srv/example/releases/{started_from}/config"} if started_from else {})}
+        proxy = subprocess.Popen([sys.executable, "-c", PROXY, str(delay), str(port)], env=env, stderr=subprocess.DEVNULL)
+        started.append(proxy)
+        systemctl = bin_dir / "systemctl"
+        systemctl.write_text(f"#!/bin/sh\necho {main_pid.format(pid=proxy.pid)}\n")
+        systemctl.chmod(0o755)
+        monkeypatch.setattr(host, "ssm_secret", lambda _name, region: stored)
+        while listens and not host._listens(proxy.pid, port):
+            time.sleep(0.05)
+        return proxy.pid, release(tmp_path, _set("router", listen={"host": "0.0.0.0", "port": port}))
+
+    yield start
+    for proxy in started:
+        proxy.kill()
+        proxy.wait()
+
+
+def test_the_report_names_the_release_the_process_runs_not_the_current_one(
+    running: Callable[..., tuple[int, Path]], capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A deploy recorded as live while the router still serves the release before it."""
+    pid, config = running(started_from="old")
+    assert main(["report", "--config", str(config)]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {"pid": pid, "release": "/srv/example/releases/old/config/config.yaml"}
+    assert MASTER_KEY not in out + err
+
+
+@pytest.mark.parametrize("router, reason", [
+    ({"delay": 60, "listens": False}, "does not listen"),
+    ({"stored": "sk-LEAKED"}, "HTTP 401"),
+    ({"stored": ""}, "HTTP 401"),
+    ({"status": 500}, "HTTP 500"),
+    ({"status": 302}, "HTTP 302"),
+    ({"answer": "hang up"}, "ConnectionError"),
+    ({"answer": "LEAKED"}, "JSONDecodeError"),
+    ({"answer": '{"data": []}'}, "no model"),
+    ({"stored": "sk-LEAKED\nX: y"}, "InvalidHeader"),
+    ({"main_pid": "0"}, "not running"),
+    ({"main_pid": "; exit 1"}, "CalledProcessError"),
+    ({"started_from": ""}, "not started by serve"),
+], ids=["dead-port", "wrong-key", "empty-key", "broken-key-store", "redirect", "no-answer", "not-json", "no-models",
+        "key-that-breaks-the-header", "stopped", "systemd-does-not-answer", "started-by-hand"])
+def test_a_router_that_could_not_be_asked_is_never_reported(
+    running: Callable[..., tuple[int, Path]], capsys: pytest.CaptureFixture[str], router: dict[str, Any], reason: str,
+) -> None:
+    _, config = running(**router)
+    assert main(["report", "--config", str(config)]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and reason in err.splitlines()[-1]
+    assert "LEAKED" not in err and MASTER_KEY not in err
+
+
+def test_a_slow_start_is_reported_once_it_serves(running: Callable[..., tuple[int, Path]]) -> None:
+    """The deployer looks again within its window; a first look that says yes too early would pass a dead release."""
+    pid, config = running(delay=2, listens=False)
+    port = Deployment.load(config).router.listen.port
+    assert main(["report", "--config", str(config)]) == 1
+    while not host._listens(pid, port):
+        time.sleep(0.05)
+    assert main(["report", "--config", str(config)]) == 0
+
+
+@pytest.mark.parametrize("step", ["serve", "ready", "qualify", "migrate", "report"])
 def test_a_step_that_crashes_fails_and_logs_no_exception_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], step: str,
 ) -> None:

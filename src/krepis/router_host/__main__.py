@@ -1,6 +1,7 @@
 """Validate the router host config, render its systemd unit, and run the steps of a release and of the unit."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import cast
 
@@ -8,12 +9,12 @@ from krepis import host_cli
 from krepis.safe_errors import failure, start_logging
 
 from .render import render
-from .serve import VENV, Refused, log, migrate, prepare, qualify, ready, serve
+from .serve import VENV, Refused, log, migrate, prepare, qualify, ready, report, serve
 from .settings import Deployment
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = host_cli.arguments("krepis.router_host", __doc__, commands=("qualify", "migrate", "serve", "ready"),
+    parser = host_cli.arguments("krepis.router_host", __doc__, commands=("qualify", "migrate", "serve", "ready", "report"),
                                 bare=("prepare",))
     args = parser.parse_args(argv)
     step = cast(str, args.command)
@@ -31,8 +32,10 @@ def main(argv: list[str] | None = None) -> int:
             migrate(router)
         elif step == "serve":
             serve(router, folder)
-        else:
+        elif step == "ready":
             ready(router)
+        else:
+            print(json.dumps(report(router, cast(Path, args.config).name)))
     except Refused as error:
         log(step, str(VENV), "refused", reason=str(error))
         return 1

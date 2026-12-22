@@ -10,6 +10,8 @@ retries the process. A release calls these in order:
 - ``serve`` (the unit's process) resolves the secrets by SSM name, generates the proxy
   config into the unit's runtime directory and execs litellm with a clean environment.
 - ``ready`` (the unit's start) returns once litellm itself listens on its port.
+- ``report`` (the deployer, after activation and on every later run) asks the running router for its
+  models and prints its process id and release.
 
 Migrating apart from serving is what litellm's own deployment does in production. No
 start of the router migrates, so no stop, crash or rollback of it can interrupt a migration. If
@@ -52,6 +54,10 @@ RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: the link in the path while this process runs.
 VENV = Path(sys.prefix).resolve()
 READY_POLL_S = 1.0
+#: In litellm's environment: the release folder it was started from, which `report` reads back from the
+#: process. The environment does not say: releases with one lock share it.
+FOLDER = "KREPIS_ROUTER_FOLDER"
+REPORT_TIMEOUT_S = 30
 #: Fails unless the generated client loads and its engine runs. An import alone passes with no engine.
 PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.utils import ensure;"
                  " ensure(BINARY_PATHS.query_engine)")
@@ -197,6 +203,7 @@ def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = 
     env = {
         **_litellm_environment(router),
         "DISABLE_SCHEMA_UPDATE": "true",  # migrate has done it
+        FOLDER: str(folder),
         **secrets,
     }
     litellm = str(VENV / "bin" / "litellm")
@@ -219,3 +226,37 @@ def ready(router: Router, *, sleep: Callable[[float], None] = time.sleep) -> Non
     while not _listens(pid, router.listen.port):
         sleep(READY_POLL_S)
     log("ready", PROXY_UNIT, "ok", pid=pid)
+
+
+def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = None) -> dict[str, object]:
+    """What ``nousergon_lib.host_deploy`` asks of ``health.report``: the unit's main process and the
+    config file *name* in the release folder that process was started from. Refused unless that process
+    listens and lists its models for the stored master key. litellm answers this from its key store,
+    if it has one, so a store that was never migrated, or cannot be reached, fails too."""
+    import psutil
+    import requests
+
+    shown = subprocess.run(["systemctl", "show", "--property=MainPID", "--value", PROXY_UNIT], check=True,
+                           capture_output=True, text=True, timeout=REPORT_TIMEOUT_S)
+    pid = int(shown.stdout)
+    if not pid:
+        raise Refused("the router is not running")
+    folder = psutil.Process(pid).environ().get(FOLDER)
+    if not folder:
+        raise Refused("the running router was not started by serve")
+    if not _listens(pid, router.listen.port):
+        raise Refused("the router does not listen yet")
+    key = (fetch or partial(ssm_secret, region=router.region))(router.secrets.master_key).strip()
+    address = router.listen.host
+    host = ("[::1]" if address.version == 6 else "127.0.0.1") if address.is_unspecified else (
+        f"[{address}]" if address.version == 6 else str(address))
+    with requests.Session() as session:
+        session.trust_env = False  # no proxy for a local address, and no netrc in place of the key
+        answer = session.get(f"http://{host}:{router.listen.port}/v1/models", allow_redirects=False,
+                             headers={"Authorization": f"Bearer {key}"}, timeout=REPORT_TIMEOUT_S)
+    if answer.status_code != requests.codes.ok:
+        raise Refused(f"the router refused the master key's request: HTTP {answer.status_code}")
+    if not answer.json()["data"]:
+        raise Refused("the router offers no model")
+    log("report", PROXY_UNIT, "ok", pid=pid)
+    return {"pid": pid, "release": str(Path(folder) / name)}
