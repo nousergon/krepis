@@ -1,9 +1,10 @@
 -- Each pattern is tried once, so that a day is never written under a list of which only the first rules were read.
 SELECT '' ~* (rule ->> 1) FROM jsonb_array_elements(%(categories)s::jsonb) rule;
 
--- The closed days to compute: the recent ones, any the table has missed since its first day, all from `since`, and,
--- however old, each stored day for which a source now has more calls than were stored, with the day on either side of it.
--- A day is `held` while both sources must still have every call that decides it: retention has not reached the
+-- The closed days to compute. The recent ones, any the table has missed since its first day and all from `since` are
+-- `due`. So that late calls are added, each stored day for which a source now has more calls than were stored is computed
+-- too, however old, with the day on either side of it. Those can be picked in every run, so they never fail one: they are
+-- named when partial or kept. A day is `held` while both sources must still have every call that decides it: retention has not reached the
 -- 24 hours before it. Only a missed day can be computed when it is not, and it is then partial.
 CREATE TEMP TABLE usage_days ON COMMIT DROP AS
 WITH closed AS (
@@ -25,20 +26,22 @@ WITH closed AS (
     JOIN seen USING (nth) JOIN {table} t USING (day, source)
     WHERE category = 'ALL' AND seen > coalesce(calls, 0) + calls_elsewhere
 )
-SELECT day, day_start, day_end, day > newest - %(recompute)s::int AS recent, held,
+SELECT day, day_start, day_end, due, held,
        min(day_start) OVER () - interval '24 hours' AS read_from,
        least(max(day_end) OVER () + interval '24 hours', %(now)s::timestamptz) AS read_to
 FROM closed CROSS JOIN LATERAL (
     SELECT day_start - interval '24 hours' >= %(now)s::timestamptz - %(retention)s::int * interval '24 hours' AS held) h
-WHERE day >= %(since)s::date OR day > newest - %(recompute)s::int
-      OR (day > (SELECT min(day) FROM {table}) AND day NOT IN (SELECT day FROM {table}))
-      OR (held AND EXISTS (SELECT 1 FROM grown WHERE abs(grown.day - closed.day) <= 1));
+CROSS JOIN LATERAL (
+    SELECT coalesce(day >= %(since)s::date, false) OR day > newest - %(recompute)s::int
+           OR (day > (SELECT min(day) FROM {table}) AND day NOT IN (SELECT day FROM {table})) AS due) d
+WHERE due OR (held AND EXISTS (SELECT 1 FROM grown WHERE abs(grown.day - closed.day) <= 1));
 
 -- Every call that started in those days, or within 24 hours of them (`day` is then NULL). A traced call that went through
 -- the router never counts, whether its router row is there yet or not: that row is the call, on that row's own day. One
 -- with fewer router rows than answers is `unrecorded`: each of its attempts that was answered has a row of its own, and
--- one that did not fail was answered at least once. LiteLLM stores UTC in columns without a zone. Both sources store 0 for a figure they lack, so tokens count as reported only when some are
--- not zero, and a zero price only on a cache hit or beside reported tokens in a trace.
+-- one that did not fail was answered at least once. LiteLLM stores UTC in columns without a zone. Both sources store 0
+-- for a figure they lack, so tokens count as reported only when some are not zero, and a zero price only on a cache hit
+-- or beside reported tokens in a trace.
 CREATE TEMP TABLE usage_calls ON COMMIT DROP AS
 WITH router AS MATERIALIZED (
     SELECT *, "startTime" AT TIME ZONE 'UTC' AS started_at,
@@ -154,17 +157,17 @@ GROUP BY GROUPING SETS ((s.day, day_start, day_end, s.source, category, model),
                         (s.day, day_start, day_end, s.source), (s.day, day_start, day_end))
 HAVING GROUPING(category) = 1 OR category IS NOT NULL;
 
--- The verdict: the newest closed day, the days written, the recent days kept, the older ones, the partial days just
--- written, by the sources that are, and the older partial days of the export.
+-- The verdict: the newest closed day, the days written, the due days kept, the others, the due days that are
+-- partial, by the sources that are, and the other partial days of the export.
 WITH partial AS (
     SELECT day, string_agg(source, ', ' ORDER BY source) AS sources
     FROM {table} WHERE source <> 'ALL' AND category = 'ALL' AND state = 'partial' GROUP BY day
 )
 SELECT (SELECT max(day) FROM usage_days), ARRAY(SELECT DISTINCT day FROM usage_states ORDER BY day),
-       ARRAY(SELECT day FROM usage_kept JOIN usage_days USING (day) WHERE recent ORDER BY day),
-       ARRAY(SELECT day FROM usage_kept JOIN usage_days USING (day) WHERE NOT recent ORDER BY day),
+       ARRAY(SELECT day FROM usage_kept JOIN usage_days USING (day) WHERE due ORDER BY day),
+       ARRAY(SELECT day FROM usage_kept JOIN usage_days USING (day) WHERE NOT due ORDER BY day),
        (SELECT coalesce(jsonb_object_agg(sources, days), '{}')
         FROM (SELECT sources, array_agg(day ORDER BY day) AS days
-              FROM partial WHERE day IN (SELECT day FROM usage_days) GROUP BY sources) grouped),
-       ARRAY(SELECT day FROM partial WHERE day NOT IN (SELECT day FROM usage_days)
+              FROM partial WHERE day IN (SELECT day FROM usage_days WHERE due) GROUP BY sources) grouped),
+       ARRAY(SELECT day FROM partial WHERE day NOT IN (SELECT day FROM usage_days WHERE due)
              AND day > (SELECT max(day) FROM usage_days) - %(export)s::int ORDER BY day)
