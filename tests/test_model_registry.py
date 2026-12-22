@@ -13,6 +13,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from krepis import model_registry as mr
 
@@ -238,6 +239,14 @@ def test_deployment_params_carry_api_base_and_upstream_host_for_egress(registry)
 def test_the_literal_string_null_is_not_forwarded_as_a_reasoning_directive(registry):
     assert mr.extra_body(registry.models["reasoning-null-string"]) is None
     assert "extra_body" not in mr.deployment_params(registry.models["reasoning-null-string"])
+
+
+def test_store_false_also_asks_for_the_reasoning_that_the_provider_does_not_keep():
+    assert mr.extra_body({"params": {"store": False}}) == {
+        "store": False, "include": ["reasoning.encrypted_content"]}
+    assert mr.RequestParams(max_tokens=1, store=False).store is False
+    with pytest.raises(ValidationError):  # the registry can only turn storing off
+        mr.RequestParams.model_validate({"max_tokens": 1, "store": True})
 
 
 def test_openrouter_provider_pinning_is_injected_on_openrouter_routes(registry):
