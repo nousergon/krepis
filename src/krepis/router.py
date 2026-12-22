@@ -1929,6 +1929,15 @@ def _resolve_group_json(
             })
             continue
 
+        # The same exclusion `live_group_ids` makes.
+        if entry.get("native_egress") is True:
+            skips.append({
+                "registry_id": mid,
+                "provider": entry.get("provider", ""),
+                "reason": "native egress requires explicit named resolution",
+            })
+            continue
+
         # R4 — a deprecated or unavailable entry MUST NOT be reachable at
         # runtime: "not in a group and not callable by name". This path
         # filtered on reachability and wire format but never on status, so a

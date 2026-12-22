@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import gzip
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ import yaml
 
 from krepis import alerts
 from krepis import model_probe as mp
+from krepis.llm_config import PROVIDER_REGISTRY
 from krepis.router_probes import _common
 from krepis.router_probes import declared_routes as dr
 from krepis.router_probes import funded_depth as fd
@@ -1601,3 +1603,76 @@ def test_declared_routes_refuses_a_registry_it_cannot_examine(tmp_path, defect):
     rec = Recorder()
     assert dr.main(["--config", str(_settings(tmp_path, BAD_REGISTRIES[defect]))], io=rec.io()) == 2
     assert [c["status"] for c in rec.checks] == ["error"]
+
+
+def _deploys(declared, *steps):
+    """The settings file's registry goes through *steps* (text, or None to remove it), one per question asked of the edge."""
+    path, left, answer = declared.tmp_path / "registry.yaml", list(steps), declared.edge.answer
+
+    def deploy(body):
+        if left:
+            text = left.pop(0)
+            path.unlink() if text is None else path.write_text(text)
+        return answer(body)
+    declared.edge.answer = deploy
+
+
+def _with_a_new_row(declared, name="new-row"):
+    new = {**declared.tool, "id": name, "model": f"m-{name}"}
+    return yaml.safe_dump({"schema_version": 1, "models": [declared.tool, declared.json, declared.chaos, new],
+                           "model_groups": {**declared.groups, "low": [*declared.groups["low"], name]}})
+
+
+def test_a_registry_deployed_during_the_run_is_the_one_that_is_asked(declared):
+    _deploys(declared, _with_a_new_row(declared))
+    code, found, rec = declared.run()
+    assert (code, found, len(rec.checks), rec.checks[0]["extra"]["coverage"]["owed"]) == (0, {}, 1, 13)
+    # the first attempt keeps to its own registry; the second asks everything, the new row too
+    assert [b["model"] for b in declared.edge.asked] == ["tool-row", "json-row", "tool-row", "json-row", "new-row"]
+
+
+@pytest.mark.parametrize("last, item", [("another deploy", "registry"), (None, "input"), ("models: [", "input")])
+def test_a_run_whose_registry_is_not_the_deployed_one_is_not_ok(declared, last, item):
+    again = _with_a_new_row(declared)
+    # the first attempt asks the edge twice, so the third step lands in the second attempt
+    _deploys(declared, *([again, again, _with_a_new_row(declared, "newer-row")] if item == "registry" else [last]))
+    code, found, rec = declared.run()
+    assert (code, list(found), rec.checks[0]["status"]) == (2, [item], "error")
+
+
+#: What a row can say about each thing that a direct route depends on; ``DROP`` leaves the key out.
+DROP = object()
+ROW_SAYS = {
+    "status": ["active", DROP, None, "deprecated"], "execution_transport": [DROP, "native"], "native_egress": [DROP, False, True],
+    "reachable_from": [["ec2"], [], ["laptop"], DROP],
+    "endpoints": [DROP, None, {}, {"openai": ""}, {"openai": None}, {"openai": "http://127.0.0.1:1/"}, {"anthropic": "http://127.0.0.1:1"}],
+    "api_base": [DROP, "", "http://127.0.0.1:1/v1/"], "route": ["direct", "openrouter"],
+}
+
+
+def test_the_registry_declares_a_direct_route_exactly_where_the_real_resolver_gives_one(declared, monkeypatch):
+    """Every kind of row, alone in a group and behind a live row that is not reachable from here."""
+    rows = [{"id": f"row-{n}", "provider": "openai", "model": f"m-{n}", **{k: v for k, v in zip(ROW_SAYS, said) if v is not DROP}}
+            for n, said in enumerate(itertools.product(*ROW_SAYS.values()))]
+    away = {"id": "away", "provider": "p1", "model": "m", "status": "active", "route": "direct", "reachable_from": [], "api_base": "http://x"}
+    groups = {**{f"alone-{r['id']}": [r["id"]] for r in rows}, **{f"behind-{r['id']}": ["away", r["id"]] for r in rows}}
+    registry = dr.Registry(declared.tmp_path, {"models": [away, *rows], "model_groups": groups})
+    monkeypatch.setattr("krepis.model_registry.load_registry", lambda path: registry)
+    monkeypatch.setattr(dr.router, "_litellm_edge_admission", lambda: (False, "", []))
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(declared.tmp_path))
+    given = {}
+    for group in groups:
+        try:
+            given[group] = bool(dr.router.resolve_group_spec(group, exec_context="ec2", wire="openai", max_tokens=1))
+        except ValueError:
+            given[group] = False
+    assert given == {group: dr.has_direct_route(registry, group, "ec2") for group in groups}
+    assert 0 < sum(given.values()) < len(given)
+
+
+def test_a_direct_route_at_the_providers_default_endpoint_is_asked(declared, monkeypatch):
+    monkeypatch.setitem(PROVIDER_REGISTRY, "openai", dataclasses.replace(PROVIDER_REGISTRY["openai"], base_url=declared.proxy.url))
+    declared.proxy.upstream = None
+    declared.json.update(provider="openai", route="direct", endpoints={"openai": ""})
+    assert declared.run()[:2] == (0, {})
+    assert sorted(b["model"] for b in declared.proxy.asked) == ["m-json", "m-tool"]
