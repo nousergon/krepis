@@ -26,8 +26,7 @@ anyway. Each run writes one row per entry to ``praxis.router_funded_depth``,
 one record to the object store, the check envelope, and an alert only when a
 human must act today (money ran out, or a group can serve nothing).
 
-It owes every offered and every declared entry, every production group and
-its own writes; :class:`~krepis.router_probes._common.Account` turns how each
+It owes every offered and every declared entry and every production group; :class:`~krepis.router_probes._common.Account` turns how each
 ended into the check status and the exit code.
 """
 from __future__ import annotations
@@ -232,20 +231,30 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
     published = None if dry_run else io
     try:
         pop = population(load_registry(settings), offered_ids(router.list_models()), context)
-    except Exception as exc:  # noqa: BLE001 - the population is unknown: unmeasurable, reported
-        account = Account.refused(logger, run_id, exc)
-        return {}, account.finish(published, check_id=check_id_for(context), label=LABEL)
+        account = Account(logger, run_id, [*pop.probe, *(f"group:{g}" for g in pop.production_groups)])
+    except Exception as exc:  # noqa: BLE001 - what is owed is unknown: unmeasurable, reported
+        return {}, Account.refused(logger, run_id, exc).finish(published, check_id=check_id_for(context), label=LABEL)
     log_step(logger, "population", run_id=run_id, outcome="ok", probe=len(pop.probe), owed=len(pop.owed),
              skipped=len(pop.skipped))
-    account = Account(logger, run_id, [*pop.probe, *(f"group:{g}" for g in pop.production_groups)])
     results = probe_entries(pop, router.serve)
     account_entries(account, results, pop)
     groups = account_groups(account, results, pop)
+    prefix = f"{settings.funded_depth_prefix}/hosts/{context}"
+    key = f"{prefix}/runs/{run_stamp(ran_at)}.json"
+    location = f"s3://{settings.results_bucket}/{key}"
     if not dry_run:
         rows = [(run_id, r["model"], ran_at.isoformat(), context,
                  "chaos_probe" if r["model"] in pop.chaos else "production", r["model"] in pop.offered,
                  r["verdict"], r["http_status"], r["duration_s"], r["detail"]) for r in results]
-        account.attempt(TABLE, lambda: write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows))
+        account.deliver(TABLE, lambda: write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows))
+        unfunded = [str(r["model"]) for r in results if r["verdict"] == "unfunded" and r["model"] not in pop.chaos]
+        empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
+        if unfunded or empty:
+            # Before the record, which then says whether it went out.
+            severity, message = alert_text(unfunded, empty, groups)
+            account.deliver("alert", lambda: io.alert(
+                message, severity=severity, source=COMPONENT_ID, details_url=settings.details_url or location,
+                dedup_key=f"{COMPONENT_ID}:{severity}:{','.join(sorted(unfunded + empty))}"))
     record: dict[str, object] = {
         "schema_version": 3, "component": COMPONENT_ID, "exec_context": context, "ran_at": ran_at.isoformat(),
         "run_id": run_id, "status": account.status, "summary": account.summary, "findings": account.findings(),
@@ -253,20 +262,10 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
         "entries": [r for r in results if r["model"] not in pop.chaos],
         "chaos_probe": {"entries": [r for r in results if r["model"] in pop.chaos]},
     }
-    prefix = f"{settings.funded_depth_prefix}/hosts/{context}"
-    key = f"{prefix}/runs/{run_stamp(ran_at)}.json"
-    location = f"s3://{settings.results_bucket}/{key}"
     if not dry_run:
         body = json.dumps(record, indent=2, default=str).encode()
         for name in (key, f"{prefix}/latest.json"):
-            account.attempt(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
-        unfunded = [str(r["model"]) for r in results if r["verdict"] == "unfunded" and r["model"] not in pop.chaos]
-        empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
-        if unfunded or empty:
-            severity, message = alert_text(unfunded, empty, groups)
-            account.attempt("alert", lambda: io.alert(
-                message, severity=severity, source=COMPONENT_ID, details_url=settings.details_url or location,
-                dedup_key=f"{COMPONENT_ID}:{severity}:{','.join(sorted(unfunded + empty))}"))
+            account.deliver(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
     return record, account.finish(published, check_id=check_id_for(context), label=LABEL, deep_link=location)
 
 
@@ -300,13 +299,15 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
     _ = parser.add_argument("--dry-run", action="store_true", help="probe; write, publish and alert nothing")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    check_io, check_id = None, ""
     try:
         settings = RouterProbeSettings.load(cast(Path, args.config))
         host = io or live_io(settings, "router_funded_depth")
+        check_io, check_id = None if args.dry_run else host, check_id_for(settings.exec_context)
         edge = router or live_router(settings, host.get_secret(settings.router_credential_secret))
-    except Exception as exc:  # noqa: BLE001 - nothing can be measured or published without these
-        return Account.refused(logger, "", exc).finish()
-    return run(settings, host, edge, dry_run=bool(args.dry_run))[1]
+        return run(settings, host, edge, dry_run=bool(args.dry_run))[1]
+    except Exception as exc:  # noqa: BLE001 - nothing can be measured without these
+        return Account.refused(logger, "", exc).finish(check_io, check_id=check_id, label=LABEL)
 
 
 if __name__ == "__main__":

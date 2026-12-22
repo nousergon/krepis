@@ -4,18 +4,19 @@ Postgres row writer, and the host I/O a run reaches through (injected, so
 tests never touch a network, a database or a bucket)."""
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import stat
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import import_module
 from pathlib import Path
-from typing import NamedTuple, Protocol, cast
+from typing import NamedTuple, Protocol, TypeVar, cast
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from krepis.generate_litellm_proxy_config import (
     capability_group_name,
@@ -137,6 +138,33 @@ def write_atomic(path: Path, text: str) -> None:
     _ = tmp.replace(path)
 
 
+class State(BaseModel):
+    """One small JSON document a step leaves for a later step or run."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+S = TypeVar("S", bound=State)
+
+
+def read_state(path: Path, model: type[S]) -> S:
+    """The document at *path*; a missing or malformed one is refused by file name."""
+    try:
+        return model.model_validate_json(path.read_text())
+    except FileNotFoundError:
+        raise Unmeasured(f"state file {path.name} is missing") from None
+    except ValueError:
+        raise Unmeasured(f"state file {path.name} is malformed") from None
+
+
+@contextmanager
+def exclusive(directory: Path) -> Generator[None]:
+    """One holder at a time per state directory; the kernel frees the lock when its holder dies."""
+    with (directory / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def run_stamp(when: datetime) -> str:
     return when.strftime("%Y%m%dT%H%M%SZ")
 
@@ -151,7 +179,8 @@ class Account:
 
     An owed item ends once, as measured and ok, as a finding, or as unmeasured
     with a reason. One that never ended is unmeasured, and so is a run that
-    owed nothing. Exit 0: all ok. 3: all measured, with a finding (not 1, so a
+    owed no measurement: its own writes (:meth:`deliver`) are kept apart and
+    never count as one. Exit 0: all ok. 3: all measured, with a finding (not 1, so a
     unit with ``SuccessExitStatus=3`` still fails on a crash). 2: something
     owed was not measured, whatever else was found; the check is ``error``.
     """
@@ -161,6 +190,7 @@ class Account:
         self.run_id = run_id
         self.published = False
         self._ends: dict[str, _End | None] = {}
+        self._undelivered: dict[str, str] = {}
         for item in owed:
             self.owe(item)
 
@@ -206,24 +236,30 @@ class Account:
         else:
             self.ok(item)
 
-    def attempt(self, item: str, write: Callable[[], object]) -> None:
-        """Owe and end one write: a result that is not on record was not delivered."""
-        self.owe(item)
+    def deliver(self, item: str, write: Callable[[], object]) -> None:
+        """Make one of the run's own writes; one that fails makes the run unmeasured."""
         try:
             _ = write()
         except Exception as exc:  # noqa: BLE001 - surfaced on the check, so an outage costs one record, not the run
-            self.unmeasured(item, f"not written: {failure(exc)}")
-        else:
-            self.ok(item)
+            self._undelivered[f"delivery of {item}"] = failure(exc)
+
+    @property
+    def delivered(self) -> bool:
+        """The check and every other write reached its store."""
+        return self.published and not self._undelivered
 
     def _ended(self, *outcomes: str) -> dict[str, str]:
         ends = {item: end or _End("unmeasured", "no outcome") for item, end in self._ends.items()}
         if not ends:
-            ends = {"owed": _End("unmeasured", "nothing was owed")}
+            ends = {"measurements": _End("unmeasured", "none was owed")}
+        ends.update({item: _End("unmeasured", why) for item, why in self._undelivered.items()})
         return {item: end.detail for item, end in ends.items() if end.outcome in outcomes}
 
     def failing(self) -> set[str]:
         return set(self._ended("error"))
+
+    def measured(self, item: str) -> bool:
+        return item not in self._ended("unmeasured")
 
     @property
     def status(self) -> str:
@@ -258,14 +294,12 @@ class Account:
                extra: Mapping[str, object] | None = None) -> int:
         """Publish the check (*io* is None for a step or a dry run that has none), log the end, return the exit code."""
         if io is not None:
-            try:
+            def publish() -> None:
                 io.publish_check(check_id=check_id, label=label, status=self.status, summary=self.summary,
                                  cadence_minutes=CADENCE_MINUTES, findings=self.findings(), deep_link=deep_link,
                                  extra={"run_id": self.run_id, "coverage": self.coverage, **(extra or {})})
                 self.published = True
-            except Exception as exc:  # noqa: BLE001 - the exit code is then the only signal left
-                self.owe("check")
-                self.unmeasured("check", f"not published: {failure(exc)}")
+            self.deliver("check", publish)
         log_step(self.logger, "finish", run_id=self.run_id, outcome=self.status, exit_code=self.code,
                  check_published=self.published, summary=self.summary)
         return self.code
@@ -289,10 +323,11 @@ class Connection(Protocol):
 
 
 def write_rows(connect: Callable[[], Connection], *, ddl: Sequence[str], table: str, columns: Sequence[str],
-               rows: Sequence[Sequence[object]]) -> int:
-    """Apply the table's re-runnable DDL and insert the run's rows in one
-    transaction, keyed ``(run_id, model)``. Returns the rows inserted and
-    raises when that is not all of them."""
+               rows: Sequence[Sequence[object]]) -> None:
+    """Apply the table's re-runnable DDL and write the run's rows in one
+    transaction, as an upsert on ``(run_id, model)``: a run done again ends
+    with one row per model, the ones its check reports. Raises when not every
+    row was written."""
     conn = connect()
     try:
         cur = conn.cursor()
@@ -300,8 +335,9 @@ def write_rows(connect: Callable[[], Connection], *, ddl: Sequence[str], table: 
             _ = cur.execute(statement)
         one = "(" + ", ".join(["%s"] * len(columns)) + ")"
         _ = cur.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES " + ", ".join([one] * len(rows))
-                        + " ON CONFLICT (run_id, model) DO NOTHING", [v for row in rows for v in row])
-        inserted = cur.rowcount
+                        + " ON CONFLICT (run_id, model) DO UPDATE SET "
+                        + ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c not in ("run_id", "model")), [v for row in rows for v in row])
+        written = cur.rowcount
         conn.commit()
     except Exception:
         with suppress(Exception):
@@ -310,9 +346,8 @@ def write_rows(connect: Callable[[], Connection], *, ddl: Sequence[str], table: 
     finally:
         with suppress(Exception):
             conn.close()
-    if inserted != len(rows):
-        raise Unmeasured(f"{table}: {inserted} of {len(rows)} rows inserted")
-    return inserted
+    if written != len(rows):
+        raise Unmeasured(f"{table}: {written} of {len(rows)} rows written")
 
 
 class PublishCheck(Protocol):

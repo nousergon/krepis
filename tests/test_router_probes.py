@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -60,7 +61,7 @@ class Recorder:
     """A HostIO whose every call is kept for assertions."""
 
     def __init__(self, connect=None):
-        self.objects, self.checks, self.alerts, self.sql = {}, [], [], []
+        self.objects, self.checks, self.alerts, self.sql, self.rows = {}, [], [], [], {}
         self._connect = connect
 
     def io(self) -> HostIO:
@@ -68,7 +69,7 @@ class Recorder:
                       alert=self._alert, get_secret=lambda name: "k")
 
     def _db(self):
-        sql = self.sql
+        sql, table = self.sql, self.rows
 
         class Cursor:
             rowcount = 0
@@ -76,6 +77,10 @@ class Recorder:
             def execute(self, q, p=None):
                 sql.append((q, p))
                 self.rowcount = q.count("(%s")
+                if self.rowcount:  # the store's upsert: one row per (run_id, model)
+                    assert "ON CONFLICT (run_id, model) DO UPDATE SET" in q
+                    width = len(p) // self.rowcount
+                    table.update({tuple(p[i:i + 2]): p[i + 2:i + width] for i in range(0, len(p), width)})
 
         class Conn:
             def cursor(self):
@@ -151,9 +156,9 @@ def _fd_case(registry, offered, verdicts=None):
 
 def _publish_case(registry, **over):
     def run(tmp_path):
-        rec = Recorder()
-        code = host.main(["--config", str(_settings(tmp_path, registry, **over)), "publish"], io=rec.io(),
-                         api=_answers())
+        rec, cfg = Recorder(), str(_settings(tmp_path, registry, **over))
+        host.main(["--config", cfg, "prepare"], resolve=lambda a: {"argv": ["codex", "exec"], "prompt": "arg"})
+        code = host.main(["--config", cfg, "publish"], io=rec.io(), api=_answers())
         assert [c["status"] for c in rec.checks] == ["error"]
         return code
     return run
@@ -195,6 +200,8 @@ class Cur:
         return self.result
 
 
+#: Rows the deployed LiteLLM built for real requests; see the file for how they were captured.
+CAPTURED = json.loads((Path(__file__).parent / "fixtures" / "litellm_spend_rows.json").read_text())["rows"]
 COLUMNS = {se.SPEND_TABLE: {*se.SPEND_FIELDS, *se.ATTRIBUTION_COLUMNS, "api_key"},
            se.TOKEN_TABLE: {*se.TOKEN_FIELDS, "token", "key_name"}}
 
@@ -202,11 +209,9 @@ COLUMNS = {se.SPEND_TABLE: {*se.SPEND_FIELDS, *se.ATTRIBUTION_COLUMNS, "api_key"
 YESTERDAY = datetime(2026, 12, 20, 12, 0)  # LiteLLM stores its times without a zone
 
 
-def _spend(**over):
-    """One priced call on the last closed day."""
-    return {**{c: None for c in COLUMNS[se.SPEND_TABLE]}, "startTime": YESTERDAY,
-            "status": "success", "model_group": "low", "model": "openai/m-alpha", "spend": 0.5,
-            "prompt_tokens": 600, "completion_tokens": 400, "total_tokens": 1000, **over}
+def _spend(kind="served", **over):
+    """A captured row, moved to the last closed day."""
+    return {"api_key": None, **CAPTURED[kind], "startTime": YESTERDAY, **over}
 
 
 KEYS = [{c: None for c in COLUMNS[se.TOKEN_TABLE]}]
@@ -243,6 +248,11 @@ def _native_registry(*rows):
     return {**REGISTRY, "native_registry": {"models": rows, "model_groups": {"n": [r.get("id") for r in rows]}}}
 
 
+#: Nothing here can be measured: every row is reachable from somewhere else, and the only group fails by design.
+NOTHING_HERE = {"schema_version": 1, "models": [{**REGISTRY["models"][3], "reachable_from": ["laptop"]}],
+                "model_groups": {"chaos_probe": ["chaos"]}}
+
+
 def _without_groups():
     return {k: v for k, v in REGISTRY.items() if k != "model_groups"}
 
@@ -267,6 +277,9 @@ CASES_NOT_MEASURED = {
         "funded_depth": lambda reg: _fd_case(reg, ["alpha", "beta"]),
         "model_probe_publish": _publish_case,
         "spend_export": lambda reg: _export_case([_spend()], registry=reg)}.items()},
+    "funded_depth/nothing to measure": _fd_case(NOTHING_HERE, ["chaos_probe"]),
+    "model_probe_publish/nothing to measure": _publish_case(NOTHING_HERE),
+    "funded_depth/offer id that names a group's item": _fd_case(REGISTRY, ["alpha", "group:low"]),
     "funded_depth/offer empty": _fd_case(REGISTRY, []),
     "funded_depth/offer entry without id": _fd_case(REGISTRY, {"data": [{"id": "alpha"}, {"object": "model"}]}),
     "funded_depth/offer id not text": _fd_case(REGISTRY, {"data": [{"id": "alpha"}, {"id": 7}]}),
@@ -313,6 +326,7 @@ def _run_cli(cli, tmp_path, rec):
     if cli == "funded_depth":
         return fd.main(["--config", str(_settings(tmp_path))], io=rec.io(), router=_router(["alpha", "beta"], {}))
     if cli == "model_probe":
+        assert host.main(["--config", str(_settings(tmp_path)), "prepare"]) == 0
         return host.main(["--config", str(_settings(tmp_path)), "publish"], io=rec.io(), api=_answers())
     return _export(tmp_path, [_spend()], rec=rec)[1]
 
@@ -334,7 +348,7 @@ def test_a_healthy_run_is_ok_and_says_what_it_covered(cli, tmp_path):
 def test_a_result_that_did_not_reach_a_store_is_not_ok(cli, broken, tmp_path, caplog):
     caplog.set_level("INFO")
     rec = Recorder()
-    if broken == "insert":  # ON CONFLICT DO NOTHING kept another run's rows
+    if broken == "insert":  # the store took none of the rows
         rec._connect = lambda: SimpleNamespace(cursor=lambda: SimpleNamespace(execute=lambda *a: None, rowcount=0),
                                                commit=lambda: None, rollback=lambda: None, close=lambda: None)
     good = rec.io()
@@ -384,6 +398,9 @@ def _account(owed, act):
     (["x"], lambda a: a.find("x", "d", failing=True), ("error", 3)),
     (["x", "y"], lambda a: a.find("x", "d"), ("error", 2)),
     (["x", "y"], lambda a: (a.find("x", "d"), a.unmeasured("y", "why")), ("error", 2)),
+    ([], lambda a: a.deliver("rows", lambda: None), ("error", 2)),
+    (["x"], lambda a: (a.ok("x"), a.deliver("rows", lambda: None)), ("ok", 0)),
+    (["x"], lambda a: (a.find("x", "d"), a.deliver("rows", _raise)), ("error", 2)),
     ([], lambda a: a.tally("n", read=3, graded=3, ungraded={}), ("ok", 0)),
     ([], lambda a: a.tally("n", read=0, graded=0, ungraded={}), ("error", 2)),
     ([], lambda a: a.tally("n", read=3, graded=2, ungraded={"why": 1}), ("error", 2)),
@@ -427,6 +444,15 @@ def test_group_with_no_servable_member_is_critical(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta"], {"alpha": "unauthorized", "beta": "unfunded"})
     assert (record["status"], code) == ("error", EXIT_FINDING)
     assert rec.alerts[0][1]["severity"] == "CRITICAL" and "funding fixes only" in rec.alerts[0][0]
+
+
+def test_a_failed_alert_is_on_the_record_as_well_as_the_check(tmp_path):
+    rec = Recorder()
+    io = dataclasses.replace(rec.io(), alert=_raise)
+    _, code = fd.run(RouterProbeSettings.load(_settings(tmp_path)), io, _router(["alpha", "beta"], {"beta": "unfunded"}),
+                     dry_run=False, now=NOW)
+    record = json.loads(rec.objects["fd/hosts/ec2/latest.json"])
+    assert (code, record["status"], record["summary"]) == (2, rec.checks[0]["status"], rec.checks[0]["summary"])
 
 
 def test_a_model_named_like_a_group_member_is_probed_not_taken_for_an_alias(tmp_path):
@@ -553,12 +579,110 @@ def test_a_repeated_publish_keeps_the_first_result_and_exit_code(tmp_path, text,
     assert (rec.checks, rec.sql, probed) == ([], [], [])
 
 
-def test_a_cycle_whose_publish_was_not_confirmed_is_not_published_again_as_ok(tmp_path):
-    lanes, rec = Lanes(tmp_path), Recorder()
-    assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
-    assert lanes.step("publish", io=dataclasses.replace(rec.io(), publish_check=_raise), api=_answers()) == 2
-    code, status, rows = lanes.publish()
-    assert (code, status, rows["codex-sub"]["reason"]) == (2, "error", "cycle_missing")
+PUBLISH_STEPS = ("load_registry", "probe", "connect", "check", "published.json")
+
+
+def _break_at(monkeypatch, step, error):
+    """Makes the next publish die or fail at *step*; returns its ``(io changes, api)``."""
+    def fail(*_, **__):
+        raise error
+    real = host.write_atomic
+    if step == "load_registry":
+        monkeypatch.setattr(host, "load_registry", fail)
+    if step == "published.json":
+        monkeypatch.setattr(host, "write_atomic", lambda path, text: fail() if path.name == step else real(path, text))
+    return {"connect": {"connect": fail}, "check": {"publish_check": fail}}.get(step, {}), fail if step == "probe" else _answers()
+
+
+@pytest.mark.parametrize("killed", [True, False])
+@pytest.mark.parametrize("step", PUBLISH_STEPS)
+def test_a_publish_that_died_or_failed_at_any_step_is_done_again_under_the_same_cycle(tmp_path, monkeypatch, step, killed):
+    lanes, rec, client = Lanes(tmp_path), Recorder(), Native()
+    assert (lanes.prepare(), lanes.agent(), lanes.native(client)) == (0, 0, 0)
+    with monkeypatch.context() as broken:
+        changes, api = _break_at(broken, step, KeyboardInterrupt() if killed else Leaky())
+        first = lambda: lanes.step("publish", io=dataclasses.replace(rec.io(), **changes), api=api)
+        if killed:
+            with pytest.raises(KeyboardInterrupt):
+                first()
+        else:
+            assert first() == 2 and all(c["status"] == "error" for c in rec.checks[-1:])
+    assert not (lanes.state / "requests" / "published.json").exists()
+    assert lanes.step("publish", io=rec.io(), api=_answers()) == 0
+    assert rec.checks[-1]["status"] == "ok" and len(client.sent) == 1
+    # One set of rows, whichever attempts wrote them.
+    assert len(rec.rows) == len({model for _, model in rec.rows}) == len(rec.checks[-1]["extra"]["results"])
+
+
+@pytest.mark.parametrize("cli", ["model_probe", "spend_export"])
+def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path, cli):
+    entered, go, rec, codes, working = threading.Event(), threading.Event(), Recorder(), [], []
+
+    def slow():
+        working.append(1)
+        entered.set()
+        assert go.wait(20) and len(working) == 1  # nobody else is inside
+
+    def api(mid, entry, exec_context):
+        slow() if mid == "alpha" else None
+        try:
+            return _answers()(mid, entry, exec_context)
+        finally:
+            working.clear() if mid == "alpha" else None
+
+    def connect():
+        slow()
+        working.clear()
+        cur = Cur({se.SPEND_TABLE: [_spend(startTime=datetime.now(timezone.utc) - timedelta(days=1, hours=1))],
+                   se.TOKEN_TABLE: KEYS})
+        return SimpleNamespace(cursor=lambda: cur, close=lambda: None)
+
+    if cli == "model_probe":
+        cfg = str(_settings(tmp_path))
+        assert host.main(["--config", cfg, "prepare"]) == 0
+        run = lambda: codes.append(host.main(["--config", cfg, "publish"], io=rec.io(), api=api))
+    else:
+        cfg = str(_settings(tmp_path))
+        run = lambda: codes.append(se.main(["--config", cfg], io=dataclasses.replace(rec.io(), connect=connect)))
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    threads[0].start()
+    assert entered.wait(20)
+    threads[1].start()
+    threads[1].join(0.3)
+    assert threads[1].is_alive() and rec.checks == []
+    go.set()
+    for t in threads:
+        t.join(20)
+    assert codes == [0, 0]
+    # A probe cycle has one check; the export publishes the same one again.
+    assert len(rec.checks) == (1 if cli == "model_probe" else 2)
+    assert len({(c["status"], c["summary"]) for c in rec.checks}) == 1
+
+
+def test_a_second_cycle_within_hours_never_gets_the_first_ones_result(tmp_path):
+    lanes = Lanes(tmp_path)
+    assert (lanes.prepare(), lanes.agent(), lanes.native(), lanes.publish()[0]) == (0, 0, 0, 0)
+    assert (lanes.prepare(), lanes.agent(), lanes.native(Native(text="392"))) == (0, 0, EXIT_FINDING)
+    assert lanes.publish()[0] == EXIT_FINDING
+
+
+def test_a_prepare_killed_before_its_end_leaves_no_cycle_to_publish(tmp_path):
+    lanes = Lanes(tmp_path)
+    assert (lanes.prepare(), lanes.agent(), lanes.native(), lanes.publish()[0]) == (0, 0, 0, 0)
+
+    def die(agent_id):
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        lanes.step("prepare", resolve=die)
+    assert _input_error(lanes) == "state file cycle is missing"
+
+
+def _input_error(lanes, now=None):
+    """Publishes, expecting a refusal; returns why the check says nothing was measured."""
+    rec, probed = Recorder(), []
+    code = host.publish(RouterProbeSettings.load(lanes.cfg), rec.io(), api=lambda *a, **k: probed.append(a), now=now)
+    assert (code, probed, rec.sql, [c["status"] for c in rec.checks]) == (2, [], [], ["error"])
+    return rec.checks[0]["findings"][0]["detail"]
 
 
 @pytest.mark.parametrize(("argv", "flags"), [
@@ -606,15 +730,19 @@ def test_a_result_planted_by_another_user_is_not_the_lanes(tmp_path, monkeypatch
     assert (code, status, rows["codex-sub"]["reason"]) == (2, "error", "lane_result_invalid")
 
 
-def test_an_old_cycle_is_neither_sent_nor_published(tmp_path):
+@pytest.mark.parametrize("published_before", [True, False])
+def test_an_old_cycle_is_neither_sent_nor_published(tmp_path, published_before):
     lanes, client = Lanes(tmp_path), Native()
     settings = RouterProbeSettings.load(lanes.cfg)
     old = datetime.now(timezone.utc) - host.CYCLE_MAX_AGE - timedelta(minutes=1)
     host.prepare(settings, resolve=lambda a: {"argv": ["codex", "exec"], "prompt": "arg"}, now=old)
     host.run_lane(settings, "codex-sub", lambda q: host.grade_codex_events(RIGHT), now=old)
+    if published_before:
+        host.run_lane(settings, "claude-sub", lambda q: host.ask_native(q, Native()), now=old)
+        host.publish(settings, Recorder().io(), api=_answers(), now=old)
+        assert (lanes.state / "requests" / "published.json").exists()
     assert lanes.native(client) == 2 and client.sent == []
-    code, status, rows = lanes.publish()
-    assert (code, status, rows["codex-sub"]["reason"]) == (2, "error", "cycle_missing")
+    assert _input_error(lanes) == "the cycle is too old: prepare did not run"
 
 
 @pytest.mark.parametrize("damage", [
@@ -705,8 +833,7 @@ def _leak_model_probe(tmp_path, rec):
                              usage=SimpleNamespace(output_tokens=1, reasoning_tokens=0))
     clients = {"alpha": _raise, "beta": lambda **_: answer, "credit": _raise}
     lanes.step("publish", io=rec.io(), api=lambda mid, entry, exec_context: mp.ProbeResult(
-        mid, "api", "api", "fail", calls=[mp._one_call(SimpleNamespace(complete=clients[mid]), stream=False, max_tokens=9,
-                                                       expected=entry["model"])]))
+        mid, "api", "api", "fail", calls=[mp._one_call(SimpleNamespace(complete=clients[mid]), stream=False, max_tokens=9)]))
 
 
 def _leak_export(tmp_path, rec):
@@ -741,49 +868,44 @@ def test_no_secret_reaches_a_log_row_artifact_check_or_state_file(tmp_path, leak
 # --- spend export ------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", ["low", "low-alpha", "low-cap-streaming", "low-cap-streaming-tool_choice", "alpha"])
-def test_failed_calls_are_found_whatever_wire_name_asked_for_them(tmp_path, name):
+@pytest.mark.parametrize("failed", [lambda name: _spend("upstream_failed", model_group=name),
+                                    lambda name: _spend("budget_refused", model=name)])
+def test_failed_calls_are_found_whatever_wire_name_asked_and_wherever_litellm_put_it(tmp_path, name, failed):
     capable = {"capabilities": {"streaming": True, "tool_choice": True}}
     registry = {**REGISTRY, "models": [{**m, **capable} for m in REGISTRY["models"]]}
     group = "alpha" if name == "alpha" else "low"
-    _, code, found, rec = _export(tmp_path, [_spend(status="failure", model="", model_group=name)] * 10, registry=registry)
+    payload, code, found, rec = _export(tmp_path, [failed(name)] * 10, registry=registry)
     assert (code, list(found)) == (EXIT_FINDING, [f"traffic:{group}:2026-12-20"])
+    assert payload["spend_records"][0]["model_group_requested"] == name
     assert rec.alerts == []  # nobody has to act on it today, so it is a check only
 
 
-def test_a_refused_request_for_an_unknown_name_is_counted_without_the_name(tmp_path):
-    refused = [_spend(status="failure", model="", model_group=name) for name in ("typo-a", "typo-a", "typo-b", "")]
-    payload, code, found, rec = _export(tmp_path, [_spend(), *refused])
-    assert (code, found) == (0, {})
-    assert payload["days"][0]["rejected_requests"] == {"calls": 4, "distinct_names": 3}
-    assert (payload["days"][0]["calls_read"], payload["days"][0]["calls_graded"]) == (5, 1)
-    assert "typo" not in repr(rec.checks)
-
-
-@pytest.mark.parametrize(("names", "detail"), [
-    ({"gone": 9, "typo": 9}, None),
-    ({"gone": 10, "typo": 1}, "1 names are requested but not offered, 10 calls refused"),
-    ({"gone": 10, "lost": 12}, "2 names are requested but not offered, 22 calls refused"),
-])
-def test_a_name_consumers_keep_asking_for_and_the_router_lacks_is_a_finding(tmp_path, names, detail):
-    refused = [_spend(status="failure", model="", model_group=name) for name, n in names.items() for _ in range(n)]
-    _, code, found, rec = _export(tmp_path, [_spend(), *refused])
-    assert (code, found) == ((EXIT_FINDING, {"not_offered:2026-12-20": detail}) if detail else (0, {}))
-    assert "gone" not in repr(rec.checks)
+@pytest.mark.parametrize("kind", ["name_not_offered", "name_not_offered_prose", "budget_refused_name_not_offered"])
+@pytest.mark.parametrize(("calls", "code"), [(9, 0), (10, EXIT_FINDING)])
+def test_calls_for_a_name_the_router_lacks_are_counted_and_the_callers_text_is_not_kept(tmp_path, kind, calls, code):
+    payload, got, found, rec = _export(tmp_path, [_spend(), *[_spend(kind)] * calls])
+    detail = "10 calls refused for a name the router does not offer"
+    assert (got, found) == (code, {"not_offered:2026-12-20": detail} if code else {})
+    day = payload["days"][0]
+    assert (day["rejected_requests"], day["calls_read"], day["calls_graded"]) == (calls, calls + 1, 1)
+    assert payload["spend_records"][-1]["model_served"] == CAPTURED["name_not_offered"]["model"] == se.NOT_OFFERED
+    out = gzip.decompress(*rec.objects.values()).decode() + repr(rec.checks)
+    assert "gone-group" not in out and "please answer" not in out
 
 
 @pytest.mark.parametrize("calls", [1, 10])
 def test_a_day_whose_calls_were_all_refused_is_unmeasured(tmp_path, calls):
-    _, code, found, rec = _export(tmp_path, [_spend(status="failure", model="", model_group="gone")] * calls)
+    _, code, found, rec = _export(tmp_path, [_spend("name_not_offered")] * calls)
     assert (code, rec.checks[0]["status"]) == (2, "error")
     assert found["calls:2026-12-20"] == f"{calls} read, all refused, none graded"
 
 
 @pytest.mark.parametrize(("calls", "code"), [(9, 0), (10, EXIT_FINDING)])
 def test_a_group_with_too_few_calls_is_listed_not_graded(tmp_path, calls, code):
-    payload, got, found, rec = _export(tmp_path, [_spend(status="failure", model="")] * calls)
+    payload, got, found, rec = _export(tmp_path, [_spend("upstream_failed")] * calls)
     day, owed = payload["days"][0], rec.checks[0]["extra"]["coverage"]["owed"]
     low = {} if code else {"low": {"calls": 9, "failed": 9}}
-    assert (got, day["low_traffic"], "low" in day["groups"], owed) == (code, low, bool(code), 3 if code else 2)
+    assert (got, day["low_traffic"], "low" in day["groups"], owed) == (code, low, bool(code), 2 if code else 1)
     assert "low" not in day["groups_without_calls"] and bool(found) == bool(code)
 
 
@@ -794,7 +916,7 @@ def test_a_capability_name_is_graded_against_its_first_capable_member(tmp_path):
 
 
 def test_a_chaos_target_fails_by_design(tmp_path):
-    calls = [_spend(status="failure", model_group=name) for name in ("chaos", "chaos_probe")] * 10
+    calls = [_spend("upstream_failed", model_group=name) for name in ("chaos", "chaos_probe")] * 10
     assert _export(tmp_path, calls)[1] == 0
 
 
@@ -829,35 +951,97 @@ def test_a_price_is_every_rows_price_or_the_call_is_ungraded(tmp_path, models, c
 def test_the_primary_is_the_first_live_member(tmp_path, wrong):
     models = [_alpha(status="deprecated" if wrong == "excluded_primary" else "active"),
               {**REGISTRY["models"][1]}, *REGISTRY["models"][2:]]
-    _, code, found, _ = _export(tmp_path, [_spend(model="openai/m-beta")] * 10, registry={**REGISTRY, "models": models})
+    _, code, found, _ = _export(tmp_path, [_spend(model="openai/m-beta", model_group="low")] * 10, registry={**REGISTRY, "models": models})
     assert (code, list(found)) == ((0, []) if wrong == "excluded_primary" else (3, ["traffic:low:2026-12-20"]))
 
 
-def test_every_closed_day_since_the_last_confirmed_publish_is_graded_once(tmp_path):
-    late, day = _spend(startTime=datetime(2026, 12, 20, 23, 59, 59), status="failure"), timedelta(days=1)
-    rows = [_spend(startTime=YESTERDAY + n * day) for n in range(-1, 4)] + [late] * 9
-    graded = lambda payload: {d["day"]: d["calls_read"] for d in payload["days"]}
+DAY = timedelta(days=1)
+
+
+def _days(payload):
+    return {d["day"]: d["calls_read"] for d in payload["days"]}
+
+
+def test_every_closed_day_is_graded_after_missed_runs_and_a_second_run_says_the_same(tmp_path):
+    late = _spend("upstream_failed", startTime=datetime(2026, 12, 20, 23, 59, 59))
+    rows = [_spend(startTime=YESTERDAY + n * DAY) for n in range(-1, 4)] + [late] * 9
     # Before the settle delay the day that just closed is not graded yet.
     payload, code, _, _ = _export(tmp_path, rows, now=datetime(2026, 12, 21, 0, 30, tzinfo=timezone.utc))
     assert payload["days"][0]["groups_without_calls"] == ["chaos_probe"]
-    assert (graded(payload), code) == ({"2026-12-19": 1}, 0)
-    down = dataclasses.replace(Recorder().io(), publish_check=_raise)
-    assert _export(tmp_path, rows, now=NOW, rec=SimpleNamespace(io=lambda: down, checks=[]))[1] == 2
-    # That publish was not confirmed and two runs were missed: every day since is still graded.
-    payload, code, found, _ = _export(tmp_path, rows, now=NOW + 2 * day)
-    assert graded(payload) == {"2026-12-20": 10, "2026-12-21": 1, "2026-12-22": 1}
-    assert (code, list(found)) == (EXIT_FINDING, ["traffic:low:2026-12-20"])
-    payload, code, _, _ = _export(tmp_path, rows, now=NOW + 2 * day)
-    assert (graded(payload), code) == ({"2026-12-22": 1}, 0)
+    assert (_days(payload), code) == ({"2026-12-19": 1}, 0)
+    for _ in range(2):  # two runs were missed; the finding of an earlier day is on both checks
+        payload, code, found, _ = _export(tmp_path, rows, now=NOW + 2 * DAY)
+        assert _days(payload) == {"2026-12-20": 10, "2026-12-21": 1, "2026-12-22": 1}
+        assert (code, list(found)) == (EXIT_FINDING, ["traffic:low:2026-12-20"])
+    payload, code, _, _ = _export(tmp_path, rows, now=NOW + 3 * DAY)
+    assert (_days(payload), code) == ({"2026-12-23": 1}, 0)
 
 
-def test_days_older_than_the_limit_are_reported_as_not_covered(tmp_path):
+@pytest.mark.parametrize("error", [KeyboardInterrupt, Leaky])
+@pytest.mark.parametrize("step", ["connect", "put_object", "publish_check", "covered_through"])
+@pytest.mark.parametrize("first_run", [True, False])
+def test_a_day_whose_run_died_or_failed_is_graded_by_the_next_one(tmp_path, monkeypatch, first_run, step, error):
+    rows = [_spend(startTime=YESTERDAY + n * DAY) for n in range(-1, 2)]
+    if not first_run:
+        assert _export(tmp_path, rows, now=NOW - DAY)[1] == 0
+
+    def fail(*_, **__):
+        raise error
+    with monkeypatch.context() as broken:
+        rec, real = Recorder(), se.write_atomic
+        if step == "covered_through":  # the write after the check, not the one that opens a first run
+            broken.setattr(se, "write_atomic", lambda path, text: fail() if rec.checks else real(path, text))
+            changes = {}
+        else:
+            changes = {step: fail}
+        good = dataclasses.replace(_store(rows, rec), **changes)
+        broken.setattr(se, "datetime", _Clock)
+        run = lambda: se.main(["--config", str(_settings(tmp_path))], io=good)
+        if error is KeyboardInterrupt:
+            with pytest.raises(KeyboardInterrupt):
+                run()
+        else:
+            assert run() == 2 and all(c["status"] == "error" for c in rec.checks[-1:])
+    payload, code, _, _ = _export(tmp_path, rows, now=NOW + DAY)
+    assert (_days(payload), code) == ({"2026-12-20": 1, "2026-12-21": 1}, 0)
+
+
+class _Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
+
+
+def _store(rows, rec):
+    cur = Cur({se.SPEND_TABLE: rows, se.TOKEN_TABLE: KEYS})
+    return dataclasses.replace(rec.io(), connect=lambda: SimpleNamespace(cursor=lambda: cur, close=lambda: None))
+
+
+def test_an_unmeasured_day_is_retried_for_a_week_then_reported_once_as_given_up(tmp_path):
+    rows = [_spend(startTime=YESTERDAY + n * DAY) for n in range(-1, 12)] + [_spend(model="openai/unknown-x")]
+    assert _export(tmp_path, rows, now=NOW - DAY)[1] == 0
+    seen = []
+    for n in range(se.MAX_DAYS + 2):
+        _, code, found, _ = _export(tmp_path, rows, now=NOW + n * DAY)
+        seen.append((code, *found))
+    given_up = "days given up"
+    assert seen == [(2, "calls:2026-12-20")] * se.MAX_DAYS + [(2, given_up), (0,)]
+    # A day that can be measured after all is settled like any other.
+    (tmp_path / "again").mkdir()
+    assert _export(tmp_path / "again", rows)[1] == 2
+    payload, code, _, _ = _export(tmp_path / "again", rows[:-1], now=NOW + DAY)
+    assert (_days(payload), code) == ({"2026-12-20": 1, "2026-12-21": 1}, 0)
+
+
+@pytest.mark.parametrize("text", ["", "2026-12-19", "{}", '{"since": "2026-12-19", "through": "2026-12-18", "closed": "2026-12-19"}',
+                                  '{"since": "2027-01-01", "through": "2027-01-01", "closed": "2027-01-01"}'])
+def test_an_unusable_covered_through_is_named_and_kept(tmp_path, text):
     _settings(tmp_path)
-    (tmp_path / "state" / "spend" / "covered_through").write_text("2026-11-01")
-    rows = [_spend(startTime=YESTERDAY - timedelta(days=n)) for n in range(60)]
-    payload, code, found, _ = _export(tmp_path, rows)
-    assert (code, len(payload["days"])) == (2, se.MAX_DAYS)
-    assert found == {"days past the limit": "2026-11-02 to 2026-11-19 closed more than 31 days ago"}
+    path = tmp_path / "state" / "spend" / "covered_through"
+    path.write_text(text)
+    _, code, found, rec = _export(tmp_path, [_spend()])
+    assert (code, rec.checks[0]["status"], path.read_text()) == (2, "error", text)
+    assert "state file covered_through" in found["input"]
 
 
 def test_settings_are_the_one_home_of_router_env(tmp_path):

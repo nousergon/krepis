@@ -105,7 +105,7 @@ REASONS = (
     "no_qualified_route", "capacity_unavailable", "native_socket_unavailable",
     "native_response_unavailable", "readiness_invalid", "readiness_stale",
     "readiness_observation_failed", "readiness_reason_unavailable",
-    "cycle_missing", "lane_result_missing", "lane_result_invalid", "lane_not_run_this_cycle",
+    "lane_result_missing", "lane_result_invalid", "lane_not_run_this_cycle",
     "unsupported_probe_transport", "agent_lane_unavailable", "native_lane_unavailable",
 )
 
@@ -200,16 +200,7 @@ def _error_reason(exc: BaseException) -> Tuple[str, str]:
     return "call_failed", type(exc).__name__
 
 
-def _same_model(served: object, expected: object) -> Optional[bool]:
-    """Whether the response names the registry's model, give or take a route prefix. The
-    name itself is the provider's text and is not kept."""
-    if not isinstance(served, str) or not isinstance(expected, str) or not served or not expected:
-        return None
-    a, b = f"/{served.lower()}", f"/{expected.lower()}"
-    return a.endswith(b) or b.endswith(a)
-
-
-def _one_call(client: Completer, *, stream: bool, max_tokens: int, expected: object = None) -> Dict[str, object]:
+def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, object]:
     """One completion; a dict describing it, with ``status``/``reason``."""
     from .llm import BudgetExhaustedError, NullChoicesError, StreamIdleTimeoutError, StreamTotalTimeoutError
 
@@ -232,7 +223,7 @@ def _one_call(client: Completer, *, stream: bool, max_tokens: int, expected: obj
     usage = result.usage
     status, reason = grade_text(result.text)
     return {"measured": True, "stream": stream, "status": status, "reason": reason,
-            "served_as_registered": _same_model(result.model, expected), "thinking_level": result.thinking_level,
+            "thinking_level": result.thinking_level,
             "output_tokens": int(usage.output_tokens or 0),
             "reasoning_tokens": int(usage.reasoning_tokens or 0),
             "elapsed_ms": int((time.monotonic() - started) * 1000)}
@@ -274,7 +265,7 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
         out.status, out.reason, out.detail = "fail", "probe_configuration_invalid", type(exc).__name__
         return out
     modes = [False, True] if declared is not None and spec.supports_streaming else [False]
-    out.calls = [_one_call(client, stream=mode, max_tokens=max_tokens, expected=entry.get("model")) for mode in modes]
+    out.calls = [_one_call(client, stream=mode, max_tokens=max_tokens) for mode in modes]
     out.thinking_level = next((str(c["thinking_level"]) for c in out.calls if c.get("thinking_level")), None)
     if declared is not None:
         observed = any(cast(int, c.get("reasoning_tokens", 0) or 0) > 0 for c in out.calls)

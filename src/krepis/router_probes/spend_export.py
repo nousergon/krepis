@@ -10,17 +10,16 @@ key hash or key fragment is selected: a spend row names its caller by the
 key's alias. A mapped column that disappears from the live schema is
 reported, not silently dropped.
 
-Each run grades every UTC day that closed since the last confirmed publish,
-at most :data:`MAX_DAYS` back; a day a missed run left behind is graded by the
-next one, and days past that limit are reported as not covered. Per day it
-owes every call: one is graded only when its requested name resolves through
-the generated proxy config, its served model matches one registry row and that
-row has a price card. A failed call for a name the router does not offer is a
-client's mistake it refused, counted in ``rejected_requests``, and a finding
-when one name is refused :data:`TRAFFIC_MIN_CALLS` times. Any other call is
-ungraded with a reason. The three counts must equal the rows read, and a day
-with no graded call is unmeasured. It
-also owes every group with :data:`TRAFFIC_MIN_CALLS` graded calls, a finding
+Each run grades every UTC day that closed since the last day that was measured
+and delivered. A missed, unmeasured or undelivered day is graded again by the
+next run until it is :data:`MAX_DAYS` old, and is then reported once as given
+up (:class:`Covered`). Per day it owes every call: one is graded only when its
+requested name resolves through the generated proxy config, its served model
+matches one registry row and that row has a price card. A failed call for a
+name the router does not offer is counted in ``rejected_requests``, a finding
+at :data:`TRAFFIC_MIN_CALLS` a day. Any other call is ungraded with a reason.
+The three counts must equal the rows read, and a day with no graded call is
+unmeasured. It also owes every group with :data:`TRAFFIC_MIN_CALLS` graded calls, a finding
 when callers got errors or mostly a fallback; a smaller one is listed in
 ``low_traffic``, neither owed nor healthy. A model is a finding when calls
 were priced $0 against a non-zero card.
@@ -38,6 +37,7 @@ import os
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, Protocol, cast
@@ -50,10 +50,13 @@ from ._common import (
     Account,
     HostIO,
     Route,
+    State,
     Unmeasured,
     checked_dir,
+    exclusive,
     live_io,
     load_registry,
+    read_state,
     run_stamp,
     wire_routes,
     write_atomic,
@@ -87,13 +90,16 @@ ATTRIBUTION_COLUMNS = ("metadata", "request_tags")
 ATTRIBUTION_FIELDS = ("callsite_id", "run_id", "trace_id", "span_id")
 CALLSITE_TAG = "callsite:"
 ATTRIBUTION_MAX_CHARS = 200
-#: Fewer calls than this in a day say too little about a group, or a name not offered, to grade it.
+#: Fewer calls than this in a day say too little to grade a group, or to call refused names a finding.
 TRAFFIC_MIN_CALLS = 10
 TRAFFIC_ERROR_SHARE = 0.10
 TRAFFIC_PRIMARY_SHARE = 0.50
 #: A day is graded once its last calls have had time to be written.
 SETTLE = timedelta(hours=1)
-MAX_DAYS = 31
+#: A closed day is graded, or graded again, until it is this old.
+MAX_DAYS = 7
+#: LiteLLM's own ``model`` for a request it refused because it offers no such name.
+NOT_OFFERED = "unknown-model"
 
 Record = dict[str, object]
 
@@ -182,6 +188,18 @@ def export_table(cur: Cursor, table: str, fields: Mapping[str, str],
     return out
 
 
+def name_refused(spend: Sequence[Record], routes: Mapping[str, Route]) -> None:
+    """LiteLLM leaves ``model_group`` blank on a call it refused before routing (a spent
+    budget, a malformed request) and puts the requested name in ``model``. An offered name
+    goes to our field for it. Any other is the caller's own text, so it is replaced."""
+    for r in spend:
+        if r["status"] == "failure" and r["model_group_requested"] == "":
+            if r["model_served"] in routes:
+                r["model_group_requested"], r["model_served"] = r["model_served"], ""
+            else:
+                r["model_served"] = NOT_OFFERED
+
+
 Count = Annotated[int, Field(ge=0)]
 
 
@@ -244,7 +262,7 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
     """Owe and end one closed day: its calls, each group they asked for, and any model priced $0."""
     calls: list[Call] = []
     reasons: Counter[str] = Counter()
-    rejected: Counter[str] = Counter()
+    rejected = 0
     for r in rows:
         try:
             call = Call.model_validate(r)
@@ -252,18 +270,17 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
             reasons["without a usable " + ", ".join(sorted({str(e["loc"][0]) for e in exc.errors()}))] += 1
             continue
         if call.status == "failure" and call.model_group_requested not in routes:
-            rejected[call.model_group_requested] += 1
+            rejected += 1
             continue
         why = ungraded(call, routes, models)
         if why:
             reasons[why] += 1
         else:
             calls.append(call)
-    account.tally(f"calls:{day}", read=len(rows), graded=len(calls), ungraded=reasons, refused=sum(rejected.values()))
-    wanted = [n for n in rejected.values() if n >= TRAFFIC_MIN_CALLS]
-    if wanted:  # not a typo: a consumer depends on a name the router lacks, perhaps a dropped group
+    account.tally(f"calls:{day}", read=len(rows), graded=len(calls), ungraded=reasons, refused=rejected)
+    if rejected >= TRAFFIC_MIN_CALLS:  # more than a typo: a consumer may depend on a dropped group
         account.owe(f"not_offered:{day}")
-        account.find(f"not_offered:{day}", f"{len(wanted)} names are requested but not offered, {sum(wanted)} calls refused")
+        account.find(f"not_offered:{day}", f"{rejected} calls refused for a name the router does not offer")
     groups: dict[str, Counter[str]] = {}
     chaos: set[str] = set()
     zero: dict[str, Counter[str]] = {}
@@ -297,25 +314,36 @@ def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]],
         account.owe(f"zero_priced:{model}:{day}")
         account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card")
     return {"day": str(day), "calls_read": len(rows), "calls_graded": len(calls), "calls_ungraded": dict(reasons),
-            # Names are the clients' own text, so only how many there were is kept.
-            "rejected_requests": {"calls": sum(rejected.values()), "distinct_names": len(rejected)},
+            "rejected_requests": rejected,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
             "zero_priced": {m: dict(seen) for m, seen in sorted(zero.items())}}
 
 
-def days_to_grade(state: Path, now: datetime) -> tuple[list[date], str]:
-    """The closed days not yet covered, oldest first, and a note on any past the limit."""
-    last = (now.astimezone(timezone.utc) - SETTLE).date() - timedelta(days=1)
-    if not state.exists():
-        return [last], ""
-    covered = date.fromisoformat(state.read_text().strip())
-    first = min(covered + timedelta(days=1), last)
-    start = max(first, last - timedelta(days=MAX_DAYS - 1))
-    note = f"{first} to {start - timedelta(days=1)} closed more than {MAX_DAYS} days ago" if start > first else ""
-    return [start + timedelta(days=n) for n in range((last - start).days + 1)], note
+class Covered(State):
+    """``covered_through``: what the last delivered run left to do."""
+
+    #: The last day settled, measured or given up, before that run and after it.
+    since: date
+    through: date
+    #: The last closed day that run saw. A second run for it starts from ``since`` again,
+    #: so it reports the same days.
+    closed: date
 
 
-def grade_calls(account: Account, spend: Sequence[Mapping[str, object]], days: Sequence[date], registry: Registry) -> list[Record]:
+def read_covered(path: Path, now: datetime) -> tuple[Covered, date]:
+    """Where this run starts, and the last closed day. With no file it starts at that day."""
+    closed = (now.astimezone(timezone.utc) - SETTLE).date() - timedelta(days=1)
+    before = closed - timedelta(days=1)
+    if not path.exists():
+        return Covered(since=before, through=before, closed=closed), closed
+    covered = read_state(path, Covered)
+    if not covered.since <= covered.through <= covered.closed <= closed:
+        raise Unmeasured(f"state file {path.name} has days out of order or not closed yet")
+    return covered, closed
+
+
+def grade_calls(account: Account, spend: Sequence[Mapping[str, object]], days: Sequence[date], registry: Registry,
+                routes: Mapping[str, Route]) -> list[Record]:
     by_day: dict[date, list[Mapping[str, object]]] = {day: [] for day in days}
     undated = 0
     for r in spend:
@@ -328,7 +356,7 @@ def grade_calls(account: Account, spend: Sequence[Mapping[str, object]], days: S
             by_day[day].append(r)
     if undated:
         account.tally("calls:undated", read=undated, graded=0, ungraded={"without a usable started_at": undated})
-    routes, models = wire_routes(registry), ServedModels(registry)
+    models = ServedModels(registry)
     graded = [grade_day(account, day, rows, routes, models) for day, rows in by_day.items()]
     # Nothing is owed for a group nobody called, but the check says which they were.
     return [{**d, "groups_without_calls": sorted(
@@ -338,12 +366,18 @@ def grade_calls(account: Account, spend: Sequence[Mapping[str, object]], days: S
 def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: datetime | None = None) -> tuple[Record, int]:
     now = now or datetime.now(timezone.utc)
     run_id = f"{settings.exec_context}/{run_stamp(now)}"
-    account = Account(logger, run_id)
     published = None if dry_run else io
     try:
+        account = Account(logger, run_id)
         state = checked_dir(settings.state_dir / "spend", {os.geteuid()}) / "covered_through"
-        days, past_limit = days_to_grade(state, now)
+        covered, closed = read_covered(state, now)
+        since = covered.since if covered.closed == closed else covered.through
+        start = max(since + timedelta(days=1), closed - timedelta(days=MAX_DAYS - 1))
+        days = [start + timedelta(days=n) for n in range((closed - start).days + 1)]
+        if not dry_run and not state.exists():  # so that a first run that fails still owes its day
+            write_atomic(state, covered.model_dump_json())
         registry = load_registry(settings)
+        routes = wire_routes(registry)
         conn = io.connect()
         try:
             cur = cast(Cursor, conn.cursor())
@@ -351,12 +385,15 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
             keys = export_table(cur, TOKEN_TABLE, TOKEN_FIELDS)
         finally:
             conn.close()
-        graded = grade_calls(account, spend, days, registry)
+        name_refused(spend, routes)
+        graded = grade_calls(account, spend, days, registry, routes)
     except Exception as exc:  # noqa: BLE001 - reported as unmeasurable, never as an empty store
         return {}, Account.refused(logger, run_id, exc).finish(published, check_id=CHECK_ID, label=LABEL)
-    if past_limit:
-        account.owe("days past the limit")
-        account.unmeasured("days past the limit", past_limit)
+    given_up = (start - since).days - 1
+    if given_up:
+        account.owe("days given up")
+        account.unmeasured("days given up", f"{since + timedelta(days=1)} to {start - timedelta(days=1)}, "
+                                            f"not measured within {MAX_DAYS} days")
     payload: Record = {
         "schema_version": SCHEMA_VERSION, "exported_at": now.isoformat(),
         "source": {"runtime": "litellm", "field_maps": "krepis.router_probes.spend_export"},
@@ -367,11 +404,12 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
         body = _io.BytesIO()
         with gzip.GzipFile(fileobj=body, mode="wb", mtime=0) as gz:
             _ = gz.write(json.dumps(payload, separators=(",", ":"), default=str).encode())
-        account.attempt("export", lambda: io.put_object(settings.results_bucket, key, body.getvalue(), "gzip"))
+        account.deliver("export", lambda: io.put_object(settings.results_bucket, key, body.getvalue(), "gzip"))
     code = account.finish(published, check_id=CHECK_ID, label=LABEL, deep_link=f"s3://{settings.results_bucket}/{key}",
                           extra={"days": graded})
-    if account.published:
-        write_atomic(state, str(days[-1]))
+    if account.delivered:
+        unmeasured = next((day for day in days if not account.measured(f"calls:{day}")), closed + timedelta(days=1))
+        write_atomic(state, Covered(since=since, through=unmeasured - timedelta(days=1), closed=closed).model_dump_json())
     return payload, code
 
 
@@ -381,12 +419,15 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None) -> int:
     _ = parser.add_argument("--dry-run", action="store_true", help="read and grade; write, publish and alert nothing")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    check_io: HostIO | None = None
     try:
         settings = RouterProbeSettings.load(cast(Path, args.config))
         host = io or live_io(settings, "router_spend_export")
-    except Exception as exc:  # noqa: BLE001 - nothing can be read or published without settings
-        return Account.refused(logger, "", exc).finish()
-    return run(settings, host, dry_run=bool(args.dry_run))[1]
+        check_io = None if args.dry_run else host
+        with nullcontext() if args.dry_run else exclusive(checked_dir(settings.state_dir / "spend", {os.geteuid()})):
+            return run(settings, host, dry_run=bool(args.dry_run))[1]
+    except Exception as exc:  # noqa: BLE001 - no settings, no state directory, or its lock or file failed
+        return Account.refused(logger, "", exc).finish(check_io, check_id=CHECK_ID, label=LABEL)
 
 
 if __name__ == "__main__":
