@@ -301,27 +301,6 @@ class BoxRuntime:
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING)
         return swap.LIVE_UNIT_RESTARTED
 
-    def _active(self) -> bool:
-        return self.run(["systemctl", "is-active", "--quiet", self.deployment.unit], timeout=60).returncode == 0
-
-    def ensure_running(self, pin: ImagePin) -> str | None:
-        """The repair made to keep the live release running (a reason code), or None when its image
-        is local and its unit active. Refused with a reason code when it cannot be repaired."""
-        try:
-            restored = signed.ensure(self.run, pin, podman=self.settings.podman, cosign=self.settings.cosign,
-                                     cache=self.verified, runner_version=slot.runner_version())
-        except signed.ImageRefused as refused:
-            raise swap.Refused(refused.code) from None
-        if self._active():
-            return swap.LIVE_IMAGE_RESTORED if restored else None
-        try:
-            self._start()
-        except (swap.Refused, subprocess.TimeoutExpired):
-            raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING) from None
-        if not self._active():
-            raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING)
-        return swap.LIVE_UNIT_RESTARTED
-
     def health(self, since: float) -> str | None:
         status = _checked(self.run, ["systemctl", "show", self.deployment.unit,
                                     "--property=ActiveState,SubState,Result,NRestarts"])
