@@ -4,16 +4,36 @@ import hashlib
 import io
 import json
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from krepis.agent_slot import context, live, promote, reply_check, secret_files, slot, swap
-from krepis.agent_slot.settings import Settings
+from krepis.agent_slot import (
+    context,
+    image,
+    live,
+    promote,
+    reply_check,
+    secret_files,
+    slot,
+    swap,
+)
+from krepis.agent_slot.settings import ImagePin, ImageVerify, Settings
 
 AGENT = "assistant"
 DIGEST = "sha256:" + "b" * 64
+ROLE = b"A short sample brief for the test agent."
+VERIFY = ImageVerify(certificate_identity_regexp=r"^https://example\.com/release/v[0-9]+$",
+                     certificate_oidc_issuer="https://example.com/issuer", source_repository="example/agent")
+PIN = ImagePin(ref="registry.example/agent", digest=DIGEST, verify=VERIFY)
+RELEASE = image.Release(id="release-1", pin=PIN, role=ROLE)
+
+
+@contextmanager
+def held():
+    yield True
 
 
 class ObjectStore:
@@ -30,9 +50,10 @@ class ObjectStore:
 
 @pytest.fixture
 def settings(tmp_path):
-    layout = context.Layout(agents_dir="images", image_prefix="sample-", policies_repo="project")
+    layout = context.Layout(agents_dir="images", policies_repo="project")
     return Settings(layout=layout, repo=str(tmp_path / "repo"), ref="refs/remotes/origin/main",
                     bucket="example", check_prefix="checks", region="test-region", podman="podman",
+                    cosign="/usr/bin/cosign", deploy_root=str(tmp_path / "deploy"),
                     state_root=str(tmp_path / "state"), slot_secrets=str(tmp_path / "credentials"),
                     slot_cadence=5, metrics_dsn_parameter="/example/postgres-dsn", mount='/usr/bin/mount', umount='/usr/bin/umount')
 
@@ -47,7 +68,7 @@ def deployment(tmp_path):
         image_uid=1000, account="assistant", container_name="assistant",
         config_target="/etc/agent/config.json", description="Example assistant",
         committed_hold="images/assistant/hold.json",
-        installed_hold=str(tmp_path / "hold.json"), install_lock=str(tmp_path / "lock"),
+        installed_hold=str(tmp_path / "hold.json"),
         cadence=20, health_fresh_seconds=60,
     )
 
@@ -61,17 +82,11 @@ def candidate(settings):
     repo = Path(settings.repo)
     repo.mkdir()
     git(repo, "init", "-q")
-    role = "A short sample brief for the test agent."
     files = {
-        "images/base/Containerfile": "FROM scratch\n",
-        "images/assistant/Containerfile": "ARG BASE\nFROM ${BASE}\n",
-        "images/assistant/brief.md": role,
-        "images/assistant/settings.json": json.dumps({
-            "context_sha256": hashlib.sha256(role.encode()).hexdigest(),
-            "health_path": "/run/example/health.json",
-        }),
+        "images/assistant/brief.md": ROLE.decode(),
+        "images/assistant/settings.json": json.dumps({"health_path": "/run/example/health.json"}),
         "images/assistant/agent.yaml": (
-            "name: assistant\nimage:\n  base: sample-base\n  role: images/assistant/brief.md\n"
+            "name: assistant\nimage: {}\n"
             "slot:\n  config: images/assistant/settings.json\n  prompts:\n"
             "  - {case: hello, kind: talk, text: Hello}\n"
         ),
@@ -89,24 +104,21 @@ def candidate(settings):
 
 def test_context_uses_only_candidate_commit(candidate, tmp_path, settings):
     repo, sha = candidate
-    before = context.stage(repo, sha, AGENT, tmp_path / "first", settings.layout)
-    (repo / "images/assistant/brief.md").write_text("Dirty checkout")
-    after = context.stage(repo, sha, AGENT, tmp_path / "second", settings.layout)
+    before = context.stage(repo, sha, AGENT, tmp_path / "first", settings.layout, role=ROLE, digest=DIGEST)
+    (repo / "images/assistant/settings.json").write_text("Dirty checkout")
+    after = context.stage(repo, sha, AGENT, tmp_path / "second", settings.layout, role=ROLE, digest=DIGEST)
     assert before == after
-    assert before["base_image"] == "sample-base"
-    assert "Dirty" not in (tmp_path / "second/assistant/role/CONTEXT.md").read_text()
+    assert "Dirty" not in (tmp_path / "second/config.json").read_text()
 
 
-def test_context_checks_packaged_brief_pin(candidate, tmp_path, settings):
-    repo, _ = candidate
-    (repo / "images/assistant/brief.md").write_text("Changed brief")
-    git(repo, "add", ".")
-    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "changed")
-    with pytest.raises(ValueError, match="context_sha256"):
-        context.stage(repo, git(repo, "rev-parse", "HEAD"), AGENT, tmp_path / "out", settings.layout)
+def cosign_ok(argv):
+    """The real cosign 3.0.2 `version --json` shape, and a pass for both verifications."""
+    if argv[1:] == ["version", "--json"]:
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"gitVersion": "v3.0.2"}), "")
+    return subprocess.CompletedProcess(argv, 0, "[]", "")
 
 
-def test_slot_builds_once_grades_both_surfaces_and_republishes_cached_verdict(candidate, tmp_path, settings):
+def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(candidate, tmp_path, settings):
     repo, sha = candidate
     store = ObjectStore()
     metrics = []
@@ -114,8 +126,8 @@ def test_slot_builds_once_grades_both_surfaces_and_republishes_cached_verdict(ca
 
     def run(argv, *, timeout):
         commands.append(argv)
-        if argv[1:3] == ["image", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, DIGEST, "")
+        if argv[0] == settings.cosign:
+            return cosign_ok(argv)
         if "run" in argv:
             binding = next(arg for arg in argv if arg.endswith(":/slot:rw,U"))
             run_dir = Path(binding.removeprefix("--volume=").split(":")[0])
@@ -126,15 +138,23 @@ def test_slot_builds_once_grades_both_surfaces_and_republishes_cached_verdict(ca
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     args = dict(agent=AGENT, s3=store, repo=repo, state_dir=tmp_path / "cached", run=run,
-                settings=settings, cgroup="/test/containers", store_fn=metrics.append)
+                settings=settings, cgroup="/test/containers", store_fn=metrics.append,
+                release_fn=lambda: RELEASE, lock=held)
     first = slot.slot_run(now=datetime(2026, 1, 1, tzinfo=timezone.utc), **args)
     count = len(commands)
     second = slot.slot_run(now=datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc), **args)
     assert first["ops_sha"] == sha
-    assert first["image"] == settings.image_repository(AGENT) + "@" + DIGEST
+    assert first["image"] == PIN.reference and first["signature"] == "verified"
+    assert first["config_release"] == "release-1"
+    assert [argv[1] for argv in commands[:4]] == ["pull", "version", "verify", "verify-attestation"]
+    bench = commands[4]
+    assert PIN.reference in bench and "--pull=never" in bench
+    assert any(arg.endswith(f":{slot.ROLE_DIR}:ro,U") for arg in bench)
     assert first["verdict"] == "pass"
     assert {row["audience"] for row in first["cases"]} == {"dm", "mention"}
-    assert second["unchanged"] and len(commands) == count and len(metrics) == 1
+    # The rerun only checks that the benched image is still local; no pull, verify or model call.
+    assert second["unchanged"] and len(metrics) == 1
+    assert commands[count:] == [["podman", "image", "exists", PIN.reference]]
     record = json.loads(store.objects["example", "checks/agent-slot-assistant/latest.json"])
     assert record["status"] == "ok" and record["ran_at"] == "2026-01-01T00:05:00Z"
     assert "Hello there." not in json.dumps(record)
@@ -168,15 +188,26 @@ def test_replies_are_checked_for_configured_notices_commands_and_recitals():
 
 
 def test_quadlet_uses_deployment_identity_resources_and_file_credentials(tmp_path, settings, deployment):
-    unit = live.quadlet(DIGEST, uid=34, gid=51, memory_max=268435456, tasks_max=50,
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=268435456, tasks_max=50,
                         config=tmp_path / "config.json", refs=tmp_path / "refs.json", targets=["API_KEY"],
-                        deployment=deployment, umount=settings.umount, image_repository=settings.image_repository(AGENT))
+                        deployment=deployment, umount=settings.umount, role=tmp_path / "role")
     assert "UserNS=auto:uidmapping=1000:34:1,gidmapping=1000:51:1" in unit
     assert "IPAddressDeny=127.0.0.1/32 ::1/128" in unit
     assert "MemoryMax=268435456" in unit and "TasksMax=50" in unit
     assert "Environment=API_KEY_FILE=/run/agent-secrets/API_KEY" in unit
     assert "ExecStartPre=/usr/bin/python3 -I -m krepis.agent_slot.secret_files write " in unit
     assert "ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.secret_files remove " in unit
+
+
+@pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/agent@latest", DIGEST])
+def test_quadlet_mounts_role_readonly_and_pins_digest(tmp_path, settings, deployment, ref):
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        role=tmp_path / "role", deployment=deployment, umount=settings.umount)
+    assert f"Image={PIN.reference}\nPull=never\n" in unit
+    assert f"Volume={tmp_path / 'role'}:/etc/agent/role:ro\n" in unit
+    with pytest.raises(swap.Refused, match="digest"):  # a tag would let the live unit drift from the bench
+        live.quadlet(ref, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                     role=tmp_path / "role", deployment=deployment, umount=settings.umount)
 
 
 def test_ramfs_is_required_before_resolving_any_secret(tmp_path):
@@ -286,13 +317,21 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     root.mkdir()
     runtime = live.BoxRuntime(root, repo, agent=AGENT, settings=settings,
                               deployment=deployment, run=run)
-    staged = context.stage(repo, sha, AGENT, tmp_path / "reference", settings.layout)
-    record = {"ops_sha": sha, "image_digest": DIGEST, "inputs_sha256": staged["agent_inputs_sha256"]}
-    runtime.prepare(record)
-    snapshot = root / DIGEST.replace(":", "-") / "before.db"
-    assert snapshot.is_file() and (root / "bundle-unit.service").is_file()
+    staged = context.stage(repo, sha, AGENT, tmp_path / "reference", settings.layout, role=ROLE, digest=DIGEST)
+    record = {"ops_sha": sha, "image": PIN.reference, "image_digest": DIGEST,
+              "inputs_sha256": staged["agent_inputs_sha256"]}
+    runtime.prepare(record, RELEASE)
+    key = "rel:" + staged["agent_inputs_sha256"]
+    release = root / key.replace(":", "-")
+    assert (release / "before.db").is_file() and (root / "bundle-unit.service").is_file()
+    # The mapped container user reads the role through a read-only bind mount.
+    role = release / "role"
+    assert (role / "CONTEXT.md").read_bytes() == ROLE and not (release / "ctx").exists()
+    assert role.stat().st_mode & 0o777 == 0o755 and (role / "CONTEXT.md").stat().st_mode & 0o777 == 0o644
+    unit = (release / Path(deployment.quadlet_path).name).read_text()
+    assert f"Image={PIN.reference}\n" in unit and f"Volume={role}:{slot.ROLE_DIR}:ro\n" in unit
     assert runtime.health(0) == "candidate unit is not running"
-    runtime.activate(DIGEST)
+    runtime.activate(key)
     assert Path(deployment.quadlet_path).is_file() and not paths[2].exists()
     runtime.activate(None)
     assert paths[2].read_text().startswith("[Service]") and not Path(deployment.quadlet_path).exists()
@@ -307,7 +346,8 @@ def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settin
     runtime = live.BoxRuntime(Path(deployment.root), repo, agent=AGENT,
                               settings=settings, deployment=deployment)
     with pytest.raises(swap.Refused, match="slot inputs differ"):
-        runtime.prepare({"image_digest": DIGEST, "ops_sha": sha, "inputs_sha256": "another-context"})
+        runtime.prepare({"image": PIN.reference, "image_digest": DIGEST, "ops_sha": sha,
+                         "inputs_sha256": "c" * 64}, RELEASE)
     assert not Path(deployment.quadlet_path).exists()
 
 
@@ -395,19 +435,19 @@ def test_packaged_context_preserves_the_pinned_policy(candidate, tmp_path, setti
     config["policy_context_sha256"] = pin["policies"]["sha256"]
     config_path.write_text(json.dumps(config))
     agent_yaml = repo / "images/assistant/agent.yaml"
-    agent_yaml.write_text(agent_yaml.read_text().replace("  base: sample-base\n",
-                                                          "  base: sample-base\n  policies_pin: policy.json\n"))
+    agent_yaml.write_text(agent_yaml.read_text().replace("image: {}\n", "image:\n  policies_pin: policy.json\n"))
     git(repo, "add", ".")
     git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "pin policy")
     sha = git(repo, "rev-parse", "HEAD")
     out = tmp_path / "out"
-    context.stage(repo, sha, AGENT, out, settings.layout)
-    assert (out / "assistant/role/pinned-policies.md").read_bytes() == policy
+    context.stage(repo, sha, AGENT, out, settings.layout, role=ROLE, digest=DIGEST)
+    assert (out / "role/pinned-policies.md").read_bytes() == policy
 
 
 def config_document(settings, deployment, *, agent=AGENT):
     fields = settings.model_dump()
     layout = fields.pop("layout")
+    fields.pop("deploy_root")
     health = {
         "check_id": "sample_check",
         "label": "Sample agent health",
@@ -427,7 +467,7 @@ def config_document(settings, deployment, *, agent=AGENT):
         "live": {agent: {
             **deployment.model_dump(), "health_path": "/run/example/health.json", "health_publish": health,
         }},
-        "image": {"ref": "example/assistant:v1", "digest": DIGEST},
+        "image": {"ref": PIN.ref, "digest": DIGEST, "verify": VERIFY.model_dump()},
         "deploy": {
             "product": agent,
             "user": "root",
@@ -456,32 +496,35 @@ def config_document(settings, deployment, *, agent=AGENT):
     }
 
 
-def test_cli_build_slot_and_swap_share_config_and_keep_recovery_available(candidate, tmp_path, settings,
-                                                                         deployment, monkeypatch, capsys):
-    repo, sha = candidate
-    config = tmp_path / "deployment.json"
-    config.write_text(json.dumps(config_document(settings, deployment)))
-    args = ["--config", str(config), "--agent", AGENT]
-    assert context.main([*args, "--commit", sha, "--repo", str(repo), "--out", str(tmp_path / "out")]) == 0
-    assert json.loads(capsys.readouterr().out)["agent"] == AGENT, "context emitted an unexpected record"
+def test_cli_slot_and_swap_share_config_and_keep_recovery_available(candidate, tmp_path, settings,
+                                                                   deployment, monkeypatch, capsys):
+    _ = candidate  # the ops checkout the slot reads
+    document = config_document(settings, deployment)
+    document["deploy"]["root"] = settings.deploy_root
+    folder = tmp_path / "releases" / "tree-1" / "config"
+    folder.mkdir(parents=True)
+    (folder / image.ROLE_BRIEF).write_bytes(ROLE)
+    (folder / "config.yaml").write_text(json.dumps(document))
+    Path(settings.deploy_root).mkdir()
+    args = ["--config", str(folder / "config.yaml"), "--agent", AGENT]
     cgroup = tmp_path / "cgroup"
     cgroup.write_text("0::/test.service\n")
     monkeypatch.setattr(slot, "PROC_CGROUP", cgroup)
     monkeypatch.setattr(slot, "enter_leaf", lambda path: path + "/containers")
     monkeypatch.setattr(slot, "execute", lambda **kwargs: {
-        "verdict": "pass", "reason": "qualified", "image_digest": DIGEST,
-        "image": settings.image_repository(AGENT) + "@" + DIGEST,
+        "verdict": "pass", "reason": "qualified", "image_digest": DIGEST, "signature": "verified",
+        "image": kwargs["release"].pin.reference,
         "cases": [{"case": "hello", "audience": "dm", "passed": True}],
     })
     store = ObjectStore()
     monkeypatch.setattr(slot, "s3_client", lambda region: store)
     assert slot.main(["run", *args]) == 0
     assert json.loads(capsys.readouterr().out)["verdict"] == "pass"
-    Path(deployment.install_lock).touch()
+    record = json.loads(store.objects["example", "checks/agent-slot-assistant/record.json"])
+    assert record["config_release"] == "tree-1"
     root = Path(deployment.root)
     root.mkdir()
-    swap.atomic_json(root / "pointer.json", {"current": DIGEST, "pending": False})
+    swap.atomic_json(root / "pointer.json", {"current": "rel:" + record["inputs_sha256"], "pending": False})
     assert promote.main(["run", *args]) == 0
-    record = json.loads(capsys.readouterr().out)
-    assert record["outcome"] == "unchanged"
+    assert json.loads(capsys.readouterr().out)["outcome"] == "unchanged"
     assert promote.main(["recover", *args]) == 0
