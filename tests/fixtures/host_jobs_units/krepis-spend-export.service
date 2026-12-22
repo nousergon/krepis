@@ -1,0 +1,16 @@
+[Unit]
+Description=Router spend export
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=export
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_probes.spend_export --config /srv/example/current/config/config.yaml
+TimeoutStartSec=600
+NoNewPrivileges=yes
+PrivateTmp=yes
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+SuccessExitStatus=3
+StateDirectory=router-probes/spend
+StateDirectoryMode=0755

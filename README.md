@@ -37,6 +37,8 @@ pip install krepis
 | `ssm_dispatcher` | SSM command dispatch |
 | `ssm_log_capture` | SSM run-command log capture |
 | `usage_pacing` | Linear-pace short-circuit against a rolling reset-window quota |
+| `host_jobs` | Renders the systemd units and timers of `llm_usage`, `router_probes` and `edge_secrets` for `nousergon_lib.host_deploy` |
+| `llm_usage` | Daily LLM usage table from the LiteLLM spend log and `llm_trace.v1` rows (`agent-slot-host` extra) |
 
 ## Development
 
@@ -53,6 +55,12 @@ python -m pytest -q
 
 A healthy result is all tests passing with coverage ≥ 90%. The CI matrix
 tests Python 3.9 through 3.13 on every PR and push to `main`.
+
+## Host locks
+
+Each release carries two hash locks for Python 3.12 hosts, compiled from `locks/*.in`:
+`router-host.lock` (the LiteLLM router) and `jobs-host.lock` (the scheduled host jobs). Install one with
+`pip install --no-deps --require-hashes -r <lock>`.
 
 ## License
 

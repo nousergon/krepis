@@ -510,11 +510,11 @@ class Registry:
 
 def load_registry(path: Optional[Path] = None) -> Registry:
     """Read and parse the registry. The ONLY place its YAML is loaded."""
-    import yaml as _yaml
+    from krepis.strict_config import yaml_document
 
     resolved = path if path is not None else find_registry()
     with open(resolved) as fh:
-        doc = _yaml.safe_load(fh)
+        doc = yaml_document(fh.read())
     if not isinstance(doc, dict):
         raise ValueError(
             "registry at %s did not parse to a mapping (got %s)" % (resolved, type(doc).__name__)

@@ -1,0 +1,21 @@
+[Unit]
+Description=LiteLLM model router proxy (port 4000)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=router
+RuntimeDirectory=litellm-proxy
+RuntimeDirectoryMode=0700
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_host serve --config /srv/example/current/config/config.yaml
+ExecStartPost=/srv/example/current/venv/bin/python -I -m krepis.router_host ready --config /srv/example/current/config/config.yaml
+Restart=always
+RestartSec=10
+TimeoutStartSec=600
+TimeoutStopSec=300
+ExecStopPost=-/usr/bin/aws cloudwatch put-metric-data --namespace Example/Router --metric-name RouterRestart --value 1 --unit Count --dimensions Result=${SERVICE_RESULT},Host=example --region example-region-1
+
+[Install]
+WantedBy=multi-user.target

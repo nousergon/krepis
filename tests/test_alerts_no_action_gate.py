@@ -82,3 +82,15 @@ def test_info_is_untouched(run):
     publish, _sends, _ = run
     r = publish("daily report", severity="info")
     assert not r.no_action_held
+
+
+@pytest.mark.parametrize("use_sns, bus, claim", [
+    (True, True, "recorded on SNS and the overseer bus"),
+    (False, True, "recorded on the overseer bus"),
+    (False, False, "NOT RECORDED"),
+])
+def test_a_held_alert_claims_only_the_records_that_were_written(run, monkeypatch, use_sns, bus, claim):
+    publish, sends, _ = run
+    monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **kw: bus)
+    r = publish("CI RED on main", source="ci:example@main", sns=use_sns)
+    assert sends == [] and f"; {claim}" in r.telegram.detail

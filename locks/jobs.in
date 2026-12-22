@@ -1,0 +1,3 @@
+# Scheduled host jobs: krepis.llm_usage, krepis.router_probes and krepis.edge_secrets.
+krepis[agent-slot-host,anthropic,openai,router-tools]
+nousergon-lib[github-app]

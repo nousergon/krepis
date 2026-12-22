@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily LLM usage table
+
+[Timer]
+OnCalendar=*-*-* 01:15:00 Europe/Paris
+Persistent=true
+RandomizedDelaySec=90
+
+[Install]
+WantedBy=timers.target

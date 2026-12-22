@@ -1,0 +1,21 @@
+[Unit]
+Description=Router model probe: ask lane native-one
+Wants=network-online.target
+After=network-online.target krepis-model-probe-prepare.service
+
+[Service]
+Type=oneshot
+User=lane-two
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.router_probes.model_probe_host --config /srv/example/current/config/config.yaml native
+TimeoutStartSec=600
+NoNewPrivileges=yes
+PrivateTmp=yes
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+SuccessExitStatus=3
+StateDirectory=router-probes/results/native-one
+StateDirectoryMode=0755
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SupplementaryGroups=native-clients
