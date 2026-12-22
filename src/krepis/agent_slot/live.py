@@ -260,13 +260,19 @@ class BoxRuntime:
                      self.deployment.state_tables)
 
     def activate(self, release: str | None) -> None:
+        source = (self.root / "bundle-unit.service" if release is None else
+                  swap.release_dir(self.root, release) / Path(self.deployment.quadlet_path).name)
+        # Read the unit before stopping anything: a release without one must leave the running unit alone.
+        try:
+            unit = source.read_text()
+        except FileNotFoundError:
+            raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
         _checked(self.run, ["systemctl", "stop", self.deployment.unit], timeout=30)
         if release is None:
-            atomic_text(Path(self.deployment.bundle_unit), (self.root / "bundle-unit.service").read_text())
+            atomic_text(Path(self.deployment.bundle_unit), unit)
             Path(self.deployment.quadlet_path).unlink(missing_ok=True)
         else:
-            candidate = swap.release_dir(self.root, release) / Path(self.deployment.quadlet_path).name
-            atomic_text(Path(self.deployment.quadlet_path), candidate.read_text())
+            atomic_text(Path(self.deployment.quadlet_path), unit)
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
         _checked(self.run, ["systemctl", "daemon-reload"])
         self._start()

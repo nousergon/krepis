@@ -33,6 +33,14 @@ class Refused(ValueError):
     """A live change cannot be made safely."""
 
 
+class UnitMissing(Refused):
+    """The release to activate has no unit file; the running unit was not touched."""
+
+
+#: A rollback whose previous release cannot be restored keeps the candidate live instead.
+ROLLBACK_FAILED = "rollback_failed"
+
+
 class Runtime(Protocol):
     def prepare(self, record: dict[str, object], release: Release) -> None: ...
     def activate(self, release: str | None) -> None: ...
@@ -121,7 +129,10 @@ def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: st
     previous, previous_digest = cast("str | None", state.get("previous")), digest_of(state, "previous")
     # Do not clear pending until restoring the old runtime succeeds. A failed rollback is
     # retried by ExecStopPost and on the next invocation, never mistaken for a healthy swap.
-    runtime.activate(previous)
+    try:
+        runtime.activate(previous)
+    except UnitMissing as missing:
+        return _keep_candidate(root, runtime, state, f"{reason}; previous release: {missing}")
     rejected = cast(list[str], state.get("rejected") or [])
     state.update(current=previous, current_digest=previous_digest, previous=failed, previous_digest=failed_digest,
                  pending=False, rejected=sorted({*rejected, failed}))
@@ -129,6 +140,23 @@ def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: st
               "previous_release": previous, "previous_digest": previous_digest,
               "slot_run_id": state.get("slot_run_id")}
     atomic_json(root / "last-swap.json", result)
+    atomic_json(root / "pointer.json", state)
+    return result
+
+
+def _keep_candidate(root: Path, runtime: Runtime, state: dict[str, object], reason: str) -> dict[str, object]:
+    """The previous release kept no unit (an older layout), so no retry can restore it, and
+    stopping the candidate would leave the agent down. Activate the candidate instead; only once
+    it runs is the result saved and then the transaction closed. Until then `pending` stays set,
+    so a crash or a failed start is retried by the next recover, never mistaken for a kept swap."""
+    failed = str(state["current"])
+    runtime.activate(failed)
+    result: dict[str, object] = {
+        "outcome": ROLLBACK_FAILED, "reason": reason[:300], "release": failed,
+        "image_digest": digest_of(state, "current"), "previous_release": state.get("previous"),
+        "previous_digest": digest_of(state, "previous"), "slot_run_id": state.get("slot_run_id")}
+    atomic_json(root / "last-swap.json", result)
+    state["pending"] = False
     atomic_json(root / "pointer.json", state)
     return result
 
