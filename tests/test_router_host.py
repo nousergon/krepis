@@ -116,6 +116,7 @@ def test_a_restart_metric_without_dimensions_is_a_command_that_aws_takes(tmp_pat
     yaml.safe_dump(_set("systemd.restart_metric", namespace="X\nUser=root")),
     yaml.safe_dump(_set("systemd.restart_metric", dimensions={"Host": "a b"})),
     yaml.safe_dump(_set("router", environment={"DISABLE_SCHEMA_UPDATE": "false"})),
+    yaml.safe_dump(_set("router", environment={"USE_V2_MIGRATION_RESOLVER": "false"})),
     yaml.safe_dump(_set("router.secrets", database_url=None)),
     yaml.safe_dump(_set("systemd", restart_metric=None)),
     yaml.safe_dump(_set("router.listen", host=0)),
@@ -123,7 +124,7 @@ def test_a_restart_metric_without_dimensions_is_a_command_that_aws_takes(tmp_pat
 ], ids=["shadowed-secret", "bad-key", "unknown-field", "literal-dsn", "broken-yaml", "wrong-int-tag",
         "wrong-timestamp-tag", "user-directive", "empty-user", "region-directive", "input-of-another-release",
         "input-outside-the-release", "metric-specifier", "namespace-directive", "dimension-space",
-        "migrations-back-on-at-start", "blank-key-store", "blank-metric",
+        "migrations-back-on-at-start", "migration-that-drops-tables", "blank-key-store", "blank-metric",
         "address-that-is-a-number", "time-that-is-not-a-number"])
 def test_config_check_refuses_a_bad_value_and_never_prints_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str,
@@ -297,7 +298,8 @@ def programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., P
         (tmp_path / "bin").mkdir(exist_ok=True)
         for name, code in exits.items():
             program = tmp_path / "bin" / name
-            program.write_text(f'#!/bin/sh\necho "{name} $1 $PRISMA_BINARY_CACHE_DIR$DATABASE_URL" >> {calls}\n'
+            program.write_text(f'#!/bin/sh\necho "{name} $1 $PRISMA_BINARY_CACHE_DIR$DATABASE_URL'
+                               f'$USE_V2_MIGRATION_RESOLVER" >> {calls}\n'
                                f"exit {code}\n")
             program.chmod(0o755)
         calls.write_text("")
@@ -364,7 +366,8 @@ def test_only_migrate_changes_the_key_store_and_it_reports_a_failure(
             host.migrate(router, fetch=lambda _name: "dsn-value")
     else:
         host.migrate(router, fetch=lambda _name: "dsn-value")
-    assert calls.read_text() == f"litellm --skip_server_startup {tmp_path / 'prisma' / 'binaries'}dsn-value\n"
+    # true: litellm's other resolver drops the tables that other products keep in the same schema.
+    assert calls.read_text() == f"litellm --skip_server_startup {tmp_path / 'prisma' / 'binaries'}dsn-valuetrue\n"
     assert "dsn-value" not in capfd.readouterr().err
 
 
