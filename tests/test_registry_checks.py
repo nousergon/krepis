@@ -485,6 +485,9 @@ STARTS = {
     "import from below it": ("from worker.parts import go", "worker"),
     "import it from its package": ("from src.jobs import other, worker", "worker"),
     "import in brackets": ("from src.jobs import (\n    other,\n    worker,\n)", "worker"),
+    "import in brackets after a comment": ("from src.jobs import (\n    other,  # (was here)\n    worker,\n)", "worker"),
+    "import on a continued line": ("from src.jobs import other, \\\n    worker", "worker"),
+    "a unit in a YAML list": ('- "-m"\n- "worker"', "worker"),
     "import on the next line": ("from src.jobs import \\\n    worker", "worker"),
 }
 
@@ -495,7 +498,9 @@ def test_a_removed_file_is_searched_whatever_its_function_is_called(
     name: str, function: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     line, word = STARTS[name]
-    assert _removal(tmp_path, "src/jobs/worker.py", function, {"units/a.service": line}) == 1
+    # The unit, a config and a page share the module's name; none of them is the module.
+    sources = {"units/worker.service": line, "conf/worker.yaml": "", "worker/README.md": ""}
+    assert _removal(tmp_path, "src/jobs/worker.py", function, sources) == 1
     assert f"'{word}'" in capsys.readouterr().out
 
 

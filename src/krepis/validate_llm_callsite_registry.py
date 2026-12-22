@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Iterable, Iterator
@@ -405,15 +406,16 @@ class _Removal:
     A plain word such as ``run`` is everywhere, so it is looked for only as a
     definition in the row's file. A file that is gone may be named by its path,
     its last two parts with a dot, its file name or its module. The last two
-    count only if no file here still has that name, and one without ``.``, ``_``
-    or ``-`` only after ``-m`` or in an import: elsewhere it may be any word.
+    count only if no file here has that name, or no Python file for a module. One
+    without ``.``, ``_`` or ``-`` counts only after ``-m`` or in an import:
+    elsewhere it may be any word.
     """
 
     def __init__(self, row: CallsiteRow, root: Path, files: Iterable[Path], shared: Iterable[str]) -> None:
         names = _retired_names(row, shared)
         plain = {name for name in names if "_" not in name and name == name.lower()}
         kept = {name for name in row.paths if (root / name).is_file()}
-        alive = {name for path in files for name in (path.name, *_unit(path)[-1:])}
+        alive = {path.name for path in files} | {_unit(path)[-1] for path in files if path.suffix == ".py"}
         self.item: str = f"removal of {row.id}"
         self.defined: Dict[str, List[str]] = {name: sorted(plain) for name in kept}
         words = {name: re.escape(name) for name in names if name not in plain}
@@ -423,8 +425,8 @@ class _Removal:
             for name in {path.name, *unit[-1:]} - alive - {"", "__init__.py", "__main__.py"}:
                 word = re.escape(name)
                 words[name] = word if re.search(r"[._-]", name) else (
-                    rf"""-m[\s"',]*(?:[\w.]+\.)?{word}|from\s+(?:[\w.]*\.)?{word}(?:\.[\w.]+)?\s+import"""
-                    rf"""|import[\s\\]*(?:\((?:[^)]*\W)?|(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*(?:[\w.]+\.)?){word}""")
+                    rf"""-m[\s"',-]*(?:[\w.]+\.)?{word}|from\s+(?:[\w.]*\.)?{word}(?:\.[\w.]+)?\s+import"""
+                    rf"""|import[\s\\]*(?:\((?:(?:[^)#]|#.*\n)*\W)?|(?:[\w.]+(?:\s+as\s+\w+)?\s*,[\s\\]*)*(?:[\w.]+\.)?){word}""")
         file_known = bool(kept) or len(words) > len({*names} - plain)
         self.complete: bool = bool(names) and (not plain or file_known)
         self.words: Dict[str, re.Pattern[str]] = {name: self._whole(word) for name, word in words.items()}
