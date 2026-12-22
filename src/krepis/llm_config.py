@@ -299,9 +299,9 @@ class ModelSpec:
     thinking_levels: Optional[Union[Dict[str, object], str]] = None
     thinking: Optional[str] = None
     # The upstream host a multi-tenant loopback egress proxy routes this call
-    # to, sent as the ``X-Upstream-Host`` request header. Set only by
-    # :func:`krepis.router.resolve_native_egress_spec` for a chat-wire native
-    # egress entry, from the registry row's ``upstream_host``; ``None`` sends
+    # to, sent as the ``X-Upstream-Host`` request header. Set by
+    # :mod:`krepis.router` for a direct route (a native egress entry, or a group
+    # whose router is down), from the registry row's ``upstream_host``; ``None`` sends
     # no header. Without it such an entry had no spec at all, so every caller
     # built its own HTTP transport to reach it.
     upstream_host: Optional[str] = None

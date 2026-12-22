@@ -2089,8 +2089,8 @@ def _resolve_group_json(
             "params": params,
             "cache_pricing": cache_pricing,
             "supports_prompt_caching": _entry_pc,
-            "exec_context": exec_context,
-            "wire": wire,
+            "upstream_host": cast("str | None", entry.get("upstream_host")),  # a multi-tenant proxy refuses a call without it
+            "exec_context": exec_context, "wire": wire,
             "skipped_entries": skips if skips else [],
         })
 
@@ -2486,6 +2486,7 @@ def _route_to_spec(
         primary_deployment_id=cast("str | None", _route.get("primary_deployment_id")),
         router_group=cast("str | None", _route.get("group")),
         base_url=route["api_base_url"] or None,
+        upstream_host=cast("str | None", _route.get("upstream_host")),
         api_key_env=api_key_env,
         max_tokens=(
             max_tokens if max_tokens is not None
