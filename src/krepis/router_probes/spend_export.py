@@ -28,6 +28,9 @@ a smaller one is listed in ``low_traffic``, neither owed nor healthy. A model
 is a finding when calls were priced $0 against a non-zero card.
 :class:`~krepis.router_probes._common.Account` turns that into the check
 status and the exit code.
+
+Nothing purges the spend table, so its rows are read, graded and written one at
+a time: only counts and the compressed file stay in memory.
 """
 from __future__ import annotations
 
@@ -41,8 +44,8 @@ import os
 import re
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -128,7 +131,17 @@ Record = dict[str, object]
 class Cursor(Protocol):
     def execute(self, sql: str, params: Sequence[object] | None = ...) -> object: ...
 
-    def fetchall(self) -> list[tuple[object, ...]]: ...
+    def __iter__(self) -> Iterator[tuple[object, ...]]: ...
+
+    def close(self) -> None: ...
+
+
+class Connection(Protocol):
+    def cursor(self, name: str | None = ...) -> Cursor:
+        """Without a *name*, the driver holds the whole result; with one, the server does."""
+        ...
+
+    def close(self) -> None: ...
 
 
 def _json(value: object) -> object:
@@ -184,46 +197,48 @@ def _jsonable(value: object) -> object:
     return value
 
 
-def export_table(cur: Cursor, table: str, fields: Mapping[str, str],
-                 attribution_columns: Sequence[str] = ()) -> list[Record]:
-    """Every row of *table* under our field names. Raises :class:`Unmeasured` for an
-    absent or empty table or a mapped column the live schema no longer has."""
-    _ = cur.execute("select column_name from information_schema.columns "
-                    "where table_schema = 'public' and table_name = %s", (table,))
-    present = {str(r[0]) for r in cur.fetchall()}
+def export_table(conn: Connection, table: str, fields: Mapping[str, str],
+                 attribution_columns: Sequence[str] = ()) -> Iterator[Record]:
+    """Every row of *table* under our field names, as the server sends it. Raises :class:`Unmeasured` for
+    an absent or empty table or a mapped column the live schema no longer has."""
+    with closing(conn.cursor()) as cur:
+        _ = cur.execute("select column_name from information_schema.columns "
+                        "where table_schema = 'public' and table_name = %s", (table,))
+        present = {str(r[0]) for r in cur}
     if not present:
         raise Unmeasured(f"{table} does not exist")
     missing = sorted((set(fields) | set(attribution_columns)) - present)
     if missing:
         raise Unmeasured(f"{table}: mapped columns absent from the live schema: {', '.join(missing)}")
     columns = [*fields, *attribution_columns]
-    _ = cur.execute("select " + ", ".join(f'"{c}"' for c in columns) + f' from "{table}"')
-    out: list[Record] = []
-    for row in cur.fetchall():
-        values = dict(zip(columns, row))
-        rec: Record = {}
-        if attribution_columns:
-            rec.update(attribution(values["metadata"], values["request_tags"]))
-            metadata = _mapping(values["metadata"])
-            fallbacks = metadata.get("attempted_fallbacks")
-            rec["attempted_fallbacks"] = fallbacks if type(fallbacks) is int and fallbacks >= 0 else None
-            # LiteLLM overwrites ``model_group`` with the group that answered; what the caller asked for
-            # is in its metadata. A call refused before routing has neither, and no fallback.
-            asked = _text(metadata.get("original_model_group"))
-            if asked or fallbacks:
-                values["model_group"] = asked
-            cached = cached_tokens(metadata)
-            if cached is not None:
-                rec["tokens_cached"] = cached
-            # A caller sets it with a header when no answer brings one. A digest still tells rows apart,
-            # and its prefix keeps it from being the stored hash of a key sent there.
-            values["request_id"] = hashlib.sha256(f"request_id:{values['request_id']}".encode()).hexdigest()
-        for column, name in fields.items():
-            rec[name] = _jsonable(values[column])
-        out.append(rec)
-    if not out:
-        raise Unmeasured(f"{table} has no rows")
-    return out
+    with closing(conn.cursor(f"export_{table}")) as cur:
+        _ = cur.execute("select " + ", ".join(f'"{c}"' for c in columns) + f' from "{table}"')
+        empty = True
+        for row in cur:
+            empty = False
+            values = dict(zip(columns, row))
+            rec: Record = {}
+            if attribution_columns:
+                rec.update(attribution(values["metadata"], values["request_tags"]))
+                metadata = _mapping(values["metadata"])
+                fallbacks = metadata.get("attempted_fallbacks")
+                rec["attempted_fallbacks"] = fallbacks if type(fallbacks) is int and fallbacks >= 0 else None
+                # LiteLLM overwrites ``model_group`` with the group that answered; what the caller asked for
+                # is in its metadata. A call refused before routing has neither, and no fallback.
+                asked = _text(metadata.get("original_model_group"))
+                if asked or fallbacks:
+                    values["model_group"] = asked
+                cached = cached_tokens(metadata)
+                if cached is not None:
+                    rec["tokens_cached"] = cached
+                # A caller sets it with a header when no answer brings one. A digest still tells rows apart,
+                # and its prefix keeps it from being the stored hash of a key sent there.
+                values["request_id"] = hashlib.sha256(f"request_id:{values['request_id']}".encode()).hexdigest()
+            for column, name in fields.items():
+                rec[name] = _jsonable(values[column])
+            yield rec
+        if empty:
+            raise Unmeasured(f"{table} has no rows")
 
 
 Count = Annotated[int, Field(ge=0)]
@@ -273,23 +288,22 @@ class ServedModels:
         return self._cards.get(served.lower()) or (bare[0] if len(bare) == 1 else None)
 
 
-def known_names(spend: Sequence[Record], routes: Mapping[str, Route], models: ServedModels) -> None:
+def known_names(r: Record, routes: Mapping[str, Route], models: ServedModels) -> None:
     """Keep on a call that was not served only names we know. LiteLLM 1.114.2 builds such a row from
     the request body and headers, so a caller can write any of these five fields; a served one gets
     them from the route that answered.
 
     It also leaves ``model_group`` blank on a call it refused before routing (a spent budget, a
     malformed request) and puts the requested name in ``model``; an offered one goes to our field for it."""
-    for r in spend:
-        if r["status"] == "success":
-            continue
-        group, served = str(r["model_group_requested"] or ""), str(r["model_served"] or "")
-        if group not in routes and served in routes:
-            group, served = served, ""
-        r["model_group_requested"] = group if not group or group in routes else NOT_OFFERED
-        r["model_served"] = served if not served or models.match(served) else NOT_OFFERED
-        r["provider"] = r["provider"] if r["provider"] in models.providers else None
-        r["call_type"] = r["cache_hit"] = None
+    if r["status"] == "success":
+        return
+    group, served = str(r["model_group_requested"] or ""), str(r["model_served"] or "")
+    if group not in routes and served in routes:
+        group, served = served, ""
+    r["model_group_requested"] = group if not group or group in routes else NOT_OFFERED
+    r["model_served"] = served if not served or models.match(served) else NOT_OFFERED
+    r["provider"] = r["provider"] if r["provider"] in models.providers else None
+    r["call_type"] = r["cache_hit"] = None
 
 
 def ungraded(call: Call, routes: Mapping[str, Route], models: ServedModels) -> str | None:
@@ -306,67 +320,74 @@ def ungraded(call: Call, routes: Mapping[str, Route], models: ServedModels) -> s
     return None if card.usd_per_1m else "served by a model with no single price card"
 
 
-def grade_day(account: Account, day: date, rows: Sequence[Mapping[str, object]], routes: Mapping[str, Route],
-              models: ServedModels) -> Record:
-    """Owe and end one closed day: its calls, each group they asked for, and any model priced $0."""
-    calls: list[Call] = []
-    reasons: Counter[str] = Counter()
-    rejected = 0
-    for r in rows:
+class Day:
+    """One closed day's calls, counted as they are read."""
+
+    def __init__(self, day: date) -> None:
+        self.day = day
+        self.read = self.graded = self.rejected = 0
+        self.reasons: Counter[str] = Counter()
+        self.groups: dict[str, Counter[str]] = {}
+        self.chaos: set[str] = set()
+        self.zero: dict[str, Counter[str]] = {}
+
+    def add(self, r: Mapping[str, object], routes: Mapping[str, Route], models: ServedModels) -> None:
+        self.read += 1
         try:
-            call = Call.model_validate(r)
+            c = Call.model_validate(r)
         except ValidationError as exc:
-            reasons["without a usable " + ", ".join(sorted({str(e["loc"][0]) for e in exc.errors()}))] += 1
-            continue
-        if call.status == "failure" and call.model_group_requested not in routes:
-            rejected += 1
-            continue
-        why = ungraded(call, routes, models)
+            self.reasons["without a usable " + ", ".join(sorted({str(e["loc"][0]) for e in exc.errors()}))] += 1
+            return
+        if c.status == "failure" and c.model_group_requested not in routes:
+            self.rejected += 1
+            return
+        why = ungraded(c, routes, models)
         if why:
-            reasons[why] += 1
-        else:
-            calls.append(call)
-    account.tally(f"calls:{day}", read=len(rows), graded=len(calls), ungraded=reasons, refused=rejected)
-    if rejected >= TRAFFIC_MIN_CALLS:  # more than a typo: a consumer may depend on a dropped group
-        account.owe(f"not_offered:{day}")
-        account.find(f"not_offered:{day}", f"{rejected} calls refused: no model name, or one the router does not offer")
-    groups: dict[str, Counter[str]] = {}
-    chaos: set[str] = set()
-    zero: dict[str, Counter[str]] = {}
-    for c in calls:
+            self.reasons[why] += 1
+            return
+        self.graded += 1
         route = routes[c.model_group_requested]
-        seen = groups.setdefault(route.group, Counter())
+        seen = self.groups.setdefault(route.group, Counter())
         seen["calls"] += 1
         if route.chaos:
-            chaos.add(route.group)
+            self.chaos.add(route.group)
         if c.status == "failure":
             seen["failed"] += 1
-            continue
+            return
         card = cast(Card, models.match(c.model_served))
         seen["by_fallback"] += bool(c.attempted_fallbacks)
         usd_in, usd_out = cast("tuple[float, float]", card.usd_per_1m)
         if c.spend_usd == 0 and str(c.cache_hit).lower() != "true" and usd_in * c.tokens_prompt + usd_out * c.tokens_completion > 0:
-            zero.setdefault(card.model, Counter()).update(calls=1, tokens=c.tokens_prompt + c.tokens_completion)
+            self.zero.setdefault(card.model, Counter()).update(calls=1, tokens=c.tokens_prompt + c.tokens_completion)
+
+
+def grade_day(account: Account, d: Day) -> Record:
+    """Owe and end one closed day: its calls, each group they asked for, and any model priced $0."""
+    day, groups = d.day, d.groups
+    account.tally(f"calls:{day}", read=d.read, graded=d.graded, ungraded=d.reasons, refused=d.rejected)
+    if d.rejected >= TRAFFIC_MIN_CALLS:  # more than a typo: a consumer may depend on a dropped group
+        account.owe(f"not_offered:{day}")
+        account.find(f"not_offered:{day}", f"{d.rejected} calls refused: no model name, or one the router does not offer")
     low = {g: dict(seen) for g, seen in sorted(groups.items()) if seen["calls"] < TRAFFIC_MIN_CALLS}
     for group, seen in sorted(groups.items()):
         if group in low:
             continue
         item, served = f"traffic:{group}:{day}", seen["calls"] - seen["failed"]
         account.owe(item)
-        if group not in chaos and (seen["failed"] >= TRAFFIC_ERROR_SHARE * seen["calls"]
+        if group not in d.chaos and (seen["failed"] >= TRAFFIC_ERROR_SHARE * seen["calls"]
                                    or seen["by_fallback"] > TRAFFIC_FALLBACK_SHARE * served):
             account.find(item, f"{seen['failed']} of {seen['calls']} calls failed; "
                                f"a fallback answered {seen['by_fallback']} of {served}", condition=f"traffic:{group}")
         else:
             account.ok(item)
-    for model, seen in sorted(zero.items()):
+    for model, seen in sorted(d.zero.items()):
         account.owe(f"zero_priced:{model}:{day}")
         account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card",
                      condition=f"zero_priced:{model}")
-    return {"day": str(day), "calls_read": len(rows), "calls_graded": len(calls), "calls_ungraded": dict(reasons),
-            "rejected_requests": rejected,
+    return {"day": str(day), "calls_read": d.read, "calls_graded": d.graded, "calls_ungraded": dict(d.reasons),
+            "rejected_requests": d.rejected,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
-            "zero_priced": {m: dict(seen) for m, seen in sorted(zero.items())}}
+            "zero_priced": {m: dict(seen) for m, seen in sorted(d.zero.items())}}
 
 
 class Covered(State):
@@ -392,27 +413,37 @@ def read_covered(path: Path, now: datetime) -> tuple[Covered, date]:
     return covered, closed
 
 
-def grade_calls(account: Account, spend: Sequence[Mapping[str, object]], days: Sequence[date], registry: Registry,
-                routes: Mapping[str, Route], models: ServedModels) -> list[Record]:
-    by_day: dict[date, list[Mapping[str, object]]] = {day: [] for day in days}
-    undated = 0
-    for r in spend:
+class Grades:
+    """The closed days a run owes, counted as their calls are read."""
+
+    def __init__(self, days: Sequence[date], registry: Registry, routes: Mapping[str, Route], models: ServedModels) -> None:
+        self.days = {day: Day(day) for day in days}
+        self.registry, self.routes, self.models = registry, routes, models
+        self.undated = 0
+
+    def add(self, r: Mapping[str, object]) -> None:
         try:
             day = datetime.fromisoformat(str(r["started_at"])).date()
         except ValueError:
-            undated += 1
-            continue
-        if day in by_day:
-            by_day[day].append(r)
-    if undated:
-        account.tally("calls:undated", read=undated, graded=0, ungraded={"without a usable started_at": undated})
-    graded = [grade_day(account, day, rows, routes, models) for day, rows in by_day.items()]
-    # Nothing is owed for a group nobody called, but the check says which they were.
-    return [{**d, "groups_without_calls": sorted(
-        set(registry.groups) - set(cast(Record, d["groups"])) - set(cast(Record, d["low_traffic"])))} for d in graded]
+            self.undated += 1
+            return
+        if day in self.days:
+            self.days[day].add(r, self.routes, self.models)
+
+    def close(self, account: Account) -> list[Record]:
+        if self.undated:
+            account.tally("calls:undated", read=self.undated, graded=0, ungraded={"without a usable started_at": self.undated})
+        graded = [grade_day(account, day) for day in self.days.values()]
+        # Nothing is owed for a group nobody called, but the check says which they were.
+        return [{**d, "groups_without_calls": sorted(
+            set(self.registry.groups) - set(cast(Record, d["groups"])) - set(cast(Record, d["low_traffic"])))} for d in graded]
 
 
-def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: datetime | None = None) -> tuple[Record, int]:
+def _dumps(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"), default=str)
+
+
+def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: datetime | None = None) -> int:
     now = now or datetime.now(timezone.utc)
     run_id = f"{settings.exec_context}/{run_stamp(now)}"
     published = None if dry_run else io
@@ -427,39 +458,37 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
             atomic_text(state, covered.model_dump_json())
         registry = load_registry(settings)
         routes, models = wire_routes(registry), ServedModels(registry)
-        conn = io.connect()
-        try:
-            cur = cast(Cursor, conn.cursor())
-            spend = export_table(cur, SPEND_TABLE, SPEND_FIELDS, ATTRIBUTION_COLUMNS)
-            keys = export_table(cur, TOKEN_TABLE, TOKEN_FIELDS)
-        finally:
-            conn.close()
-        known_names(spend, routes, models)
-        graded = grade_calls(account, spend, days, registry, routes, models)
+        grades = Grades(days, registry, routes, models)
+        body = _io.BytesIO()
+        with closing(cast(Connection, io.connect())) as conn, gzip.GzipFile(fileobj=body, mode="wb", mtime=0) as gz:
+            head = {"schema_version": SCHEMA_VERSION, "exported_at": now.isoformat(),
+                    "source": {"runtime": "litellm", "field_maps": "krepis.router_probes.spend_export"}}
+            opening = _dumps(head)[:-1] + ',"spend_records":['
+            for r in export_table(conn, SPEND_TABLE, SPEND_FIELDS, ATTRIBUTION_COLUMNS):
+                known_names(r, routes, models)
+                grades.add(r)
+                _ = gz.write((opening + _dumps(r)).encode())
+                opening = ","
+            keys = list(export_table(conn, TOKEN_TABLE, TOKEN_FIELDS))
+            graded = grades.close(account)
+            given_up = (start - since).days - 1
+            if given_up:
+                account.owe("days given up")
+                account.unmeasured("days given up", f"{since + timedelta(days=1)} to {start - timedelta(days=1)}, "
+                                                    f"not measured within {MAX_DAYS} days")
+            tail = {"consumer_records": keys, "days": graded, "coverage": account.coverage}
+            _ = gz.write(("]," + _dumps(tail)[1:]).encode())
     except Exception as exc:  # noqa: BLE001 - reported as unmeasurable, never as an empty store
-        return {}, Account.refused(logger, run_id, exc).finish(published, check_id=CHECK_ID, label=LABEL)
-    given_up = (start - since).days - 1
-    if given_up:
-        account.owe("days given up")
-        account.unmeasured("days given up", f"{since + timedelta(days=1)} to {start - timedelta(days=1)}, "
-                                            f"not measured within {MAX_DAYS} days")
-    payload: Record = {
-        "schema_version": SCHEMA_VERSION, "exported_at": now.isoformat(),
-        "source": {"runtime": "litellm", "field_maps": "krepis.router_probes.spend_export"},
-        "spend_records": spend, "consumer_records": keys, "days": graded, "coverage": account.coverage,
-    }
+        return Account.refused(logger, run_id, exc).finish(published, check_id=CHECK_ID, label=LABEL)
     key = f"{settings.spend_export_prefix}/{now:%Y/%m/%d}/router-spend-{run_stamp(now)}.json.gz"
     if not dry_run:
-        body = _io.BytesIO()
-        with gzip.GzipFile(fileobj=body, mode="wb", mtime=0) as gz:
-            _ = gz.write(json.dumps(payload, separators=(",", ":"), default=str).encode())
         account.deliver("export", lambda: io.put_object(settings.results_bucket, key, body.getvalue(), "gzip"))
     code = account.finish(published, check_id=CHECK_ID, label=LABEL, deep_link=f"s3://{settings.results_bucket}/{key}",
                           extra={"days": graded}, notice=NOTICE)
     if account.delivered:
         unmeasured = next((day for day in days if not account.measured(f"calls:{day}")), closed + timedelta(days=1))
         atomic_text(state, Covered(since=since, through=unmeasured - timedelta(days=1), closed=closed).model_dump_json())
-    return payload, code
+    return code
 
 
 def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None) -> int:
@@ -474,7 +503,7 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None) -> int:
         host = io or live_io(settings, "router_spend_export")
         check_io = None if args.dry_run else host
         with nullcontext() if args.dry_run else exclusive(checked_dir(settings.state_dir / "spend", {os.geteuid()})):
-            return run(settings, host, dry_run=bool(args.dry_run))[1]
+            return run(settings, host, dry_run=bool(args.dry_run))
     except Exception as exc:  # noqa: BLE001 - no settings, no state directory, or its lock or file failed
         return Account.refused(logger, "", exc).finish(check_io, check_id=CHECK_ID, label=LABEL)
 

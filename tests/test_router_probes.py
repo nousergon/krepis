@@ -15,6 +15,7 @@ import logging
 import os
 import sys
 import threading
+import tracemalloc
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -196,7 +197,17 @@ class Cur:
     """information_schema and table answers from *tables*: ``{name: [{column: value}, ...]}``."""
 
     def __init__(self, tables, columns=None):
-        self.tables, self.columns, self.result = tables, columns or {}, []
+        self.tables, self.columns, self.result, self.name = tables, columns or {}, [], None
+
+    def connection(self):
+        return SimpleNamespace(cursor=self._named, close=lambda: None)
+
+    def _named(self, name=None):
+        self.name = name
+        return self
+
+    def close(self):
+        pass
 
     def execute(self, sql, params=None):
         if "information_schema" in sql:
@@ -204,10 +215,15 @@ class Cur:
             self.result = [(c,) for c in (self.columns.get(name, COLUMNS[name]) if name in self.tables else [])]
         else:
             cols = [c.strip('"') for c in sql[len("select "):sql.index(" from ")].split(", ")]
-            self.result = [tuple(row[c] for c in cols) for row in self.tables[sql.rsplit('"', 2)[-2]]]
+            self.result = (tuple(row[c] for c in cols) for row in self.tables[sql.rsplit('"', 2)[-2]])
+            if self.name is None:  # the driver's own cursor holds the whole result from here on
+                self.result = list(self.result)
+
+    def __iter__(self):
+        return iter(self.result)
 
     def fetchall(self):
-        return self.result
+        return list(self.result)
 
 
 #: Rows the deployed LiteLLM built for real requests; see the file for how they were captured.
@@ -235,8 +251,9 @@ def _export(tmp_path, spend, keys=KEYS, registry=REGISTRY, columns=None, now=NOW
     """``(payload, exit code, {finding key: detail}, recorder)``."""
     cur = Cur({k: v for k, v in ((se.SPEND_TABLE, spend), (se.TOKEN_TABLE, keys)) if v is not None}, columns)
     rec = rec or Recorder()
-    io = dataclasses.replace(rec.io(), connect=lambda: SimpleNamespace(cursor=lambda: cur, close=lambda: None))
-    payload, code = se.run(RouterProbeSettings.load(_settings(tmp_path, registry)), io, dry_run=False, now=now)
+    io = dataclasses.replace(rec.io(), connect=cur.connection)
+    code = se.run(RouterProbeSettings.load(_settings(tmp_path, registry)), io, dry_run=False, now=now)
+    payload = json.loads(gzip.decompress([*rec.objects.values()][-1])) if rec.objects else {}
     return payload, code, {f["key"]: f["detail"] for c in rec.checks[-1:] for f in c["findings"]}, rec
 
 
@@ -537,8 +554,8 @@ def test_a_dry_run_writes_nothing_and_logs_no_error(cli, tmp_path, caplog):
         code = fd.main(["--config", cfg, "--dry-run"], io=rec.io(), router=_router(["alpha", "beta"], {"beta": "unfunded"}))
     else:
         cur = Cur({se.SPEND_TABLE: [_spend()], se.TOKEN_TABLE: KEYS})
-        io = dataclasses.replace(rec.io(), connect=lambda: SimpleNamespace(cursor=lambda: cur, close=lambda: None))
-        _, code = se.run(RouterProbeSettings.load(Path(cfg)), io, dry_run=True, now=NOW)
+        io = dataclasses.replace(rec.io(), connect=cur.connection)
+        code = se.run(RouterProbeSettings.load(Path(cfg)), io, dry_run=True, now=NOW)
     found = EXIT_FINDING if cli == "funded_depth" else 0  # a finding that a real run would alert
     assert (code, rec.objects, rec.checks, rec.alerts, rec.sql) == (found, {}, [], [], [])
     assert "error" not in caplog.text and list((tmp_path / "state" / "spend").iterdir()) == []
@@ -877,7 +894,7 @@ def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path, cli):
         working.clear()
         cur = Cur({se.SPEND_TABLE: [_spend(startTime=datetime.now(timezone.utc) - timedelta(days=1, hours=1))],
                    se.TOKEN_TABLE: KEYS})
-        return SimpleNamespace(cursor=lambda: cur, close=lambda: None)
+        return cur.connection()
 
     if cli == "model_probe":
         cfg = str(_settings(tmp_path))
@@ -1418,7 +1435,7 @@ class _Clock(datetime):
 
 def _store(rows, rec):
     cur = Cur({se.SPEND_TABLE: rows, se.TOKEN_TABLE: KEYS})
-    return dataclasses.replace(rec.io(), connect=lambda: SimpleNamespace(cursor=lambda: cur, close=lambda: None))
+    return dataclasses.replace(rec.io(), connect=cur.connection)
 
 
 def test_an_unmeasured_day_is_retried_for_a_week_then_reported_once_as_given_up(tmp_path):
@@ -1437,11 +1454,30 @@ def test_an_unmeasured_day_is_retried_for_a_week_then_reported_once_as_given_up(
     assert (_days(payload), code) == ({"2026-12-20": 1, "2026-12-21": 1}, 0)
 
 
+def test_the_memory_of_a_run_does_not_grow_with_the_table(tmp_path):
+    """Neither the rows nor the records made of them: 2,000 rows of 20 kB, all of the day that is graded."""
+    class Table:
+        def __iter__(self):
+            row = _spend()
+            return ({**row, "metadata": row["metadata"][:-1] + ', "pad": "' + f"{n:020000}" + '"}'} for n in range(2000))
+    assert _export(tmp_path, [_spend()])[1] == 0  # what the first run alone loads
+    (tmp_path / "state" / "spend" / "covered_through").unlink()
+    cur, rec = Cur({se.SPEND_TABLE: Table(), se.TOKEN_TABLE: KEYS}), Recorder()
+    settings = RouterProbeSettings.load(_settings(tmp_path))
+    tracemalloc.start()
+    try:
+        assert se.run(settings, dataclasses.replace(rec.io(), connect=cur.connection), dry_run=False, now=NOW) == 0
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert rec.checks[0]["extra"]["days"][0]["calls_graded"] == 2000 and peak < 1_000_000
+
+
 def test_a_finding_whose_alert_was_lost_is_alerted_though_the_next_day_is_unmeasured(tmp_path):
     rows = [_spend(spend=0), _spend(model="openai/unknown-x", startTime=YESTERDAY + DAY)]
     lost = dataclasses.replace(_store(rows, Recorder()), alert=_raise)
     settings = RouterProbeSettings.load(_settings(tmp_path))
-    assert se.run(settings, lost, dry_run=False, now=NOW)[1] == 2
+    assert se.run(settings, lost, dry_run=False, now=NOW) == 2
     for n, alerted in ((1, ["router-spend-export:WARNING:zero_priced:openai/m-alpha"]), (2, [])):
         _, code, _, rec = _export(tmp_path, rows, now=NOW + n * DAY)
         assert (code, [kw["condition"] for _, kw in rec.alerts]) == (2, alerted)  # then the settled day is not read again
