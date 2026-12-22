@@ -1343,11 +1343,12 @@ def test_calls_that_have_no_price_still_count_in_their_groups_share(tmp_path):
     payload, code, found, rec = _export(tmp_path, fallback + unpriced)
     assert (code, list(found), rec.alerts) == (2, ["calls:2026-12-20"], [])
     assert payload["days"][0]["groups"] == {"low": {"calls": 32, "by_fallback": 12}}
-    # one that does not say whether a fallback answered could be either: the group is not graded
-    (tmp_path / "again").mkdir()
+    # calls that do not say whether a fallback answered: the group is not graded only where they could change the answer
     silent = _spend(asked="low", meta={"attempted_fallbacks": None})
-    _, code, found, rec = _export(tmp_path / "again", [*fallback, silent])
-    assert (code, sorted(found), rec.alerts) == (2, ["calls:2026-12-20", "traffic:low:2026-12-20"], [])
+    for unknown, alerts in ((12, 0), (1, 1)):
+        (at := tmp_path / str(unknown)).mkdir()
+        _, code, found, rec = _export(at, fallback + [silent] * unknown)
+        assert (code, sorted(found), len(rec.alerts)) == (2, ["calls:2026-12-20", "traffic:low:2026-12-20"], alerts)
 
 
 def test_a_spend_that_is_not_a_number_leaves_the_export_valid_json(tmp_path):

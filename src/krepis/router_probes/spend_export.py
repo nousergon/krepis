@@ -357,7 +357,6 @@ class Day:
         if c.spend_usd == 0 and str(c.cache_hit).lower() != "true" and usd_in * c.tokens_prompt + usd_out * c.tokens_completion > 0:
             self.zero.setdefault(card.model, Counter()).update(calls=1, tokens=c.tokens_prompt + c.tokens_completion)
 
-
     def _traffic(self, route: Route, r: Mapping[str, object]) -> None:
         """What its caller got, whether or not the call can be priced: a share of the priced ones alone is not true."""
         seen = self.groups.setdefault(route.group, Counter())
@@ -387,12 +386,13 @@ def grade_day(account: Account, d: Day) -> Record:
         account.owe(item)
         if group in d.chaos:
             account.ok(item)
-        elif seen["unknown"]:
-            account.unmeasured(item, f"{seen['unknown']} of {seen['calls']} calls do not say whether they failed or a fallback answered")
+        # True whatever a call of unknown outcome did: that counts here as served by the group's first model.
         elif (seen["failed"] >= TRAFFIC_ERROR_SHARE * seen["calls"]
               or seen["by_fallback"] > TRAFFIC_FALLBACK_SHARE * served):
             account.find(item, f"{seen['failed']} of {seen['calls']} calls failed; "
                                f"a fallback answered {seen['by_fallback']} of {served}", condition=f"traffic:{group}")
+        elif seen["unknown"]:
+            account.unmeasured(item, f"{seen['unknown']} of {seen['calls']} calls do not say whether they failed or a fallback answered")
         else:
             account.ok(item)
     for model, seen in sorted(d.zero.items()):
