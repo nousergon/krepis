@@ -1408,13 +1408,25 @@ def test_settings_are_the_one_home_of_router_env(tmp_path):
 
 # --- declared routes: the real client and SDK, against servers on this host -----------------------
 
-ASKED_FOR = {"tool_choice": {"tool_calls": [{"id": "1", "type": "function", "function": {"name": dr.TOOL, "arguments": "{}"}}]},
-             "response_format": {"content": '{"answer": "ok"}'}}
+ASKED_FOR = {"tool_choice": {"tool_calls": [{"id": "1", "type": "function", "function": {"name": dr.TOOL, "arguments": '{"value": "Paris"}'}}]},
+             "response_format": {"content": '{"answer": "Paris"}'}}
 
 
 def _message_of(body):
     """What a model that honours every request answers."""
-    return next((shape for key, shape in ASKED_FOR.items() if key in body), {"content": "ok"})
+    return next((shape for key, shape in ASKED_FOR.items() if key in body), {"content": "Paris"})
+
+
+def _tool(name, arguments, **more):
+    return {"tool_calls": [{"id": "1", "type": "function", "function": {"name": name, "arguments": arguments}}], **more}
+
+
+def _obeys_the_text_only(body):
+    """A model that ignores both flags but does whatever the prompt names."""
+    prompt = body["messages"][-1]["content"]
+    if dr.TOOL in prompt:
+        return _tool(dr.TOOL, '{"value": "ok"}')
+    return {"content": '{"answer": "ok"}' if "json" in prompt.lower() else "Paris"}
 
 
 class Server:
@@ -1441,9 +1453,9 @@ class Server:
                 status, message = answer
                 self.reply(status, {"error": {"message": SENTINEL}} if status != 200 else {
                     "id": "x", "object": "chat.completion", "created": 1, "model": body["model"],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    "usage": {"prompt_tokens": 1, "completion_tokens": message.get("tokens", 1), "total_tokens": 2},
                     "choices": [{"index": 0, "finish_reason": message.get("finish", "stop"), "message": {
-                        "role": "assistant", "content": None, **{k: v for k, v in message.items() if k != "finish"}}}]})
+                        "role": "assistant", "content": None, **{k: v for k, v in message.items() if k not in ("finish", "tokens")}}}]})
 
             def reply(self, status, document):
                 text = json.dumps(document).encode()
@@ -1523,12 +1535,17 @@ TOOL_ROUTES = ["fallback:low:ec2", "fallback:med:ec2"]
 #: One damage each: what is done to the host, the exit code, and the items it touches.
 DAMAGED = {
     "a flag the model ignores": (_on("edge", lambda body: (200, {"content": "ok"})), 3, [TOOL_ITEM, JSON_ITEM]),
-    "another tool called": (_on("edge", lambda body: (200, {"tool_calls": [{"id": "1", "type": "function", "function": {
-        "name": "other", "arguments": "{}"}}]} if "tools" in body else _message_of(body))), 3, [TOOL_ITEM]),
+    "a model that follows the prompt and ignores the flags": (_on("edge", lambda body: (200, _obeys_the_text_only(body))),
+                                                              3, [TOOL_ITEM, JSON_ITEM]),
+    **{f"a tool call with {what}": (_on("edge", lambda body, call=call: (200, call if "tools" in body else _message_of(body))), code, [TOOL_ITEM])
+       for what, call, code in (("another name", _tool("other", '{"value": "Paris"}'), 3), ("arguments not json", _tool(dr.TOOL, "not json"), 3),
+                                ("no declared field", _tool(dr.TOOL, "{}"), 3), ("a field of another type", _tool(dr.TOOL, '{"value": 1}'), 3),
+                                ("arguments cut off", _tool(dr.TOOL, '{"val', finish="length"), 2))},
     "json of another shape": (_on("edge", lambda body: (200, {"content": '{"answer": 1}'} if "response_format" in body
                                                        else _message_of(body))), 3, [JSON_ITEM]),
     "a flag the provider refuses": (_on("edge", lambda body: (400, {})), 3, [TOOL_ITEM, JSON_ITEM]),
     "an answer cut off": (_on("edge", lambda body: (200, {"content": '{"ans', "finish": "length"})), 2, [TOOL_ITEM, JSON_ITEM]),
+    "thinking that used up the limit": (_on("edge", lambda body: (200, {"content": "", "tokens": dr.MAX_TOKENS})), 2, [TOOL_ITEM, JSON_ITEM]),
     "a busy provider": (_on("edge", lambda body: (429, {})), 2, [TOOL_ITEM, JSON_ITEM]),
     "a provider down": (_on("edge", lambda body: (503, {})), 2, [TOOL_ITEM, JSON_ITEM]),
     "a lost connection": (_on("edge", lambda body: None), 2, [TOOL_ITEM, JSON_ITEM]),
@@ -1557,6 +1574,8 @@ def test_what_the_deployment_does_not_do_is_found_and_what_could_not_be_asked_is
         assert len(found) == 10 and {TOOL_ITEM, JSON_ITEM}.isdisjoint(found)
     else:
         assert sorted(found) == sorted(items)
+    if not case.startswith("the router down"):
+        assert len(declared.edge.asked) == (0 if items in (["input"], ["measurements"]) else 2)  # a refused or lost call is paid for once
     own = "".join(r.getMessage() for r in caplog.records if r.name.startswith("krepis.router_probes"))
     assert SENTINEL not in repr(rec.checks) + own + "".join(capsys.readouterr())
 

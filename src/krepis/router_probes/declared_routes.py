@@ -64,12 +64,15 @@ COMPONENT_ID = "router-declared-routes"
 LABEL = "Router declared routes (capabilities and fallbacks do what the registry says)"
 CADENCE_MINUTES = 7 * 1440
 #: Room for a short answer after some thinking; an answer cut off here is unmeasured.
-MAX_TOKENS = 1024
+MAX_TOKENS = 4096
+#: Names neither the tool nor JSON: only a flag that is honoured gives the declared shape.
+QUESTION = "What is the capital of France?"
 TOOL = "record_value"
 
 
 class _Function(BaseModel):
     name: str
+    arguments: str
 
 
 class _ToolCall(BaseModel):
@@ -90,24 +93,20 @@ class _Completion(BaseModel):
     choices: list[_Choice]
 
 
-def _called(message: _Message) -> bool:
-    return any(call.function.name == TOOL for call in message.tool_calls or [])
-
-
-def _fits(message: _Message) -> bool:
+def _fits(text: str, field: str) -> bool:
+    """Whether *text* is one JSON object as :func:`_object` declares it."""
     try:
-        document = json_document(message.content or "")
+        document = json_document(text)
     except ValueError:
         return False
     if not isinstance(document, dict):
         return False
     fields = cast("dict[str, object]", document)
-    return list(fields) == ["answer"] and isinstance(fields["answer"], str)
+    return list(fields) == [field] and isinstance(fields[field], str)
 
 
 @dataclass(frozen=True)
 class Capability:
-    prompt: str
     extra: Mapping[str, object]
     shown: Callable[[_Message], bool]
 
@@ -117,11 +116,13 @@ def _object(field: str) -> dict[str, object]:
 
 
 FLAGS = {
-    "tool_choice": Capability(f'Call {TOOL} with value "ok".', {
+    "tool_choice": Capability({
         "tools": [{"type": "function", "function": {"name": TOOL, "description": "Record a value.", "parameters": _object("value")}}],
-        "tool_choice": {"type": "function", "function": {"name": TOOL}}}, _called),
-    "structured_outputs": Capability('Answer with a JSON object whose only field, "answer", is "ok".', {
-        "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": _object("answer")}}}, _fits),
+        "tool_choice": {"type": "function", "function": {"name": TOOL}}},
+        lambda message: any(call.function.name == TOOL and _fits(call.function.arguments, "value") for call in message.tool_calls or [])),
+    "structured_outputs": Capability({
+        "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": _object("answer")}}},
+        lambda message: _fits(message.content or "", "answer")),
 }
 
 
@@ -129,12 +130,15 @@ class Finding(Exception):
     """The deployment does not do what the registry declares. The text is ours."""
 
 
-def ask(spec: ModelSpec, prompt: str, *, timeout: float, extra: Mapping[str, object] | None = None) -> _Choice:
+def ask(spec: ModelSpec, prompt: str, *, timeout: float, extra: Mapping[str, object] | None = None) -> tuple[_Choice, bool]:
+    """The answer, and whether the token limit cut it off."""
     from krepis.llm import LLMClient
 
     client = LLMClient(spec, callsite_id="krepis.router_probes", timeout=timeout, max_retries=0)
     result = client.complete(system="Answer briefly.", user_content=prompt, cache_system=False, extra=dict(extra or {}))
-    return _Completion.model_validate(result.raw_response, from_attributes=True).choices[0]
+    choice = _Completion.model_validate(result.raw_response, from_attributes=True).choices[0]
+    # Some routes report "stop" when thinking used up the limit.
+    return choice, choice.finish_reason == "length" or (result.usage.output_tokens or 0) >= spec.max_tokens
 
 
 def declared(registry: Registry, context: str) -> list[tuple[str, str]]:
@@ -157,13 +161,13 @@ def ask_capability(name: str, mid: str, settings: RouterProbeSettings) -> None:
     resolve = cast("Callable[..., tuple[ModelSpec, object]]", router.resolve_model_spec)
     spec = resolve(mid, exec_context=settings.exec_context, wire=router.WIRE_OPENAI, max_tokens=MAX_TOKENS, thinking="default")[0]
     try:
-        choice = ask(spec, capability.prompt, timeout=settings.request_timeout_s, extra=capability.extra)
+        choice, cut_off = ask(spec, QUESTION, timeout=settings.request_timeout_s, extra=capability.extra)
     except Exception as exc:
         if http_status_of(exc) in (400, 422):
             raise Finding(f"declared, but refused: {cause(exc)}") from exc
         raise
     if not capability.shown(choice.message):
-        if choice.finish_reason == "length":
+        if cut_off:
             raise Unmeasured("the answer was cut off at the token limit")
         raise Finding("declared, but the answer does not have it")
 
