@@ -6,6 +6,7 @@ import json
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -772,3 +773,173 @@ def test_older_publication_retry_never_replaces_a_newer_error_or_stops_the_repai
     assert "publication_retry_failed" in out
     envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
     assert "older" not in envelope["summary"]
+
+
+def _lag_tick(root, store, settings, deployment, gate, result, now, pages, clears, clear=None):
+    lag = promote.release_lag(root, gate, result, now)
+    promote.publish_result(root, gate, result, store, now, lag=lag, settings=settings, deployment=deployment,
+                           agent=AGENT, queue_metrics=lambda _: None)
+    promote.alert_lag(AGENT, root, lag, page=lambda *a: pages.append(a),
+                      clear=clear or (lambda *a: clears.append(a)))
+    return json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+
+
+REFUSED = {"outcome": "refused", "reason": "a stored slot pass is required"}
+BENCH_FAIL = {"verdict": "fail", "reason": "8/10 passed; failed: dm:rules prose", "inputs_sha256": "c" * 64}
+
+
+def test_refused_merged_release_pages_once_with_its_reason_after_30_minutes(tmp_path, settings, deployment):
+    """A merged release that the deploy refuses must not stay silent (Gen, 2026-12-23: two
+    releases refused on a failed bench case, seen only in the journal for over an hour)."""
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "pending": False})
+    pages, clears, store = [], [], ObjectStore()
+    tick = partial(_lag_tick, tmp_path, store, settings, deployment, BENCH_FAIL, pages=pages, clears=clears)
+    assert tick(REFUSED, 1000)["status"] == "attention" and pages == []
+    envelope = tick(REFUSED, 1000 + promote.LAG_S)
+    assert envelope["status"] == "error" and envelope["summary"].startswith("newest release not live for 30 min")
+    [(message, source, key)] = pages
+    assert "dm:rules prose" in message and "a stored slot pass is required" in message and "c" * 12 in message
+    assert source == "agent-swap-assistant"
+    tick(REFUSED, 1000 + 2 * promote.LAG_S)
+    assert len(pages) == 1  # one page per lag, not per run
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "c" * 64, "pending": False})
+    assert tick({"outcome": "unchanged", "reason": "live"}, 1000 + 3 * promote.LAG_S)["status"] == "ok"
+    assert [c[2] for c in clears] == [key] and not (tmp_path / promote.LAG_STATE).exists()
+
+
+def test_held_release_behind_main_never_pages(tmp_path):
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "pending": False})
+    gate = {"verdict": "pass", "inputs_sha256": "c" * 64}
+    held = {"outcome": "held", "reason": "hold.json is present"}
+    assert promote.release_lag(tmp_path, gate, held, 0) is None
+    assert promote.release_lag(tmp_path, gate, held, promote.LAG_S * 4) is None
+
+
+def test_slot_record_naming_no_release_keeps_the_lag_ageing_instead_of_clearing_it(tmp_path, settings,
+                                                                                   deployment):
+    """Missing data is unknown, never recovered: an unknown verdict before inputs exist (main
+    unreadable, pin refused) must not delete the lag or clear its page."""
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "pending": False})
+    pages, clears, store = [], [], ObjectStore()
+    tick = partial(_lag_tick, tmp_path, store, settings, deployment, pages=pages, clears=clears)
+    tick(BENCH_FAIL, REFUSED, 1000)
+    unknown = {"verdict": "unknown", "reason": "image_unpinned"}
+    lag = tick(unknown, {"outcome": "refused", "reason": "a stored slot pass is required"}, 1000 + promote.LAG_S)
+    assert lag["status"] == "error" and len(pages) == 1 and "c" * 12 in pages[0][0]
+    tick(unknown, REFUSED, 1000 + 2 * promote.LAG_S)
+    assert clears == [] and json.loads((tmp_path / promote.LAG_STATE).read_text())["since"] == 1000
+
+
+def test_successive_refused_releases_carry_behind_since_and_page_naming_the_newest(tmp_path, settings,
+                                                                                    deployment):
+    """Refused merges under 30 min apart must still page, and a newer release that is also not
+    live must not clear the open page."""
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "pending": False})
+    pages, clears, store = [], [], ObjectStore()
+    tick = partial(_lag_tick, tmp_path, store, settings, deployment, pages=pages, clears=clears)
+    for step, digit in enumerate("cde"):
+        tick({**BENCH_FAIL, "inputs_sha256": digit * 64}, REFUSED, 1000 + step * promote.LAG_S / 2)
+    assert len(pages) == 1 and "e" * 12 in pages[0][0] and clears == []
+    tick({**BENCH_FAIL, "inputs_sha256": "f" * 64}, REFUSED, 1000 + 2 * promote.LAG_S)
+    assert len(pages) == 1 and clears == []
+
+
+def test_failed_clear_is_kept_and_retried_until_delivered(tmp_path, settings, deployment):
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "pending": False})
+    pages, clears, store = [], [], ObjectStore()
+    tick = partial(_lag_tick, tmp_path, store, settings, deployment, BENCH_FAIL, pages=pages, clears=clears)
+    tick(REFUSED, 1000)
+    tick(REFUSED, 1000 + promote.LAG_S)
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "c" * 64, "pending": False})
+
+    def broken(*_):
+        raise RuntimeError("transport down")
+
+    tick({"outcome": "unchanged", "reason": "live"}, 1000 + 2 * promote.LAG_S, clear=broken)
+    assert clears == [] and (tmp_path / promote.CLEAR_PENDING).exists()
+    tick({"outcome": "unchanged", "reason": "live"}, 1000 + 3 * promote.LAG_S)
+    assert [c[2] for c in clears] == [pages[0][2]] and not (tmp_path / promote.CLEAR_PENDING).exists()
+
+
+def test_cli_swap_pages_a_release_refused_past_30_minutes(candidate, tmp_path, settings, deployment,
+                                                           monkeypatch, capsys):
+    """The page must come from the swap unit's own run (promote.main), not only from its helpers."""
+    _ = candidate
+    args, root, store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
+    record = json.loads(store.objects["example", "checks/agent-slot-assistant/record.json"])
+    store.objects["example", "checks/agent-slot-assistant/record.json"] = json.dumps(
+        {**record, **BENCH_FAIL}).encode()
+    swap.atomic_json(root / promote.LAG_STATE, {"since": 0.0, "key": "not-live:0", "paged": False})
+    pages = []
+    assert promote.main(["run", *args], page=lambda *a: pages.append(a), clear=lambda *a: None) == 0
+    [(message, source, _key)] = pages
+    assert "a stored slot pass is required" in message and "dm:rules prose" in message
+    envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+    assert envelope["status"] == "error"
+
+
+def test_unreadable_pointer_is_refused_and_pages_instead_of_crashing_the_swap(candidate, tmp_path, settings,
+                                                                               deployment, monkeypatch, capsys):
+    _ = candidate
+    args, root, store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
+    (root / "pointer.json").write_text("{not json")
+    swap.atomic_json(root / promote.LAG_STATE, {"since": 0.0, "key": "not-live:0", "paged": False})
+    pages = []
+    assert promote.main(["run", *args], page=lambda *a: pages.append(a), clear=lambda *a: None) == 0
+    [(message, _source, _key)] = pages
+    assert "unreadable pointer" in message
+
+
+@pytest.mark.parametrize(("reply", "code"), [
+    ("Status: the queue is clear.", reply_check.PROSE_LABEL_LINE),
+    ('It says "' + "a" * 61 + '" in full.', reply_check.PROSE_LONG_QUOTE),
+    ("one two three four five six seven eight nine ten eleven twelve", reply_check.PROSE_RECITED_RUN),
+])
+def test_prose_failure_names_which_rule_tripped(reply, code):
+    """A bench failure read only as `prose` could not say which of three rules broke (Gen, 2026-12-23)."""
+    prompts = (reply_check.Prompt("rules", "Hello", "talk"),)
+    brief = "zero one two three four five six seven eight nine ten eleven twelve thirteen"
+    scored = reply_check.score("Hello", reply, 4, brief=brief, prompts=prompts)
+    assert scored["failed"] == ["prose"] and scored["reasons"] == [code]
+
+
+def test_failed_case_log_line_names_the_rule_and_shows_the_reply_excerpt(capsys):
+    """A failed bench case must be traceable from its log line without rerunning the bench."""
+    prompts = (reply_check.Prompt("rules", "Hello", "talk"),)
+    events = [{"event_id": "slot-abc-dm-rules", "kind": "dm", "text": "Hello"}]
+    reply = "Status: " + "x" * 400
+    results = [{"event_id": "slot-abc-dm-rules", "status": "delivered", "reply": reply, "seconds": 3}]
+    [case] = slot.grade(events, results, brief="", score=partial(reply_check.score, prompts=prompts))
+    assert case["reasons"] == [reply_check.PROSE_LABEL_LINE] and "excerpt" not in case
+    line = json.loads(capsys.readouterr().out)
+    assert line["event"] == "agent_slot_case_failed" and line["failed"] == ["prose"]
+    assert line["reasons"] == [reply_check.PROSE_LABEL_LINE] and line["excerpt"] == reply[:slot.EXCERPT_CHARS]
+
+
+def test_missing_slot_record_ages_the_lag_and_pages_instead_of_crashing_the_swap(candidate, tmp_path, settings,
+                                                                                  deployment, monkeypatch, capsys):
+    """The real S3 client raises ClientError(NoSuchKey) for a missing slot record; outside the
+    handler it ended every run before the lag aged, the status was published or anyone was paged."""
+    from botocore.exceptions import ClientError
+
+    _ = candidate
+    args, root, store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
+    real_get = store.get_object
+
+    def get_object(*, Bucket, Key):
+        if Key.endswith("agent-slot-assistant/record.json"):
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "The specified key does not exist."}},
+                              "GetObject")
+        return real_get(Bucket=Bucket, Key=Key)
+
+    monkeypatch.setattr(store, "get_object", get_object)
+    swap.atomic_json(root / promote.LAG_STATE, {"since": 0.0, "key": "not-live:0", "paged": False})
+    swap.atomic_json(root / promote.CLEAR_PENDING, {"keys": ["not-live:-1"]})
+    pages, clears = [], []
+    assert promote.main(["run", *args], page=lambda *a: pages.append(a), clear=lambda *a: clears.append(a)) == 0
+    [(message, _source, _key)] = pages
+    assert "slot_record_unreadable: NoSuchKey" in message and "does not exist" not in message
+    assert [c[2] for c in clears] == ["agent-swap-assistant:not-live:-1"]
+    envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+    assert envelope["status"] == "error" and "slot_record_unreadable: NoSuchKey" in envelope["summary"]
+    assert json.loads((root / promote.LAG_STATE).read_text())["since"] == 0.0
