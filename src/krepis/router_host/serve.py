@@ -8,10 +8,12 @@ retries the process. A release calls these in order:
 - ``qualify`` (the router's user, before activation) proves what the start will need.
 - ``migrate`` (the router's user, before activation) brings the key store to this release's schema.
 - ``serve`` (the unit's process) resolves the secrets by SSM name, generates the proxy
-  config into the unit's runtime directory and execs litellm with a clean environment.
+  config into the unit's runtime directory and execs litellm with a clean environment. It leaves out
+  the models of a provider whose key it can't get; ``qualify`` refuses a release for that.
 - ``ready`` (the unit's start) returns once litellm itself listens on its port.
 - ``report`` (the deployer, after activation and on every later run) asks the running router for its
-  models and prints its process id and release.
+  models and prints its process id and release. It fails while the router runs without a provider, which
+  the deployer publishes as an error; it does not restart a proven router for that.
 
 Migrating apart from serving is what litellm's own deployment does in production. No
 start of the router migrates, so no stop, crash or rollback of it can interrupt a migration. If
@@ -35,7 +37,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from functools import partial
 from ipaddress import ip_address
 from pathlib import Path
@@ -45,10 +47,11 @@ import yaml
 
 from krepis import generate_litellm_proxy_config, model_registry
 from krepis.agent_slot.secret_files import ssm_secret
+from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
-from .settings import Router
+from .settings import UPSTREAM_KEY, Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move
@@ -58,15 +61,18 @@ READY_POLL_S = 1.0
 #: In litellm's environment: the release folder it was started from, which `report` reads back from the
 #: process. The environment does not say: releases with one lock share it.
 FOLDER = "KREPIS_ROUTER_FOLDER"
+#: litellm imports it by name; it can't be imported here, because only litellm's environment has litellm.
+SCAN = "krepis.router_host.request_scan"
 REPORT_TIMEOUT_S = 30
 #: Fails unless the generated client loads and its engine runs. An import alone passes with no engine.
 PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.utils import ensure;"
                  " ensure(BINARY_PATHS.query_engine)")
 #: Fails on a deployment litellm refuses. The proxy itself drops such a deployment, and every alias
 #: that points at it, and starts without them.
-LITELLM_LOADS = ("import sys, yaml; from litellm import Router; config = yaml.safe_load(sys.stdin);"
-                 " Router(model_list=config['model_list'], ignore_invalid_deployments=False,"
-                 " **config['router_settings'])")
+#: In an event loop, as the proxy does it: litellm needs one for a budget.
+LITELLM_LOADS = """import asyncio, sys, yaml; from litellm import Router; config = yaml.safe_load(sys.stdin)
+async def load(): Router(model_list=config['model_list'], ignore_invalid_deployments=False, **config['router_settings'])
+asyncio.run(load())"""
 
 
 class Refused(Exception):
@@ -119,12 +125,15 @@ def prepare() -> None:
          os.environ)
 
 
-def _check_groups(path: Path) -> None:
-    """Refuse a registry that the generator would turn into a config with models or groups missing."""
+def _check_groups(path: Path, upstreams: Collection[str]) -> None:
+    """Refuse a registry that the generator would turn into a config with models or groups missing, or
+    with an upstream that no row uses: its models would go on through the egress proxy."""
     document = yaml_document(path.read_text(encoding="utf-8"))
     registry = model_registry.Registry(path, cast("dict[str, object]", document))
     if len(registry.models) != len(registry.doc.get("models") or []) or not all(registry.models):
         raise Refused("a registry row has no id, or shares it with another row")
+    if not set(upstreams) <= {row.get("upstream_host") for row in registry.models.values() if row.get("route") == "egress_proxy"}:
+        raise Refused("an upstream is for a host that no egress_proxy row names")
     if not registry.groups:
         raise Refused("the registry has no model group")
     live = registry.live_models_for("api")
@@ -135,20 +144,60 @@ def _check_groups(path: Path) -> None:
             raise Refused(f"model group {number} has no model that is in service")
 
 
-def proxy_config(router: Router, folder: Path) -> str:
-    """The proxy config that the files in *folder* generate."""
+def upstream_key_name(host: str) -> str:
+    """The variable in litellm's environment that holds *host*'s key."""
+    return UPSTREAM_KEY + host.upper().replace("-", "__").replace(".", "_")
+
+
+def _limit_spend(router: Router, config: dict[str, object]) -> None:
+    """Give litellm the budgets of the upstreams that have one. It adds up cost by provider name, which is
+    the wire a row speaks and not its host, and its limit for a deployment would count each model alone.
+    So a host can have a budget only if no other host speaks its wire."""
+    rows = cast("list[dict[str, dict[str, object]]]", config["model_list"])
+    wires = [str(row["litellm_params"]["model"]).split("/")[0] for row in rows]
+    budgets: dict[str, dict[str, object]] = {}
+    for host, upstream in router.upstreams.items():
+        if upstream.budget is None:
+            continue
+        key = f"os.environ/{upstream_key_name(host)}"
+        spoken = {wire for wire, row in zip(wires, rows) if row["litellm_params"]["api_key"] == key}
+        for wire, row in zip(wires, rows):
+            if wire not in spoken:
+                continue
+            params = row["litellm_params"]
+            if params["api_key"] != key or len(spoken) > 1:
+                raise Refused(f"{host} can't have a budget: it speaks two wires, or another host speaks the same one")
+            if not (params.get("input_cost_per_token") and params.get("output_cost_per_token")):
+                raise Refused(f"{host} can't have a budget: a model of it has no input or output price")
+            # litellm also takes a deployment's id as a model, and no budget holds for that. A model's name wins.
+            row["model_info"] = {"id": row["model_name"]}
+            budgets[wire] = {"budget_limit": upstream.budget.usd, "time_period": upstream.budget.per}
+    if budgets:
+        cast("dict[str, object]", config["router_settings"])["provider_budget_config"] = budgets
+        # A request with `no-log` skips every callback of litellm, and its budget counts in one.
+        cast("dict[str, object]", config["litellm_settings"])["global_disable_no_log_param"] = True
+
+
+def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ()) -> str:
+    """The proxy config that the files in *folder* generate, *without* the models of these upstreams."""
     inputs = router.inputs
     os.environ.update({"LITELLM_PROVIDER_RPM_PATH": str(folder / inputs.provider_rpm),
                        "LITELLM_PROXY_SETTINGS_PATH": str(folder / inputs.proxy_settings)})
-    _check_groups(folder / inputs.registry)
+    _check_groups(folder / inputs.registry, router.upstreams)
     for name in (inputs.provider_rpm, inputs.proxy_settings):
         _ = json_document((folder / name).read_text(encoding="utf-8"))  # The generator would take a repeated key.
     # A release is not a Git checkout: an empty commit id stops the generator from asking git for one.
-    config = generate_litellm_proxy_config.generate(folder / inputs.registry, git_sha="", registry_source="release")
-    keys = {f"os.environ/{name}" for name in _litellm_environment(router)}
+    config = generate_litellm_proxy_config.generate(
+        folder / inputs.registry, git_sha="", registry_source="release",
+        upstreams={host: (upstream.address, None if host in without else upstream_key_name(host))
+                   for host, upstream in router.upstreams.items()})
+    keys = {f"os.environ/{name}" for name in (*_litellm_environment(router), *map(upstream_key_name, router.upstreams))}
     deployments = cast("list[dict[str, dict[str, object]]]", config["model_list"])
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
+    _limit_spend(router, config)
+    if router.scan_requests:
+        cast("dict[str, object]", config["litellm_settings"])["callbacks"] = [f"{SCAN}.scan"]
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
@@ -162,12 +211,17 @@ def _litellm_environment(router: Router) -> dict[str, str]:
     }
 
 
-def qualify(router: Router, folder: Path) -> None:
+def qualify(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = None) -> None:
     config = proxy_config(router, folder)
     log("generate_config", router.inputs.registry, "ok")
+    keys, missing = resolve_upstream_keys(router, fetch or partial(ssm_secret, region=router.region))
+    if missing:
+        raise Refused(f"no key for {', '.join(missing)}: this release would not serve its models")
     env, python = _litellm_environment(router), str(VENV / "bin" / "python")
     _run("check_litellm", [str(VENV / "bin" / "litellm"), "--version"], env)
-    _run("check_litellm_config", [python, "-I", "-c", LITELLM_LOADS], env, given=config)
+    _run("check_litellm_config", [python, "-I", "-c", LITELLM_LOADS], {**env, **keys}, given=config)
+    if router.scan_requests:
+        _run("check_request_scan", [python, "-I", "-m", SCAN], env)
     if router.secrets.database_url is not None:
         _run("check_prisma_engine", [python, "-I", "-c", PRISMA_ENGINE], env)
         _run("check_prisma_cli", [str(VENV / "bin" / "prisma"), "--version"], env)
@@ -187,6 +241,25 @@ def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, st
     return resolved
 
 
+def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[dict[str, str], list[str]]:
+    """The providers' keys by variable, and the hosts that have none. One provider's key must not decide
+    whether the others are served, so nothing is raised here."""
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    for host, upstream in router.upstreams.items():
+        try:
+            value, reason = fetch(upstream.key).strip(), "empty"
+        except Exception as error:  # noqa: BLE001 - whatever failed, the other providers are still served
+            value, reason = "", failure(error)
+        if value:
+            resolved[upstream_key_name(host)] = value
+            log("resolve_upstream_key", host, "ok")
+        else:
+            missing.append(host)
+            log("resolve_upstream_key", host, "not_served", reason=reason)
+    return resolved, missing
+
+
 def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> None:
     """litellm takes its own lock and applies only what the key store lacks. Its older resolver also
     drops every table of the schema that litellm doesn't know, so a shared key store needs the newer one."""
@@ -203,15 +276,19 @@ def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> Non
 
 def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = None,
           execve: Callable[[str, list[str], dict[str, str]], NoReturn] = os.execve) -> NoReturn:
-    secrets = resolve_secrets(router, fetch or partial(ssm_secret, region=router.region))
+    fetch = fetch or partial(ssm_secret, region=router.region)
+    secrets = resolve_secrets(router, fetch)
+    keys, missing = resolve_upstream_keys(router, fetch)
     runtime = Path(os.environ["RUNTIME_DIRECTORY"])
     config = runtime / "litellm_config.yaml"
-    _ = config.write_text(proxy_config(router, folder), encoding="utf-8")
+    _ = config.write_text(proxy_config(router, folder, without=missing), encoding="utf-8")
     log("generate_config", str(config), "ok")
     env = {
         **_litellm_environment(router),
         "DISABLE_SCHEMA_UPDATE": "true",  # migrate has done it
         FOLDER: str(folder),
+        "INVOCATION_ID": RUN_ID,  # request_scan logs from inside litellm
+        **keys,
         **secrets,
     }
     litellm = str(VENV / "bin" / "litellm")
@@ -241,7 +318,7 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
     the config file *name* in the release folder that process was started from. The deployer compares the
     process with systemd's. Refused unless it lists its models for the stored master key. litellm answers
     this from its key store, if it has one, so a store that was never migrated, or cannot be reached,
-    fails too."""
+    fails too. So does a router that started without the key of an upstream."""
     import psutil
     import requests
 
@@ -251,7 +328,8 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
     if len(pids) != 1 or None in pids:  # None: another user's process, seen without root
         raise Refused(f"{len(pids)} known processes listen on the router's port")
     [pid] = pids
-    folder = psutil.Process(pid).environ().get(FOLDER)
+    environment = psutil.Process(pid).environ()
+    folder = environment.get(FOLDER)
     if not folder:
         raise Refused("the process on the router's port was not started by serve")
     key = (fetch or partial(ssm_secret, region=router.region))(router.secrets.master_key).strip()
@@ -266,5 +344,7 @@ def report(router: Router, name: str, *, fetch: Callable[[str], str] | None = No
         raise Refused(f"the router refused the master key's request: HTTP {answer.status_code}")
     if not answer.json()["data"]:
         raise Refused("the router offers no model")
+    if missing := [host for host in router.upstreams if upstream_key_name(host) not in environment]:
+        raise Refused(f"the router runs without the models of {', '.join(missing)}")
     log("report", PROXY_UNIT, "ok", pid=pid)
     return {"pid": pid, "release": str(Path(folder) / name)}
