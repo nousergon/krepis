@@ -292,12 +292,14 @@ http {{
 @pytest.mark.parametrize("parameter, value, code", [
     ("/example/beta", None, "secret_unresolved"),
     ("/example/beta", "", "secret_not_a_token"),
-    ("/example/beta", "beta\n", "secret_not_a_token"),
+    ("/example/beta", " \n", "secret_not_a_token"),
+    ("/example/beta", "be\nta", "secret_not_a_token"),
     ("/example/beta", 'x"; "~.*" "alpha', "secret_not_a_token"),
     ("/example/beta", "x$http_host", "secret_not_a_token"),
     ("/example/beta", "x\\", "secret_not_a_token"),
     ("/example/beta", "x" * 513, "secret_not_a_token"),
     ("/example/beta", STORE["/example/alpha"], "secret_shared"),
+    ("/example/beta", STORE["/example/alpha"] + "\n", "secret_shared"),
     ("/example/up", "", "secret_not_a_token"),
     ("/example/up", STORE["/example/alpha"], "secret_shared"),
 ])
@@ -316,6 +318,36 @@ def test_unusable_secret_changes_nothing(edge, store, capfd, parameter, value, c
     assert record["consumer"] == ("beta" if parameter == "/example/beta" else "(upstream)")
     assert edge.settled() == before
     assert edge.calls == []
+
+
+@pytest.mark.parametrize("flags", [[], ["--check"]])
+def test_every_unusable_secret_is_named_in_one_run(edge, store, capfd, flags):
+    """A switch that stops at one bad token, is repaired, and stops at the next one."""
+    store.update({"/example/alpha": "", "/example/up": "no token"})
+    edge.configure()
+    assert edge_secrets.main(["--config", str(edge.path), *flags]) == 2
+    record = refusal(capfd, store)
+    assert (record["consumer"], record["code"]) == ("alpha", "secret_not_a_token")
+    assert record["also_refused"] == ["(upstream): secret_not_a_token"]
+    assert os.listdir(edge.root) == ["config.yaml"]
+
+
+def test_a_check_changes_nothing(edge, store, capfd):
+    """A release check that opens or reloads the live edge before the release is active."""
+    edge.configure()
+    assert edge_secrets.main(["--config", str(edge.path), "--check"]) == 0
+    assert json.loads(capfd.readouterr().err)["outcome"] == "usable"
+    assert os.listdir(edge.root) == ["config.yaml"]
+    assert edge.calls == []
+
+
+def test_space_around_a_stored_token_is_not_part_of_it(edge, store):
+    """One token that was stored with a line end keeping the whole edge from starting."""
+    assert edge() == 0
+    before = edge.settled()
+    store.update({name: f" {value}\r\n" for name, value in STORE.items()})
+    assert edge() == 0
+    assert edge.settled() == before
 
 
 @pytest.mark.parametrize("changes", [
