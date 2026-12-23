@@ -1466,7 +1466,7 @@ wheels = [
 
 [[package]]
 name = "krepis"
-version = "0.59.205"
+version = "0.59.175"
 source = { editable = "." }
 dependencies = [
     { name = "boto3" },

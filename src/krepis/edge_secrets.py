@@ -93,26 +93,11 @@ from secrets import token_hex
 from typing import Annotated, TypeVar, cast
 from urllib.parse import urlsplit
 
-from pydantic import (
-    AfterValidator,
-    Field,
-    StringConstraints,
-    field_validator,
-    model_validator,
-)
+from pydantic import AfterValidator, Field, StringConstraints, field_validator, model_validator
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel, UnitPath
-from krepis.edge_keys import (
-    SHORTEST_KEY,
-    Keys,
-    Limits,
-    RouterKeys,
-    ask,
-    key_id,
-    key_of,
-    port_named,
-)
+from krepis.edge_keys import SHORTEST_KEY, Keys, Limits, RouterKeys, ask, key_id, key_of, port_named
 from krepis.host_cli import section
 from krepis.router_host.settings import Filled
 from krepis.safe_arguments import ArgumentParser
