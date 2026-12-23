@@ -21,7 +21,11 @@ The site needs::
 
 Run it as root from one oneshot unit, on a timer and at each deploy::
 
-    python -m krepis.edge_secrets --config config.yaml   # 0 served, 2 refused
+    python -m krepis.edge_secrets --config config.yaml           # 0 served, 2 refused
+    python -m krepis.edge_secrets --config config.yaml --check   # 0 usable, 2 refused
+
+``--check`` only reads the secrets and changes nothing. Run it before a release is
+activated (``deploy.qualify``): an unusable secret is then found while the old edge serves.
 
 The config is the file's ``edge_secrets`` section. ``krepis.host_jobs`` renders the unit.
 
@@ -57,8 +61,9 @@ The journal is deleted only once nginx reports the id of the file in place: a st
 that does not answer proves nothing. Until then the next run settles it.
 
 Exit 2 means that the store's current secrets may not be the ones served; the unit
-fails, and its failure alarm is the signal. The log line holds fixed codes and a
-consumer name, never exception, library or command output.
+fails, and its failure alarm is the signal. The log line holds fixed codes and consumer
+names, never exception, library or command output. ``also_refused`` lists the further
+unusable secrets, so one run names all of them, or all up to one that cannot be read.
 """
 
 from __future__ import annotations
@@ -114,6 +119,8 @@ class Refused(Exception):
         super().__init__(code, consumer)
         self.code = code
         self.consumer = consumer
+        #: The further unusable secrets, each as "<consumer>: <code>".
+        self.also: list[str] = []
         #: How undoing the change ended; the module docstring lists the values.
         self.rollback = "not_run"
 
@@ -165,14 +172,25 @@ def _guard(code: str, action: Callable[[], T], consumer: str | None = None) -> T
 def resolve(config: Config) -> dict[str, str]:
     """Consumer name by token, with the upstream key last."""
     owners: dict[str, str] = {}
+    refusals: list[Refused] = []
     sources = [(consumer.name, consumer.parameter) for consumer in config.consumers]
     for owner, parameter in [*sources, (UPSTREAM, config.upstream_parameter)]:
-        value = _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner)
-        if not TOKEN.fullmatch(value):
-            raise Refused("secret_not_a_token", owner)
-        if value in owners:
-            raise Refused("secret_shared", owner)
-        owners[value] = owner
+        try:
+            # A stored line often ends in a newline. HTTP drops space around a header's value, so none belongs to a token.
+            value = _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner).strip()
+            if not TOKEN.fullmatch(value):
+                raise Refused("secret_not_a_token", owner)
+            if value in owners:
+                raise Refused("secret_shared", owner)
+            owners[value] = owner
+        except Refused as refused:
+            refusals.append(refused)
+            if refused.code == "secret_unresolved":
+                break  # The store may be down; do not wait for it once per secret.
+    if refusals:
+        first, *others = refusals
+        first.also = [f"{other.consumer}: {other.code}" for other in others]
+        raise first
     return owners
 
 
@@ -373,14 +391,20 @@ def _load(path: Path) -> Config:
 def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(prog="python -m krepis.edge_secrets", description="Update the edge's tokens.")
     parser.add_argument("--config", type=Path, required=True)
-    path = cast(Path, parser.parse_args(argv).config)
+    parser.add_argument("--check", action="store_true", help="only read the secrets and say whether each is usable")
+    arguments = parser.parse_args(argv)
+    path = cast(Path, arguments.config)
     start_logging(__spec__.name)  # library logs can quote a request
     record: dict[str, object] = {"event": "edge_secrets", "run_id": os.environ.get("INVOCATION_ID")}
     try:
-        record["outcome"] = "reloaded" if _guard("files_unusable", partial(apply, path)) else "unchanged"
+        if arguments.check:
+            _ = resolve(_guard("config_unusable", partial(_load, path)))
+            record["outcome"] = "usable"
+        else:
+            record["outcome"] = "reloaded" if _guard("files_unusable", partial(apply, path)) else "unchanged"
     except Refused as refused:
         record.update(outcome="refused", code=refused.code, consumer=refused.consumer,
-                      rollback=refused.rollback)
+                      rollback=refused.rollback, also_refused=refused.also)
     print(json.dumps(record, sort_keys=True), file=sys.stderr)
     return 2 if record["outcome"] == "refused" else 0
 

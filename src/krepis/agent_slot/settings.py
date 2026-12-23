@@ -12,6 +12,8 @@ from .context import Layout
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
+#: Written into Description=, where % is a specifier and a quote or backslash is an escape.
+UnitLabel = Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f%\"'\\]+$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^sha256:[a-f0-9]{64}$")]
 #: The digest a deployment file carries until its operator pins a signed image.
 PLACEHOLDER_DIGEST = "sha256:" + "0" * 64
@@ -99,8 +101,7 @@ class Settings(SlotSettings):
 
 class HealthPublishSettings(StrictModel):
     check_id: str
-    # Written into Description=, where % is a specifier and a quote or backslash is an escape.
-    label: Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f%\"'\\]+$")]
+    label: UnitLabel
     cadence_minutes: PositiveInt
     stale_after_s: PositiveInt
     record_key: str
@@ -110,6 +111,18 @@ class HealthPublishSettings(StrictModel):
     run_key: str = Field(min_length=1, description="Value for both the run key and kind.")
     run_name: str = Field(min_length=1)
     run_source: str = Field(min_length=1)
+
+
+class StateBackupSettings(StrictModel):
+    """A daily, application-consistent copy of the live state database (SQLite online backup API),
+    stored append-only at `{key_prefix}/{agent}/{YYYY-MM-DD}.sqlite` in `slot.bucket`."""
+
+    #: Relative S3 key prefix: no leading or trailing slash, no empty or dot segment.
+    key_prefix: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")]
+    check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
+    label: UnitLabel
+    #: Whole minutes, at least one minute past the one-day cadence, so the envelope's grace is never zero.
+    stale_after_s: Annotated[int, Field(strict=True, ge=86460, multiple_of=60)]
 
 
 class LiveSettings(StrictModel):
@@ -134,6 +147,7 @@ class LiveSettings(StrictModel):
     health_path: str | None = None
 
     health_publish: HealthPublishSettings | None = None
+    state_backup: StateBackupSettings | None = None
 
 
 class DeploySource(BaseModel):

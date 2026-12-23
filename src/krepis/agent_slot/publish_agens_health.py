@@ -19,7 +19,18 @@ from .settings import Settings
 class BuildEnvelope(Protocol):
     def __call__(self, *, check_id: str, label: str, status: str, summary: str,
                  cadence_minutes: int, findings: list[dict[str, str]],
-                 now: datetime) -> dict[str, object]: ...
+                 now: datetime, grace_minutes: int | None = None) -> dict[str, object]: ...
+
+
+def load_builder() -> BuildEnvelope:
+    """`nousergon_lib.fleet_check_result.build`, from the agent-slot-host extra."""
+    return cast(BuildEnvelope, import_module("nousergon_lib.fleet_check_result").build)
+
+
+def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, envelope: dict[str, object]) -> None:
+    """Write a check's `latest.json`, the record the console and the freshness monitor read."""
+    s3.put_object(Bucket=settings.bucket, Key=settings.check_path(f"{check_id}/latest.json"),
+                  Body=json.dumps(envelope, sort_keys=True).encode(), ContentType="application/json")
 
 
 def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
@@ -89,8 +100,7 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
         raise RuntimeError(error)
     metrics.flush_metrics(outbox, window_at=write_window, store_row=write_health)
 
-    s3.put_object(Bucket=settings.bucket, Key=settings.check_path(f"{health.check_id}/latest.json"),
-                  Body=json.dumps(envelope, sort_keys=True).encode(), ContentType="application/json")
+    publish_envelope(s3, settings, health.check_id, envelope)
     print(json.dumps({"event": "agens_health", "state": state, "status": status, "reason": reason,
                       "observed_at": record["observed_at"], "published": True}))
 
@@ -108,12 +118,11 @@ def main(argv: list[str] | None = None) -> int:
     if not deployment.health_path:
         parser.refuse("heartbeat path is required")
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
-    envelope = import_module("nousergon_lib.fleet_check_result")
     now = datetime.now(timezone.utc)
     record = health_record(Path(deployment.health_path), now, deployment.health_fresh_seconds,
                            health.stale_after_s, health.details_key)
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
-            build=cast(BuildEnvelope, envelope.build), write_window=metrics.metrics_write_window,
+            build=load_builder(), write_window=metrics.metrics_write_window,
             write_health=partial(metrics.write_health_record, connect=connect, health=health))
     # A down agent fails the unit after publishing, so its ExecStopPost (failure_page) pages.
     return 1 if record["down"] else 0

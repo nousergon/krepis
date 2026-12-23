@@ -9,6 +9,7 @@ from krepis.unit_memory import Memory
 
 if TYPE_CHECKING:
     from .deployment import Deployment
+    from .settings import StateBackupSettings
 
 
 class RenderRefused(ValueError):
@@ -191,8 +192,7 @@ Unit={deploy_base}.service
 [Install]
 WantedBy=timers.target
 """
-    directory.mkdir(parents=True, exist_ok=True)
-    for name, body in (
+    units = [
         (f"{deploy_base}.service", deploy_service),
         (f"{deploy_base}.timer", deploy_timer),
         ("agent-slot@.service", slot_service),
@@ -200,5 +200,54 @@ WantedBy=timers.target
         ("agent-swap@.service", swap_service),
         (health_service_name, health_service),
         (f"{health_base}.timer", health_timer),
-    ):
+    ]
+    if agent.state_backup is not None:
+        units += state_backup_units(agent.state_backup, agent=unit.agent, python=python, config=config,
+                                    failure_page=failure_page, registry=unit.failure_registry,
+                                    limits=unit.health_memory)
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
+
+
+#: The daily backup's fixed off-peak start, after the overnight batch and before the US day.
+STATE_BACKUP_CALENDAR = "*-*-* 04:17:00 UTC"
+
+
+def state_backup_units(backup: StateBackupSettings, *, agent: str, python: str, config: str, failure_page: str,
+                       registry: str, limits: Memory) -> list[tuple[str, str]]:
+    """`{agent}-state-backup.service` and its daily timer (`backup_state`)."""
+    base = f"{agent}-state-backup"
+    service = f"""[Unit]
+Description=Back up {backup.label}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.backup_state {config} --agent {agent}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+ExecStopPost=-{failure_page} state-backup {config} --agent {agent}
+PrivateTmp=yes
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description=Back up {backup.label} daily
+X-DeadManStaleness={duration(backup.stale_after_s)}
+
+[Timer]
+OnCalendar={STATE_BACKUP_CALENDAR}
+Persistent=true
+AccuracySec=1min
+Unit={base}.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return [(f"{base}.service", service), (f"{base}.timer", timer)]
