@@ -914,3 +914,32 @@ def test_failed_case_log_line_names_the_rule_and_shows_the_reply_excerpt(capsys)
     line = json.loads(capsys.readouterr().out)
     assert line["event"] == "agent_slot_case_failed" and line["failed"] == ["prose"]
     assert line["reasons"] == [reply_check.PROSE_LABEL_LINE] and line["excerpt"] == reply[:slot.EXCERPT_CHARS]
+
+
+def test_missing_slot_record_ages_the_lag_and_pages_instead_of_crashing_the_swap(candidate, tmp_path, settings,
+                                                                                  deployment, monkeypatch, capsys):
+    """The real S3 client raises ClientError(NoSuchKey) for a missing slot record; outside the
+    handler it ended every run before the lag aged, the status was published or anyone was paged."""
+    from botocore.exceptions import ClientError
+
+    _ = candidate
+    args, root, store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
+    real_get = store.get_object
+
+    def get_object(*, Bucket, Key):
+        if Key.endswith("agent-slot-assistant/record.json"):
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "The specified key does not exist."}},
+                              "GetObject")
+        return real_get(Bucket=Bucket, Key=Key)
+
+    monkeypatch.setattr(store, "get_object", get_object)
+    swap.atomic_json(root / promote.LAG_STATE, {"since": 0.0, "key": "not-live:0", "paged": False})
+    swap.atomic_json(root / promote.CLEAR_PENDING, {"keys": ["not-live:-1"]})
+    pages, clears = [], []
+    assert promote.main(["run", *args], page=lambda *a: pages.append(a), clear=lambda *a: clears.append(a)) == 0
+    [(message, _source, _key)] = pages
+    assert "slot_record_unreadable: NoSuchKey" in message and "does not exist" not in message
+    assert [c[2] for c in clears] == ["agent-swap-assistant:not-live:-1"]
+    envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+    assert envelope["status"] == "error" and "slot_record_unreadable: NoSuchKey" in envelope["summary"]
+    assert json.loads((root / promote.LAG_STATE).read_text())["since"] == 0.0

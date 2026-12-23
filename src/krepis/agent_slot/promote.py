@@ -243,6 +243,39 @@ def retain_images(runtime: live.BoxRuntime, root: Path, release: Callable[[], Re
     print(json.dumps({"event": "agent_swap_retain", "outcome": "error" if failed else "ok", "failed": failed}))
 
 
+#: The fixed reason for a slot record that could not be read, followed by the vendor's error code
+#: (`NoSuchKey`, `AccessDenied`) or the exception's type, never its message.
+SLOT_RECORD_UNREADABLE = "slot_record_unreadable"
+
+
+class SlotRecordUnreadable(Refused):
+    """The slot record could not be read or is not an object: missing data, never a pass."""
+
+
+def read_gate(s3: slot.ObjectStore, settings: Settings, agent: str) -> dict[str, object]:
+    """The slot's latest record. Every failure to read it (missing key, access denied, network,
+    bad JSON) is SlotRecordUnreadable with a fixed reason, so the swap still ages the lag,
+    publishes its status, retries a pending clear and pages."""
+    try:
+        body = cast(BinaryIO, s3.get_object(Bucket=settings.bucket,
+                                           Key=settings.check_path(slot.check_id(agent)) + "/record.json")["Body"])
+        try:
+            doc: object = json.load(body)
+        finally:
+            body.close()
+    except Exception as error:  # noqa: BLE001 - every read failure is the same missing data, reported by code
+        response: object = getattr(error, "response", None)
+        code: object = None
+        if isinstance(response, dict):
+            detail = cast(dict[str, object], response).get("Error")
+            code = cast(dict[str, object], detail).get("Code") if isinstance(detail, dict) else None
+        raise SlotRecordUnreadable(
+            f"{SLOT_RECORD_UNREADABLE}: {code if isinstance(code, str) else type(error).__name__}"[:120]) from None
+    if not isinstance(doc, dict):
+        raise SlotRecordUnreadable(f"{SLOT_RECORD_UNREADABLE}: not an object")
+    return cast(dict[str, object], doc)
+
+
 def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Clear = default_clear) -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("run", "recover"))
@@ -308,15 +341,11 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
                               "pending": "last-swap", "error": type(error).__name__}))
     result: dict[str, object] | None
     try:
-        body = cast(BinaryIO, s3.get_object(Bucket=settings.bucket,
-                                           Key=settings.check_path(slot.check_id(args.agent)) + "/record.json")["Body"])
         try:
-            doc: object = json.load(body)
-        finally:
-            body.close()
-        if not isinstance(doc, dict):
-            raise Refused("slot record is not an object")
-        gate = cast(dict[str, object], doc)
+            gate = read_gate(s3, settings, args.agent)
+        except SlotRecordUnreadable:
+            gate = {}  # missing data: no release is named, so the lag ages and nothing is promoted
+            raise
         atomic_json(root / "gate.json", gate)
         held, result = transaction(lambda: promote(
             root=root, gate=gate, runtime=runtime, hold=Path(deployment.installed_hold), agent=args.agent,
@@ -324,6 +353,8 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
                 repo, gate.get("ops_sha"), ref=settings.ref, path=deployment.committed_hold)))
         if not held:
             return 0
+    except SlotRecordUnreadable as exc:
+        result = {"outcome": "refused", "reason": str(exc)}
     except (Refused, image.ImageRefused, OSError, ValueError) as exc:
         result = {"outcome": "refused", "reason": f"{type(exc).__name__}: {exc}"[:300]}
     assert result is not None  # promote always returns a result
