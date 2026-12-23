@@ -38,6 +38,10 @@ def state_directory(value: str) -> PurePosixPath:
     return path.relative_to(base)
 
 
+#: The health publisher's own work (heartbeat, S3, metrics); its unit adds the network probe's budget.
+HEALTH_PUBLISH_S = 90
+
+
 def render(deployment: Deployment, directory: Path) -> None:
     # The shared host CLI imports RenderRefused without the agent-slot-host extra.
     from nousergon_lib.host_release import BUSY, Deployer
@@ -68,7 +72,10 @@ def render(deployment: Deployment, directory: Path) -> None:
     guard_service = f"""[Unit]
 Description=Deny agent containers on the Podman bridge the host's own addresses and the instance metadata service
 Wants=network-online.target
-After=network-online.target
+# A restart of the host firewall can flush every table: reload this one after it.
+After=network-online.target nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
@@ -77,6 +84,8 @@ RuntimeDirectory={network.GUARD_DIRECTORY}
 ExecStartPre={python} -m krepis.agent_slot.network render --podman {deployment.slot.podman} --output {network.GUARD_FILE}{allow}
 ExecStart=nft -f {network.GUARD_FILE}
 ExecStartPost={python} -m krepis.agent_slot.network check
+ExecReload=nft -f {network.GUARD_FILE}
+ExecReload={python} -m krepis.agent_slot.network check
 ExecStop=nft delete table inet {network.GUARD_TABLE}
 {memory(unit.health_memory)}
 StandardOutput=journal
@@ -156,7 +165,7 @@ Type=oneshot
 ExecStart={publish}
 Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
 ExecStopPost=-{failure_page} health {config} --agent {unit.agent}
-TimeoutStartSec=90
+TimeoutStartSec={HEALTH_PUBLISH_S + network.PROBE_BUDGET_S}
 {memory(unit.health_memory)}
 StandardOutput=journal
 StandardError=journal

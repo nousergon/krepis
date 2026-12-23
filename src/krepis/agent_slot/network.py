@@ -44,8 +44,8 @@ GUARD_TABLE = "agent_guard"
 GUARD_DIRECTORY = "agent-netguard"
 GUARD_FILE = f"/run/{GUARD_DIRECTORY}/guard.nft"
 METADATA: tuple[Address, ...] = tuple(ip_address(address) for address in METADATA_SERVICE.split())
-#: One drop for every host address, one for each metadata address.
-GUARD_DROPS = 1 + len(METADATA)
+#: Broadcast and multicast; every unicast address of the host; then each metadata address.
+GUARD_DROPS = 2 + len(METADATA)
 #: Where `ip` and `nft` live on a systemd host, whatever PATH the calling unit sets.
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 #: Linux interface names: at most 15 bytes (IFNAMSIZ), written into the ruleset quoted.
@@ -56,6 +56,13 @@ METADATA_PORT = 80
 LOOPBACK_CANARIES = ("127.0.0.1", "127.0.0.2")
 PROBE_TIMEOUT_MS = 2000
 ROUTER_TIMEOUT_MS = 10000
+#: Each command's bound, in seconds. A probe that hangs ends within PROBE_BUDGET_S, so the health unit,
+#: whose start timeout adds this budget, publishes its result instead of being killed.
+NFT_TIMEOUT_S = 10
+IP_TIMEOUT_S = 10
+INSPECT_TIMEOUT_S = 20
+EXEC_TIMEOUT_S = 30
+PROBE_BUDGET_S = NFT_TIMEOUT_S + IP_TIMEOUT_S + INSPECT_TIMEOUT_S + EXEC_TIMEOUT_S
 #: Run by `node` inside the container. Prints the targets it connected to and what the router's
 #: model list answered: an HTTP status (401 without a key still proves the route), or an error code.
 PROBE = (
@@ -118,7 +125,7 @@ def bridge(document: str) -> Bridge:
 
 
 def read_bridge(run: Runner, *, podman: str) -> Bridge:
-    proc = run([podman, "network", "inspect", BRIDGE], timeout=60)
+    proc = run([podman, "network", "inspect", BRIDGE], timeout=INSPECT_TIMEOUT_S)
     if proc.returncode:
         raise Refused(BRIDGE_UNREADABLE)
     return bridge(proc.stdout)
@@ -127,14 +134,16 @@ def read_bridge(run: Runner, *, podman: str) -> Bridge:
 def ruleset(interface: str, *, allow_tcp_ports: Iterable[int] = ()) -> str:
     """The guard table, replaced whole: declaring then deleting it first makes the load atomic and
     repeatable. Its base chain runs before DNAT (priority -150) on packets that enter from the
-    bridge. `fib daddr type local` matches every address the host holds, now or later, the bridge
-    gateway included. An allowed port is the one exception: a service of the host that the agent
+    bridge. It drops broadcast and multicast destinations first, then `fib daddr type local`: every
+    unicast address the host holds, now or later, the bridge gateway included. An allowed port is
+    the one exception to that local drop, never to the first: a service of the host that the agent
     must reach by a name that resolves to one of the host's addresses."""
     ports = sorted(set(allow_tcp_ports))
     if not INTERFACE.fullmatch(interface) or any(not 0 < port < 65536 for port in ports):
         raise Refused(BRIDGE_UNREADABLE)
     entering = f'iifname "{interface}"'
-    rules = [f"{entering} ct state established,related accept"]
+    rules = [f"{entering} ct state established,related accept",
+             f"{entering} fib daddr type {{ broadcast, multicast }} counter drop"]
     rules += [f"{entering} fib daddr type local tcp dport {port} accept" for port in ports]
     rules.append(f"{entering} fib daddr type local counter drop")
     rules += [f"{entering} {'ip' if address.version == 4 else 'ip6'} daddr {address} counter drop"
@@ -168,7 +177,7 @@ def guard_drops(document: str) -> int:
 
 def check(run: Runner) -> int:
     """The guard's dropped packets; refused when the table is not loaded whole."""
-    proc = run([tool("nft"), "--json", "list", "table", "inet", GUARD_TABLE], timeout=30)
+    proc = run([tool("nft"), "--json", "list", "table", "inet", GUARD_TABLE], timeout=NFT_TIMEOUT_S)
     if proc.returncode:
         raise Refused(GUARD_MISSING)
     return guard_drops(proc.stdout)
@@ -190,7 +199,7 @@ def host_addresses(document: str) -> frozenset[Address]:
 
 
 def read_host_addresses(run: Runner) -> frozenset[Address]:
-    proc = run([tool("ip"), "-json", "address", "show"], timeout=30)
+    proc = run([tool("ip"), "-json", "address", "show"], timeout=IP_TIMEOUT_S)
     if proc.returncode:
         raise Refused(ADDRESSES_UNREADABLE)
     return host_addresses(proc.stdout)
@@ -266,7 +275,7 @@ def probe(run: Runner, *, podman: str, container: str, config: str) -> Isolation
             targets += metadata_targets(hosts)
             details["probed"] = len(targets)
             proc = run([podman, "exec", container, "node", "-e", PROBE,
-                        json.dumps({"targets": targets, "config": config})], timeout=60)
+                        json.dumps({"targets": targets, "config": config})], timeout=EXEC_TIMEOUT_S)
         if proc.returncode:
             raise Refused(PROBE_FAILED)
         reached, router = outcome(proc.stdout)

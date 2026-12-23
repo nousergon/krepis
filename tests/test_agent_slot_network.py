@@ -1,6 +1,7 @@
 """The bridge guard: its nftables table, its start check and the health probe, with fake commands."""
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import subprocess
@@ -10,12 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from krepis.agent_slot import network, publish_agens_health
+from krepis.agent_slot import live, network, publish_agens_health
 from krepis.agent_slot.settings import Settings
 from krepis.host_units import METADATA_SERVICE
 from tests import test_agent_slot
 
 settings = test_agent_slot.settings
+deployment = test_agent_slot.deployment
+candidate = test_agent_slot.candidate
 
 Run = Callable[..., "subprocess.CompletedProcess[str]"]
 
@@ -62,7 +65,7 @@ def tools(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(network.shutil, "which", lambda name, path=None: f"/usr/sbin/{name}")
 
 
-def test_ruleset_drops_every_host_address_and_the_metadata_service_entering_from_the_bridge() -> None:
+def test_ruleset_drops_broadcast_multicast_host_addresses_and_metadata_entering_from_the_bridge() -> None:
     assert network.ruleset("podman0") == (
         "table inet agent_guard\n"
         "delete table inet agent_guard\n"
@@ -70,6 +73,7 @@ def test_ruleset_drops_every_host_address_and_the_metadata_service_entering_from
         "\tchain prerouting {\n"
         "\t\ttype filter hook prerouting priority -150; policy accept;\n"
         '\t\tiifname "podman0" ct state established,related accept\n'
+        '\t\tiifname "podman0" fib daddr type { broadcast, multicast } counter drop\n'
         '\t\tiifname "podman0" fib daddr type local counter drop\n'
         '\t\tiifname "podman0" ip daddr 169.254.169.254 counter drop\n'
         '\t\tiifname "podman0" ip6 daddr fd00:ec2::254 counter drop\n'
@@ -79,9 +83,11 @@ def test_ruleset_drops_every_host_address_and_the_metadata_service_entering_from
     assert [str(address) for address in network.METADATA] == METADATA_SERVICE.split()
 
 
-def test_allowed_router_port_is_accepted_before_the_host_address_drop() -> None:
+def test_allowed_router_port_is_accepted_after_broadcast_and_before_the_host_address_drop() -> None:
     rules = network.ruleset("podman0", allow_tcp_ports=[8080, 8080]).splitlines()
     allow = rules.index('\t\tiifname "podman0" fib daddr type local tcp dport 8080 accept')
+    # The allowed port never opens a broadcast or multicast destination.
+    assert rules.index('\t\tiifname "podman0" fib daddr type { broadcast, multicast } counter drop') < allow
     assert allow < rules.index('\t\tiifname "podman0" fib daddr type local counter drop')
     assert sum("dport" in rule for rule in rules) == 1
 
@@ -295,3 +301,52 @@ def test_cli_renders_checks_and_probes_with_the_same_code(tmp_path: Path, capsys
     assert json.loads(capsys.readouterr().out)["failed"] == [network.GUARD_MISSING]
     assert network.main(["check"], run=breached) == 1
     assert json.loads(capsys.readouterr().err)["reason"] == network.GUARD_MISSING
+
+
+def test_a_new_live_unit_template_is_a_new_release(candidate: tuple[Path, str], tmp_path: Path, settings: Settings,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """A krepis release that changes the live unit re-benches and promotes with no input changed."""
+    from krepis.agent_slot import context
+
+    repo, sha = candidate
+
+    def release_id(folder: str) -> str:
+        return context.stage(repo, sha, test_agent_slot.AGENT, tmp_path / folder, settings.layout,
+                             role=test_agent_slot.ROLE, digest=test_agent_slot.DIGEST)["agent_inputs_sha256"]
+
+    current = release_id("current")
+    monkeypatch.setattr(context, "LIVE_UNIT_TEMPLATE", "next")
+    assert release_id("next") != current
+
+
+#: The live unit's text, by template identity. A change to `live.quadlet` fails here until
+#: `context.LIVE_UNIT_TEMPLATE` is bumped, so a changed unit always reaches the live agent.
+LIVE_UNIT_SHA256 = {"bridge-guard-1": "9a82f7682010df3d3820b1cbdb1742a391c19fe610ea2a455f480724e86b68c0"}
+
+
+def test_live_unit_text_is_pinned_to_its_template_identity(deployment: live.LiveSettings) -> None:
+    from krepis.agent_slot import context
+
+    fixed = deployment.model_copy(update={
+        "bundle_unit": "/srv/example/assistant.service", "quadlet_path": "/srv/example/assistant.container",
+        "generator": "/srv/example/generator", "state": "/srv/example/state/state.db",
+        "root": "/srv/example/rollouts", "credential_dir": "/srv/example/credentials",
+        "installed_hold": "/srv/example/hold.json"})
+    unit = live.quadlet(test_agent_slot.PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1,
+                        config=Path("/srv/example/config.json"), role=Path("/srv/example/role"),
+                        deployment=fixed, umount="/usr/bin/umount", image_spec=Path("/srv/example/image.json"),
+                        refs=Path("/srv/example/refs.json"), targets=["API_KEY"])
+    assert hashlib.sha256(unit.encode()).hexdigest() == LIVE_UNIT_SHA256[context.LIVE_UNIT_TEMPLATE]
+
+
+def test_every_probe_command_ends_within_the_health_units_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    timeouts: list[float] = []
+    run, _ = fake()
+
+    def timed(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        timeouts.append(timeout)
+        return run(argv, timeout=timeout)
+
+    monkeypatch.setattr(network, "canaries", fake_canaries)
+    run_probe(timed)
+    assert len(timeouts) == 4 and sum(timeouts) <= network.PROBE_BUDGET_S

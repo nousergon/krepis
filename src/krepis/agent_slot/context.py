@@ -83,6 +83,12 @@ def show(repo: Path, commit: str, path: str) -> bytes:
     return body
 
 
+#: The live unit's template (`live.quadlet`). It is part of every release id, so a krepis release that
+#: changes the unit's text is benched and promoted again on its own, with no input changed. Bump it
+#: with any change to that text: `test_live_unit_text_is_pinned_to_its_template_identity` fails until then.
+LIVE_UNIT_TEMPLATE = "bridge-guard-1"
+
+
 def inputs_sha256(files: dict[str, bytes], extra: dict[str, str] | None = None) -> str:
     listing = {name: hashlib.sha256(body).hexdigest() for name, body in files.items()}
     listing.update(extra or {})
@@ -136,4 +142,4 @@ def stage(repo: Path, commit: str, agent: str, out: Path, layout: Layout, *, rol
         with target.open("xb") as stream:
             os.fchmod(stream.fileno(), 0o644)
             stream.write(body)
-    return {"agent": agent, "commit": commit, "agent_inputs_sha256": inputs_sha256(own, {"@image": digest})}
+    return {"agent": agent, "commit": commit, "agent_inputs_sha256": inputs_sha256(own, {"@image": digest, "@unit": LIVE_UNIT_TEMPLATE})}
