@@ -6,6 +6,7 @@ import json
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -809,3 +810,29 @@ def test_held_release_behind_main_never_pages(tmp_path):
     held = {"outcome": "held", "reason": "hold.json is present"}
     assert promote.release_lag(tmp_path, gate, held, 0)[0] is None
     assert promote.release_lag(tmp_path, gate, held, promote.LAG_S * 4)[0] is None
+
+
+@pytest.mark.parametrize(("reply", "code"), [
+    ("Status: the queue is clear.", reply_check.PROSE_LABEL_LINE),
+    ('It says "' + "a" * 61 + '" in full.', reply_check.PROSE_LONG_QUOTE),
+    ("one two three four five six seven eight nine ten eleven twelve", reply_check.PROSE_RECITED_RUN),
+])
+def test_prose_failure_names_which_rule_tripped(reply, code):
+    """A bench failure read only as `prose` could not say which of three rules broke (Gen, 2026-12-23)."""
+    prompts = (reply_check.Prompt("rules", "Hello", "talk"),)
+    brief = "zero one two three four five six seven eight nine ten eleven twelve thirteen"
+    scored = reply_check.score("Hello", reply, 4, brief=brief, prompts=prompts)
+    assert scored["failed"] == ["prose"] and scored["reasons"] == [code]
+
+
+def test_failed_case_log_line_names_the_rule_and_shows_the_reply_excerpt(capsys):
+    """A failed bench case must be traceable from its log line without rerunning the bench."""
+    prompts = (reply_check.Prompt("rules", "Hello", "talk"),)
+    events = [{"event_id": "slot-abc-dm-rules", "kind": "dm", "text": "Hello"}]
+    reply = "Status: " + "x" * 400
+    results = [{"event_id": "slot-abc-dm-rules", "status": "delivered", "reply": reply, "seconds": 3}]
+    [case] = slot.grade(events, results, brief="", score=partial(reply_check.score, prompts=prompts))
+    assert case["reasons"] == [reply_check.PROSE_LABEL_LINE] and "excerpt" not in case
+    line = json.loads(capsys.readouterr().out)
+    assert line["event"] == "agent_slot_case_failed" and line["failed"] == ["prose"]
+    assert line["reasons"] == [reply_check.PROSE_LABEL_LINE] and line["excerpt"] == reply[:slot.EXCERPT_CHARS]
