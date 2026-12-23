@@ -51,12 +51,20 @@ SENT = [("/v1/chat/completions", CHAT, MASTER, 4), ("/v1/messages", MESSAGES, MA
 REFUSED = [("/v1/chat/completions", {"model": "one", "messages": [{"role": "tool", "tool_call_id": SECRET, "content": ""}]}, 400),
            ("/v1/messages/count_tokens", MESSAGES, 403), ("/v1/responses/input_tokens", RESPONSES, 403),
            ("/openai/v1/chat/completions", CHAT, 403), ("/anthropic/v1/messages", MESSAGES, 403)]
+#: Bodies that litellm sends on without showing them to the hook, by what the caller calls them.
+FORM = b'--b\r\nContent-Disposition: form-data; name="%s"\r\n\r\n' + SECRET.encode() + b"\r\n--b--\r\n"
+FORMS = [(b"multipart/form-data; boundary=b", b"a"), (b"multipart/form-data; boundary=b", b'a"; filename="a.txt'),
+         (b"application/json, multipart/form-data; boundary=b", b"a"),
+         (b"application/json; a=multipart/form-data; boundary=b", b"a")]
 received = []
 
 
 class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         received.append(self.rfile.read(int(self.headers["content-length"])).decode())
+        self.do_GET()
+
+    def do_GET(self):  # litellm also asks for models when it starts
         text = json.dumps(ANSWER).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -124,8 +132,14 @@ with tempfile.TemporaryDirectory() as folder:
     received.clear()
     for path, body, status in REFUSED:
         check(requests.post(address + path, json=body, headers=MASTER, timeout=60).status_code == status, f"{path}: {status}")
+    for kind, name in FORMS:
+        status = requests.post(f"{address}/backend-api/codex/responses", data=FORM % name, timeout=60,
+                               headers={**CHATGPT, "Content-Type": kind.decode()}).status_code
+        check(status == 415, f"Codex with {kind.decode()} and {name.decode()}: {status}")
     query = requests.get(f"{address}/openai/v1/models", params={"q": SECRET}, headers=MASTER, timeout=60)
     check(query.status_code == 403 and not received, "nothing that was refused reached the provider")
+    models = requests.get(f"{address}/backend-api/codex/models", params={"client_version": "1"}, headers=CHATGPT, timeout=60)
+    check(models.status_code == 200 and "data" in models.json(), "Codex gets its list of models")
     router.terminate()
     router.wait()
     router, address = start(root, {"KREPIS_DLP_DISABLED": "1"})

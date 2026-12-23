@@ -6,7 +6,7 @@ litellm. A guardrail would not do: an administrator can switch one off for a key
 - `Scan.async_pre_call_hook` gets the decoded body of a request, replaces each secret in it, and
   refuses the request if that can't be done, or if the scan itself fails.
 - `_Gate` refuses every request whose body would not get there: litellm has routes that never call the
-  hook, such as the token counters, and pass-through routes that send a body it does not decode.
+  hook, such as the token counters, and it shows the hook an empty body in place of a multipart one.
 
 Run as a program, it proves that a planted secret is found with this release and this environment.
 """
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -33,10 +34,17 @@ if TYPE_CHECKING:
 #: The routes that give the hook their whole body. The last one is for a ChatGPT login.
 SCANNED = frozenset({"/chat/completions", "/v1/chat/completions", "/v1/messages", "/responses", "/v1/responses",
                      "/embeddings", "/v1/embeddings", "/backend-api/codex/responses"})
+#: Read only: a Codex client asks for its models here.
+CODEX_MODELS = "/backend-api/codex/models"
 #: Keys and budgets. No route below these sends anything to a provider.
 ADMINISTRATION = ("/key/", "/team/", "/user/", "/budget/", "/customer/")
 #: Three scans at once. Each is a gitleaks process in the router's memory; the next request waits its turn.
 SCANS = ThreadPoolExecutor(3, thread_name_prefix="request-scan")
+#: Seconds for a scan and its wait: only a scanner that hangs takes this long.
+SCAN_S = 60
+#: The whole header: litellm takes a body as multipart if that word is anywhere in it.
+JSON = re.compile(rb'application/json(\s*;\s*charset="?[\w-]+"?)?\s*', re.IGNORECASE)
+NOT_JSON = "the router can only scan JSON for secrets: send one Content-Type, application/json"
 NOT_SCANNED = "the router does not scan this route for secrets, so it is not served"
 
 Scope = MutableMapping[str, object]
@@ -68,11 +76,18 @@ class _Gate:
         if scope["type"] == "websocket":
             return await send({"type": "websocket.close", "code": 1008, "reason": NOT_SCANNED})
         path = str(scope.get("path"))
-        if (scope["type"] != "http" or scope["method"] in {"GET", "HEAD", "OPTIONS"}
-                or path in SCANNED or path.startswith(ADMINISTRATION)):
+        if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
-        await send({"type": "http.response.body", "body": json.dumps({"error": {"message": NOT_SCANNED}}).encode()})
+        headers = cast("list[tuple[bytes, bytes]]", scope["headers"])
+        kinds = [value for name, value in headers if name.lower() == b"content-type"]
+        if not (scope["method"] in {"GET", "HEAD", "OPTIONS"} or path in SCANNED or path.startswith(ADMINISTRATION)):
+            status, message = 403, NOT_SCANNED
+        elif len(kinds) > 1 or not all(JSON.fullmatch(kind) for kind in kinds):
+            status, message = 415, NOT_JSON
+        else:
+            return await self.app(scope, receive, send)
+        await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": json.dumps({"error": {"message": message}}).encode()})
 
 
 def _redact(data: dict[str, object], call_type: str) -> DLPVerdict:
@@ -101,11 +116,12 @@ class Scan(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache,
                                   data: dict[str, object], call_type: str) -> dict[str, object]:
         route = user_api_key_dict.request_route
-        if route not in SCANNED:
+        if route not in SCANNED and route != CODEX_MODELS:
             raise Refusal(403, NOT_SCANNED)
         report = partial(log, "scan_request", route, caller=user_api_key_dict.key_alias)
         try:
-            verdict = await asyncio.get_running_loop().run_in_executor(SCANS, _redact, data, call_type)
+            verdict = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(SCANS, _redact, data, call_type), SCAN_S)
         except Exception as error:  # noqa: BLE001 - its text can quote the request
             report("failed", reason=failure(error))
             raise Refusal(503, "the router could not scan the request for secrets") from None
