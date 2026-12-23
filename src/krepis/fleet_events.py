@@ -119,14 +119,48 @@ def normalize_severity(raw: Optional[str]) -> str:
     return "warning"
 
 
+def _systemd_source_name(unit: str) -> Optional[str]:
+    """The systemd unit without its ``.service`` / ``.timer`` suffix, or ``None`` if empty."""
+    for suffix in (".service", ".timer"):
+        if unit.endswith(suffix):
+            name = unit[: -len(suffix)]
+            return name or None
+    return unit or None
+
+
+def _workflow_source_path(workflow_ref: str) -> Optional[str]:
+    """The workflow file path from ``GITHUB_WORKFLOW_REF``, without the ``@ref``."""
+    path = workflow_ref.split("@", 1)[0]
+    return path or None
+
+
 def _resolve_source(explicit: Optional[str]) -> Optional[str]:
-    """Attribute the event: explicit arg > env override > Lambda name."""
-    return (
+    """Attribute the event.
+
+    Order: explicit arg > ``KREPIS_EVENT_SOURCE`` > Lambda name > systemd unit
+    (without ``.service`` / ``.timer``) > launchd label > workflow file path
+    (without ``@ref``) > null.
+    """
+    resolved = (
         explicit
         or os.environ.get("KREPIS_EVENT_SOURCE")
         or os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
-        or None
     )
+    if resolved:
+        return resolved
+    runtime = _runtime(None)
+    unit = runtime["systemd_unit"]
+    if unit:
+        name = _systemd_source_name(unit)
+        if name:
+            return name
+    label = runtime["launchd_label"]
+    if label:
+        return label
+    workflow_ref = runtime["github_workflow_ref"]
+    if workflow_ref:
+        return _workflow_source_path(workflow_ref)
+    return None
 
 
 def _region() -> str:
@@ -318,8 +352,9 @@ def emit_alert_event(
         event; the human channel always carries the full text).
     :param severity_raw: The caller's free-form severity string; the event
         carries both this and its :func:`normalize_severity` mapping.
-    :param source: Origin identifier; falls back to ``KREPIS_EVENT_SOURCE``
-        then ``AWS_LAMBDA_FUNCTION_NAME`` env attribution.
+    :param source: Origin identifier; falls back to ``KREPIS_EVENT_SOURCE``,
+        then ``AWS_LAMBDA_FUNCTION_NAME``, then the systemd unit, launchd
+        label, or workflow file path already recorded on the runtime.
     :param dedup_key: The alert's dedup key when the caller used one.
     :param channels: Per-channel delivery outcomes, e.g.
         ``{"sns": True, "telegram": False}``; ``None`` values mean the
