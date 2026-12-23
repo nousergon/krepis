@@ -155,7 +155,8 @@ with tempfile.TemporaryDirectory() as folder:
     ask = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 9}
     for model, served in (("two", True), ("three", True), ("two", False), ("three", False), ("med", True), ("one", True)):
         received.clear()
-        answer = requests.post(f"{address}/v1/chat/completions", json={"model": model, **ask}, headers=MASTER, timeout=60)
+        answer = requests.post(f"{address}/v1/chat/completions", headers=MASTER, timeout=60,
+                               json={"model": model, "no-log": True, **ask})  # the caller asks not to be counted
         check((answer.status_code, len(received)) == ((200, 1) if served else (429, 0)),
               f"{model}, when two and three share $3: {answer.status_code}")
         time.sleep(1)  # litellm adds the cost up after it has answered

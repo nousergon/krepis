@@ -174,6 +174,8 @@ def _limit_spend(router: Router, config: dict[str, object]) -> None:
             budgets[wire] = {"budget_limit": upstream.budget.usd, "time_period": upstream.budget.per}
     if budgets:
         cast("dict[str, object]", config["router_settings"])["provider_budget_config"] = budgets
+        # A request with `no-log` skips every callback of litellm, and its budget counts in one.
+        cast("dict[str, object]", config["litellm_settings"])["global_disable_no_log_param"] = True
 
 
 def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ()) -> str:

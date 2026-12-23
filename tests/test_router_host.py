@@ -370,6 +370,7 @@ def test_one_budget_holds_for_all_models_of_a_host(tmp_path: Path) -> None:
     _registry(_speaks_anthropic)(config.parent)
     generated = yaml.safe_load(host.proxy_config(*loaded(config)))
     assert generated["router_settings"]["provider_budget_config"] == {"anthropic": {"budget_limit": 10, "time_period": "1d"}}
+    assert generated["litellm_settings"]["global_disable_no_log_param"] is True
     for row in generated["model_list"]:
         by_id = row.get("model_info", {}).get("id")
         assert by_id == (row["model_name"] if row["litellm_params"]["model"].startswith("anthropic/") else None)
