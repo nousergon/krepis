@@ -85,7 +85,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, backup: Sta
         outcome = "uploaded"
         try:
             with copy.open("rb") as body:
-                _ = s3.put_object(Bucket=settings.bucket, Key=key, Body=body, ContentType="application/vnd.sqlite3",
+                _ = s3.put_object(Bucket=backup.bucket, Key=key, Body=body, ContentType="application/vnd.sqlite3",
                                   IfNoneMatch="*", ChecksumSHA256=base64.b64encode(sha).decode())
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
             if error_code(error) not in EXISTS_CODES:

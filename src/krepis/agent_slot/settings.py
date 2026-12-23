@@ -115,8 +115,12 @@ class HealthPublishSettings(StrictModel):
 
 class StateBackupSettings(StrictModel):
     """A daily, application-consistent copy of the live state database (SQLite online backup API),
-    stored append-only at `{key_prefix}/{agent}/{YYYY-MM-DD}.sqlite` in `slot.bucket`."""
+    stored append-only at `{key_prefix}/{agent}/{YYYY-MM-DD}.sqlite` in its own `bucket`: the state holds the agent's
+    private text, so it goes where only the backup writer may put and only its restorers may read, never the bucket
+    the slot shares with other readers."""
 
+    #: S3 bucket name (AWS naming rules: 3-63 lowercase letters, digits, dots and hyphens).
+    bucket: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")]
     #: Relative S3 key prefix: no leading or trailing slash, no empty or dot segment.
     key_prefix: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")]
     check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
