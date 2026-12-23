@@ -188,9 +188,22 @@ def grade(events: Sequence[dict[str, str]], results: Sequence[dict[str, object]]
                        float(seconds) if isinstance(seconds, (int, float)) else None, brief=brief)
         cases.append({"event_id": event["event_id"], "audience": event["kind"],
                       "case": scored["case"], "passed": scored["passed"], "failed": scored["failed"],
+                      "reasons": scored.get("reasons") or [],
                       "seconds": scored["seconds"], "status": result.get("status") or "missing",
                       "served": result.get("served"), "error": result.get("error")})
+        if not scored["passed"]:
+            # The reply goes to the journal only, never into the record: bench prompts are fixed, so
+            # it holds no person's conversation, but the S3 and Postgres records carry no reply text.
+            print(json.dumps({"event": "agent_slot_case_failed", "event_id": event["event_id"],
+                              "audience": event["kind"], "case": scored["case"], "failed": scored["failed"],
+                              "reasons": scored.get("reasons") or [], "status": result.get("status") or "missing",
+                              "excerpt": reply[:EXCERPT_CHARS] if isinstance(reply, str) else None},
+                             sort_keys=True))
     return cases
+
+
+#: How much of a failed reply the slot's log line shows.
+EXCERPT_CHARS = 300
 
 
 # Transport failures carry no verdict about the candidate itself.
