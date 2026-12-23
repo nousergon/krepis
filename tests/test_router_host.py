@@ -7,8 +7,10 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
@@ -22,6 +24,8 @@ from krepis.router_host.settings import Deployment, Router
 UNITS = Path(__file__).with_name("fixtures") / "router_host_units"
 REGISTRY = Path(__file__).with_name("router_tools") / "fixtures" / "registry.yaml"
 MASTER_KEY = "sk-test-master-value"
+PROVIDER = "provider.example.invalid"  # of the registry's model alpha
+PROVIDER_KEY = "sk-test-provider-value"
 
 
 @pytest.fixture(autouse=True)
@@ -69,6 +73,7 @@ def _set(section: str, **values: object) -> dict[str, object]:
     return doc
 
 
+UPSTREAM = _set("router", upstreams={PROVIDER: {"address": "https://example.com/v1", "key": "/example/provider"}})
 KEY_STORE = _set("router.secrets", database_url="/example/router/dsn")
 
 
@@ -121,11 +126,17 @@ def test_a_restart_metric_without_dimensions_is_a_command_that_aws_takes(tmp_pat
     yaml.safe_dump(_set("systemd", restart_metric=None)),
     yaml.safe_dump(_set("router.listen", host=0)),
     yaml.safe_dump(_set("systemd", timeout_start_s=True)),
+    yaml.safe_dump(_set("router", environment={host.upstream_key_name(PROVIDER): "LEAKED"})),
+    yaml.safe_dump(_set("router", upstreams={PROVIDER: {"address": "http://LEAKED.example.com", "key": "/x"}})),
+    yaml.safe_dump(_set("router", upstreams={PROVIDER: {"address": "https://a:LEAKED@example.com", "key": "/x"}})),
+    yaml.safe_dump(_set("router", upstreams={PROVIDER: {"address": "https://example.com/v1", "key": "sk-LEAKED"}})),
+    yaml.safe_dump(_set("router", upstreams={"LEAKED_HOST": {"address": "https://example.com/v1", "key": "/x"}})),
 ], ids=["shadowed-secret", "bad-key", "unknown-field", "literal-dsn", "broken-yaml", "wrong-int-tag",
         "wrong-timestamp-tag", "user-directive", "empty-user", "region-directive", "input-of-another-release",
         "input-outside-the-release", "metric-specifier", "namespace-directive", "dimension-space",
         "migrations-back-on-at-start", "migration-that-drops-tables", "blank-key-store", "blank-metric",
-        "address-that-is-a-number", "time-that-is-not-a-number"])
+        "address-that-is-a-number", "time-that-is-not-a-number", "shadowed-provider-key",
+        "key-sent-in-the-clear", "key-in-the-address", "literal-provider-key", "upstream-that-is-not-a-host"])
 def test_config_check_refuses_a_bad_value_and_never_prints_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str,
 ) -> None:
@@ -222,6 +233,108 @@ def test_serve_refuses_an_empty_secret(tmp_path: Path, monkeypatch: pytest.Monke
     with pytest.raises(host.Refused, match="DATABASE_URL"):
         host.serve(*loaded(release(tmp_path, KEY_STORE)), execve=capture_exec([]),
                    fetch=lambda name: "\n" if name.endswith("dsn") else MASTER_KEY)
+
+
+def test_an_upstream_moves_its_own_models_past_the_proxy_and_changes_no_other(tmp_path: Path) -> None:
+    router, folder = loaded(release(tmp_path))
+    before = yaml.safe_load(host.proxy_config(router, folder))
+    after = yaml.safe_load(host.proxy_config(Deployment.model_validate(UPSTREAM).router, folder))
+    old, new = ({row["model_name"]: row["litellm_params"] for row in config.pop("model_list")} for config in (before, after))
+    assert before == after and old.keys() == new.keys() and any(old[name] == new[name] for name in old)
+    for name, params in new.items():
+        if old[name].get("extra_headers") == {"X-Upstream-Host": PROVIDER}:
+            assert params == {key: value for key, value in old[name].items() if key != "extra_headers"} | {
+                "api_base": "https://example.com/v1", "api_key": f"os.environ/{host.upstream_key_name(PROVIDER)}"}
+        else:
+            assert params == old[name]
+
+
+@pytest.mark.parametrize("model, wire, path, header, value", [
+    ("m", "openai", "/base/chat/completions", "authorization", f"Bearer {PROVIDER_KEY}"),
+    ("responses/m", "openai", "/base/responses", "authorization", f"Bearer {PROVIDER_KEY}"),
+    ("m", "anthropic", "/base/v1/messages", "x-api-key", PROVIDER_KEY),
+], ids=["openai", "responses", "anthropic"])
+def test_the_real_litellm_gives_each_kind_of_provider_its_key_and_no_header_of_the_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, wire: str, path: str, header: str, value: str,
+) -> None:
+    import litellm
+
+    received: list[tuple[str, dict[str, str]]] = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            received.append((self.path, {name.lower(): text for name, text in self.headers.items()}))
+            self.send_error(400)  # a refusal is enough: only the request matters
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - the base class names it
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = f"http://127.0.0.1:{server.server_port}/base"
+        config = release(tmp_path, _set("router", upstreams={PROVIDER: {"address": address, "key": "/x"}}))
+        _registry(lambda doc, _: doc["models"][0].update(model=model, endpoints={wire: "http://127.0.0.1:9"}))(config.parent)
+        generated = yaml.safe_load(host.proxy_config(*loaded(config)))
+        monkeypatch.setenv(host.upstream_key_name(PROVIDER), PROVIDER_KEY)
+        monkeypatch.setenv(host.model_registry.EGRESS_PLACEHOLDER_ENV, "x")
+        with pytest.raises(litellm.exceptions.BadRequestError):
+            litellm.Router(generated["model_list"]).completion("alpha", [{"role": "user", "content": "x"}])
+        server.shutdown()
+    [(sent_to, headers)] = received
+    assert (sent_to, headers.get(header)) == (path, value)
+    assert "x-upstream-host" not in headers and sum(PROVIDER_KEY in text for text in headers.values()) == 1
+
+
+def _key(answer: object) -> Callable[[str], str]:
+    """A secret store that gives *answer* for the provider's key."""
+    def fetch(name: str) -> str:
+        if name == "/example/provider" and isinstance(answer, Exception):
+            raise answer
+        return str(answer) if name == "/example/provider" else MASTER_KEY
+
+    return fetch
+
+
+@pytest.mark.parametrize("answer", [f"{PROVIDER_KEY}\n", " \n", KeyError("LEAKED")], ids=["key", "empty", "missing"])
+def test_a_provider_without_a_key_loses_its_own_models_only_and_the_log_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], answer: object,
+) -> None:
+    monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
+    calls: Calls = []
+    with pytest.raises(Exec):
+        host.serve(*loaded(release(tmp_path, UPSTREAM)), fetch=_key(answer), execve=capture_exec(calls))
+    text, err = (tmp_path / "litellm_config.yaml").read_text(), capsys.readouterr().err
+    has_key = PROVIDER_KEY in str(answer)
+    assert calls[0][2].get(host.upstream_key_name(PROVIDER)) == (PROVIDER_KEY if has_key else None)
+    config = yaml.safe_load(text)
+    names = {row["model_name"] for row in config["model_list"]}
+    settings = config["router_settings"]
+    assert ("alpha" in names) == has_key and "beta" in names
+    assert settings["model_group_alias"]["low"] == ("low-alpha" if has_key else "low-beta")
+    assert {name for chain in settings["fallbacks"] for members in chain.values() for name in members} <= names
+    assert PROVIDER_KEY not in text + err and "LEAKED" not in err
+    [line] = [json.loads(line) for line in err.splitlines() if "resolve_upstream_key" in line]
+    assert (line["target"], line["outcome"]) == (PROVIDER, "ok" if has_key else "not_served")
+
+
+@pytest.mark.parametrize("answer, code", [(PROVIDER_KEY, 0), ("", 1), (KeyError("LEAKED"), 1)], ids=["key", "empty", "missing"])
+def test_a_release_whose_provider_has_no_key_is_never_activated(
+    tmp_path: Path, programs: Callable[..., Path], monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str], answer: object, code: int,
+) -> None:
+    programs(litellm=0, python=0)
+    monkeypatch.setattr(host, "ssm_secret", lambda name, region: _key(answer)(name))
+    assert main(["qualify", "--config", str(release(tmp_path, UPSTREAM))]) == code
+    err = capfd.readouterr().err
+    assert "LEAKED" not in err and PROVIDER_KEY not in err
+    assert (f"no key for {PROVIDER}" in err) == bool(code)
+
+
+def test_an_upstream_that_no_model_uses_is_refused(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    """A misspelled host would leave its models on the proxy, and nobody would see it."""
+    doc = _set("router", upstreams={"provider.example.com": {"address": "https://example.com/v1", "key": "/x"}})
+    assert main(["config", "check", "--config", str(release(tmp_path, doc))]) == 1
+    assert "no egress_proxy row names" in capfd.readouterr().err
 
 
 def _missing(folder: Path) -> None:
@@ -426,15 +539,18 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
     started: list[subprocess.Popen[bytes]] = []
 
     def start(*, delay: float = 0, started_from: str = "old", key: str = MASTER_KEY, stored: str = MASTER_KEY,
-              status: int = 200, answer: str = MODELS, listens: bool = True) -> tuple[int, Path]:
+              status: int = 200, answer: str = MODELS, listens: bool = True,
+              upstream_key: str | None = None) -> tuple[int, Path]:
         env = {"KEY": key, "STATUS": str(status), "ANSWER": answer,
+               **({host.upstream_key_name(PROVIDER): PROVIDER_KEY} if upstream_key == "held" else {}),
                **({host.FOLDER: f"/srv/example/releases/{started_from}/config"} if started_from else {})}
         proxy = subprocess.Popen([sys.executable, "-c", PROXY, str(delay), str(port)], env=env, stderr=subprocess.DEVNULL)
         started.append(proxy)
         monkeypatch.setattr(host, "ssm_secret", lambda _name, region: stored)
         while listens and not host._listens(proxy.pid, port):
             time.sleep(0.05)
-        return proxy.pid, release(tmp_path, _set("router", listen={"host": "0.0.0.0", "port": port}))
+        upstreams = {PROVIDER: {"address": "https://example.com/v1", "key": "/x"}} if upstream_key else {}
+        return proxy.pid, release(tmp_path, _set("router", listen={"host": "0.0.0.0", "port": port}, upstreams=upstreams))
 
     yield start
     for proxy in started:
@@ -446,7 +562,7 @@ def test_the_report_names_the_release_the_process_runs_not_the_current_one(
     running: Callable[..., tuple[int, Path]], capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A deploy recorded as live while the router still serves the release before it."""
-    pid, config = running(started_from="old")
+    pid, config = running(started_from="old", upstream_key="held")
     assert main(["report", "--config", str(config)]) == 0
     out, err = capsys.readouterr()
     assert json.loads(out) == {"pid": pid, "release": "/srv/example/releases/old/config/config.yaml"}
@@ -464,8 +580,9 @@ def test_the_report_names_the_release_the_process_runs_not_the_current_one(
     ({"answer": '{"data": []}'}, "no model"),
     ({"stored": "sk-LEAKED\nX: y"}, "InvalidHeader"),
     ({"started_from": ""}, "not started by serve"),
+    ({"upstream_key": "missing"}, f"without the models of {PROVIDER}"),
 ], ids=["dead-port", "wrong-key", "empty-key", "broken-key-store", "redirect", "no-answer", "not-json", "no-models",
-        "key-that-breaks-the-header", "another-program-on-the-port"])
+        "key-that-breaks-the-header", "another-program-on-the-port", "provider-without-its-key"])
 def test_a_router_that_could_not_be_asked_is_never_reported(
     running: Callable[..., tuple[int, Path]], capsys: pytest.CaptureFixture[str], router: dict[str, Any], reason: str,
 ) -> None:

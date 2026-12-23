@@ -15,6 +15,7 @@ from pydantic import (
 
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.host_units import Deploy
+from krepis.model_registry import Host
 from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
@@ -27,6 +28,9 @@ FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
                           "USE_V2_MIGRATION_RESOLVER", "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
+#: Starts the name of every variable that holds a provider's key. Not the provider's usual name: with
+#: OPENAI_API_KEY set, litellm would also serve its pass-through routes on that key, past the registry.
+UPSTREAM_KEY = "KREPIS_UPSTREAM_KEY_"
 
 Seconds = Annotated[PositiveInt, Field(strict=True)]
 T = TypeVar("T")
@@ -55,6 +59,15 @@ class Secrets(StrictModel):
     )
 
 
+class Upstream(StrictModel):
+    """A provider that litellm calls itself, instead of the egress proxy."""
+
+    address: Annotated[str, StringConstraints(
+        pattern=r"^(https://[a-z0-9.-]+|http://127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9_.-]+)*$")] = Field(
+        description="What litellm calls, with any path that the proxy put before litellm's own.")
+    key: ParameterName = Field(description="SSM name of the provider's key.")
+
+
 class Inputs(StrictModel):
     """Files beside this one that the proxy config is generated from. A release owns its own copies."""
 
@@ -76,12 +89,14 @@ class Router(StrictModel):
     listen: Listen
     secrets: Secrets
     inputs: Inputs
+    upstreams: dict[Host, Upstream] = Field(
+        default_factory=dict, description="By a row's upstream_host. A host not named here goes through the egress proxy.")
     environment: dict[EnvName, str] = Field(default_factory=dict, description="Static env for litellm.")
 
     @field_validator("environment")
     @classmethod
     def _no_reserved(cls, value: dict[str, str]) -> dict[str, str]:
-        shadowed = sorted(RESERVED_ENV & value.keys())
+        shadowed = sorted(name for name in value if name in RESERVED_ENV or name.startswith(UPSTREAM_KEY))
         if shadowed:
             raise ValueError(f"environment may not set {', '.join(shadowed)}; serve sets them")
         return value
