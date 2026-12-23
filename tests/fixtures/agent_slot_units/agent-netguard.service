@@ -1,0 +1,19 @@
+[Unit]
+Description=Deny agent containers on the Podman bridge the host's own addresses and the instance metadata service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=agent-netguard
+ExecStartPre=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.network render --podman podman --output /run/agent-netguard/guard.nft --allow-tcp-port 8080
+ExecStart=nft -f /run/agent-netguard/guard.nft
+ExecStartPost=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.network check
+ExecStop=nft delete table inet agent_guard
+MemoryHigh=96M
+MemoryMax=128M
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'g=$$(cut -d: -f3 /proc/self/cgroup); echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"'
+StandardOutput=journal
+StandardError=journal

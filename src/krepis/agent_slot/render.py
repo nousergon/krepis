@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
+from . import network
+
 if TYPE_CHECKING:
     from .deployment import Deployment
     from .settings import StateBackupSettings
@@ -61,12 +63,31 @@ def render(deployment: Deployment, directory: Path) -> None:
     # Pages a failed run with the operator's registry text (UNIT_FAILURE_ALERT_REGISTRY).
     failure_page = f"{python} -m krepis.agent_slot.failure_page"
     publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {unit.agent}"
-    address_deny = " ".join(map(str, unit.ip_address_deny))
+    allow = "".join(f" --allow-tcp-port {port}" for port in unit.guard_allow_tcp_ports)
+    # Loaded before any agent container starts; the agent units bind to it (network.GUARD_UNIT).
+    guard_service = f"""[Unit]
+Description=Deny agent containers on the Podman bridge the host's own addresses and the instance metadata service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory={network.GUARD_DIRECTORY}
+ExecStartPre={python} -m krepis.agent_slot.network render --podman {deployment.slot.podman} --output {network.GUARD_FILE}{allow}
+ExecStart=nft -f {network.GUARD_FILE}
+ExecStartPost={python} -m krepis.agent_slot.network check
+ExecStop=nft delete table inet {network.GUARD_TABLE}
+{memory(unit.health_memory)}
+StandardOutput=journal
+StandardError=journal
+"""
     slot_service = f"""[Unit]
 OnSuccess=agent-swap@%i.service
 Description=Staging slot: agent %i's image at the latest main commit
 Wants=network-online.target
-After=network-online.target
+After=network-online.target {network.GUARD_UNIT}
+BindsTo={network.GUARD_UNIT}
 
 [Service]
 Type=oneshot
@@ -81,7 +102,6 @@ Nice=10
 IOSchedulingClass=idle
 Delegate=yes
 {memory(unit.slot_memory)}
-IPAddressDeny={address_deny}
 TasksMax=256
 TimeoutStartSec=50min
 ExecStopPost=-{failure_page} slot {config} --agent %i
@@ -193,6 +213,7 @@ Unit={deploy_base}.service
 WantedBy=timers.target
 """
     units = [
+        (network.GUARD_UNIT, guard_service),
         (f"{deploy_base}.service", deploy_service),
         (f"{deploy_base}.timer", deploy_timer),
         ("agent-slot@.service", slot_service),
