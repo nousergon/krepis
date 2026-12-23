@@ -15,7 +15,9 @@ rather than being network-compelled) and pairs with the existing CI guard
 tests that catch call-sites bypassing the shared client (config#4459).
 
 **Coverage:** this module scans request bodies that pass through
-:class:`krepis.llm.LLMClient`. It does NOT cover call-sites that construct
+:class:`krepis.llm.LLMClient`, which refuses one that holds a secret, and those that
+pass through the router (``krepis.router_host.request_scan``), which sends it on
+without the secret (:func:`redact_request`). It does NOT cover call-sites that construct
 their own provider SDK clients directly — those are caught by CI guard
 tests, not by runtime enforcement. Full network-layer interception (VPC /
 route-table compulsion, the SOTA tier) remains the long-term posture;
@@ -60,7 +62,7 @@ import tempfile
 import threading
 import time as _time
 from collections import OrderedDict
-from typing import Optional, Tuple
+from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple, Union, cast
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,7 @@ __all__ = [
     "DLPVerdict",
     "DLPBlockError",
     "check_request",
+    "redact_request",
     "scan_request",
     "DLP_DISABLED",
     "DLP_BLOCKED",
@@ -260,7 +263,7 @@ class _LeafScanCache:
     re-scans from scratch.  Thread-safe.
     """
 
-    def __init__(self, capacity: int = 100_000):
+    def __init__(self, capacity: int = 100_000) -> None:
         self._capacity = capacity
         self._clean: OrderedDict = OrderedDict()
         self._lock = threading.Lock()
@@ -365,16 +368,34 @@ _cache = _LeafScanCache()
 # ── string leaf extraction ───────────────────────────────────────────────
 
 
-def _collect_strings(value, out: list) -> None:
-    """Recursively collect every string leaf in a decoded JSON value."""
-    if isinstance(value, str):
-        out.append(value)
-    elif isinstance(value, dict):
-        for v in value.values():
-            _collect_strings(v, out)
-    elif isinstance(value, list):
-        for v in value:
-            _collect_strings(v, out)
+_Path = Tuple[Union[str, int], ...]
+_Container = Union[Dict[str, object], List[object]]
+
+
+class _Leaf(NamedTuple):
+    """One string of a decoded JSON document, and where it can be replaced."""
+
+    path: _Path
+    text: str
+    container: _Container
+
+    def replace(self, text: str) -> None:
+        cast("Dict[Union[str, int], object]", self.container)[self.path[-1]] = text
+
+    def labelled(self) -> str:
+        """The text with the name of its field, as in an assignment: some rules need both."""
+        field = next((part for part in reversed(self.path) if isinstance(part, str)), "")
+        return json.dumps(field, ensure_ascii=False) + " = " + self.text
+
+
+def _leaves(container: _Container, path: _Path = ()) -> Iterator[_Leaf]:
+    """Every string value under *container*, at any depth."""
+    items = container.items() if isinstance(container, dict) else enumerate(container)
+    for key, value in items:
+        if isinstance(value, str):
+            yield _Leaf((*path, key), value, container)
+        elif isinstance(value, (dict, list)):
+            yield from _leaves(cast("_Container", value), (*path, key))
 
 
 # ── scan ─────────────────────────────────────────────────────────────────
@@ -401,20 +422,39 @@ def scan_request(body: bytes) -> Tuple[str, str, float, float]:
     if not dlp_enabled():
         return DLP_DISABLED, "DLP scanning administratively disabled", 0.0, 1.0
 
-    t0 = _time.monotonic()
-
     try:
-        parsed = json.loads(body)
+        parsed = cast(object, json.loads(body))
     except (json.JSONDecodeError, UnicodeDecodeError):
         return DLP_BLOCKED, "request body is not valid JSON — failing closed", 0.0, 0.0
 
-    leaves: list = []
-    _collect_strings(parsed, leaves)
+    found = _scan([leaf.text for leaf in _leaves([parsed])])
+    return found.verdict, found.reason, found.scan_ms, found.cache_ratio
+
+
+class _Hit(NamedTuple):
+    """One finding in one scanned text."""
+
+    text: str
+    secret: str
+    rule: str
+
+
+class _Scan(NamedTuple):
+    verdict: str
+    reason: str
+    scan_ms: float
+    cache_ratio: float
+    hits: Tuple[_Hit, ...] = ()
+
+
+def _scan(leaves: List[str]) -> _Scan:
+    """Scan the *leaves* that were not scanned clean before. The hits hold the secrets themselves."""
+    t0 = _time.monotonic()
     _cache.refresh_config()
 
-    new_leaves = []
-    new_digests = []
-    seen_this_request: set = set()
+    new_leaves: List[str] = []
+    new_digests: List[bytes] = []
+    seen_this_request: Set[bytes] = set()
     for leaf in leaves:
         d = _LeafScanCache.digest(leaf)
         if d in seen_this_request:
@@ -428,12 +468,12 @@ def scan_request(body: bytes) -> Tuple[str, str, float, float]:
     total = len(leaves)
     cache_ratio = 1.0 if not total else 1.0 - (len(new_leaves) / total)
     if not new_leaves:
-        return DLP_OK, "", (_time.monotonic() - t0) * 1000.0, cache_ratio
+        return _Scan(DLP_OK, "", (_time.monotonic() - t0) * 1000.0, cache_ratio)
 
     # Flatten only the NEW leaves, tracking each leaf's line range so a
     # finding's line numbers map back to the leaf that must not be cached.
-    scan_lines: list = []
-    leaf_line_ranges = []  # (first_line_1based, last_line_1based) per new leaf
+    scan_lines: List[str] = []
+    leaf_line_ranges: List[Tuple[int, int]] = []  # (first_line_1based, last_line_1based) per new leaf
     for leaf in new_leaves:
         substituted = _BASE64_BLOB_RE.sub(
             "[[large-blob-excluded-from-scan]]", leaf
@@ -447,124 +487,113 @@ def scan_request(body: bytes) -> Tuple[str, str, float, float]:
 
     config_chain_error = _verify_gitleaks_config_chain()
     if config_chain_error:
-        return DLP_SCAN_ERROR, (
+        return _Scan(DLP_SCAN_ERROR, (
             f"{config_chain_error} — failing closed"
-        ), (_time.monotonic() - t0) * 1000.0, cache_ratio
+        ), (_time.monotonic() - t0) * 1000.0, cache_ratio)
 
-    report_path = None
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
-            tmp.write(scan_text)
-            tmp_path = tmp.name
-        report_path = tmp_path + ".report.json"
-        result = subprocess.run(
-            [
-                GITLEAKS_BIN, "detect", "--no-git",
-                "--source", tmp_path,
-                "--config", GITLEAKS_CONFIG,
-                "--no-banner", "--redact", "--exit-code", "1",
-                "--report-format", "json", "--report-path", report_path,
-            ],
-            capture_output=True, text=True, timeout=GITLEAKS_TIMEOUT_S,
-            # gitleaks-egress.toml's [extend] target is a RELATIVE path,
-            # resolved against the process CWD — not against the config
-            # file's own directory. Every consumer must run gitleaks from
-            # the config's directory or the extend chain silently fails
-            # to load (alpha-engine-config-I8267; the exact condition
-            # that blocked 100% of outbound traffic on the dashboard box
-            # in alpha-engine-config-I4451 / -I4511).
-            cwd=GITLEAKS_DIR,
-        )
-    except subprocess.TimeoutExpired:
-        return DLP_SCAN_ERROR, (
-            "gitleaks scan timed out — failing closed"
-        ), (_time.monotonic() - t0) * 1000.0, cache_ratio
-    except FileNotFoundError:
-        return DLP_SCAN_ERROR, (
-            "gitleaks binary not found on PATH — failing closed"
-        ), (_time.monotonic() - t0) * 1000.0, cache_ratio
-    finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    report: Optional[bytes] = None
+    # The report names each secret, so that it can be redacted, and gitleaks makes it readable by
+    # everyone. Only the directory, which nobody else can enter, protects it.
+    with tempfile.TemporaryDirectory(prefix="krepis-dlp-") as scan_dir:
+        source = os.path.join(scan_dir, "scan.txt")
+        report_path = os.path.join(scan_dir, "report.json")
+        with open(source, "wb") as scan_file:
+            scan_file.write(scan_text)
+        try:
+            result = subprocess.run(
+                [
+                    GITLEAKS_BIN, "detect", "--no-git",
+                    "--source", source,
+                    "--config", GITLEAKS_CONFIG,
+                    "--no-banner", "--exit-code", "1",
+                    "--report-format", "json", "--report-path", report_path,
+                ],
+                capture_output=True, text=True, timeout=GITLEAKS_TIMEOUT_S,
+                # gitleaks-egress.toml's [extend] target is a RELATIVE path,
+                # resolved against the process CWD — not against the config
+                # file's own directory. Every consumer must run gitleaks from
+                # the config's directory or the extend chain silently fails
+                # to load (alpha-engine-config-I8267; the exact condition
+                # that blocked 100% of outbound traffic on the dashboard box
+                # in alpha-engine-config-I4451 / -I4511).
+                cwd=GITLEAKS_DIR,
+            )
+        except subprocess.TimeoutExpired:
+            return _Scan(DLP_SCAN_ERROR, "gitleaks scan timed out — failing closed",
+                         (_time.monotonic() - t0) * 1000.0, cache_ratio)
+        except FileNotFoundError:
+            return _Scan(DLP_SCAN_ERROR, "gitleaks binary not found on PATH — failing closed",
+                         (_time.monotonic() - t0) * 1000.0, cache_ratio)
+        report_err = ""
+        try:
+            with open(report_path, "rb") as fh:
+                report = fh.read()
+        except OSError as exc:
+            report_err = f"{type(exc).__name__}: {exc}"
 
     scan_ms = (_time.monotonic() - t0) * 1000.0
 
     if result.returncode == 0:
         _cache.mark_clean(new_digests)
-        try:
-            os.unlink(report_path)
-        except OSError:
-            pass
-        return DLP_OK, "", scan_ms, cache_ratio
+        return _Scan(DLP_OK, "", scan_ms, cache_ratio)
 
     if result.returncode != 1:
-        try:
-            os.unlink(report_path)
-        except OSError:
-            pass
-        return DLP_SCAN_ERROR, (
-            f"gitleaks scan errored (exit {result.returncode}) — failing closed"
-        ), scan_ms, cache_ratio
+        return _Scan(DLP_SCAN_ERROR, f"gitleaks scan errored (exit {result.returncode}) — failing closed",
+                     scan_ms, cache_ratio)
 
     # exit-code 1: findings OR config-load failure. Distinguish by the report.
-    report_ok = True
-    findings = []
-    try:
-        with open(report_path, encoding="utf-8") as fh:
-            findings = json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
-        report_ok = False
-        report_err = f"{type(exc).__name__}: {exc}"
-    finally:
+    findings: List[Dict[str, object]] = []
+    if report is not None:
         try:
-            os.unlink(report_path)
-        except OSError:
-            pass
+            findings = cast("List[Dict[str, object]]", json.loads(report))
+        except ValueError as exc:
+            report, report_err = None, type(exc).__name__
 
-    if not report_ok:
+    if report is None:
         stderr_tail = (result.stderr or "").strip().replace("\n", " ")[-400:]
-        return DLP_SCAN_ERROR, (
+        return _Scan(DLP_SCAN_ERROR, (
             "gitleaks exited 1 but wrote no readable report — the scan did "
             "NOT run (this is a scanner/config failure, NOT a secret finding). "
             f"report_error={report_err} gitleaks_stderr={stderr_tail!r}"
-        ), scan_ms, cache_ratio
+        ), scan_ms, cache_ratio)
 
     # Cache clean leaves even on a block — only leaves overlapping a
     # finding stay uncached and will be re-scanned next time.
-    dirty_leaf_idx: set = set()
+    hits: List[_Hit] = []
+    dirty_leaf_idx: Set[int] = set()
     for f in findings:
-        f_start = int(f.get("StartLine", 1))
-        f_end = int(f.get("EndLine", f.get("StartLine", 1)))
+        f_start = int(cast(int, f.get("StartLine", 1)))
+        f_end = int(cast(int, f.get("EndLine", f_start)))
         for i, (first, last) in enumerate(leaf_line_ranges):
             if first <= f_end and last >= f_start:
                 dirty_leaf_idx.add(i)
-    if not findings:
+                hits.append(_Hit(new_leaves[i], str(f.get("Secret") or ""), str(f.get("RuleID", "unknown"))))
+    if not dirty_leaf_idx:  # nothing says which leaf it is
         dirty_leaf_idx = set(range(len(new_leaves)))
     _cache.mark_clean(
         [d for i, d in enumerate(new_digests) if i not in dirty_leaf_idx]
     )
 
-    rules = sorted({f.get("RuleID", "unknown") for f in findings}) or ["unknown"]
+    rules = sorted({str(f.get("RuleID", "unknown")) for f in findings}) or ["unknown"]
     reason = (
         f"gitleaks flagged outbound request body — rules {rules}"
     )
-    return DLP_BLOCKED, reason, scan_ms, cache_ratio
+    return _Scan(DLP_BLOCKED, reason, scan_ms, cache_ratio, tuple(hits))
 
 
 class DLPVerdict:
     """A completed DLP scan result — callers branch on :attr:`verdict`."""
 
-    __slots__ = ("verdict", "reason", "scan_ms", "cache_ratio")
+    __slots__ = ("verdict", "reason", "scan_ms", "cache_ratio", "redacted")
 
-    def __init__(self, verdict: str, reason: str, scan_ms: float, cache_ratio: float):
+    def __init__(self, verdict: str, reason: str, scan_ms: float, cache_ratio: float,
+                 redacted: Tuple[str, ...] = ()) -> None:
         self.verdict = verdict
         self.reason = reason
         self.scan_ms = scan_ms
         self.cache_ratio = cache_ratio
+        #: The rules whose findings :func:`redact_request` replaced.
+        self.redacted = redacted
 
     @property
     def ok(self) -> bool:
@@ -608,10 +637,77 @@ def check_request(body: bytes) -> DLPVerdict:
     return DLPVerdict(verdict, reason, scan_ms, cache_ratio)
 
 
+# ── redaction ────────────────────────────────────────────────────────────
+
+#: Replacing one secret can uncover another, so the result is scanned again, but not forever.
+REDACTION_ATTEMPTS = 3
+_WHOLE_LEAF = "[proxy-redacted: secret-content]"
+
+
+def _must_stay(path: _Path) -> bool:
+    """Whether the provider refuses the request once this field changed: an identifier that another
+    message refers to, or reasoning that the provider signed or encrypted. Arguments of a tool that use
+    the same names sit deeper, and can be redacted."""
+    if path in {("previous_response_id",), ("conversation",), ("conversation", "id")}:
+        return True
+    if len(path) == 3:
+        return (path[0] == "input" and path[2] in {
+                    "id", "call_id", "item_id", "approval_request_id", "encrypted_content"}
+                or path[0] == "messages" and path[2] == "tool_call_id")
+    if len(path) == 5 and path[0] in {"messages", "input"}:
+        return (path[2] == "tool_calls" and path[4] == "id"
+                or path[2] in {"content", "thinking_blocks"}
+                and path[4] in {"id", "tool_use_id", "signature", "data"})
+    return False
+
+
+def _redacted(leaf: _Leaf, hits: Tuple[_Hit, ...]) -> str:
+    """The leaf with every secret in it replaced. It is replaced whole if a finding can't be placed in it."""
+    label = leaf.labelled()
+    if any(hit.text == label and (not hit.secret or hit.secret not in leaf.text) for hit in hits):
+        return _WHOLE_LEAF
+    text = leaf.text
+    secrets = {hit.secret: hit.rule for hit in hits if hit.secret and hit.secret in text}
+    for secret in sorted(secrets, key=len, reverse=True):
+        if secret not in text:  # it overlapped a longer one, and a part of it may be left
+            return _WHOLE_LEAF
+        rule = re.sub(r"[^a-zA-Z0-9_-]", "-", secrets[secret])
+        text = text.replace(secret, f"[proxy-redacted:{rule}:{len(secret)}chars]")
+    return text
+
+
+def redact_request(payload: Dict[str, object], *, ignore: Callable[[_Path], bool] = lambda _: False) -> DLPVerdict:
+    """Scan the decoded request *payload* and replace each secret in it, in place. A string is neither
+    scanned nor changed if *ignore* is true for its path.
+
+    Only a verdict that is ``ok`` says that *payload* may be sent: its last scan was clean. In every
+    other case, and after an exception, it must not be sent, and it can be half redacted.
+    """
+    if not dlp_enabled():
+        return DLPVerdict(DLP_DISABLED, "DLP scanning administratively disabled", 0.0, 1.0)
+    redacted: Set[str] = set()
+    scan_ms, attempts = 0.0, 0
+    while True:
+        leaves = [leaf for leaf in _leaves(payload) if not ignore(leaf.path)]
+        found = _scan([leaf.labelled() for leaf in leaves])
+        scan_ms += found.scan_ms
+        reason = found.reason
+        if found.verdict == DLP_BLOCKED and attempts < REDACTION_ATTEMPTS and found.hits:
+            changes = [(leaf, text) for leaf in leaves if (text := _redacted(leaf, found.hits)) != leaf.text]
+            if not any(_must_stay(leaf.path) for leaf, _ in changes):
+                for leaf, text in changes:
+                    leaf.replace(text)
+                redacted.update(hit.rule for hit in found.hits)
+                attempts += 1
+                continue
+            reason += " in a field that can't be changed"
+        return DLPVerdict(found.verdict, reason, scan_ms, found.cache_ratio, tuple(sorted(redacted)))
+
+
 class DLPBlockError(RuntimeError):
     """A DLP scan blocked this request — the request MUST NOT be forwarded."""
 
-    def __init__(self, verdict: DLPVerdict):
+    def __init__(self, verdict: DLPVerdict) -> None:
         super().__init__(
             f"DLP scan blocked outbound LLM request: {verdict.reason}"
         )
@@ -793,7 +889,7 @@ def preflight() -> DLPPreflight:
     )
 
 
-def _main(argv: Optional[list] = None) -> int:
+def _main(argv: Optional[List[str]] = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(
