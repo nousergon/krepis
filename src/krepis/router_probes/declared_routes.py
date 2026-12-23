@@ -20,6 +20,7 @@ Weekly, and stateless. Two questions, both asked by the client that consumers us
 An answer without the declared shape, a refusal (400 or 422) of a capability, any refusal by a
 fallback and a wrong resolution are findings. Whatever else stops an answer leaves its item
 unmeasured: an empty answer, a lost connection or a busy provider says nothing about a declaration.
+An account without credit needs attention, but does not fail this check or send a duplicate alert.
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ from pydantic import BaseModel
 from krepis import router
 from krepis.llm_config import provider_transport
 from krepis.llm_errors import http_status_of
+from krepis.model_probe import error_reason
 from krepis.model_registry import (
     Registry,
     entry_declares_capability,
@@ -226,7 +228,7 @@ def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbe
     try:
         text = ask(spec, QUESTION, timeout=settings.request_timeout_s).text
     except Exception as exc:
-        if http_status_of(exc):
+        if error_reason(exc)[0] != "payment_required" and http_status_of(exc):
             raise Finding(f"the direct route did not answer: {cause(exc)}") from exc
         raise
     if not (text or "").strip():
@@ -263,7 +265,10 @@ def examine(settings: RouterProbeSettings, run_id: str, stop: float) -> tuple[Ac
         except Finding as exc:
             account.find(item, str(exc), failing=True)
         except Exception as exc:  # noqa: BLE001 - no answer to grade: recorded as unmeasured
-            account.unmeasured(item, cause(exc))
+            if error_reason(exc)[0] == "payment_required":
+                account.find(item, "the provider account has no credit, so this was not checked")
+            else:
+                account.unmeasured(item, cause(exc))
         else:
             account.ok(item)
 
