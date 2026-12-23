@@ -973,3 +973,17 @@ def test_missing_slot_record_ages_the_lag_and_pages_instead_of_crashing_the_swap
     envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
     assert envelope["status"] == "error" and "slot_record_unreadable: NoSuchKey" in envelope["summary"]
     assert json.loads((root / promote.LAG_STATE).read_text())["since"] == 0.0
+
+
+def test_an_unknown_verdict_runs_again_after_retry_s_while_pass_and_fail_stand():
+    """Only a pass or a fail is reused for the same inputs and runner. An unknown (a router refusal,
+    a harness fault) is carried for RETRY_S from when it was reached, then the slot benches again."""
+    last = {"inputs_sha256": "i", "runner_version": "r", "at": 1000.0}
+    for verdict in ("pass", "fail"):
+        assert slot.reusable({**last, "verdict": verdict}, "i", 1000.0 + 10 * slot.RETRY_S, runner_version="r")
+    unknown = {**last, "verdict": "unknown"}
+    assert slot.reusable(unknown, "i", 1000.0 + slot.RETRY_S - 1, runner_version="r")
+    assert not slot.reusable(unknown, "i", 1000.0 + slot.RETRY_S, runner_version="r")
+    # New inputs or a new runner always bench again.
+    assert not slot.reusable({**last, "verdict": "pass"}, "j", 1000.0, runner_version="r")
+    assert not slot.reusable({**last, "verdict": "pass"}, "i", 1000.0, runner_version="s")
