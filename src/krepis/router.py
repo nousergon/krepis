@@ -56,7 +56,7 @@ import os
 import re
 import sys
 import urllib.parse
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, cast, get_args
 
@@ -3150,6 +3150,16 @@ def resolve_agent_structured(name: str) -> dict[str, object]:
     return answer
 
 
+def agent_command(argv: Sequence[str], flags: Sequence[str]) -> list[str]:
+    """The router's argv with the lane's flags, unchanged, right after ``exec``. Refused when
+    the argv sets one of them itself, because one of the two would silently lose."""
+    options = {f.partition("=")[0] for f in flags if f.startswith("-")}
+    if "exec" not in argv or options & {a.partition("=")[0] for a in argv}:
+        raise ValueError("lane argv has no exec subcommand or already sets one of the lane's flags")
+    at = list(argv).index("exec") + 1
+    return [*argv[:at], *flags, *argv[at:]]
+
+
 def run_agent(name: str, prompt: str, *, cwd: Path | None = None,
               deadline_s: float = 300.0) -> "AgentResult":
     """Run a resolved subscription target as the calling lane user.
@@ -3422,6 +3432,26 @@ def _messages_cli(argv: list[str], stdin: str) -> int:
     return 0
 
 
+def _agent_command_cli(argv: list[str]) -> int:
+    """Print a resolved agent command with the caller's flags."""
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(prog="python3 -m krepis.router agent-command")
+    _ = parser.add_argument("name")
+    _ = parser.add_argument("--flag", action="append", default=[])
+    args = parser.parse_args(argv)
+    try:
+        answer = resolve_target(cast(str, args.name))
+        if answer["kind"] != "agent":
+            raise ValueError("target is not an agent")
+        command = agent_command(cast("Sequence[str]", answer["argv"]), cast("list[str]", args.flag))
+        print(json.dumps({"registry_id": answer["registry_id"], "argv": command, "prompt": answer["prompt"]}))
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        print("krepis.router agent-command: " + " ".join(str(exc).splitlines()), file=sys.stderr)
+        return 2
+    return 0
+
+
 def _cli() -> None:
     """Entry point for ``python3 -m krepis.router``."""
     if len(sys.argv) < 2:
@@ -3429,6 +3459,7 @@ def _cli() -> None:
         print("  resolve <group> [--json]  — print first healthy model for group", file=sys.stderr)
         print("  resolve-shell-env <group> — print KEY=value lines for `eval` (shell consumers)", file=sys.stderr)
         print("  resolve-target <name>     — JSON for a plan, API model/group (kind api) or agent CLI (kind agent)", file=sys.stderr)
+        print("  agent-command <name> [--flag F ...] — JSON for an agent's final argv and prompt channel", file=sys.stderr)
         print("  messages <plan>           — one Messages call on a native credit route (request JSON on stdin)", file=sys.stderr)
         print("  plans                     — list paid plans and the registry name serving each", file=sys.stderr)
         print("  groups                    — list all model groups", file=sys.stderr)
@@ -3439,6 +3470,9 @@ def _cli() -> None:
 
     if cmd == "resolve-shell-env":
         _resolve_shell_env(sys.argv[2:])
+
+    elif cmd == "agent-command":
+        sys.exit(_agent_command_cli(sys.argv[2:]))
 
     elif cmd == "resolve-target":
         if len(sys.argv) < 3:
