@@ -268,6 +268,20 @@ def test_retention_failure_is_counted_never_raised(settings, error):
     assert image.retain(run, podman=settings.podman, ref=PIN.ref, keep=frozenset()) == 1
 
 
+def test_a_release_config_that_is_not_yaml_is_config_release_unreadable(tmp_path):
+    release = tmp_path / "releases" / "release-id" / "agent"
+    release.mkdir(parents=True)
+    config = release / "config.yaml"
+    config.write_text("a: [", encoding="utf-8")
+    (release / image.ROLE_BRIEF).write_bytes(base.ROLE)
+
+    with pytest.raises(image.ImageRefused) as refused:
+        image.read_release(config)
+
+    assert refused.value.code == "config_release_unreadable"
+    assert str(refused.value) == "config_release_unreadable: ParserError"
+
+
 def test_unreadable_release_is_a_reason_code_without_its_text(candidate, tmp_path, settings):
     def unreadable():
         return image.read_release(tmp_path / "missing" / "config.yaml")
