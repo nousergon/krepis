@@ -31,7 +31,7 @@ class ClientError(Exception):
     """botocore's shape: the S3 error code under `response['Error']['Code']`."""
 
     def __init__(self, code: str) -> None:
-        super().__init__(f"{code} for s3://secret-bucket/secret-key")
+        super().__init__(f"{code} for bucket secret-bucket key secret-key")
         self.response = {"Error": {"Code": code}}
 
 
