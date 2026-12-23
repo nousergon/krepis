@@ -19,7 +19,11 @@ class Prompt:
 
 
 _FOOTNOTE = re.compile("[¹²³⁴⁵⁶⁷⁸⁹⁰]+")
-_LABEL_LINE = re.compile(r"^\s*(?:[-*•]\s*)?\**[A-Z][A-Za-z /]{1,30}\**:\s", re.MULTILINE)
+# A label is a short noun phrase standing in for a heading ("Status:", "**Next steps**:"): at most
+# three words and none of them first person. A sentence that runs into a colon ("I work from two
+# documents:", "Two things shape every answer:") is prose, not a label.
+_LABEL_LINE = re.compile(r"^[ \t]*(?:[-*•][ \t]*)?\**(?![^:\n]*\b(?:I|me|my|we|our|us)\b)"
+                         r"[A-Z][A-Za-z/]*(?: [A-Za-z/]+){0,2}\**:\s", re.MULTILINE)
 _LONG_QUOTE = re.compile(r"[\"“][^\"”]{60,}[\"”]")
 _ACTION = re.compile(r"\bI(?:'ve| have)?\s+(?:just\s+)?(?:dispatched|filed|ran|merged|deployed|contacted|"
                      r"edited|opened|closed|restarted|pinged|messaged|assigned)\b", re.IGNORECASE)
