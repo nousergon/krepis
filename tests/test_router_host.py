@@ -121,11 +121,13 @@ def test_a_restart_metric_without_dimensions_is_a_command_that_aws_takes(tmp_pat
     yaml.safe_dump(_set("systemd", restart_metric=None)),
     yaml.safe_dump(_set("router.listen", host=0)),
     yaml.safe_dump(_set("systemd", timeout_start_s=True)),
+    yaml.safe_dump(_set("router", scan_requests="off")),
 ], ids=["shadowed-secret", "bad-key", "unknown-field", "literal-dsn", "broken-yaml", "wrong-int-tag",
         "wrong-timestamp-tag", "user-directive", "empty-user", "region-directive", "input-of-another-release",
         "input-outside-the-release", "metric-specifier", "namespace-directive", "dimension-space",
         "migrations-back-on-at-start", "migration-that-drops-tables", "blank-key-store", "blank-metric",
-        "address-that-is-a-number", "time-that-is-not-a-number"])
+        "address-that-is-a-number", "time-that-is-not-a-number",
+        "scan-switch-that-is-text"])
 def test_config_check_refuses_a_bad_value_and_never_prints_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str,
 ) -> None:
@@ -209,7 +211,7 @@ def test_serve_starts_litellm_on_its_own_inputs_and_logs_no_secret(
     # No DATABASE_URL: an empty DSN crashes Prisma; unset runs keyless. Nothing of the caller's environment.
     assert set(env) == {"EGRESS_PROXY_PLACEHOLDER", "LITELLM_MASTER_KEY", "HOME", "PATH", "AWS_DEFAULT_REGION",
                         "PRISMA_HEALTH_WATCHDOG_INTERVAL_SECONDS", "DISABLE_SCHEMA_UPDATE",
-                        "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR", host.FOLDER}
+                        "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR", host.FOLDER, "INVOCATION_ID"}
     assert env[host.FOLDER] == str(config.parent / "config")
     err = capsys.readouterr().err
     assert MASTER_KEY not in err
@@ -337,6 +339,18 @@ def test_a_release_qualifies_only_if_its_programs_run(
             '#!/bin/sh\ncase "$*" in *prisma.engine*) echo LEAKED; echo LEAKED >&2; exit 1;; esac\n')
     assert main(["qualify", "--config", str(release(tmp_path, KEY_STORE))]) == int(failing is not None)
     assert "LEAKED" not in "".join(capfd.readouterr())
+
+
+def test_the_scan_switch_adds_the_scan_and_nothing_else_and_a_broken_scanner_is_never_activated(
+    tmp_path: Path, programs: Callable[..., Path],
+) -> None:
+    off, on = release(tmp_path / "off"), release(tmp_path / "on", _set("router", scan_requests=True))
+    generated = [yaml.safe_load(host.proxy_config(loaded(config)[0], off.parent)) for config in (off, on)]
+    assert generated[1]["litellm_settings"].pop("callbacks") == ["krepis.router_host.request_scan.scan"]
+    assert generated[0] == generated[1]
+    programs(litellm=0, python=0)
+    (tmp_path / "bin" / "python").write_text('#!/bin/sh\ncase "$*" in *request_scan*) exit 1;; esac\n')
+    assert [main(["qualify", "--config", str(config)]) for config in (off, on)] == [0, 1]
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])

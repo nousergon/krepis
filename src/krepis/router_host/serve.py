@@ -58,6 +58,8 @@ READY_POLL_S = 1.0
 #: In litellm's environment: the release folder it was started from, which `report` reads back from the
 #: process. The environment does not say: releases with one lock share it.
 FOLDER = "KREPIS_ROUTER_FOLDER"
+#: litellm imports it by name; it can't be imported here, because only litellm's environment has litellm.
+SCAN = "krepis.router_host.request_scan"
 REPORT_TIMEOUT_S = 30
 #: Fails unless the generated client loads and its engine runs. An import alone passes with no engine.
 PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.utils import ensure;"
@@ -149,6 +151,8 @@ def proxy_config(router: Router, folder: Path) -> str:
     deployments = cast("list[dict[str, dict[str, object]]]", config["model_list"])
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
+    if router.scan_requests:
+        cast("dict[str, object]", config["litellm_settings"])["callbacks"] = [f"{SCAN}.scan"]
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
@@ -168,6 +172,8 @@ def qualify(router: Router, folder: Path) -> None:
     env, python = _litellm_environment(router), str(VENV / "bin" / "python")
     _run("check_litellm", [str(VENV / "bin" / "litellm"), "--version"], env)
     _run("check_litellm_config", [python, "-I", "-c", LITELLM_LOADS], env, given=config)
+    if router.scan_requests:
+        _run("check_request_scan", [python, "-I", "-m", SCAN], env)
     if router.secrets.database_url is not None:
         _run("check_prisma_engine", [python, "-I", "-c", PRISMA_ENGINE], env)
         _run("check_prisma_cli", [str(VENV / "bin" / "prisma"), "--version"], env)
@@ -212,6 +218,7 @@ def serve(router: Router, folder: Path, *, fetch: Callable[[str], str] | None = 
         **_litellm_environment(router),
         "DISABLE_SCHEMA_UPDATE": "true",  # migrate has done it
         FOLDER: str(folder),
+        "INVOCATION_ID": RUN_ID,  # request_scan logs from inside litellm
         **secrets,
     }
     litellm = str(VENV / "bin" / "litellm")
