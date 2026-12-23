@@ -26,12 +26,7 @@ has no value (``feedback_no_silent_fails``).
 
 from __future__ import annotations
 
-from typing import Any, Callable, List, Optional, cast
-
-try:  # TypedDict with total=False on 3.9 lives in typing
-    from typing import TypedDict
-except ImportError:  # pragma: no cover - py<3.8 unsupported anyway
-    from typing_extensions import TypedDict  # type: ignore
+from typing import Any, Callable, List, Optional, TypedDict, cast
 
 
 class SearchEvent(TypedDict):

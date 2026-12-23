@@ -25,7 +25,7 @@ _PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
 def _pyproject_field(field: str) -> str:
     """Read a top-level ``field = "..."`` from pyproject.toml's [project].
 
-    Stdlib-free + Python-3.9-safe single regex (no tomllib import); the
+    A single regex; the
     file ships exactly one top-level ``version``/``description`` line.
     """
     text = _PYPROJECT.read_text()

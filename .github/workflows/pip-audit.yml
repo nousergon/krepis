@@ -27,7 +27,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
-          python-version: "3.13"
+          python-version: "3.12"
 
       - name: Install pip-audit
         run: pip install pip-audit
@@ -38,24 +38,4 @@ jobs:
         # not the toolchain). Any vulnerability in a runtime dep fails
         # the workflow; add `--ignore-vuln <ID>` here with a reason
         # comment if a transitive dep has no fix release available.
-        #
-        # Ignored advisories:
-        #
-        # PYSEC-2026-141, PYSEC-2026-1999, PYSEC-2026-1998,
-        # PYSEC-2026-1994, PYSEC-2026-1996 (urllib3, <=2.6.3 on the
-        # resolved path): krepis's Python floor is 3.9 (the EC2
-        # always-on micro instance — see pyproject.toml
-        # `requires-python`), and botocore pins
-        # `urllib3<1.27,>=1.25.4` for `python_version < "3.10"`. That
-        # cap makes the pinned 1.26.x line the only urllib3 reachable
-        # under boto3 on 3.9; none of these advisories have a fix
-        # released within the 1.x line (fixes land only in 2.5.0+/
-        # 2.7.0). Revisit when botocore lifts the 3.9 urllib3 cap or
-        # krepis raises its Python floor.
-        #
-        # PYSEC-2026-2275 (requests, <2.33.0): local-attacker temp-file
-        # predictability in `requests.utils.extract_zipped_paths()`,
-        # which krepis does not call. Fix version 2.33.0 is not yet
-        # published on PyPI (latest is 2.32.5) — no upgrade is
-        # currently possible. Revisit once 2.33.0 ships.
-        run: pip-audit --strict --ignore-vuln PYSEC-2026-141 --ignore-vuln PYSEC-2026-1999 --ignore-vuln PYSEC-2026-1998 --ignore-vuln PYSEC-2026-1994 --ignore-vuln PYSEC-2026-1996 --ignore-vuln PYSEC-2026-2275 .
+        run: pip-audit --strict .

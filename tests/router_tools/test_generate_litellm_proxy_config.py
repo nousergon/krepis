@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import get_args
 
@@ -687,7 +686,6 @@ def test_a_long_prompt_and_a_cache_write_are_not_priced_at_the_standard_rate(tmp
         "cache_creation_input_token_cost": 2.5, "cache_creation_input_token_cost_above_272k_tokens": 5}
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="litellm is older there, and the router host has 3.12")
 @pytest.mark.parametrize("above", get_args(LongPrompt.model_fields["above_tokens"].annotation))
 def test_litellm_charges_the_long_price_from_every_length_that_a_row_can_state(tmp_path, above):
     """litellm reads the length from the name of a setting, and ignores a length it does not know."""
