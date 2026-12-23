@@ -51,10 +51,11 @@ WITH router AS MATERIALIZED (
       AND "startTime" < (SELECT max(read_to) FROM usage_days) AT TIME ZONE 'UTC'
 ), calls AS (
     SELECT 'router' AS source, started_at, true AS counted, false AS unrecorded,
-           coalesce(caller ->> 'callsite_id', (
-               SELECT substr(tag, 10) FROM jsonb_array_elements_text(
+           coalesce(nullif(caller ->> 'callsite_id', ''), (
+               SELECT nullif(substr(tag, 10), '') FROM jsonb_array_elements_text(
                    CASE jsonb_typeof(request_tags) WHEN 'array' THEN request_tags ELSE '[]' END) tag
-               WHERE tag LIKE 'callsite:%%' LIMIT 1)) AS callsite,
+               WHERE tag LIKE 'callsite:%%' LIMIT 1),
+               metadata ->> 'user_api_key_alias') AS callsite,
            model,
            CASE status WHEN 'success' THEN true WHEN 'failure' THEN false END AS ok,
            caller ->> 'run_id' AS run_id,
