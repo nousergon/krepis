@@ -148,6 +148,68 @@ def edge(tmp_path, store, monkeypatch):
     return edge
 
 
+@pytest.fixture
+def refused_path(monkeypatch, store):
+    requests, responses = [], []
+
+    class Connection:
+        def __init__(self, host, port, *, timeout):
+            self.address = host, port, timeout
+
+        def request(self, method, path, *, headers):
+            requests.append((self.address, method, path, headers))
+
+        def getresponse(self):
+            status = responses.pop(0)
+            if status is None:
+                raise TimeoutError(store["/example/alpha"])
+            return SimpleNamespace(status=status)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(edge_secrets.http.client, "HTTPSConnection", Connection)
+    return "https://edge.invalid/admin", requests, responses
+
+
+@pytest.mark.parametrize("status", [200, 302, 404, 500])
+def test_an_admin_path_that_answers_a_consumer_fails_the_run(edge, refused_path, capfd, status):
+    url, requests, responses = refused_path
+    responses.append(status)
+    assert edge(refused_url=url) == 2
+    assert len(requests) == 1
+    assert edge.settled()
+    assert {"step": "refused_path", "status": status, "consumer": "alpha"}.items() <= _path_record(capfd).items()
+
+
+def _path_record(capfd):
+    return next(record for line in capfd.readouterr().err.splitlines()
+                if (record := json.loads(line)).get("step") == "refused_path")
+
+
+def test_an_edge_that_does_not_answer_on_the_refused_path_fails_the_run(edge, refused_path, capfd):
+    url, requests, responses = refused_path
+    responses.append(None)
+    assert edge(refused_url=url) == 2
+    assert len(requests) == 1 and _path_record(capfd)["status"] is None
+
+
+def test_the_token_never_reaches_the_log_of_the_refused_path(edge, refused_path, store, capfd):
+    url, requests, responses = refused_path
+    edge.configure(refused_url=url)
+    assert edge_secrets.main(["--config", str(edge.path), "--check"]) == 0
+    assert not requests
+    responses.extend([403, 401])
+    assert edge(refused_url=url) == 0
+    assert edge(refused_url=url) == 0 and not edge.calls  # probe even when reload was unnecessary
+    assert requests == [(("edge.invalid", None, 10), "GET", "/admin",
+                         {"Authorization": "Bearer " + store["/example/alpha"]})] * 2
+    output = capfd.readouterr()
+    assert all(token not in output.out + output.err for token in store.values())
+    records = [json.loads(line) for line in output.err.splitlines()]
+    assert [record["status"] for record in records if record.get("step") == "refused_path"] == [403, 401]
+
+
 def refusal(capfd, store):
     """The last log line of a refused run. The whole output holds no secret and no foreign text."""
     output = "".join(capfd.readouterr())
