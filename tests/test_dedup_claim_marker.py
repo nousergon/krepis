@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import threading
+import tomllib
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,11 +14,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from botocore.exceptions import ClientError
 from packaging.requirements import Requirement
-
-try:
-    import tomllib
-except ImportError:  # Python 3.9 and 3.10 use pytest's tomli dependency.
-    import tomli as tomllib
 
 from krepis import _dedup
 

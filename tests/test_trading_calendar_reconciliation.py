@@ -8,10 +8,7 @@ declared coverage range, rather than relying on someone noticing.
 
 ``exchange_calendars`` is a dev-only dependency (see pyproject.toml) — it is
 never installed at runtime, so it does not reach any consumer that
-``pip install``s krepis for an unrelated primitive. It also requires Python
->=3.10, so this module ``importorskip``s on the 3.9 leg of the CI matrix
-(the same pattern already used for the ``litellm`` cap in ``dev`` deps) and
-runs for real on the other four declared interpreters.
+``pip install``s krepis for an unrelated primitive.
 
 This test is what actually FOUND the missing July-3rd early closes during
 authoring (day before Independence Day, when July 4 falls Tue-Fri) — they
@@ -21,11 +18,9 @@ from __future__ import annotations
 
 from datetime import time, timedelta
 
-import pytest
+import exchange_calendars as xcals
 
-xcals = pytest.importorskip("exchange_calendars")
-
-from krepis.trading_calendar import (  # noqa: E402
+from krepis.trading_calendar import (
     NYSE_CALENDAR_COVERS_FROM,
     NYSE_CALENDAR_COVERS_THROUGH,
     NYSE_EARLY_CLOSES,
