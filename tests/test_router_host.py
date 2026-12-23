@@ -73,7 +73,18 @@ def _set(section: str, **values: object) -> dict[str, object]:
     return doc
 
 
-UPSTREAM = _set("router", upstreams={PROVIDER: {"address": "https://example.com/v1", "key": "/example/provider"}})
+def _upstreams(upstreams: dict[str, dict[str, object]]) -> dict[str, object]:
+    return _set("router", scan_requests=True, upstreams=upstreams)
+
+
+UPSTREAM = _upstreams({PROVIDER: {"address": "https://example.com/v1", "key": "/example/provider"}})
+
+
+def _limited(**budget: object) -> dict[str, object]:
+    return _upstreams({PROVIDER: {"address": "https://example.com/v1", "key": "/example/provider",
+                                  "budget": {"usd": 10, "per": "1d", **budget}}})
+
+
 KEY_STORE = _set("router.secrets", database_url="/example/router/dsn")
 
 
@@ -128,16 +139,19 @@ def test_a_restart_metric_without_dimensions_is_a_command_that_aws_takes(tmp_pat
     yaml.safe_dump(_set("systemd", timeout_start_s=True)),
     yaml.safe_dump(_set("router", scan_requests="off")),
     yaml.safe_dump(_set("router", environment={host.upstream_key_name(PROVIDER): "LEAKED"})),
-    yaml.safe_dump(_set("router", upstreams={PROVIDER: {"address": "http://LEAKED.example.com", "key": "/x"}})),
-    yaml.safe_dump(_set("router", upstreams={PROVIDER: {"address": "https://a:LEAKED@example.com", "key": "/x"}})),
-    yaml.safe_dump(_set("router", upstreams={PROVIDER: {"address": "https://example.com/v1", "key": "sk-LEAKED"}})),
-    yaml.safe_dump(_set("router", upstreams={"LEAKED_HOST": {"address": "https://example.com/v1", "key": "/x"}})),
+    yaml.safe_dump(_upstreams({PROVIDER: {"address": "http://LEAKED.example.com", "key": "/x"}})),
+    yaml.safe_dump(_upstreams({PROVIDER: {"address": "https://a:LEAKED@example.com", "key": "/x"}})),
+    yaml.safe_dump(_upstreams({PROVIDER: {"address": "https://example.com/v1", "key": "sk-LEAKED"}})),
+    yaml.safe_dump(_upstreams({"LEAKED_HOST": {"address": "https://example.com/v1", "key": "/x"}})),
+    yaml.safe_dump(_limited(usd=0)),
+    yaml.safe_dump(_limited(per="LEAKED")),
 ], ids=["shadowed-secret", "bad-key", "unknown-field", "literal-dsn", "broken-yaml", "wrong-int-tag",
         "wrong-timestamp-tag", "user-directive", "empty-user", "region-directive", "input-of-another-release",
         "input-outside-the-release", "metric-specifier", "namespace-directive", "dimension-space",
         "migrations-back-on-at-start", "migration-that-drops-tables", "blank-key-store", "blank-metric",
         "address-that-is-a-number", "time-that-is-not-a-number", "scan-switch-that-is-text", "shadowed-provider-key",
-        "key-sent-in-the-clear", "key-in-the-address", "literal-provider-key", "upstream-that-is-not-a-host"])
+        "key-sent-in-the-clear", "key-in-the-address", "literal-provider-key", "upstream-that-is-not-a-host",
+        "budget-that-litellm-takes-for-no-limit", "period-that-litellm-cannot-read"])
 def test_config_check_refuses_a_bad_value_and_never_prints_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str,
 ) -> None:
@@ -237,7 +251,7 @@ def test_serve_refuses_an_empty_secret(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_an_upstream_moves_its_own_models_past_the_proxy_and_changes_no_other(tmp_path: Path) -> None:
-    router, folder = loaded(release(tmp_path))
+    router, folder = loaded(release(tmp_path, _set("router", scan_requests=True)))
     before = yaml.safe_load(host.proxy_config(router, folder))
     after = yaml.safe_load(host.proxy_config(Deployment.model_validate(UPSTREAM).router, folder))
     old, new = ({row["model_name"]: row["litellm_params"] for row in config.pop("model_list")} for config in (before, after))
@@ -273,7 +287,7 @@ def test_the_real_litellm_gives_each_kind_of_provider_its_key_and_no_header_of_t
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         address = f"http://127.0.0.1:{server.server_port}/base"
-        config = release(tmp_path, _set("router", upstreams={PROVIDER: {"address": address, "key": "/x"}}))
+        config = release(tmp_path, _upstreams({PROVIDER: {"address": address, "key": "/x"}}))
         _registry(lambda doc, _: doc["models"][0].update(model=model, endpoints={wire: "http://127.0.0.1:9"}))(config.parent)
         generated = yaml.safe_load(host.proxy_config(*loaded(config)))
         monkeypatch.setenv(host.upstream_key_name(PROVIDER), PROVIDER_KEY)
@@ -333,9 +347,54 @@ def test_a_release_whose_provider_has_no_key_is_never_activated(
 
 def test_an_upstream_that_no_model_uses_is_refused(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
     """A misspelled host would leave its models on the proxy, and nobody would see it."""
-    doc = _set("router", upstreams={"provider.example.com": {"address": "https://example.com/v1", "key": "/x"}})
+    doc = _upstreams({"provider.example.com": {"address": "https://example.com/v1", "key": "/x"}})
     assert main(["config", "check", "--config", str(release(tmp_path, doc))]) == 1
     assert "no egress_proxy row names" in capfd.readouterr().err
+
+
+def test_a_provider_is_never_called_with_a_request_that_was_not_scanned(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    doc = _set("router", upstreams={PROVIDER: {"address": "https://example.com/v1", "key": "/x"}})
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(release(tmp_path, doc))])
+    assert "router: upstreams_need_scan_requests" in capfd.readouterr().err
+
+
+def _speaks_anthropic(doc: Any, _: Path) -> None:
+    doc["models"][0]["endpoints"] = {"anthropic": "http://127.0.0.1:9"}
+
+
+def test_one_budget_holds_for_all_models_of_a_host(tmp_path: Path) -> None:
+    config = release(tmp_path, _limited())
+    _registry(_speaks_anthropic)(config.parent)
+    generated = yaml.safe_load(host.proxy_config(*loaded(config)))
+    assert generated["router_settings"]["provider_budget_config"] == {"anthropic": {"budget_limit": 10, "time_period": "1d"}}
+    for row in generated["model_list"]:
+        by_id = row.get("model_info", {}).get("id")
+        assert by_id == (row["model_name"] if row["litellm_params"]["model"].startswith("anthropic/") else None)
+
+
+def _shares_its_wire(doc: Any, folder: Path) -> None:
+    _speaks_anthropic(doc, folder)
+    doc["models"][1]["endpoints"] = doc["models"][0]["endpoints"]
+
+
+def _has_no_price(doc: Any, folder: Path) -> None:
+    _speaks_anthropic(doc, folder)
+    del doc["models"][0]["cost_per_1m_output"]
+
+
+@pytest.mark.parametrize("broken, reason", [
+    (_shares_its_wire, "another host speaks the same one"), (_has_no_price, "no input or output price"),
+], ids=["cost-of-another-host-counts-too", "cost-that-is-never-counted"])
+def test_a_budget_that_litellm_would_count_wrong_is_refused(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], broken: Callable[[Any, Path], None], reason: str,
+) -> None:
+    config = release(tmp_path, _limited())
+    _registry(broken)(config.parent)
+    assert main(["config", "check", "--config", str(config)]) == 1
+    assert reason in capfd.readouterr().err
 
 
 def _missing(folder: Path) -> None:
@@ -563,7 +622,7 @@ def running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callabl
         while listens and not host._listens(proxy.pid, port):
             time.sleep(0.05)
         upstreams = {PROVIDER: {"address": "https://example.com/v1", "key": "/x"}} if upstream_key else {}
-        return proxy.pid, release(tmp_path, _set("router", listen={"host": "0.0.0.0", "port": port}, upstreams=upstreams))
+        return proxy.pid, release(tmp_path, _set("router", listen={"host": "0.0.0.0", "port": port}, scan_requests=True, upstreams=upstreams))
 
     yield start
     for proxy in started:

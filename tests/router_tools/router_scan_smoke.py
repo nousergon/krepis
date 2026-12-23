@@ -1,7 +1,9 @@
-"""Send a planted secret through the real litellm of the published lock, started by `serve`, to a fake provider.
+"""Send a planted secret through the real litellm of the published lock, started by `serve`, to a fake
+provider, and spend that provider's budget.
 
-A new litellm that moves the hook, or a route past it, would send secrets on without an error, and shows
-nowhere else: the test suite's own environment has an older litellm without its proxy.
+A new litellm that moves the hook, or a route past it, would send secrets on without an error, and one that
+counts cost under another name would go on past a budget. Neither shows elsewhere: the test suite's own
+environment has an older litellm without its proxy.
 """
 import atexit
 import json
@@ -18,7 +20,7 @@ import requests
 import yaml
 from backports import zstd
 
-from krepis.router_host.serve import serve
+from krepis.router_host.serve import qualify, serve
 from krepis.router_host.settings import Router
 
 SECRET = "sk-ant-api03-" + "planted" * 3
@@ -32,6 +34,10 @@ ANSWER = {"id": "x", "model": "m", "object": "chat.completion", "created": 1, "c
           "output": [], "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}], "tools": [],
           "tool_choice": "auto", "parallel_tool_calls": True,
           "usage": {"prompt_tokens": 1, "completion_tokens": 1, "input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+#: What an Anthropic model answers, at two dollars.
+ANTHROPIC = {"id": "x", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn", "stop_sequence": None,
+             "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1, "output_tokens": 1}}
+LIMITED = "limited.example.com"
 SAID = f"use {SECRET} here"
 TOOL = {"type": "function", "function": {"name": "f", "description": SAID, "parameters": {"type": "object"}}}
 CHAT = {"model": "one", "tools": [TOOL], "messages": [
@@ -65,7 +71,7 @@ class Provider(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self):  # litellm also asks for models when it starts
-        text = json.dumps(ANSWER).encode()
+        text = json.dumps(ANTHROPIC if self.path == "/v1/messages" else ANSWER).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(text)))
@@ -89,6 +95,7 @@ def start(root, environment):
     router = Router.model_validate({
         "user": "x", "path": os.environ["PATH"].split(":"), "venv": "/x", "region": "us-east-1",
         "listen": {"host": "127.0.0.1", "port": port}, "secrets": {"master_key": "/x/key"}, "scan_requests": True,
+        "upstreams": {LIMITED: {"address": provider, "key": "/x/limited", "budget": {"usd": 3, "per": "1d"}}},
         "inputs": {"registry": "models.yaml", "provider_rpm": "rpm.json", "proxy_settings": "settings.json"},
         "environment": {"OPENAI_API_KEY": "x", "ANTHROPIC_API_KEY": "x", **environment}})
     started = []
@@ -98,6 +105,8 @@ def start(root, environment):
         started.append(subprocess.Popen([sys.executable, "-c", START, provider, *argv[1:]], env=env, stdout=log, stderr=log))
         atexit.register(started[0].kill)
 
+    if not environment:
+        qualify(router, root, fetch=lambda _name: "sk-smoke-master")
     serve(router, root, fetch=lambda _name: "sk-smoke-master", execve=execve)
     address = f"http://127.0.0.1:{port}"
     for _ in range(120):
@@ -116,7 +125,10 @@ provider = f"http://127.0.0.1:{server.server_port}"
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     os.environ["RUNTIME_DIRECTORY"] = folder
-    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"]}, "models": [
+    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "models": [
+        *({"id": name, "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
+           "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
+           "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
         {"id": "one", "provider": "openai", "model": "m", "status": "active", "route": "egress_proxy", "api_base": provider,
          "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}]}))
     for name in ("rpm.json", "settings.json"):
@@ -140,9 +152,23 @@ with tempfile.TemporaryDirectory() as folder:
     check(query.status_code == 403 and not received, "nothing that was refused reached the provider")
     models = requests.get(f"{address}/backend-api/codex/models", params={"client_version": "1"}, headers=CHATGPT, timeout=60)
     check(models.status_code == 200 and "data" in models.json(), "Codex gets its list of models")
+    ask = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 9}
+    for model, served in (("two", True), ("three", True), ("two", False), ("three", False), ("med", True), ("one", True)):
+        received.clear()
+        answer = requests.post(f"{address}/v1/chat/completions", json={"model": model, **ask}, headers=MASTER, timeout=60)
+        check((answer.status_code, len(received)) == ((200, 1) if served else (429, 0)),
+              f"{model}, when two and three share $3: {answer.status_code}")
+        time.sleep(1)  # litellm adds the cost up after it has answered
+    received.clear()
+    known = requests.get(f"{address}/v1/model/info", headers=MASTER, timeout=60).json()["data"]
+    for name in (row["model_info"]["id"] for row in known):  # one of them falls back to "one"
+        requests.post(f"{address}/v1/chat/completions", json={"model": name, **ask}, headers=MASTER, timeout=60)
+    check(received and not any(f'"{name}"' in body for body in received for name in ("two", "three")),
+          "a deployment's id is no way past the budget")
     router.terminate()
     router.wait()
     router, address = start(root, {"KREPIS_DLP_DISABLED": "1"})
+    received.clear()
     answer = requests.post(f"{address}/v1/chat/completions", json=CHAT, headers=MASTER, timeout=60)
     check(answer.status_code == 503 and not received, "nothing is sent while the scan does not work")
     router.terminate()

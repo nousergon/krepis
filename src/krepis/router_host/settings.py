@@ -11,7 +11,9 @@ from pydantic import (
     PositiveInt,
     StringConstraints,
     field_validator,
+    model_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.host_units import Deploy
@@ -59,6 +61,16 @@ class Secrets(StrictModel):
     )
 
 
+class Budget(StrictModel):
+    """litellm sends nothing more to the provider once its answers have cost *usd* in the period. It adds up
+    a cost when the answer is complete, so calls under way can go past the limit. It keeps the sum in
+    memory: a restart of the router starts it again from zero. The provider's own limit is the hard one."""
+
+    usd: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+    per: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*(h|d|mo)$")] = Field(
+        description="Hours, days or months, from the start of the router or the first answer after the last period.")
+
+
 class Upstream(StrictModel):
     """A provider that litellm calls itself, instead of the egress proxy."""
 
@@ -66,6 +78,7 @@ class Upstream(StrictModel):
         pattern=r"^(https://[a-z0-9.-]+|http://127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9_.-]+)*$")] = Field(
         description="What litellm calls, with any path that the proxy put before litellm's own.")
     key: ParameterName = Field(description="SSM name of the provider's key.")
+    budget: Budget | None = Field(default=None, description="One limit for all models of the host.")
 
 
 class Inputs(StrictModel):
@@ -103,6 +116,12 @@ class Router(StrictModel):
         if shadowed:
             raise ValueError(f"environment may not set {', '.join(shadowed)}; serve sets them")
         return value
+
+    @model_validator(mode="after")
+    def _upstreams_are_scanned(self) -> Router:
+        if self.upstreams and not self.scan_requests:
+            raise PydanticCustomError("upstreams_need_scan_requests", "upstreams needs scan_requests: true")
+        return self
 
 
 class RestartMetric(StrictModel):

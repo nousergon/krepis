@@ -69,9 +69,10 @@ PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.uti
                  " ensure(BINARY_PATHS.query_engine)")
 #: Fails on a deployment litellm refuses. The proxy itself drops such a deployment, and every alias
 #: that points at it, and starts without them.
-LITELLM_LOADS = ("import sys, yaml; from litellm import Router; config = yaml.safe_load(sys.stdin);"
-                 " Router(model_list=config['model_list'], ignore_invalid_deployments=False,"
-                 " **config['router_settings'])")
+#: In an event loop, as the proxy does it: litellm needs one for a budget.
+LITELLM_LOADS = """import asyncio, sys, yaml; from litellm import Router; config = yaml.safe_load(sys.stdin)
+async def load(): Router(model_list=config['model_list'], ignore_invalid_deployments=False, **config['router_settings'])
+asyncio.run(load())"""
 
 
 class Refused(Exception):
@@ -148,6 +149,33 @@ def upstream_key_name(host: str) -> str:
     return UPSTREAM_KEY + host.upper().replace("-", "__").replace(".", "_")
 
 
+def _limit_spend(router: Router, config: dict[str, object]) -> None:
+    """Give litellm the budgets of the upstreams that have one. It adds up cost by provider name, which is
+    the wire a row speaks and not its host, and its limit for a deployment would count each model alone.
+    So a host can have a budget only if no other host speaks its wire."""
+    rows = cast("list[dict[str, dict[str, object]]]", config["model_list"])
+    wires = [str(row["litellm_params"]["model"]).split("/")[0] for row in rows]
+    budgets: dict[str, dict[str, object]] = {}
+    for host, upstream in router.upstreams.items():
+        if upstream.budget is None:
+            continue
+        key = f"os.environ/{upstream_key_name(host)}"
+        spoken = {wire for wire, row in zip(wires, rows) if row["litellm_params"]["api_key"] == key}
+        for wire, row in zip(wires, rows):
+            if wire not in spoken:
+                continue
+            params = row["litellm_params"]
+            if params["api_key"] != key or len(spoken) > 1:
+                raise Refused(f"{host} can't have a budget: it speaks two wires, or another host speaks the same one")
+            if not (params.get("input_cost_per_token") and params.get("output_cost_per_token")):
+                raise Refused(f"{host} can't have a budget: a model of it has no input or output price")
+            # litellm also takes a deployment's id as a model, and no budget holds for that. A model's name wins.
+            row["model_info"] = {"id": row["model_name"]}
+            budgets[wire] = {"budget_limit": upstream.budget.usd, "time_period": upstream.budget.per}
+    if budgets:
+        cast("dict[str, object]", config["router_settings"])["provider_budget_config"] = budgets
+
+
 def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ()) -> str:
     """The proxy config that the files in *folder* generate, *without* the models of these upstreams."""
     inputs = router.inputs
@@ -165,6 +193,7 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     deployments = cast("list[dict[str, dict[str, object]]]", config["model_list"])
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
+    _limit_spend(router, config)
     if router.scan_requests:
         cast("dict[str, object]", config["litellm_settings"])["callbacks"] = [f"{SCAN}.scan"]
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
