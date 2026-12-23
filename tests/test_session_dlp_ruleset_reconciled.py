@@ -35,15 +35,11 @@ import os
 import random
 import re
 import string
+import tomllib
 
 import pytest
 
 import krepis.session_dlp as session_dlp
-
-try:  # 3.11+
-    import tomllib
-except ImportError:  # pragma: no cover - 3.9/3.10 legs; tomli ships with pytest there
-    import tomli as tomllib  # type: ignore[no-redef]
 
 #: Exactly the reconciled rule set. Adding or removing a rule is a change to a
 #: security control in four repos at once, so it has to be made here on purpose.

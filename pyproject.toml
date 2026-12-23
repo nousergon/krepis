@@ -4,20 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "krepis"
-version = "0.59.211"
+version = "0.59.212"
 description = "krepis (Greek κρηπίς — the foundation a structure stands on): general-purpose Python primitives for production data and LLM pipelines on AWS — logging, SSM secrets, Telegram/SNS/Web Push alerts, bounded-backoff HTTP retry, S3 writer locks, the Anthropic payload chokepoint, LLM cost telemetry, the LLM-as-judge transport core, trading-calendar/date helpers, and EC2-spot/SSM resilience."
 readme = "README.md"
-# EC2 still runs Python 3.9 on the always-on micro instance, so PEP 604
-# union syntax (``str | None``) is deferred via ``from __future__ import
-# annotations`` and eval_type_backport on 3.9.
-requires-python = ">=3.9"
+# The fleet runs 3.12. The trading host is the one that still runs 3.11; when it moves, this becomes >=3.12.
+requires-python = ">=3.11"
 authors = [{ name = "Brian McMahon" }]
 license = { text = "MIT" }
 keywords = ["aws", "ssm", "telemetry", "pipeline", "alerts", "trading-calendar"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Operating System :: OS Independent",
     "Typing :: Typed",
 ]
@@ -26,11 +25,6 @@ dependencies = [
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "requests>=2.31",
-    # Pydantic V2 evaluates field annotations at class-construction time;
-    # on Python 3.9 it cannot eval PEP 604 union syntax even under
-    # ``from __future__ import annotations``. eval_type_backport is the
-    # backport Pydantic's own error message points to. 3.10+ is native.
-    "eval_type_backport>=0.2.0; python_version < '3.10'",
 ]
 
 [project.urls]
@@ -122,30 +116,14 @@ dev = [
     "krepis[anthropic]",
     "pytest>=7.0",
     # krepis.agent_slot.deployment types its deploy section with nousergon_lib.host_deploy, so
-    # typing and the agent-slot render tests need it. nousergon-lib requires Python 3.10.
-    "nousergon-lib[github_app]>=0.124.286; python_version >= '3.10'",
+    # typing and the agent-slot render tests need it.
+    "nousergon-lib[github_app]>=0.124.286",
     "pytest-cov>=4.0",
     "moto>=5.0",
     "psutil>=6",
     # tests/test_llm_usage.py runs the packaged SQL on a real PostgreSQL server.
     "psycopg2-binary>=2.9.10",
-    # litellm 1.97.0 cannot be imported under Python 3.10: its `LiteLLM_Params`
-    # model carries a forward reference to `ChatCompletionReasoningSummaryTextBlock`
-    # that pydantic cannot resolve there, and every `krepis.router` group
-    # resolution raises `PydanticUserError` at litellm/router.py:7525. It is
-    # Python-version-dependent, not dependency-dependent: measured
-    # 2026-08-16 on 3.10 with litellm 1.97.0 against openai 2.54.0 AND 1.109.1,
-    # pydantic 2.13.4 AND 2.11.10 -- 9 failures in all four combinations, while
-    # the identical set passes on 3.12. 1.96.0 is the last release that imports
-    # on 3.10, and 1.97.0 is the newest that installs there at all, so the cell
-    # is unsatisfiable without this cap.
-    #
-    # 3.9 already resolves below the cap on its own; this makes 3.10 match it
-    # rather than dropping a declared interpreter to make CI quiet
-    # (alpha-engine-config-I7464). Remove when a litellm release supporting
-    # 3.10 fixes the forward ref.
-    "litellm>=1.0,<1.97; python_version < '3.11'",
-    # litellm 1.109.0 and later are excluded on 3.11+: the router moved its
+    # litellm 1.109.0 and later are excluded: the router moved its
     # fallback walk into `router_python_core`, so the `litellm.router.run_async_fallback`
     # seam tests/test_router_contract_errors.py patches is no longer the one
     # that runs, and the real walk raises `KeyError: 'metadata'` from
@@ -157,7 +135,7 @@ dev = [
     # so this guards the contract seam, not a production outage
     # (alpha-engine-config-I13364). Remove when the seam is re-pointed at the
     # new module and the suite passes on the newest release.
-    "litellm>=1.0,<1.109; python_version >= '3.11'",
+    "litellm>=1.0,<1.109",
     # Validates the router resolve contract against resolve_schema.json.
     # Declared (not merely assumed present) so the contract test RUNS in CI
     # instead of importorskip'ing itself into silence -- an unrun guard is
@@ -170,12 +148,8 @@ dev = [
     # of krepis itself; see trading_calendar.py's module docstring for why
     # the full runtime swap was rejected (pulls numpy/pandas onto every
     # consumer, including Lambdas that install krepis for unrelated
-    # primitives). exchange_calendars 4.x requires Python >=3.10 (measured
-    # against 4.13.2's METADATA), so the reconciliation test
-    # importorskip's on the 3.9 leg of the matrix -- the same pattern
-    # already used for the litellm cap above -- and runs for real on the
-    # other four declared interpreters.
-    "exchange_calendars>=4.0; python_version >= '3.10'",
+    # primitives).
+    "exchange_calendars>=4.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -193,16 +167,7 @@ where = ["src"]
 "krepis.llm_usage" = ["*.sql"]
 
 [tool.uv]
-# uv.lock is the DEV lockfile only: CI (test.yml's 3.9-3.13 matrix) and every
-# consumer install with pip against the ranges above, never from this lock.
-# Dependabot's `uv` updater pins each proposed version EXACTLY and re-locks
-# across every interpreter requires-python admits, so any release that drops
-# 3.9 (pydantic 2.14, requests 2.34.2, pytest 9.1, anthropic 1.13, ...) or
-# crosses the litellm <1.97 py<3.11 cap was unresolvable, and the weekly
-# Dependabot run on main went red (krepis run 38598730004, 2026-10-14).
-# Locking only the interpreters development actually uses ends that without
-# touching requires-python: the 3.9 dashboard box still installs krepis.
-environments = ["python_full_version >= '3.11'"]
+# uv.lock is the DEV lockfile only: CI and every consumer install with pip against the ranges above, never from it.
 # Security floor for the dev lock (alpha-engine-config-I12703). filelock below
 # 4.2.1 carries the advisory krepis-PR266 cleared, and every litellm from
 # 1.104.0 on caps `filelock<4.0`, so Dependabot's minor group (krepis-PR268,
@@ -235,7 +200,7 @@ markers = ["real_stream_transport: exercises the probe's incremental HTTP respon
 # one line with `# pyright: ignore[<rule>]` and say why.
 include = ["src/krepis"]
 # Analysed at the declared floor, where version-specific syntax regressions bite.
-pythonVersion = "3.9"
+pythonVersion = "3.11"
 typeCheckingMode = "strict"
 # Strict mode does not flag an explicit `Any`; this does. A needed `Any` (an
 # untyped SDK object, raw JSON) gets a line-level ignore with a reason.

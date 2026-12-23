@@ -1,8 +1,7 @@
 name: Tests
 
-# pytest matrix across declared Python versions. Required check on PRs to
-# main so a change can't ship before being validated against the floor of
-# declared support (3.9 — the EC2 always-on micro instance).
+# The tests run on the one Python that the fleet runs, 3.12. basedpyright reads the source as 3.11, the oldest
+# version pyproject.toml accepts, so syntax or a library call that 3.11 lacks fails there.
 
 permissions:
   contents: read
@@ -17,15 +16,8 @@ on:
 
 jobs:
   test:
-    name: pytest (py${{ matrix.python-version }})
-    # ubuntu-latest moved to 26.04, which has no Python 3.9 build for
-    # actions/setup-python ("version '3.9' ... was not found for Ubuntu 26.04").
-    # Keep the declared-floor leg on 24.04 so the floor stays tested.
-    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    name: pytest (py3.12)
+    runs-on: ubuntu-latest
     services:
       # tests/test_llm_usage.py runs the packaged SQL here; with CI set it fails rather than skips.
       postgres:
@@ -46,7 +38,6 @@ jobs:
       # (alpha-engine-config-I12504) makes it enforcing. Stdlib only, ~1-2 s.
       # Removed a literal? Lower the ceiling: python3 hardcoded_env_refs.py --update
       - name: Hard-coded environment references (observe, S-04)
-        if: matrix.python-version == '3.12'  # one leg reports; the scan does not depend on the interpreter
         continue-on-error: true
         run: |
           curl -fsSL --retry 3 --retry-delay 2 -o "$RUNNER_TEMP/hardcoded_env_refs.py" \
@@ -54,7 +45,6 @@ jobs:
           python3 "$RUNNER_TEMP/hardcoded_env_refs.py" --repo .
 
       - name: Agent slot publication check
-        if: matrix.python-version == '3.12'
         run: python3 scripts/check_publication.py
 
       # tests/test_spot_bootstrap.py parity-checks the rendered bootstrap
@@ -87,15 +77,12 @@ jobs:
       # `return` — never collected, indistinguishable from passing on every
       # surface this job reports. Fixed here by PR203; this step is the guard
       # for the class. The checker is stdlib-only (ast/pathlib), so it needs
-      # no dependency install — runs once on the py3.9 leg rather than once
-      # per matrix entry, since the finding does not depend on interpreter
-      # version. Script lives in nousergon-lib (policy-shared-code
+      # no dependency install. Script lives in nousergon-lib (policy-shared-code
       # second-adoption: needed immediately by krepis and crucible CI), fetched
       # unpinned into a subdirectory — same pattern nousergon-lib's own
       # action-pin-guard.yml documents: the consumer pins the skeleton, not the
       # script, so a fix to the checker does not wait on a pin bump here.
       - name: Checkout the test-shape guard (nousergon-lib, I10005)
-        if: matrix.python-version == '3.9'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           repository: nousergon/nousergon-lib
@@ -105,13 +92,12 @@ jobs:
           path: .fleet/nousergon-lib
 
       - name: Every test_*/Test* is collectible by pytest (I10005)
-        if: matrix.python-version == '3.9'
         run: python3 .fleet/nousergon-lib/scripts/lint_test_shape.py .
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
 
@@ -143,7 +129,6 @@ jobs:
       # publish.yml attaches these locks to every release. A requirement that cannot resolve, or
       # install by hash, fails here instead of after the version is out.
       - name: Host locks compile and install
-        if: matrix.python-version == '3.12'
         run: |
           set -euo pipefail
           pip install --quiet uv==0.11.32
@@ -152,7 +137,6 @@ jobs:
 
       # The suite's own litellm is older and has no proxy, so only this sees a new one lose the scan or a budget.
       - name: The locked router lets no planted secret through and no call past a budget
-        if: matrix.python-version == '3.12'
         run: |
           set -euo pipefail
           uv venv --quiet --python 3.12 "$RUNNER_TEMP/router"
@@ -166,7 +150,6 @@ jobs:
       # Missing RETURN annotations are not a pyright rule, so ruff's ANN rules run
       # over every source file the PR adds or changes: touch a file, annotate it.
       - name: Type check (basedpyright strict, baseline may only shrink)
-        if: matrix.python-version == '3.12'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
@@ -210,7 +193,6 @@ jobs:
           fi
 
       - name: Smoke-test the installed router tools
-        if: matrix.python-version == '3.9' || matrix.python-version == '3.12'
         env:
           AWS_EC2_METADATA_DISABLED: "true"
         run: |
@@ -224,11 +206,8 @@ jobs:
             --settings "$fixtures/publisher-settings.json" --registry "$fixtures/publishable-registry.yaml" \
             --event-name push --dry-run
           # The extras the router probes' host installs, and nothing the test environment adds.
-          # The pinned openai SDK needs Python 3.10, so that host does too.
-          if [ "${{ matrix.python-version }}" = 3.12 ]; then
-            "$smoke_python" -m pip install --quiet "$GITHUB_WORKSPACE[router-tools,agent-slot-host,openai,anthropic]"
-            "$smoke_python" -I "$GITHUB_WORKSPACE/tests/router_tools/router_probes_smoke.py"
-          fi
+          "$smoke_python" -m pip install --quiet "$GITHUB_WORKSPACE[router-tools,agent-slot-host,openai,anthropic]"
+          "$smoke_python" -I "$GITHUB_WORKSPACE/tests/router_tools/router_probes_smoke.py"
 
       - name: Run pytest
         env:
