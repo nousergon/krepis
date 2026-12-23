@@ -78,7 +78,8 @@ START_TIMEOUT_S = 2 * signed.VERIFY_TIMEOUT_S + signed.PULL_TIMEOUT_S + 4 * 60
 
 def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
             tasks_max: int, config: Path, role: Path, deployment: LiveSettings, umount: str,
-            image_spec: Path, refs: Path | None = None, targets: list[str] | None = None) -> str:
+            image_spec: Path, refs: Path | None = None, targets: list[str] | None = None,
+            proc_unmask: tuple[str, ...] = ()) -> str:
     """The live unit: the image by digest only, its config and role mounted read-only.
 
     It starts at boot (Quadlet's generator honours `[Install]`) and restarts after any exit.
@@ -94,6 +95,8 @@ def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
     name, _, digest = image.rpartition("@")
     if not re.fullmatch(r"[^\s@]+", name) or not swap.DIGEST.fullmatch(digest) or memory_max <= 0 or tasks_max <= 0:
         raise swap.Refused("invalid image digest or qualified service limits")
+    # The manifest's own /proc paths (slot.PROC_UNMASKABLE), the same ones its bench ran with.
+    unmask = f"Unmask={':'.join(proc_unmask)}\n" if proc_unmask else ""
     bindings = ""
     stage = f"ExecStartPre={hook_command(deployment.python, 'image', 'ensure', str(image_spec))}\n"
     if refs is not None and targets:
@@ -118,7 +121,7 @@ UserNS=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.ima
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=all
-Network={network.BRIDGE}
+{unmask}Network={network.BRIDGE}
 Volume={Path(deployment.state).parent}:{Path(deployment.state).parent}:rw
 Volume={config}:{deployment.config_target}:ro
 Volume={role}:{slot.ROLE_DIR}:ro
@@ -257,7 +260,8 @@ class BoxRuntime:
         content = quadlet(image, uid=identity.pw_uid, gid=identity.pw_gid,
                           memory_max=int(limits["MemoryMax"]), tasks_max=int(limits["TasksMax"]),
                           config=image_dir / "config.json", role=role,
-                          deployment=self.deployment, umount=self.settings.umount, image_spec=spec, refs=refs, targets=list(parameter_refs))
+                          deployment=self.deployment, umount=self.settings.umount, image_spec=spec, refs=refs, targets=list(parameter_refs),
+                          proc_unmask=manifest.proc_unmask)
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
         preserve_bundle(self.root, Path(self.deployment.bundle_unit))
         backup_state(Path(self.deployment.state), image_dir / "before.db",

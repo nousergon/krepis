@@ -78,6 +78,7 @@ class Slot:
     secrets: dict[str, str] = field(default_factory=dict)  # target environment variable -> SSM parameter
     prompts: tuple[Prompt, ...] | None = None
     live_secrets: dict[str, str] = field(default_factory=dict)  # live unit only (agent.yaml `live.secrets`)
+    proc_unmask: tuple[str, ...] = ()  # agent.yaml `slot.proc_unmask`, for the bench and the live unit alike
 
 
 def manifest_prompts(raw: object) -> tuple[Prompt, ...]:
@@ -94,6 +95,23 @@ def manifest_prompts(raw: object) -> tuple[Prompt, ...]:
     if len({p.case for p in prompts}) != len(prompts) or len({p.text for p in prompts}) != len(prompts):
         raise ValueError("slot prompts must have unique case names and text")
     return tuple(prompts)
+
+
+#: The /proc paths Podman masks or mounts read-only by default (containers/common pkg/config). A nested
+#: sandbox (bubblewrap in the agent's image) mounts a fresh procfs, which the kernel refuses while any
+#: of them is covered. Unmasking one leaves it readable, never writable: the container's user
+#: namespace and its dropped capabilities still refuse writes to host kernel state. /sys stays masked.
+PROC_UNMASKABLE = frozenset({
+    "/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/timer_list", "/proc/timer_stats",
+    "/proc/sched_debug", "/proc/scsi", "/proc/interrupts", "/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq",
+    "/proc/sys", "/proc/sysrq-trigger"})
+
+
+def manifest_proc_unmask(raw: object, where: str) -> tuple[str, ...]:
+    if not isinstance(raw, list) or any(path not in PROC_UNMASKABLE for path in cast(list[object], raw)) \
+            or len(set(cast(list[str], raw))) != len(cast(list[str], raw)):
+        raise ValueError(f"{where}: slot.proc_unmask must list distinct paths from Podman's default /proc masks")
+    return tuple(cast(list[str], raw))
 
 
 def _secrets(raw: object, where: str, taken: Mapping[str, object]) -> dict[str, str]:
@@ -118,6 +136,7 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Sl
     text = ctx.text
     return Slot(config=text(row, "config", "slot"),
                 env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
+                proc_unmask=manifest_proc_unmask(row.get("proc_unmask", []), where),
                 prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None)
 
 
@@ -279,6 +298,8 @@ def run_argv(image: str, slot: Slot, run_dir: Path, *, agent: str, cgroup: str,
             "--read-only", "--read-only-tmpfs=true", "--cap-drop=all",
             "--security-opt=no-new-privileges", "--userns=auto", f"--network={network.BRIDGE}",
             f"--volume={run_dir}:{SLOT_MOUNT}:rw,U", f"--volume={run_dir / 'role'}:{ROLE_DIR}:ro,U"]
+    if slot.proc_unmask:
+        argv.append(f"--security-opt=unmask={':'.join(slot.proc_unmask)}")
     argv += [f"--env={k}={v}" for k, v in sorted(slot.env.items())]
     if secrets is not None:
         # Credentials are ramfs files read through NAME_FILE, never values in the OCI config.

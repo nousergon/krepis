@@ -973,3 +973,35 @@ def test_missing_slot_record_ages_the_lag_and_pages_instead_of_crashing_the_swap
     envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
     assert envelope["status"] == "error" and "slot_record_unreadable: NoSuchKey" in envelope["summary"]
     assert json.loads((root / promote.LAG_STATE).read_text())["since"] == 0.0
+
+
+def test_proc_unmask_reaches_the_bench_and_the_live_unit_and_admits_only_podmans_proc_masks(candidate, tmp_path,
+                                                                                         settings, deployment):
+    """A nested sandbox mounts a fresh procfs, which the kernel refuses while Podman covers any /proc path.
+    The manifest names which masks to lift; the bench and the live unit both get exactly those, and a path
+    outside Podman's default /proc masks (such as /sys, or ALL) is refused."""
+    repo, _ = candidate
+    agent_yaml = repo / "images/assistant/agent.yaml"
+    base = agent_yaml.read_text()
+    agent_yaml.write_text(base.replace("slot:\n", "slot:\n  proc_unmask: [/proc/acpi, /proc/sys]\n"))
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "unmask")
+    manifest = slot.slot_manifest(repo, git(repo, "rev-parse", "HEAD"), AGENT, settings.layout)
+    assert manifest.proc_unmask == ("/proc/acpi", "/proc/sys")
+    bench = slot.run_argv(PIN.reference, manifest, tmp_path, agent=AGENT, cgroup="/test", settings=settings)
+    assert "--security-opt=unmask=/proc/acpi:/proc/sys" in bench
+    unit = live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1, config=tmp_path / "config.json",
+                        role=tmp_path / "role", deployment=deployment, umount=settings.umount,
+                        image_spec=tmp_path / "image.json", proc_unmask=manifest.proc_unmask)
+    assert "\nUnmask=/proc/acpi:/proc/sys\n" in unit
+    # Without the key, both keep every default mask.
+    plain = slot.Slot(config="c", env={})
+    assert not any(arg.startswith("--security-opt=unmask") for arg in slot.run_argv(PIN.reference, plain, tmp_path, agent=AGENT,
+                                                            cgroup="/test", settings=settings))
+    assert "Unmask=" not in live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1,
+                                         config=tmp_path / "config.json", role=tmp_path / "role",
+                                         deployment=deployment, umount=settings.umount, image_spec=tmp_path / "i.json")
+    for bad in ("[/sys/firmware]", "[ALL]", "[/proc/acpi, /proc/acpi]", "/proc/acpi", "[/proc/self]"):
+        agent_yaml.write_text(base.replace("slot:\n", f"slot:\n  proc_unmask: {bad}\n"))
+        git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", bad)
+        with pytest.raises(ValueError, match="proc_unmask"):
+            slot.slot_manifest(repo, git(repo, "rev-parse", "HEAD"), AGENT, settings.layout)
