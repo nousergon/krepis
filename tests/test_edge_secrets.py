@@ -1150,6 +1150,17 @@ def test_a_key_that_was_not_made_here_is_never_touched(edge, store, router, capf
     assert router.rows["f" * 64] == {**other, "key_alias": "gamma"}
 
 
+def test_a_key_that_someone_made_of_the_same_token_is_never_adopted(edge, store, router, capfd):
+    """The limit of an operator's own key taken off, and later the key blocked, because it is `sk-` and a consumer's token."""
+    identity = edge_secrets.key_id(LONG["/example/beta"])
+    other = {"token": identity, "key_alias": "by-hand", "blocked": None, "metadata": {"team": "x"}, "spend": 1.0, "max_budget": 3}
+    router.rows[identity] = dict(other)
+    assert edge() == 2
+    record = refusal(capfd, {**store, **LONG})
+    assert (record["code"], record["consumer"]) == ("router_key_not_ours", "beta")
+    assert router.rows == {identity: other}, "refused before any key was made"
+
+
 @pytest.mark.parametrize("fault", ["before", "after"])
 def test_a_run_that_fails_at_any_request_leaves_every_consumer_served_and_the_next_one_finishes(edge, store, router, fault):
     """Two consumers that trade tokens and a third that is new, cut short with a key blocked or named for another."""

@@ -234,6 +234,9 @@ def _keep_keys(config: Config, owners: dict[str, str]) -> Keys | None:
     keys = Keys(config.router_keys.url, upstream)
     keys.read()
     wanted = [(token, consumer.name, consumer.key or Limits()) for token, consumer in zip(tokens, config.consumers)]
+    for token, name, _ in wanted:
+        if key_id(token) in keys.records and keys.owner(key_id(token)) is None:
+            raise Refused("router_key_not_ours", name)  # a limit that someone else set would go
     if changed := [each[1] for each in wanted if keys.differs(*each)]:
         holders = {key_id(token): name for token, name, _ in wanted}
         for identity, record in keys.records.items():
