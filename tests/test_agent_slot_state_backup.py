@@ -219,6 +219,27 @@ def test_state_backup_settings_refuse_a_rooted_prefix_or_short_staleness(field: 
         _ = StateBackupSettings.model_validate({**BACKUP.model_dump(), **field})
 
 
+def test_state_backup_bucket_refuses_names_s3_rejects() -> None:
+    refused = ["ab", "a" * 64, "Upper-case", "two" + ".." + "dots", "dot.-hyphen", "hyphen-.dot",
+               ".".join(("192", "168", "5", "4")), "xn--example", "sthree-example", "amzn-s3-demo-example",
+               "example-s3alias", "example--ol-s3", "example.mrap", "example--x-s3", "example--table-s3"]
+    for bucket in refused:
+        with pytest.raises(ValueError):
+            _ = StateBackupSettings.model_validate({**BACKUP.model_dump(), "bucket": bucket})
+    for bucket in ("example-backups", "a.b-c"):
+        assert StateBackupSettings.model_validate({**BACKUP.model_dump(), "bucket": bucket}).bucket == bucket
+
+
+def test_slot_settings_refuse_a_backup_in_the_shared_bucket(settings: Settings) -> None:
+    def slot(bucket: str) -> Settings:
+        fields = settings.model_dump()
+        return Settings.model_validate({**fields, "state_backup": {**BACKUP.model_dump(), "bucket": bucket}})
+
+    with pytest.raises(ValueError, match=r"state_backup\.bucket"):
+        _ = slot(settings.bucket)
+    assert slot(BACKUP.bucket).state_backup == BACKUP
+
+
 def test_envelope_cadence_matches_the_daily_timer_so_a_healthy_backup_never_reads_stale() -> None:
     from krepis.agent_slot import render
 
