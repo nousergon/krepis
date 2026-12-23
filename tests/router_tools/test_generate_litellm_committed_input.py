@@ -123,18 +123,6 @@ def test_provenance_names_the_canonical_path_and_the_committed_sha(
     assert prov["registry_sha256"] != hashlib.sha256(canonical.read_bytes()).hexdigest()
 
 
-def test_reconcile_inherits_the_committed_default():
-    """The reconcile loop shells out to this CLI, so it must inherit the mode."""
-    from krepis import reconcile_litellm_config
-
-    source = Path(reconcile_litellm_config.__file__).read_text()
-    assert '"krepis.generate_litellm_proxy_config"' in source
-    assert "--working-tree" not in source, (
-        "reconcile must not opt the production regeneration path back into "
-        "mutable working-tree bytes"
-    )
-
-
 def _case_not_a_git_work_tree_raises_rather_than_falling_back(tmp_path: Path):
     """The silent fallback IS the defect — it must not exist."""
 

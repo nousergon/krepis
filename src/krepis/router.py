@@ -622,24 +622,6 @@ def _litellm_master_key_from_ssm(name: str = "LITELLM_MASTER_KEY") -> Optional[s
     return _val
 
 
-# ── LiteLLM config staleness check (RETIRED) ────────────────────────────
-# alpha-engine-config-I4452: this mtime-glob heuristic is RETIRED.  It
-# inferred staleness from filesystem mtimes over a /tmp glob, ran only in
-# a laptop CLI path, and nothing on any box called it.  The authoritative
-# provenance-based drift checker lives in alpha-engine-config:
-#
-#   scripts/check_router_config_provenance.py
-#
-# which compares a CONTENT DIGEST (sha256) stamped into the generated config
-# against a fresh hash of the live registry — a fact, not an inference.
-#
-# The auto-reconcile script (scripts/reconcile_litellm_config.py) runs on
-# a 10-minute timer and restarts the router on digest mismatch, satisfying
-# the 15-minute propagation SLO (R10) with no human step.
-#
-# The function has been removed; the caller (get_router) now skips this
-# check.  See alpha-engine-config-PR4773 and I4452 for details.
-
 # ── registry file discovery ─────────────────────────────────────────────
 
 def _find_registry() -> Optional[Path]:
@@ -1594,21 +1576,6 @@ def _litellm_edge_admission() -> tuple[bool, str, list[str]]:
                 f"{router_credential_secret_name()} not resolvable "
                 "(env → secrets.env → SSM)")
         else:
-            # ── Check 3: config staleness (RETIRED — externalized) ──────
-            # The mtime-glob heuristic (_litellm_config_is_stale) has been
-            # RETIRED.  It inferred staleness from filesystem mtimes over a
-            # /tmp glob — an inference, not a fact, and nothing called it.
-            #
-            # The authoritative check lives in alpha-engine-config:
-            #   scripts/check_router_config_provenance.py
-            # which compares a content digest (sha256) of the generated config
-            # against the live registry.  The auto-reconcile script
-            # (scripts/reconcile_litellm_config.py) runs on a 10-minute timer
-            # and restarts the router on digest mismatch (15-minute SLO, R10).
-            #
-            # This krepis path skips the staleness check: the external
-            # reconcile is authoritative.  Proceed assuming the config is
-            # current — the reconcile loop will fix it within minutes if not.
             _litellm_ok = True
     return _litellm_ok, _litellm_url, _litellm_skip_reasons
 
