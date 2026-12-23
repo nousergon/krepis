@@ -489,10 +489,9 @@ class TestRegistryUnreadablePropagation:
     def test_unreadable_registry_flags_result_and_event_and_still_pages(
         self, monkeypatch, ad_hoc_env, fake_boto3, tmp_path
     ):
-        from krepis import alert_tiers
+        from krepis import alert_send, alert_tiers
 
-        monkeypatch.setenv(alert_tiers.REGISTRY_PATH_ENV, str(tmp_path / "nope.json"))
-        alert_tiers.reset_cache()
+        monkeypatch.setattr(alert_send, "decide", lambda *a, **k: alert_send.SendDecision(rule="unreadable"))
         result, emit = self._run(monkeypatch, ad_hoc_env, fake_boto3)
         assert result.tier == alert_tiers.TIER_PAGE
         assert result.registry_drift is True
@@ -503,16 +502,9 @@ class TestRegistryUnreadablePropagation:
     def test_missing_row_is_drift_but_not_unreadable_and_still_pages(
         self, monkeypatch, ad_hoc_env, fake_boto3, tmp_path
     ):
-        import json
+        from krepis import alert_send, alert_tiers
 
-        from krepis import alert_tiers
-
-        path = tmp_path / "reg.json"
-        path.write_text(json.dumps({
-            "schema_version": 1, "entries": [], "muted_topics": {},
-        }))
-        monkeypatch.setenv(alert_tiers.REGISTRY_PATH_ENV, str(path))
-        alert_tiers.reset_cache()
+        monkeypatch.setattr(alert_send, "decide", lambda *a, **k: alert_send.SendDecision(rule="unset"))
         result, emit = self._run(monkeypatch, ad_hoc_env, fake_boto3)
         assert result.tier == alert_tiers.TIER_PAGE
         assert result.registry_drift is True
@@ -522,18 +514,9 @@ class TestRegistryUnreadablePropagation:
     def test_successful_lookup_sets_neither_flag(
         self, monkeypatch, ad_hoc_env, fake_boto3, tmp_path
     ):
-        import json
+        from krepis import alert_send
 
-        from krepis import alert_tiers
-
-        path = tmp_path / "reg.json"
-        path.write_text(json.dumps({
-            "schema_version": 1, "muted_topics": {},
-            "entries": [{"class": "c", "source": "metron", "tier": "tracked-only",
-                         "severities": ["error"]}],
-        }))
-        monkeypatch.setenv(alert_tiers.REGISTRY_PATH_ENV, str(path))
-        alert_tiers.reset_cache()
+        monkeypatch.setattr(alert_send, "decide", lambda *a, **k: alert_send.SendDecision(rule="row", send="stored"))
         result, emit = self._run(monkeypatch, ad_hoc_env, fake_boto3)
         assert result.registry_drift is False
         assert result.registry_unreadable is False

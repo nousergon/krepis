@@ -63,18 +63,6 @@ def _chat_cooldown_off_unless_asked(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_action_gate_off_unless_asked(request, monkeypatch):
-    """Existing transport tests send action-less pages and assert they reach the
-    chat. The no-operator-action gate is exercised by tests marked
-    ``@pytest.mark.no_action_gate``."""
-    if request.node.get_closest_marker("no_action_gate"):
-        yield
-        return
-    monkeypatch.setattr("krepis.alerts._no_action_held", lambda *a, **k: False)
-    yield
-
-
-@pytest.fixture(autouse=True)
 def _send_gate_unset_unless_asked(request, monkeypatch):
     """No test reads the live row index. Tests of the gate carry ``@pytest.mark.send_gate``."""
     if request.node.get_closest_marker("send_gate"):
@@ -99,5 +87,4 @@ def fallback_marker(monkeypatch):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "chat_cooldown: exercises the 24h chat cooldown")
-    config.addinivalue_line("markers", "no_action_gate: exercises the no-operator-action chat gate")
     config.addinivalue_line("markers", "send_gate: exercises the registry-row send gate")

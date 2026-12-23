@@ -178,7 +178,6 @@ def _publish_keyed_page(s3, sends, *, send_ok=True):
 
     with (
         patch("boto3.client", return_value=s3),
-        patch.object(alerts, "takedown_for", return_value=None),
         patch.object(alerts, "_publish_telegram", side_effect=send),
         patch.object(alerts, "_resolve_sns_topic_arn", return_value="page-topic"),
         patch.object(alerts, "_publish_sns", return_value=alerts.ChannelResult(ok=True)),

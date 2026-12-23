@@ -368,182 +368,10 @@ _DIGITS = re.compile(r"\d+")
 _SPACE = re.compile(r"\s+")
 
 
-# ── Take-down list: a listed alert kind reaches its console record only ────
-# An operator's tooling may publish, in the dedup bucket, a list of alert
-# kinds that an open incident already owns. While a kind is listed, a publish
-# of it is delivered tracked-only: no chat message and the muted SNS topic (no
-# inbox), but the bus event still fires, so the alert stays on the console and
-# the incident keeps its evidence. The list is rebuilt by its publisher on
-# every pass, so a kind leaves it (and alerts again) once its incident closes.
-#
-# A kind is ``(source, alert_class)`` and is matched by :func:`alert_kind_key`.
-# It fails OPEN everywhere: an absent, unreadable, disabled or stale list, or
-# an entry without a key, takes nothing down. An entry is REFUSED (the alert
-# still sends) when the publish is ``critical`` severity, or when its source or
-# class matches a critical pattern: the built-in ones below, plus any the list
-# itself declares under ``critical_patterns``. Set the environment variable
-# ``KREPIS_ALERT_TAKEDOWN=off`` to skip the read entirely.
-TAKEDOWN_KEY: Final[str] = "_alerts/_takedown/active.json"
-TAKEDOWN_ENV: Final[str] = "KREPIS_ALERT_TAKEDOWN"
-#: How long one read of the list is reused within a process.
-TAKEDOWN_TTL_SECONDS: Final[float] = 300.0
-#: A list whose ``at`` is older than this is ignored (its publisher stopped).
-TAKEDOWN_MAX_AGE_SECONDS: Final[float] = 2 * 3600.0
-#: Kinds no take-down may ever silence, whatever the list says.
-TAKEDOWN_CRITICAL_PATTERN: Final[str] = (
-    r"secur|secret|credential|leak|trad(?:e|er|ing)|\border|broker|ledger|"
-    r"payment|billing|money|balance|outage|\bdown\b|unreachable"
-)
-_TakedownEntry = dict[str, object]
-_TAKEDOWN_CACHE: dict[str, tuple[float, dict[str, _TakedownEntry], list[str]]] = {}
-
-
-class _TakedownBody(Protocol):
-    def read(self) -> bytes: ...
-
-
-class _TakedownClient(Protocol):
-    def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _TakedownBody]: ...
-
-
-def alert_kind_key(source: str | None, alert_class: str | None) -> str:
-    """The 16-hex key of an alert kind, ``(source, alert_class)``. A publish
-    with no source is recorded under its origin, ``alerts.publish``."""
-    import hashlib
-
-    kind = f"{source or 'alerts.publish'}\0{alert_class or ''}"
-    return hashlib.sha256(kind.encode()).hexdigest()[:16]
-
-
-def _fetch_takedown_list(bucket: str) -> dict[str, object] | None:
-    """Read the take-down list. ``None`` on any failure: fail-open, nothing is
-    taken down. The failure is logged at WARNING here, which is its record."""
-    try:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-    except ImportError:
-        return None
-    import json
-
-    try:
-        client = cast("_TakedownClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
-        doc = cast(object, json.loads(client.get_object(Bucket=bucket, Key=TAKEDOWN_KEY)["Body"].read()))
-    except Exception as exc:  # noqa: BLE001 - absent, denied, network, JSON: fail-open, recorded by this log line
-        absent = "NoSuchKey" in repr(exc) or "Not Found" in repr(exc)
-        (logger.debug if absent else logger.warning)(
-            "alerts.publish: take-down list unreadable (fail-open): %s", exc)
-        return None
-    return cast("dict[str, object]", doc) if isinstance(doc, dict) else None
-
-
-def _takedown_entries(bucket: str, now: float | None = None) -> tuple[dict[str, _TakedownEntry], list[str]]:
-    """The usable list as ``({kind_key: entry}, critical patterns)``, cached for the TTL."""
-    import time
-    from datetime import datetime, timezone
-
-    clock = time.monotonic() if now is None else now
-    cached = _TAKEDOWN_CACHE.get(bucket)
-    if cached is not None and clock - cached[0] < TAKEDOWN_TTL_SECONDS:
-        return cached[1], cached[2]
-    doc = _fetch_takedown_list(bucket) or {}
-    entries: dict[str, _TakedownEntry] = {}
-    patterns = [TAKEDOWN_CRITICAL_PATTERN]
-    try:
-        written = datetime.fromisoformat(str(doc.get("at")).replace("Z", "+00:00"))
-        if written.tzinfo is None:
-            written = written.replace(tzinfo=timezone.utc)
-        age: float | None = (datetime.now(timezone.utc) - written).total_seconds()
-    except ValueError:
-        age = None
-    demoted = doc.get("demoted")
-    if doc.get("enabled") is True and age is not None and age <= TAKEDOWN_MAX_AGE_SECONDS \
-            and isinstance(demoted, list):
-        extra = doc.get("critical_patterns")
-        if isinstance(extra, dict):
-            patterns += [str(v) for v in cast("dict[str, object]", extra).values()]
-        for raw in cast("list[object]", demoted):
-            if not isinstance(raw, dict):
-                continue
-            entry = cast("_TakedownEntry", raw)
-            key = entry.get("kind_key")
-            if not isinstance(key, str):
-                continue
-            text = f"{entry.get('source') or ''} {entry.get('alert_class') or ''}"
-            if any(_safe_search(p, text) for p in patterns):
-                continue  # refused: a critical kind always alerts
-            entries[key] = entry
-    _TAKEDOWN_CACHE[bucket] = (clock, entries, patterns)
-    return entries, patterns
-
-
-def _safe_search(pattern: str, text: str) -> bool:
-    """A pattern that does not compile counts as a match: refusing keeps alerting."""
-    try:
-        return re.search(pattern, text, re.IGNORECASE) is not None
-    except re.error:
-        return True
-
-
-def takedown_for(source: str | None, alert_class: str | None, severity: str, *,
-                 bucket: str) -> _TakedownEntry | None:
-    """The list entry that takes this publish down, or ``None`` (it sends)."""
-    if os.environ.get(TAKEDOWN_ENV, "").lower() == "off" or severity.lower() == "critical":
-        return None
-    entries, patterns = _takedown_entries(bucket)
-    hit = entries.get(alert_kind_key(source, alert_class))
-    if hit is None:
-        return None
-    text = f"{source or ''} {alert_class or ''}"
-    if any(_safe_search(p, text) for p in patterns):
-        return None
-    return hit
-
-
 def chat_cooldown_key(source: str | None, message: str) -> str:
     """The identity a reader would call "the same alert again"."""
     folded = _SPACE.sub(" ", _DIGITS.sub("#", message)).strip().lower()
     return f"chat24h:{source or ''}:{folded[:2000]}"
-
-
-# ── No operator action → no chat message (Brian, 2026-12-03 and 12-07) ──
-# "why am i still getting all this crap?" — every message he quoted ended
-# "You: nothing." The chat is for what he must do, the order book, pipeline
-# status, market open/close; everything else is the evening sweep's queue,
-# which reads the alert log (alpha-engine-config-I14944). So a warning/error/
-# critical whose sender declared NO operator action is recorded tracked-only:
-# muted SNS topic, alert log, overseer bus, console, sweep — no Telegram.
-#
-# Only QUIETENS, and only on positive evidence: a declared `action=` (or a
-# body "You:" line) that is not "nothing" keeps the chat, as does an explicit
-# `destination`, `silent=False`, a cleared state, and the sources below whose
-# messages ARE his classes (trading, order book, pipeline status, market).
-NO_ACTION_CHAT_EXEMPT_PREFIXES: Final[tuple[str, ...]] = (
-    "crucible", "executor", "trading", "order", "pipeline", "market",
-    "data-collection", "flow-doctor:sf-telegram-notifier",
-)
-_NOTHING_ACTION = re.compile(r"^\W*(?:nothing|none|no action)\b", re.IGNORECASE)
-_BODY_ACTION = re.compile(
-    r"(?im)^[ \t]*(?:<b>|<strong>)?[*_]?you[*_]?[ \t]*:(?:</b>|</strong>)?[*_]?[ \t]*(.*)$"
-)
-
-
-def declares_operator_action(message: str, action: str | None) -> bool:
-    """True when the sender says the operator must do something."""
-    declared = (action or "").strip()
-    if declared:
-        return not _NOTHING_ACTION.match(declared)
-    m = _BODY_ACTION.search(message or "")
-    return bool(m and m.group(1).strip() and not _NOTHING_ACTION.match(m.group(1).strip()))
-
-
-def _no_action_held(
-    source: str | None, severity: str, message: str, action: str | None,
-) -> bool:
-    """Should this emission stay off the chat because nobody has to act?"""
-    if severity.lower() not in {"warning", "warn", "error", "critical"}:
-        return False
-    if (source or "").lower().startswith(NO_ACTION_CHAT_EXEMPT_PREFIXES):
-        return False
-    return not declares_operator_action(message, action)
 
 
 # ── Environment-reachable dry-run + ad-hoc provenance (metron-ops-I340) ────
@@ -933,19 +761,20 @@ class PublishResult:
     dedup_skipped: bool = False
     #: True when the 24h chat cooldown demoted this emission to tracked-only.
     chat_cooldown_held: bool = False
-    #: True when no operator action was declared, so it was kept off the chat.
+    #: Always False: the no-action hold is replaced by the registry row's
+    #: ``send``. Kept one release for readers that still test it.
     no_action_held: bool = False
     #: The component row's decision (``page``/``silent``/``stored``), or None when no row decided.
     send: str | None = None
     #: How it was reached: ``row``, ``unset`` (no row: today's routing) or ``unreadable`` (today's routing).
     send_rule: str | None = None
-    #: True when the take-down list (:data:`TAKEDOWN_KEY`) demoted this
-    #: emission to tracked-only: an open incident owns its kind.
+    #: Always False: the take-down list is replaced by the registry row's
+    #: ``send``. Kept one release for readers that still test it.
     taken_down: bool = False
     dedup_reason: str = ""
-    #: Always False. The source mute it reported is removed; the take-down
-    #: list (:data:`TAKEDOWN_KEY`, :attr:`taken_down`) is the only way to
-    #: quiet an alert. Kept one release for readers that still test it.
+    #: Always False. The source mute it reported is removed; the registry
+    #: row's ``send`` is the only way to quiet an alert. Kept one release for
+    #: readers that still test it.
     muted: bool = False
     #: Condition lifecycle this publish carried (I8105). Echoed back so a
     #: caller that computed it from a set difference can assert on it without
@@ -986,10 +815,8 @@ class PublishResult:
     #: readable registry lacking a row for the source). Implies
     #: ``registry_drift``; the emission paged either way.
     registry_unreadable: bool = False
-    #: True when a ``page``-tier emission was delivered at ``notify-silent``
-    #: because the condition has not yet survived ``page_after_consecutive``
-    #: consecutive detections — a self-healing blip on a job whose own next
-    #: run precedes any human action.
+    #: Always False: the consecutive-detection gate went with the tier
+    #: registry. Kept one release for readers that still test it.
     streak_held: bool = False
     #: The environment's routing (S-20, I12508): ``page`` (the normal path) or
     #: ``digest`` (one record for the environment's daily digest, never a page).
@@ -1039,10 +866,9 @@ def _muted_topic_arn(page_arn: str | None) -> str | None:
     """The declared zero-subscriber sibling of a resolved topic ARN, or
     ``None``.
 
-    alpha-engine-config-I10382 — reads :func:`krepis.alert_tiers.
-    muted_sibling_topic_name`, which resolves the topic's sibling from the
-    ``muted_topics`` block of the same published registry document
-    :func:`~krepis.alert_tiers.resolve_tier` reads, rather than the name
+    alpha-engine-config-I10382 — reads :func:`krepis.alert_send.
+    muted_sibling`, which resolves the topic's sibling from the
+    ``muted_topics`` block of the same send index the gate reads, rather than the name
     convention this function used before (only `alpha-engine-alerts` ->
     `alpha-engine-alerts-muted` was ever covered that way). A hand-kept
     `<topic>-muted` guess is the recorded fleet bug class
@@ -1060,13 +886,13 @@ def _muted_topic_arn(page_arn: str | None) -> str | None:
     if not page_arn:
         return None
     head, _, name = page_arn.rpartition(":")
-    sibling = alert_tiers.muted_sibling_topic_name(name)
+    sibling = alert_send.muted_sibling(name)
     if not sibling:
         logger.warning(
-            "alerts: no muted sibling is declared in the published registry "
-            "for SNS topic %r, so this non-page emission keeps the email leg "
-            "(alpha-engine-config-I10382). Add a `muted_topics` row for it in "
-            "nousergon-data infrastructure/overseer/playbooks.yaml.", name,
+            "alerts: no muted sibling is declared in the send index for SNS "
+            "topic %r, so this non-page emission keeps the email leg "
+            "(alpha-engine-config-I10382). Add it to the index publisher's "
+            "--muted-topic list.", name,
         )
         return None
     return f"{head}:{sibling}"
@@ -1506,9 +1332,9 @@ def publish(
     :param episode_attributes: Per-episode facts the emitter knows and the
         alert CLASS does not — e.g. ``{"synthetic": True}`` for a deliberate
         fault-injection replay, or ``{"close_source": "substitution"}`` for a
-        scheduled vendor swap. Matched against a registry row's
-        ``episode_overrides``; ignored when the row declares none, which is
-        every row today. See :func:`krepis.alert_tiers.resolve_tier`.
+        scheduled vendor swap. Ignored since the tier registry's
+        ``episode_overrides`` were retired (no row ever declared one); kept
+        one release so callers that pass it keep working.
     :param raise_on_total_failure: When ``True`` (the default), raise
         :class:`AlertDeliveryError` if every requested human channel failed
         AND the Overseer intake event failed on both of its transports —
@@ -1829,22 +1655,13 @@ def publish(
 
     bucket = dedup_bucket or DEFAULT_DEDUP_BUCKET
 
-    # ── Delivery TIER gate (alpha-engine-config-I6751 Phase 1) ───────────
-    # Runs BEFORE dedup, so a tracked-only emission still writes its dedup marker
-    # and still lands on the bus — the tier changes WHERE it is delivered,
-    # never WHETHER it is recorded (observability-policy.md §7.2a).
-    #
-    # This is the line that stops severity from deciding delivery. Severity
-    # remains diagnostic metadata and still picks the Telegram phone push
-    # within the `page` tier; it no longer decides whether Brian is reached.
-    decision = alert_tiers.resolve_tier(source, severity, episode_attributes)
-    result.tier = decision.tier
-    result.tier_reason = decision.reason
-    result.alert_class = alert_class or decision.alert_class
-    # ── Send gate: the component row decides, where it says (alert_send) ─
-    # A row's `send` replaces the tier, the streak gate, the take-down list
-    # and the no-action hold for its kind. A kind with no row, or an
-    # unreadable index, keeps all of them exactly as before.
+    # ── Send gate: the component row decides (krepis.alert_send) ─────────
+    # Runs BEFORE dedup, so a stored emission still writes its dedup marker
+    # and still lands on the bus: the row changes WHERE it is delivered,
+    # never WHETHER it is recorded (observability-policy.md §7.2a). A kind
+    # with no row, or an unreadable index, PAGES: being noisy on ignorance
+    # is recoverable, being silent is not.
+    result.alert_class = alert_class
     row = alert_send.decide(source, alert_class)
     result.send, result.send_rule = row.send, row.rule
     row_decides = row.rule == alert_send.RULE_ROW
@@ -1858,75 +1675,17 @@ def publish(
         result.tier_reason = (
             f"send={row.send} from the registry row of {row.component_id or row.kind}"
         )
-    result.registry_drift = decision.registry_drift
-    result.registry_unreadable = decision.registry_unreadable
-    if decision.registry_drift:
-        # ERROR, not WARNING: an unroutable source is a REGISTRY gap, and the
-        # emission paged to cover for it. A WARNING is what this class of gap
-        # wore for the whole time nobody counted it.
-        logger.error(
-            "alerts.publish: %s — this emission PAGED as the fail-upward "
-            "default. Countable on the bus event's `registry_drift` field.",
-            decision.reason,
+    else:
+        result.tier = alert_tiers.TIER_PAGE
+        result.registry_drift = True
+        result.registry_unreadable = row.rule == alert_send.RULE_UNREADABLE
+        result.tier_reason = (
+            f"no registry row decides kind {row.kind!r} ({row.rule}) — paging, "
+            f"countable on the bus event's send_rule"
         )
-
-    # The consecutive-detection gate. A `page` row whose registry-derived
-    # `page_after_consecutive` exceeds 1 belongs to a job that retries itself
-    # before a human could act, so a first detection is delivered silently and
-    # only a condition that SURVIVES pages. Errs upward on any uncertainty.
-    if (
-        not row_decides
-        and decision.tier == alert_tiers.TIER_PAGE
-        and decision.page_after_consecutive > 1
-        and state != ALERT_STATE_CLEARED
-        and effective_identity
-    ):
-        seen = alert_tiers.consecutive_count(bucket, effective_identity)
-        if seen is None:
-            result.tier_reason += (
-                "; streak state unreadable — paging (the gate may only quieten "
-                "an alert on positive evidence)"
-            )
-        else:
-            streak = seen + 1
-            alert_tiers.record_open(bucket, effective_identity, streak)
-            if streak < decision.page_after_consecutive:
-                result.tier = alert_tiers.TIER_NOTIFY_SILENT
-                result.streak_held = True
-                result.tier_reason += (
-                    f"; held at notify-silent — detection {streak} of "
-                    f"{decision.page_after_consecutive} required consecutive "
-                    f"detections (the emitting job's own next run precedes any "
-                    f"human action)"
-                )
-
-    # ── Take-down list (only quietens; never drops the bus event) ────────
-    if not row_decides and result.tier != alert_tiers.TIER_TRACKED_ONLY:
-        down = takedown_for(source, result.alert_class, severity, bucket=bucket)
-        if down is not None:
-            result.tier = alert_tiers.TIER_TRACKED_ONLY
-            result.taken_down = True
-            result.tier_reason += (
-                f"; held tracked-only — taken down while {down.get('sev') or 'its incident'} "
-                f"is open (kind {down.get('kind_key')})"
-            )
-
-    # ── No operator action → tracked-only (Brian 2026-12-07) ─────────────
-    if (
-        telegram
-        and result.tier != alert_tiers.TIER_TRACKED_ONLY
-        and state != ALERT_STATE_CLEARED
-        and destination is None
-        and silent is not False
-        and not row_decides
-        and _no_action_held(source, severity, message, action)
-    ):
-        result.tier = alert_tiers.TIER_TRACKED_ONLY
-        result.no_action_held = True
-        result.tier_reason += (
-            "; held tracked-only — no operator action declared, so it goes to "
-            "the alert log and the evening sweep, not the chat"
-        )
+        # ERROR, not WARNING: a kind no row decides is a REGISTRY gap, and
+        # the emission paged to cover for it.
+        logger.error("ALERT_SEND_UNSET source=%s kind=%s rule=%s", source, row.kind, row.rule)
 
     tier = result.tier
     resolved = None
@@ -2254,13 +2013,6 @@ def publish_clear(
             "alerts.publish_clear: identity_key is required — an unpairable "
             "clear is prose, not a terminator (alpha-engine-config-I8105)"
         )
-    # Reset the consecutive-detection streak: the condition ended, so the
-    # NEXT occurrence is a fresh first detection and must not inherit credit
-    # from this one. Best-effort — a failed reset errs UPWARD (the next
-    # occurrence pages sooner), which is the safe direction.
-    if not dry_run:
-        alert_tiers.clear_streak(DEFAULT_DEDUP_BUCKET, identity_key)
-
     return publish(
         message,
         severity=CLEAR_SEVERITY,

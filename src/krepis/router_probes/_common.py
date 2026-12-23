@@ -412,7 +412,7 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
 
     import boto3  # pyright: ignore[reportMissingTypeStubs]
 
-    from krepis import alert_tiers
+    from krepis import alert_send, alert_tiers
     from krepis.agent_slot.metrics import connect_store
     from krepis.alerts import publish
     from krepis.secrets import get_secret
@@ -437,11 +437,11 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
     def alert(message: str, *, impact: str, auto_fix: str, action: str, severity: str, source: str,
               condition: str, details_url: str | None) -> None:
         # The console page is the same for every probe; without one the alert links to the run's record.
-        # A lasting condition is told once each UTC day, and again when its declared tier changes.
-        # A source declared tracked-only asked for the record and no message. It has no key: the library
+        # A lasting condition is told once each UTC day, and again when its row's send changes.
+        # A source whose row says stored asked for the record and no message. It has no key: the library
         # would call a repeat a duplicate though the record of the first was lost.
-        tier = alert_tiers.resolve_tier(source, severity).tier
-        record_only = tier == alert_tiers.TIER_TRACKED_ONLY
+        tier = alert_send.decide(source).send or alert_send.SEND_PAGE
+        record_only = tier == alert_send.SEND_STORED
         # The library cuts a long message in the chat, but never these three lines.
         sent = publish(message, impact=impact, auto_fix=auto_fix, action=action,
                        severity=severity, source=source, identity_key=condition,
@@ -450,11 +450,10 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
                        dedup_window_min=CADENCE_MINUTES, details_url=settings.details_url or details_url)
         # With this key the library calls a repeat a duplicate only once the chat has the message, or
         # when it was held at tracked-only, which reports telegram.ok but sends none. A held chat claim proves
-        # nothing: a run killed while sending leaves one behind for a few minutes. Taken down: a person
-        # closed this kind while its incident is open.
+        # nothing: a run killed while sending leaves one behind for a few minutes.
         # Below the page tier the topic has no reader.
         chat = sent.tier != alert_tiers.TIER_TRACKED_ONLY and (sent.telegram.ok or sent.dedup_skipped)
-        if not (chat or sent.taken_down or (record_only and sent.event_emitted)
+        if not (chat or (record_only and sent.event_emitted)
                 or (sent.digest is not None and sent.digest.ok)
                 or (sent.sns.ok and sent.tier == alert_tiers.TIER_PAGE)):
             raise Unmeasured("the alert log did not take the alert" if record_only else

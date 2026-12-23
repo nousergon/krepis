@@ -37,11 +37,6 @@ def run(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
     events: list[dict[str, object]] = []
     monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **kw: events.append(kw) or True)
-    monkeypatch.setattr(alerts, "takedown_for", lambda *a, **k: None)
-    monkeypatch.setattr(
-        alerts.alert_tiers, "resolve_tier",
-        lambda *a, **k: alerts.alert_tiers.TierDecision(alerts.alert_tiers.TIER_NOTIFY_SILENT, "tier registry"),
-    )
     sends: list[tuple[str, object]] = []
 
     def _send(text, disable_notification=False, bot_token=None, chat_id=None, message_thread_id=None):
@@ -82,12 +77,25 @@ def test_a_clear_under_a_row_pushed_a_second_message(index, run):
 
 
 @pytest.mark.parametrize("kinds, schema", [({}, 1), ({"box-health": {"send": "loud"}}, 1), ({"box-health": {"send": "stored"}}, 2)])
-def test_no_row_or_a_bad_index_changed_todays_routing(index, run, kinds, schema):
+def test_no_row_or_a_bad_index_went_quiet(index, run, kinds, schema):
     index(kinds, schema)
     publish, sends, events = run
     r = publish("disk 95%")
-    assert r.tier == "notify-silent" and len(sends) == 1, "the tier registry still decides"
+    assert r.tier == "page" and len(sends) == 1 and r.registry_drift, "an alert no row decides pages"
     assert events[-1]["send"] is None and events[-1]["send_rule"] in ("unset", "unreadable")
+
+
+def test_a_stored_alert_reached_the_email_topic(tmp_path, monkeypatch):
+    path = tmp_path / "alert_send.json"
+    path.write_text(json.dumps({"schema_version": 1, "kinds": {}, "muted_topics": {"alerts": "alerts-muted"}}))
+    monkeypatch.setenv(alert_send.INDEX_PATH_ENV, str(path))
+    alert_send._cache["at"] = None
+    assert alerts._muted_topic_arn("arn:aws:sns:r:0:alerts") == "arn:aws:sns:r:0:alerts-muted"
+    assert alerts._muted_topic_arn("arn:aws:sns:r:0:other") is None, "an undeclared topic keeps the caller's topic"
+    monkeypatch.setenv(alert_send.INDEX_PATH_ENV, str(tmp_path / "missing.json"))
+    alert_send._cache["at"] = None
+    assert alerts._muted_topic_arn("arn:aws:sns:r:0:alerts") is None
+    alert_send._cache["at"] = None
 
 
 def test_an_unreadable_index_was_silent(monkeypatch, caplog):

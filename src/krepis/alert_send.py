@@ -8,9 +8,9 @@ The rows are the one home of the decision; the object is generated from them
 and never edited.
 
 An emission's KIND is the ``alert_class`` its sender names, or else its
-``source``. A kind with no entry, or an index that cannot be read, leaves the
-sender's behaviour exactly as it was (:attr:`SendDecision.rule` says which), so
-nothing goes quiet for want of a row. The unreadable case logs an ERROR once
+``source``. A kind with no entry, or an index that cannot be read, pages
+(:attr:`SendDecision.rule` says which), so nothing goes quiet for want of a
+row. The index also names each alert topic's muted sibling. The unreadable case logs an ERROR once
 per cache period and marks every emission, so it is countable on the bus.
 
 The object sits under ``overseer/`` in the research bucket, which every
@@ -61,7 +61,7 @@ class SendDecision:
     component_id: str | None = None
 
 
-_cache: dict[str, object] = {"at": None, "kinds": None}
+_cache: dict[str, object] = {"at": None, "doc": None}
 
 
 class _Body(Protocol):
@@ -72,8 +72,8 @@ class _Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> Mapping[str, _Body]: ...
 
 
-def _read_index() -> Mapping[str, Mapping[str, object]] | None:
-    """The ``kinds`` map, or ``None`` when the index can't be used. Logs why, without the exception text."""
+def _read_index() -> dict[str, object] | None:
+    """The index document, or ``None`` when it can't be used. Logs why, without the exception text."""
     local = os.environ.get(INDEX_PATH_ENV)
     try:
         if local:
@@ -98,18 +98,31 @@ def _read_index() -> Mapping[str, Mapping[str, object]] | None:
     if not isinstance(kinds, dict):
         logger.error("ALERT_SEND_INDEX_UNREADABLE error=kinds: every alert keeps its sender's behaviour.")
         return None
-    return cast("dict[str, Mapping[str, object]]", kinds)
+    return cast("dict[str, object]", doc)
 
 
-def _kinds() -> Mapping[str, Mapping[str, object]] | None:
+def _doc() -> dict[str, object] | None:
     """The cached index. A failed read is cached too, so a missing index costs one read per period."""
     now = time.monotonic()
     at = _cache["at"]
     if isinstance(at, float) and now - at < CACHE_TTL_SEC:
-        return cast("Mapping[str, Mapping[str, object]] | None", _cache["kinds"])
-    kinds = _read_index()
-    _cache["at"], _cache["kinds"] = now, kinds
-    return kinds
+        return cast("dict[str, object] | None", _cache["doc"])
+    doc = _read_index()
+    _cache["at"], _cache["doc"] = now, doc
+    return doc
+
+
+def _kinds() -> Mapping[str, Mapping[str, object]] | None:
+    doc = _doc()
+    return None if doc is None else cast("Mapping[str, Mapping[str, object]]", doc["kinds"])
+
+
+def muted_sibling(topic_name: str | None) -> str | None:
+    """The declared topic with no email subscriber beside ``topic_name``, or ``None`` when none is declared."""
+    doc = _doc()
+    muted = doc.get("muted_topics") if doc is not None and topic_name else None
+    sibling = cast("Mapping[str, object]", muted).get(cast(str, topic_name)) if isinstance(muted, dict) else None
+    return sibling if isinstance(sibling, str) and sibling else None
 
 
 def decide(source: str | None, alert_class: str | None = None) -> SendDecision:
