@@ -628,6 +628,21 @@ def test_a_call_site_named_all_is_not_a_total(connection, settings):
     assert (error, rows[str(DAY), "router", "unattributed", "ALL"]["calls"]) == (None, 1)
 
 
+def test_a_router_call_without_a_call_site_is_named_by_its_key(connection, settings):
+    history(connection)
+    router(connection, "alias-only", user_api_key_alias="draft-worker")  # "draft" makes it a draft.
+    router(connection, "plain", user_api_key_alias="batch")
+    router(connection, "tagged", tags=["callsite:review"], user_api_key_alias="batch")
+    router(connection, "empty-site", caller={"callsite_id": ""}, user_api_key_alias="batch")
+    router(connection, "total", user_api_key_alias="ALL")
+    rows, error = run(connection, settings)
+    day = str(DAY)
+    assert error is None
+    assert {category: rows[day, "router", category, "model-a"]["calls"]
+            for category in ("drafts", "batch", "reviews", "unattributed")} == {
+        "drafts": 1, "batch": 2, "reviews": 1, "unattributed": 1}
+
+
 def test_days_skipped_by_a_manual_run_are_still_filled(connection, settings):
     history(connection)
     run(connection, settings)
