@@ -1,5 +1,5 @@
-"""The `ExecStopPost=` of the slot and health units: page on a failed run, and publish a failure
-envelope when the run left none of its own.
+"""The `ExecStopPost=` of the slot, health and state-backup units: page on a failed run, and
+publish a failure envelope when the run left none of its own.
 
 systemd sets `SERVICE_RESULT`, `EXIT_CODE` and `EXIT_STATUS` for `ExecStopPost=` (systemd.exec(5)).
 A failed result always pages, with the operator's text from
@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document, yaml_document
 
-from . import slot
+from . import backup_state, slot
 from .settings import LiveSettings, Settings, StrictModel
 
 #: Results that are not failures: success, and an ExecCondition= skip (systemd.service(5)).
@@ -53,6 +53,11 @@ def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str,
     if unit == "slot":
         return slot.check_id(agent), settings.slot_cadence, slot.label(agent)
     deployment = agents.get(agent)
+    if unit == "state-backup":
+        backup = deployment.state_backup if deployment is not None else None
+        if backup is None:
+            raise ValueError("agent has no state backup settings")
+        return backup.check_id, backup_state.CADENCE_MINUTES, backup.label
     health = deployment.health_publish if deployment is not None else None
     if health is None:
         raise ValueError("agent has no health publication settings")
@@ -127,7 +132,7 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, page: Page = default_page) -> int:
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("unit", choices=("slot", "health"))
+    parser.add_argument("unit", choices=("slot", "health", "state-backup"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     args = parser.parse_args(argv)
