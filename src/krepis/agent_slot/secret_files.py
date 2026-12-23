@@ -1,7 +1,6 @@
 """Stage container credentials on ramfs and expose only credential file paths."""
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -13,6 +12,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
+from krepis.strict_config import json_document
 
 MOUNT = "/run/agent-secrets"
 #: Never swapped. tmpfs is refused: its pages can reach the swapfile.
@@ -133,7 +133,7 @@ def main(argv: list[str]) -> int:
     _ = remove_command.add_argument("umount")
     args = parser.parse_args(argv)
     if args.command == "write":
-        refs = cast(dict[str, object], json.loads(cast(Path, args.refs).read_text()))
+        refs = cast(dict[str, object], json_document(cast(Path, args.refs)))
         write(Path(cast(str, refs["dir"])), cast(dict[str, str], refs["parameters"]),
               partial(ssm_secret, region=cast(str, refs["region"])),
               uid=cast(int, refs["uid"]), gid=cast(int, refs["gid"]),
