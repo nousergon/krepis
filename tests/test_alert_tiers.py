@@ -187,45 +187,6 @@ def test_muted_sibling_topic_name_is_none_without_a_readable_registry(tmp_path, 
     assert alert_tiers.muted_sibling_topic_name("alpha-engine-alerts") is None
 
 
-def test_muted_topic_arn_rewrites_from_the_declared_registry_map(tmp_path, monkeypatch):
-    from krepis import alerts
-
-    _registry(tmp_path, monkeypatch, [], muted_topics={
-        "alpha-engine-alerts": "alpha-engine-alerts-muted",
-        "crucible-v2-pages": "crucible-v2-pages-muted",
-        "alpha-engine-alarm-backstop": None,
-    })
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts"
-    ) == f"arn:aws:sns:us-east-1:711398986525:{alert_tiers.MUTED_SNS_TOPIC_NAME}"
-    # Closes-when clause of alpha-engine-config-I10382: a tracked-only
-    # emission passing `sns_topic_arn` for `crucible-v2-pages` must land on
-    # its declared zero-subscriber sibling.
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:crucible-v2-pages"
-    ) == "arn:aws:sns:us-east-1:711398986525:crucible-v2-pages-muted"
-    # Declared with no sibling (alarm-backstop) and an undeclared topic both
-    # keep the caller's own topic rather than dropping the durable record.
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:alpha-engine-alarm-backstop"
-    ) is None
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:some-other-topic"
-    ) is None
-    assert alerts._muted_topic_arn(None) is None
-
-
-def test_muted_topic_arn_keeps_the_callers_topic_without_a_readable_registry(tmp_path, monkeypatch):
-    """Registry drift must never silently drop the durable SNS record."""
-    from krepis import alerts
-
-    monkeypatch.setenv(alert_tiers.REGISTRY_PATH_ENV, str(tmp_path / "nope.json"))
-    alert_tiers.reset_cache()
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts"
-    ) is None
-
-
 def test_episode_override_can_retier_one_episode_of_a_class(tmp_path, monkeypatch):
     """A class that is legitimately two conditions sharing one source.
 

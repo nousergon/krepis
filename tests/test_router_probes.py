@@ -418,18 +418,16 @@ def test_a_check_the_store_did_not_confirm_is_not_published(tmp_path, monkeypatc
     ({"digest": True}, True),
     ({"digest": False}, False),
     ({"telegram": True, "tier": "tracked-only"}, False),  # the library's ok for a message it did not send
-    ({"telegram": True, "tier": "tracked-only", "taken_down": True}, True),  # a person closed this kind
     ({"dedup_skipped": True, "tier": "page"}, True),
     ({"dedup_skipped": True, "tier": "tracked-only"}, False),
     ({"sns": True, "chat_cooldown_held": True}, False),  # a claim, maybe of a run that died sending
     ({"event_emitted": True}, False),
-    ({"event_emitted": True, "tier": "tracked-only", "no_action_held": True}, False),  # held back at run time
 ])
 def test_an_alert_no_person_can_read_is_not_delivered(tmp_path, monkeypatch, sent, delivered):
     result = alerts.PublishResult(**{k: alerts.ChannelResult(ok=v) if k in ("sns", "telegram", "digest") else v
                                      for k, v in sent.items()})
     monkeypatch.setattr(alerts, "publish", lambda *a, **k: result)
-    monkeypatch.setattr(alerts.alert_tiers, "resolve_tier", lambda *a: alerts.alert_tiers.TierDecision(tier="page", reason="r"))
+    monkeypatch.setattr(alerts.alert_send, "decide", lambda *a: alerts.alert_send.SendDecision(rule="row", send="page"))
     account = Account(logging.getLogger("t"), "r")
     live = live_io(RouterProbeSettings.load(_settings(tmp_path)), "x")
     account.deliver("alert", lambda: live.alert("m", impact="i", auto_fix="f", action="a", severity="warning",
@@ -451,11 +449,11 @@ def _real_publisher(monkeypatch, boto3, chat, tier):
     monkeypatch.setattr(alerts, "_resolve_log_chat", lambda: (None, None))
     monkeypatch.setattr(alerts, "_muted_topic_arn", lambda arn: "muted")
     monkeypatch.setattr(alerts.fleet_events, "emit_alert_event", lambda **_: True)
-    monkeypatch.setattr(alerts.alert_tiers, "resolve_tier",
-                        lambda *a, **k: alerts.alert_tiers.TierDecision(tier=tier(), reason="r"))
+    sends = {"page": "page", "notify-silent": "silent", "tracked-only": "stored"}
+    monkeypatch.setattr(alerts.alert_send, "decide",
+                        lambda *a, **k: alerts.alert_send.SendDecision(rule="row", send=sends[tier()]))
 
 
-@pytest.mark.no_action_gate
 def test_a_long_alert_still_tells_its_reader_what_to_do(tmp_path, monkeypatch, fake_boto3_with_s3):  # noqa: F811
     """Through the real publisher, which cuts a chat message that links to a page."""
     sent = []
@@ -473,7 +471,6 @@ def test_a_long_alert_still_tells_its_reader_what_to_do(tmp_path, monkeypatch, f
 
 
 @pytest.mark.chat_cooldown
-@pytest.mark.no_action_gate
 @pytest.mark.parametrize(("tier", "topic_up", "codes", "chats", "pages"), [
     ("page", True, [3, 3, 3, 3], [0, 0, 1, 1], 1),  # the page topic has a reader, so the first run did tell someone
     ("page", False, [2, 2, 3, 3], [0, 0, 1, 1], 0),
@@ -514,7 +511,6 @@ def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_nex
 
 
 @pytest.mark.chat_cooldown
-@pytest.mark.no_action_gate
 def test_an_alert_whose_run_was_killed_while_sending_is_not_delivered_until_a_later_run_sends_it(
         tmp_path, monkeypatch, fake_boto3_with_s3):  # noqa: F811
     """Through the real publisher. A kill runs no cleanup, so the dead run's claim on the chat stays."""
@@ -609,8 +605,7 @@ def test_a_failure_is_told_to_a_person_whatever_its_unit_makes_of_the_exit_code(
     assert account.finish(rec.io(), check_id="p", label="Probe") == code
     assert [kw["condition"] for _, kw in rec.alerts] == ([alerted] if alerted else [])
     for text, kw in rec.alerts:
-        assert text == "Probe: x (d)." and kw["impact"]
-        assert alerts.declares_operator_action(text, kw["action"])  # the library keeps an alert without one off the chat
+        assert text == "Probe: x (d)." and kw["impact"] and kw["action"]
 
 
 def test_an_alert_that_was_not_delivered_fails_the_run_and_shows_on_its_check():

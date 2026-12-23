@@ -1,5 +1,12 @@
 """Delivery tier resolution for :mod:`krepis.alerts` — by SOURCE, not by severity.
 
+DEPRECATED: :mod:`krepis.alerts` no longer reads this registry. The component
+row's ``send`` field (:mod:`krepis.alert_send`) decides delivery. The tier
+names (``TIER_*``) stay; :func:`resolve_tier`, the registry reader and the
+streak markers are kept one release for the consumers that still import them
+(the nousergon-data registry publisher and one crucible-executor test), and go
+when those are deleted.
+
 alpha-engine-config-I6751 Phase 1 (subsumes alpha-engine-config-I6293).
 
 THE DEFECT THIS CLOSES
