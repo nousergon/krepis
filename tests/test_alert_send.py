@@ -18,7 +18,7 @@ def index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def _write(kinds: object, schema_version: object = 1) -> None:
         path = tmp_path / "alert_send.json"
         path.write_text(json.dumps({"schema_version": schema_version, "kinds": kinds}), encoding="utf-8")
-        monkeypatch.setenv(alert_send.INDEX_PATH_ENV, str(path))
+        monkeypatch.setenv(alert_send.INDEX_ENV, str(path))
         alert_send._cache["at"] = None
 
     yield _write
@@ -90,17 +90,22 @@ def test_no_row_or_a_bad_index_changed_todays_routing(index, run, kinds, schema)
     publish, sends, events = run
     r = publish("disk 95%")
     assert r.tier == "notify-silent" and len(sends) == 1, "the tier registry still decides"
-    assert events[-1]["send"] is None and events[-1]["send_rule"] in ("unset", "unreadable")
+    assert events[-1]["send"] is None and events[-1]["send_rule"] in ("unset", "malformed", "unreadable")
 
 
 def test_an_unreadable_index_was_silent(monkeypatch, caplog):
-    monkeypatch.setenv(alert_send.INDEX_PATH_ENV, "/nonexistent/alert_send.json")
+    monkeypatch.setenv(alert_send.INDEX_ENV, "/nonexistent/alert_send.json")
     alert_send._cache["at"] = None
     decision = alert_send.decide("box-health")
     assert decision.rule == "unreadable" and decision.send is None
     assert "ALERT_SEND_INDEX_UNREADABLE error=FileNotFoundError" in caplog.text
     assert "/nonexistent" not in caplog.text, "no exception text in the log"
     alert_send._cache["at"] = None
+    # No address at all: the gate is off in this process, said on every event, and nothing is logged as an error.
+    monkeypatch.delenv(alert_send.INDEX_ENV)
+    caplog.clear()
+    assert alert_send.decide("box-health").rule == "unconfigured"
+    assert "ALERT_SEND_INDEX_UNREADABLE" not in caplog.text
 
 
 def test_a_direct_send_bypassed_a_stored_row(index, monkeypatch):
