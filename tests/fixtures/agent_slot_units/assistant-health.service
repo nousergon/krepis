@@ -8,7 +8,7 @@ Type=oneshot
 ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.publish_agens_health --config /srv/example/current/config/agent.yaml --agent assistant
 Environment=UNIT_FAILURE_ALERT_REGISTRY=/srv/example/registry
 ExecStopPost=-/srv/example/current/venv/bin/python -I -m krepis.agent_slot.failure_page health --config /srv/example/current/config/agent.yaml --agent assistant
-TimeoutStartSec=90
+TimeoutStartSec=160
 MemoryHigh=96M
 MemoryMax=128M
 Environment=TMPDIR=/var/tmp

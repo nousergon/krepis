@@ -19,7 +19,16 @@ class Prompt:
 
 
 _FOOTNOTE = re.compile("[¹²³⁴⁵⁶⁷⁸⁹⁰]+")
-_LABEL_LINE = re.compile(r"^\s*(?:[-*•]\s*)?\**[A-Z][A-Za-z /]{1,30}\**:\s", re.MULTILINE)
+# A label line stands in for a heading. Three shapes: a short noun label running into its text
+# ("Status: green", "**Next steps**: merge"), at most three words and no first-person pronoun (a possessive such as "My rules:" is still a label); any
+# bold label ("**Status:** green"); and any short line that ends in a colon, which introduces a list
+# ("What I can do:"). A sentence that runs into a colon on the same line ("I work from two
+# documents: my brief and the core") is prose, not a label.
+_LABEL_LINE = re.compile(
+    r"^[ \t]*(?:(?:[-*•]|#{1,6}|\d+[.)])[ \t]+)?(?:"
+    r"\**(?![^:\n]*\b(?i:i|me|we|us)\b)[A-Z][A-Za-z/'-]*(?: [A-Za-z0-9/&'-]+){0,2}\**:\**(?:[ \t]|$)"
+    r"|\*\*[^*\n:]{1,40}(?::\*\*|\*\*:)"
+    r"|[A-Z][^.!?:\n]{0,40}:\**[ \t]*$)", re.MULTILINE)
 _LONG_QUOTE = re.compile(r"[\"“][^\"”]{60,}[\"”]")
 _ACTION = re.compile(r"\bI(?:'ve| have)?\s+(?:just\s+)?(?:dispatched|filed|ran|merged|deployed|contacted|"
                      r"edited|opened|closed|restarted|pinged|messaged|assigned)\b", re.IGNORECASE)

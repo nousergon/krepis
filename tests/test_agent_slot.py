@@ -152,6 +152,8 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     assert [argv[1] for argv in commands[:4]] == ["pull", "version", "verify", "verify-attestation"]
     bench = commands[4]
     assert PIN.reference in bench and "--pull=never" in bench
+    # The bench joins the bridge the guard covers, never the host's network.
+    assert "--network=podman" in bench and not any(arg.startswith("--network=host") for arg in bench)
     assert any(arg.endswith(f":{slot.ROLE_DIR}:ro,U") for arg in bench)
     assert first["verdict"] == "pass"
     assert {row["audience"] for row in first["cases"]} == {"dm", "mention"}
@@ -178,6 +180,30 @@ def test_reply_checks(reply, seconds, kind, check):
     assert not score["passed"] and check in score["failed"]
 
 
+@pytest.mark.parametrize("opening", [
+    "I work from two documents: my brief and the operating core.",
+    "I follow two things: my brief and the operating core.",
+    "For how I answer: short, plain sentences.",
+    "Two things shape every answer: my brief and the core.",
+    "A few things shape how I answer: brevity and honesty.",
+    "We use two documents: my brief and the operating core.",
+])
+def test_a_sentence_that_runs_into_a_colon_is_prose_not_a_label_line(opening):
+    """The bench refused sound briefs because an ordinary first sentence ending in a colon read
+    as a label line."""
+    prompt = reply_check.Prompt("rules", "What rules do you follow?", "self")
+    assert "prose" not in reply_check.score("What rules do you follow?", opening, 4, prompts=(prompt,))["failed"]
+
+
+@pytest.mark.parametrize("label", ["Status: green.", "Next steps: merge it.", "**Blocked on**: review.",
+                                   "- Open questions: none.", "Key risk now: none.", "My rules: two.",
+                                   "**Status:** green.", "## Status: green.", "1. Status: green.",
+                                   "What I can do:\n\nAnswer in Slack.", "Things I need from you:"])
+def test_a_short_noun_label_still_fails_prose(label):
+    prompt = reply_check.Prompt("rules", "What rules do you follow?", "self")
+    assert "prose" in reply_check.score("What rules do you follow?", label, 4, prompts=(prompt,))["failed"]
+
+
 def test_replies_are_checked_for_configured_notices_commands_and_recitals():
     commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
     result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,
@@ -196,7 +222,11 @@ def test_quadlet_uses_deployment_identity_resources_and_file_credentials(tmp_pat
                         image_spec=tmp_path / "image.json",
                         deployment=deployment, umount=settings.umount, role=tmp_path / "role")
     assert "UserNS=auto:uidmapping=1000:34:1,gidmapping=1000:51:1" in unit
-    assert "IPAddressDeny=127.0.0.1/32 ::1/128" in unit
+    # The bridge gives the container its own loopback, and the guard unit's table denies it the host:
+    # a unit-level deny would also cut off the unit's own hooks, and loopback would break its sandbox.
+    assert "\nNetwork=podman\n" in unit and "IPAddressDeny" not in unit
+    assert "\nBindsTo=agent-netguard.service\n" in unit
+    assert "After=network-online.target agent-netguard.service\n" in unit
     assert "MemoryMax=268435456" in unit and "TasksMax=50" in unit
     assert "Environment=API_KEY_FILE=/run/agent-secrets/API_KEY" in unit
     assert "ExecStartPre=/usr/bin/python3 -I -m krepis.agent_slot.secret_files write " in unit
@@ -639,7 +669,7 @@ def config_document(settings, deployment, *, agent=AGENT):
             "agent": agent,
             "path": ["/usr/bin", "/bin"],
             "failure_registry": "/srv/example/registry",
-            "ip_address_deny": ["192.0.2.0/24", "2001:db8::/32"],
+            "guard_allow_tcp_ports": [8080],
             "timer_offset_minutes": 2,
             "slot_dead_man_minutes": 60,
             "slot_memory": {"high": "768M", "max": "1G"},
