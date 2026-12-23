@@ -9,6 +9,8 @@ from __future__ import annotations
 import io
 import json
 import threading
+import urllib.error
+import urllib.request
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -307,6 +309,66 @@ def opener_for(health: bytes, answer_bytes: bytes = b"{}") -> Any:
 
 
 HEALTH = json.dumps({"credit_budget": open_credit(), "credit_upstream_retry_allowed": False}).encode()
+
+
+def opener_failing_post(error: OSError) -> Any:
+    def opener(request: Any, timeout: float) -> Canned:
+        if isinstance(request, str):
+            return Canned(HEALTH)
+        assert isinstance(request, urllib.request.Request)
+        raise error
+    return opener
+
+
+def test_a_proxy_that_dies_after_its_health_read_is_reported_as_nothing_sent():
+    with pytest.raises(cm.CreditRefusal) as caught:
+        cm.send(ROUTE, {"model": MODEL}, reserve_microusd=0,
+                opener=opener_failing_post(urllib.error.URLError(ConnectionRefusedError())))
+    assert caught.value.reason == f"credit proxy refused the connection; {cm.NOTHING_SENT}"
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__
+
+
+def test_a_reset_after_connecting_is_not_reported_as_nothing_sent():
+    error = urllib.error.URLError(ConnectionResetError())
+    with pytest.raises(urllib.error.URLError) as caught:
+        cm.send(ROUTE, {"model": MODEL}, reserve_microusd=0, opener=opener_failing_post(error))
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("error", [urllib.error.URLError(TimeoutError()), TimeoutError()])
+def test_a_timeout_on_the_call_is_not_reported_as_nothing_sent(error):
+    with pytest.raises(type(error)) as caught:
+        cm.send(ROUTE, {"model": MODEL}, reserve_microusd=0, opener=opener_failing_post(error))
+    assert caught.value is error
+
+
+def test_the_cli_reports_a_refused_connection_as_a_refusal_not_a_crash(monkeypatch):
+    reason = f"credit proxy refused the connection; {cm.NOTHING_SENT}"
+
+    def refused(*args, **kwargs):
+        raise cm.CreditRefusal(reason)
+
+    monkeypatch.setattr(router, "resolve_target", lambda *args, **kwargs: ROUTE)
+    monkeypatch.setattr(cm, "send", refused)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        code = router._messages_cli(["claude-api", "--exec-context", "ec2"], json.dumps({
+            "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}))
+    assert code == 3
+    assert json.loads(out.getvalue()) == {"refused": reason}
+
+
+@pytest.mark.parametrize("opener", [
+    opener_for(b"not json"),
+    opener_for(json.dumps({"credit_budget": open_credit(available_microusd=0),
+                           "credit_upstream_retry_allowed": False}).encode()),
+    opener_failing_post(urllib.error.URLError(ConnectionRefusedError())),
+])
+def test_every_certain_refusal_carries_the_nothing_sent_marker(opener):
+    with pytest.raises(cm.CreditRefusal) as caught:
+        cm.send(ROUTE, {"model": MODEL}, reserve_microusd=0, opener=opener)
+    assert cm.NOTHING_SENT in caught.value.reason
 
 
 @pytest.mark.parametrize("health,answer_bytes,reason", [
