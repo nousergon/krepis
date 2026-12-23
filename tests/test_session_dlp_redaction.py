@@ -5,6 +5,10 @@ import copy
 import json
 import os
 import shutil
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from typing import Any
 
 import pytest
@@ -86,3 +90,48 @@ def test_a_request_that_never_scans_clean_is_not_sent(monkeypatch: pytest.Monkey
 def test_a_request_is_not_called_clean_while_the_scan_is_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KREPIS_DLP_DISABLED", "1")
     assert not dlp.redact_request({"text": KEY}).ok
+
+
+@needs_gitleaks
+def test_requests_at_once_share_a_scan_and_none_gets_the_finding_of_another(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process for each request ran out of time on a busy host. A shared file would let a rule match across two."""
+    scanner, run, runs = dlp._Scanner(), subprocess.run, []
+
+    def counted(*args: Any, **options: Any) -> Any:
+        while not runs and len(scanner._waiting) < 11:  # the others arrive during the first scan
+            time.sleep(0.01)
+        runs.append(args)
+        return run(*args, **options)
+
+    monkeypatch.setattr(dlp, "_scanner", scanner)
+    monkeypatch.setattr(subprocess, "run", counted)
+    texts = [f"{i} {KEY}" if i % 3 == 0 else f"{i} -----BEGIN RSA PRIVATE KEY-----" if i % 3 == 1
+             else f"{i} {'MIIE' * 20}\n-----END RSA PRIVATE KEY-----" for i in range(12)]
+    payloads: list[dict[str, object]] = [{"content": text} for text in texts]
+    with ThreadPoolExecutor(12) as pool:
+        verdicts = list(pool.map(dlp.redact_request, payloads))
+    assert len(runs) <= 4  # not one for each request: a first scan, the others together, and the redacted ones once more
+    assert all(verdict.ok for verdict in verdicts)
+    assert payloads == [{"content": text.replace(KEY, MARK)} for text in texts]
+
+
+@pytest.mark.parametrize("problem", [subprocess.TimeoutExpired("gitleaks", 1), OSError("disk full")])
+def test_a_scan_that_fails_lets_none_of_its_requests_pass(monkeypatch: pytest.MonkeyPatch, problem: Exception) -> None:
+    def fails(*_: object, **__: object) -> None:
+        raise problem
+
+    scanner = dlp._Scanner()
+    monkeypatch.setattr(subprocess, "run", fails)
+    other = dlp._Turn(b"other")
+    scanner._waiting.append(other)
+    with suppress(OSError):
+        assert scanner.scan(b"mine").error
+    assert other.taken and other.error
+
+
+def test_a_very_long_request_is_scanned_alone() -> None:
+    """It could make the short ones run out of time with it."""
+    scanner = dlp._Scanner()
+    short, long = [dlp._Turn(b"x") for _ in range(3)], dlp._Turn(b"x" * (scanner.BATCH_BYTES + 1))
+    scanner._waiting.extend([*short, long, *short])
+    assert [len(scanner._take()) for _ in range(3)] == [3, 1, 3]
