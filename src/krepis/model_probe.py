@@ -173,7 +173,8 @@ class Completer(Protocol):
                  cache_system: bool = True, stream: bool = False) -> "LLMResult": ...
 
 
-def _error_reason(exc: BaseException) -> Tuple[str, str]:
+def error_reason(exc: BaseException) -> Tuple[str, str]:
+    """Classify a failed model call without returning upstream text."""
     from .llm import BudgetExhaustedError
     from .llm_errors import split_fallback_noise
 
@@ -212,7 +213,7 @@ def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, 
             system=PROMPT_SYSTEM, user_content=PROMPT_USER, max_tokens=max_tokens,
             cache_system=False, stream=stream)
     except Exception as exc:  # noqa: BLE001 - every failure is a graded outcome
-        reason, name = _error_reason(exc)
+        reason, name = error_reason(exc)
         if stream and reason == "call_failed":
             reason = "stream_broken"
         status = getattr(exc, "status_code", None)
