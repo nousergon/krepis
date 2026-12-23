@@ -27,7 +27,7 @@ FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
-                          "USE_V2_MIGRATION_RESOLVER", "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
+                          "USE_V2_MIGRATION_RESOLVER", "INVOCATION_ID", "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
 #: Starts the name of every variable that holds a provider's key. Not the provider's usual name: with
 #: OPENAI_API_KEY set, litellm would also serve its pass-through routes on that key, past the registry.
 UPSTREAM_KEY = "KREPIS_UPSTREAM_KEY_"
@@ -89,6 +89,9 @@ class Router(StrictModel):
     listen: Listen
     secrets: Secrets
     inputs: Inputs
+    scan_requests: Annotated[bool, Field(strict=True)] = Field(
+        default=False, description="Redact secrets from each request, and serve only routes that can be scanned."
+        " Needs gitleaks in path.")
     upstreams: dict[Host, Upstream] = Field(
         default_factory=dict, description="By a row's upstream_host. A host not named here goes through the egress proxy.")
     environment: dict[EnvName, str] = Field(default_factory=dict, description="Static env for litellm.")
