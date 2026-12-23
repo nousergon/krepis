@@ -21,6 +21,7 @@ pip install krepis
 |---|---|
 | `logging` | Structured logging + the flow-doctor secret-seeding chokepoint |
 | `secrets` | SSM-backed secret resolution |
+| `secret_exec` | Starts a program with its SSM secrets in its environment: the same process, nothing on disk |
 | `alerts` | Telegram / SNS alert routing with S3-marker dedup (incl. CLI) |
 | `telegram` | Telegram transport |
 | `webpush` | Web Push (VAPID) transport — reaches an installed PWA/site regardless of tab state (`webpush` extra) |
