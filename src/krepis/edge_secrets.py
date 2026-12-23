@@ -115,6 +115,8 @@ ABSENT = b"# krepis.edge_secrets: there was no file\n"
 ANSWERS, INTERVAL = 5, 0.05
 #: How long a generation loaded just before this run may take to be the only one answering.
 OVERLAP_SECONDS = 2
+#: A restarting router may need time to become ready before any keys are changed.
+ROUTER_WAIT = 90
 
 ConsumerName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]
 ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$")]
@@ -250,7 +252,20 @@ def _keep_keys(config: Config, owners: dict[str, str]) -> Keys | None:
         return None
     *tokens, upstream = owners
     keys = Keys(config.router_keys.url, upstream)
-    keys.read()
+    deadline = time.monotonic() + ROUTER_WAIT
+    while True:
+        try:
+            keys.read()
+            break
+        except OSError as error:
+            # Keys reports HTTP failures as OSError with this fixed status text.
+            if not isinstance(error, (ConnectionRefusedError, ConnectionResetError)) and str(error) not in (
+                    "HTTP 502", "HTTP 503"):
+                raise
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise
+            time.sleep(min(left, INTERVAL))
     wanted = [(token, consumer.name, consumer.key or Limits()) for token, consumer in zip(tokens, config.consumers)]
     for token, name, _ in wanted:
         if key_id(token) in keys.records and keys.owner(key_id(token)) is None:
