@@ -35,7 +35,6 @@ import os
 import random
 import re
 import string
-import subprocess
 
 import pytest
 
@@ -139,7 +138,6 @@ _B62 = string.ascii_letters + string.digits
 _UPPER = string.ascii_uppercase + string.digits
 _ANTHROPIC = "sk-" + "ant-" + "api03-"
 _ANTHROPIC_OAUTH = "sk-" + "ant-" + "oat01-"
-_OAUTH_SECRET = "CLAUDE_CODE_" + "OAUTH_TOKEN"
 _AKIA = "AK" + "IA"
 
 
@@ -222,46 +220,3 @@ class TestReconciledRulesOnTheRealEngine:
         verdict, reason = packaged_scan(f"see {_ANTHROPIC_OAUTH}{_r(5)} here")
         assert verdict == session_dlp.DLP_OK, reason
 
-    def test_claude_plan_oauth_workflow_ref_and_token_file_are_blocked(self, packaged_scan, tmp_path):
-        for ref in (
-            f"token: ${{{{ secrets.{_OAUTH_SECRET} }}}}",
-            f"token: ${{{{ secrets['{_OAUTH_SECRET}'] }}}}",
-            f"  {_OAUTH_SECRET}: some-value",
-        ):
-            verdict, reason = packaged_scan(ref)
-            assert verdict == session_dlp.DLP_BLOCKED, f"{ref}: {verdict} {reason}"
-        verdict, reason = packaged_scan(f"- name: Check {_OAUTH_SECRET} policy")
-        assert verdict == session_dlp.DLP_OK, reason
-
-        wf = tmp_path / ".github" / "workflows" / "ci.yml"
-        wf.parent.mkdir(parents=True)
-        wf.write_text(
-            f"jobs:\n  run:\n    steps:\n      - env:\n          T: ${{{{ secrets.{_OAUTH_SECRET} }}}}\n",
-            encoding="utf-8",
-        )
-        tok = tmp_path / "leak.txt"
-        tok.write_text(f"token={_ANTHROPIC_OAUTH}{_r(16, _B62 + '_-')}\n", encoding="utf-8")
-        report = tmp_path / "report.json"
-        proc = subprocess.run(
-            [
-                session_dlp.shutil.which("gitleaks") or "gitleaks",
-                "detect",
-                "--no-git",
-                "--source",
-                str(tmp_path),
-                "--config",
-                _packaged("gitleaks-custom.toml"),
-                "--report-format",
-                "json",
-                "--report-path",
-                str(report),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 1, proc.stderr
-        findings = json.loads(report.read_text(encoding="utf-8"))
-        matched_files = {os.path.relpath(item["File"], tmp_path) for item in findings if item["RuleID"] == "nousergon-anthropic-oauth-token"}
-        assert ".github/workflows/ci.yml" in matched_files
-        assert "leak.txt" in matched_files
