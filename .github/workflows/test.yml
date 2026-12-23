@@ -156,7 +156,7 @@ jobs:
         run: |
           set -euo pipefail
           uv venv --quiet --python 3.12 "$RUNNER_TEMP/router"
-          uv pip install --quiet --python "$RUNNER_TEMP/router" --no-deps --require-hashes -r "$RUNNER_TEMP/locks/router-host.lock"
+          uv pip install --quiet --no-config --python "$RUNNER_TEMP/router" --no-deps --require-hashes -r "$RUNNER_TEMP/locks/router-host.lock"
           "$RUNNER_TEMP/router/bin/python" -I tests/router_tools/router_scan_smoke.py
 
       # Strict typing, BLOCKING (alpha-engine-config-I12607). Errors recorded in
