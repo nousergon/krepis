@@ -8,8 +8,8 @@ Set LITELLM_PROVIDER_RPM_PATH to a JSON file mapping provider names to default
 requests per minute. A registry row's explicit rpm takes precedence.
 
 Set LITELLM_PROXY_SETTINGS_PATH to a JSON object with any of
-deployment_timeout, request_timeout, cooldown_time, default_rpm, and
-proxy_batch_write_at. Set proxy_budget_rescheduler_min_time and
+deployment_timeout, request_timeout, cooldown_time, default_rpm,
+proxy_batch_write_at, and user_api_key_cache_ttl. Set proxy_budget_rescheduler_min_time and
 proxy_budget_rescheduler_max_time together. All values are positive integers.
 Omitted settings are left to LiteLLM."""
 
@@ -83,7 +83,12 @@ def provider_rpm_config() -> tuple[dict[str, int], str | None]:
 
 _SCHEDULER_MIN = "proxy_budget_rescheduler_min_time"
 _SCHEDULER_MAX = "proxy_budget_rescheduler_max_time"
-_GENERAL_TIMING_KEYS = (_SCHEDULER_MIN, _SCHEDULER_MAX, "proxy_batch_write_at")
+_GENERAL_TIMING_KEYS = (
+    _SCHEDULER_MIN,
+    _SCHEDULER_MAX,
+    "proxy_batch_write_at",
+    "user_api_key_cache_ttl",
+)
 _PROXY_SETTINGS = (
     *_GENERAL_TIMING_KEYS,
     "deployment_timeout",

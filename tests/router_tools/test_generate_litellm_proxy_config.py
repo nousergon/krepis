@@ -891,3 +891,21 @@ def test_route_openrouter_wins_over_provider_for_wire_format(folded_case) -> Non
         label = "test_" + run_case.__name__.removeprefix("_case_")
         with folded_case(case=label):
             run_case()
+
+
+def test_a_short_database_outage_does_not_stop_every_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _write(tmp_path, [_model()], {"low": ["alpha"]})
+    settings_path = tmp_path / "proxy-settings.json"
+    settings_path.write_text(json.dumps({}), encoding="utf-8")
+    monkeypatch.setenv("LITELLM_PROXY_SETTINGS_PATH", str(settings_path))
+    assert "user_api_key_cache_ttl" not in g.generate(registry)["general_settings"]
+
+    settings_path.write_text(json.dumps({"user_api_key_cache_ttl": 3600}), encoding="utf-8")
+    assert g.generate(registry)["general_settings"]["user_api_key_cache_ttl"] == 3600
+
+    for bad in (0, -1, True, "3600"):
+        settings_path.write_text(json.dumps({"user_api_key_cache_ttl": bad}), encoding="utf-8")
+        with pytest.raises(ValueError, match="user_api_key_cache_ttl"):
+            g.generate(registry)
