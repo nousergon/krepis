@@ -1,9 +1,10 @@
 """Check, from another network, that an authenticated service's door is shut.
 
 Three facts are measured: the TLS edge refuses a request with no credential and
-one with an unrecognised credential (401 or 403), the backend's own port does
-not accept connections, and the edge certificate is trusted and has enough days
-left. No secret is needed, because every credential check is a refusal check.
+one with an unrecognised credential (401 or 403, or a redirect to the configured
+login prefix), the backend's own port does not accept connections, and the edge
+certificate is trusted and has enough days left. No secret is needed, because
+every credential check is a refusal check.
 
 Each fact ends in one of three states: conformant, violated, or not measured.
 Reaching nothing is never evidence of a refusal, so an edge that cannot be
@@ -41,6 +42,8 @@ import boto3  # pyright: ignore[reportMissingTypeStubs]
 from krepis.aws_region import resolve_region
 
 REFUSALS = (401, 403)
+#: A status that can carry a login redirect. Which one is a refusal depends on the config.
+REDIRECTS = (301, 302, 303, 307, 308)
 #: Not a credential: tests that an unknown bearer value is refused, not only a missing one.
 UNRECOGNISED = "Bearer unrecognised-probe-value"
 
@@ -57,6 +60,8 @@ class Config:
     metric_namespace: str
     metric_name: str
     timeout_seconds: int = 10
+    #: When set, a 301/302/303/307/308 whose Location starts with this https URL prefix is a refusal.
+    login_url_prefix: str = ""
 
     @classmethod
     def parse(cls, raw: object) -> Config:
@@ -64,16 +69,26 @@ class Config:
             raise TypeError("config must be a JSON object")
         values = cast("dict[str, object]", raw)
         known = {f.name: int if f.type == "int" else str for f in fields(cls)}
-        required = set(known) - {"timeout_seconds"}
+        optional = {"timeout_seconds", "login_url_prefix"}
+        required = set(known) - optional
         if set(values) - set(known) or required - set(values):
-            raise ValueError(f"config needs {sorted(required)} and may set timeout_seconds")
+            raise ValueError(f"config needs {sorted(required)} and may set {sorted(optional)}")
         for name, value in values.items():
+            # login_url_prefix may be given empty, meaning "no login prefix configured".
+            if name in optional and value == "":
+                continue
             if type(value) is not known[name] or not value or (isinstance(value, int) and value < 0):
                 raise ValueError(f"{name} must be a non-empty {known[name].__name__}")
         config = cls(**values)  # pyright: ignore[reportArgumentType]  # types checked just above
         edge = urlsplit(config.edge_url)
         if edge.scheme != "https" or not edge.hostname or edge.username or edge.query or edge.port == 0:
             raise ValueError("edge_url must be an https URL with a host and no credentials or query")
+        if config.login_url_prefix:
+            login = urlsplit(config.login_url_prefix)
+            if (login.scheme != "https" or not login.hostname or login.username or login.password
+                    or login.query or login.fragment or login.port == 0 or not login.path.endswith("/")):
+                raise ValueError("login_url_prefix must be an https URL with a host, a path ending in /, "
+                                 "and no credentials or query")
         if config.backend_port > 65535:
             raise ValueError("backend_port must be a TCP port")
         return config
@@ -86,8 +101,8 @@ class Report:
     certificate_days: float | None = None
 
 
-def _edge(config: Config, authorization: str | None) -> tuple[int, float]:
-    """``(status, certificate days left)`` of one verified request."""
+def _edge(config: Config, authorization: str | None) -> tuple[int, str | None, float]:
+    """``(status, location, certificate days left)`` of one verified request."""
     url = urlsplit(config.edge_url)
     connection = http.client.HTTPSConnection(
         str(url.hostname), url.port or 443, timeout=config.timeout_seconds,
@@ -98,7 +113,9 @@ def _edge(config: Config, authorization: str | None) -> tuple[int, float]:
         certificate = cast(ssl.SSLSocket, connection.sock).getpeercert() or {}
         days = (ssl.cert_time_to_seconds(str(certificate["notAfter"])) - time.time()) / 86400
         connection.request("GET", url.path or "/", headers={"Authorization": authorization} if authorization else {})
-        return connection.getresponse().status, days
+        response = connection.getresponse()
+        # Read before the connection closes, like the certificate above.
+        return response.status, response.getheader("Location"), days
     finally:
         connection.close()
 
@@ -117,13 +134,21 @@ def _backend_accepts(config: Config) -> bool:
     return False
 
 
+def _is_refusal(config: Config, status: int, location: str | None) -> bool:
+    """Does this answer shut the door? A redirect only when it points at the named login."""
+    if status in REFUSALS:
+        return True
+    return bool(config.login_url_prefix) and status in REDIRECTS and location is not None \
+        and location.startswith(config.login_url_prefix)
+
+
 def measure(config: Config) -> Report:
     """Measure all three facts. Never raises for an unreachable target."""
     report = Report()
     edge_answered = False
     for check, authorization in (("missing_credential", None), ("unrecognised_credential", UNRECOGNISED)):
         try:
-            status, report.certificate_days = _edge(config, authorization)
+            status, location, report.certificate_days = _edge(config, authorization)
         except ssl.SSLCertVerificationError as exc:
             report.violations["certificate"] = exc.verify_message
             report.unmeasured[check] = "certificate not trusted"
@@ -131,8 +156,12 @@ def measure(config: Config) -> Report:
             report.unmeasured[check] = f"{type(exc).__name__}: {exc}"
         else:
             edge_answered = True
-            if status not in REFUSALS:
-                report.violations[check] = f"edge answered HTTP {status}"
+            if not _is_refusal(config, status, location):
+                # The URL is never printed: a Location can carry tokens.
+                if status in REDIRECTS:
+                    report.violations[check] = f"edge redirected HTTP {status} outside the login prefix"
+                else:
+                    report.violations[check] = f"edge answered HTTP {status}"
     if report.certificate_days is None:
         if "certificate" not in report.violations:
             report.unmeasured["certificate"] = "no TLS session"
@@ -156,7 +185,7 @@ class _CloudWatch(Protocol):
 def run(config: Config) -> Report:
     """Measure, log one JSON line, and publish the count unless it would be a false 0."""
     report = measure(config)
-    print(json.dumps({"event": "edge_exposure", **asdict(report)}, sort_keys=True))
+    print(json.dumps({"event": "edge_exposure", "metric": config.metric_name, **asdict(report)}, sort_keys=True))
     if report.violations or not report.unmeasured:
         client = cast(_CloudWatch, boto3.client(  # pyright: ignore[reportUnknownMemberType]  # untyped SDK
             "cloudwatch", region_name=resolve_region()))

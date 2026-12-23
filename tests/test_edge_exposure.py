@@ -163,7 +163,7 @@ def test_backend_timeout_counts_as_closed_only_if_the_edge_answered(edge, monkey
         raise socket.timeout("timed out")
 
     config = probe.Config.parse(edge())
-    monkeypatch.setattr(probe, "_edge", lambda config, authorization: (401, 60.0))
+    monkeypatch.setattr(probe, "_edge", lambda config, authorization: (401, None, 60.0))
     monkeypatch.setattr(probe.socket.socket, "connect", time_out)
     assert probe.measure(config) == probe.Report(certificate_days=60.0)
     monkeypatch.undo()
@@ -171,3 +171,81 @@ def test_backend_timeout_counts_as_closed_only_if_the_edge_answered(edge, monkey
     report = probe.measure(config)
     assert not report.violations
     assert set(report.unmeasured) == {"missing_credential", "unrecognised_credential", "certificate", "backend"}
+
+
+def _faked_edge(monkeypatch, answer):
+    """Fake ``_edge``: ``answer(authorization)`` returns ``(status, location)``."""
+    monkeypatch.setattr(probe, "_edge",
+                        lambda config, authorization: (*answer(authorization), 60.0))
+
+
+def _login_config(edge, **changes):
+    return probe.Config.parse({**edge(), "login_url_prefix": "https://login.example/", **changes})
+
+
+def test_a_redirect_to_the_configured_login_is_a_refusal(edge, monkeypatch):
+    """The identity-aware proxy answers 30x to its login page; that is a shut door."""
+    _faked_edge(monkeypatch, lambda authorization: (302, "https://login.example/auth?next=%2Fhealth"))
+    config = _login_config(edge)
+    monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
+    assert probe.measure(config) == probe.Report(certificate_days=60.0)
+
+
+def test_a_redirect_elsewhere_is_a_violation_even_with_a_login_prefix(edge, monkeypatch, published, capsys):
+    """Only the one named login prefix refuses; any other door is open, and its URL may carry tokens."""
+    _faked_edge(monkeypatch, lambda authorization: (302, "https://elsewhere.example/x?token=secret-value"))
+    config = _login_config(edge)
+    monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
+    report = probe.measure(config)
+    assert report.violations == {
+        "missing_credential": "edge redirected HTTP 302 outside the login prefix",
+        "unrecognised_credential": "edge redirected HTTP 302 outside the login prefix",
+    }
+    probe.run(config)
+    logged = capsys.readouterr().out
+    assert "edge redirected HTTP 302 outside the login prefix" in logged
+    assert "elsewhere.example" not in logged and "secret-value" not in logged
+    assert published == [("Test", "edge_exposure_violations", 2.0)]
+
+
+def test_a_redirect_is_a_violation_when_no_login_prefix_is_configured(edge, monkeypatch):
+    """Without the key the config behaves exactly as today: only 401/403 are refusals."""
+    _faked_edge(monkeypatch, lambda authorization: (302, "https://login.example/auth"))
+    config = probe.Config.parse(edge())
+    monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
+    report = probe.measure(config)
+    assert report.violations == {
+        "missing_credential": "edge redirected HTTP 302 outside the login prefix",
+        "unrecognised_credential": "edge redirected HTTP 302 outside the login prefix",
+    }
+
+
+def test_a_200_behind_a_login_prefix_is_still_a_violation(edge, monkeypatch):
+    """A proxy that hands out 200 to a credential-less request has an open door, prefix or not."""
+    _faked_edge(monkeypatch, lambda authorization: (200, None))
+    config = _login_config(edge)
+    monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
+    assert probe.measure(config).violations == {
+        "missing_credential": "edge answered HTTP 200",
+        "unrecognised_credential": "edge answered HTTP 200",
+    }
+
+
+@pytest.mark.parametrize("prefix", ["http://login.example/", "https://login.example/auth", "https://login.example/?a=1"],
+                         ids=["plaintext", "no-trailing-slash", "query"])
+def test_a_login_prefix_that_is_not_an_https_prefix_is_refused(edge, published, tmp_path, prefix):
+    """A prefix that cannot match the proxy's login URL would quietly turn every refusal into a violation."""
+    with pytest.raises(ValueError):
+        probe.Config.parse({**edge(), "login_url_prefix": prefix})
+    assert _main(tmp_path, {**edge(), "login_url_prefix": prefix}) == 2
+    assert published == []
+
+
+def test_each_log_line_names_the_metric_of_the_door_it_measured(edge, published, capsys, monkeypatch):
+    """One function runs with several configs, so a line must say which door it measured."""
+    monkeypatch.setattr(probe, "_backend_accepts", lambda config: False)
+    _faked_edge(monkeypatch, lambda authorization: (401, None))
+    for door, metric in ((edge(), "door_a_violations"), (edge(), "door_b_violations")):
+        probe.run(probe.Config.parse({**door, "metric_name": metric}))
+        assert json.loads(capsys.readouterr().out)["metric"] == metric
+    assert published == [("Test", "door_a_violations", 0.0), ("Test", "door_b_violations", 0.0)]
