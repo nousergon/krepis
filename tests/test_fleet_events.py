@@ -441,3 +441,98 @@ class TestRuntimeResource:
         with patch.dict("sys.modules", {"boto3": fake}):
             fleet_events.emit_alert_event(origin="alerts.publish", body="x")
         assert _emitted_detail(events_client)["runtime"]["launchd_label"] is None
+
+
+def _isolate_source_runtime(monkeypatch, tmp_path) -> None:
+    """Drop every source and runtime identity the process might inherit."""
+    for name in (
+        "KREPIS_EVENT_SOURCE",
+        "AWS_LAMBDA_FUNCTION_NAME",
+        "XPC_SERVICE_NAME",
+        "GITHUB_WORKFLOW_REF",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(fleet_events, "CGROUP_PATH", str(tmp_path / "absent-cgroup"))
+
+
+class TestResolveSourceRuntimeFallback:
+    """When the caller and KREPIS_EVENT_SOURCE leave source unset, attribute the runtime."""
+
+    def test_systemd_unit_without_suffix_is_the_source(
+        self, fake_events_boto3, monkeypatch, tmp_path
+    ):
+        fake, events_client, _ = fake_events_boto3
+        _isolate_source_runtime(monkeypatch, tmp_path)
+        cgroup = tmp_path / "cgroup"
+        cgroup.write_text("0::/system.slice/disk-watch.service\n")
+        monkeypatch.setattr(fleet_events, "CGROUP_PATH", str(cgroup))
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        detail = _emitted_detail(events_client)
+        assert detail["source"] == "disk-watch"
+        assert detail["runtime"]["systemd_unit"] == "disk-watch.service"
+        monkeypatch.setattr(fleet_events, "_systemd_unit", lambda path=None: "nightly-sync.timer")
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        assert _emitted_detail(events_client)["source"] == "nightly-sync"
+
+    def test_launchd_label_is_the_source(self, fake_events_boto3, monkeypatch, tmp_path):
+        fake, events_client, _ = fake_events_boto3
+        _isolate_source_runtime(monkeypatch, tmp_path)
+        monkeypatch.setenv("XPC_SERVICE_NAME", "com.example.nightly-sync")
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        assert _emitted_detail(events_client)["source"] == "com.example.nightly-sync"
+
+    def test_workflow_file_without_ref_is_the_source(
+        self, fake_events_boto3, monkeypatch, tmp_path
+    ):
+        fake, events_client, _ = fake_events_boto3
+        _isolate_source_runtime(monkeypatch, tmp_path)
+        monkeypatch.setenv(
+            "GITHUB_WORKFLOW_REF",
+            "example/repo/.github/workflows/nightly.yml@refs/heads/main",
+        )
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        assert (
+            _emitted_detail(events_client)["source"]
+            == "example/repo/.github/workflows/nightly.yml"
+        )
+
+    def test_source_stays_null_when_no_runtime_is_present(
+        self, fake_events_boto3, monkeypatch, tmp_path
+    ):
+        fake, events_client, _ = fake_events_boto3
+        _isolate_source_runtime(monkeypatch, tmp_path)
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        assert _emitted_detail(events_client)["source"] is None
+
+    def test_runtime_fallback_does_not_override_explicit_env_or_lambda(
+        self, fake_events_boto3, monkeypatch, tmp_path
+    ):
+        fake, events_client, _ = fake_events_boto3
+        _isolate_source_runtime(monkeypatch, tmp_path)
+        cgroup = tmp_path / "cgroup"
+        cgroup.write_text("0::/system.slice/disk-watch.service\n")
+        monkeypatch.setattr(fleet_events, "CGROUP_PATH", str(cgroup))
+        monkeypatch.setenv("XPC_SERVICE_NAME", "com.example.nightly-sync")
+        monkeypatch.setenv(
+            "GITHUB_WORKFLOW_REF",
+            "example/repo/.github/workflows/nightly.yml@refs/heads/main",
+        )
+        monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "freshness-monitor")
+        monkeypatch.setenv("KREPIS_EVENT_SOURCE", "env-source")
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(
+                origin="alerts.publish", body="x", source="caller-source"
+            )
+        assert _emitted_detail(events_client)["source"] == "caller-source"
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        assert _emitted_detail(events_client)["source"] == "env-source"
+        monkeypatch.delenv("KREPIS_EVENT_SOURCE")
+        with patch.dict("sys.modules", {"boto3": fake}):
+            fleet_events.emit_alert_event(origin="alerts.publish", body="x")
+        assert _emitted_detail(events_client)["source"] == "freshness-monitor"
