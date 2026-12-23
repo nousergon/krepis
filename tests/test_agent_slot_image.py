@@ -280,6 +280,18 @@ def test_unreadable_release_is_a_reason_code_without_its_text(candidate, tmp_pat
     assert "missing" not in json.dumps(record)
 
 
+def test_a_release_config_that_is_not_yaml_is_config_release_unreadable(tmp_path):
+    config = tmp_path / "release" / ("0" * 40) / "agent.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("a: [\n")
+    with pytest.raises(image.ImageRefused) as refused:
+        image.read_release(config)
+    assert refused.value.code == "config_release_unreadable"
+    # Only the exception type: the parser's message quotes the config line it choked on.
+    assert str(refused.value) == "config_release_unreadable: ScannerError"
+    assert "a: [" not in str(refused.value)
+
+
 @pytest.mark.parametrize("ref", ["registry.example/agent:1.0", "registry.example/Agent", "registry.example/agent@x"])
 def test_image_ref_with_a_tag_is_refused_so_only_the_digest_selects(ref):
     with pytest.raises(ValueError):

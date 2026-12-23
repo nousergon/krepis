@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
 
+import yaml
+
 from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document
 
@@ -66,7 +68,7 @@ def read_release(config: Path) -> Release:
         path = config.resolve(strict=True)
         pin = Runtime.read(path).image
         return Release(id=path.parent.parent.name, pin=pin, role=(path.parent / ROLE_BRIEF).read_bytes())
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, yaml.YAMLError) as error:
         raise ImageRefused(RELEASE_UNREADABLE, type(error).__name__) from None
 
 
