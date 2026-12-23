@@ -150,6 +150,15 @@ jobs:
           pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
           scripts/host_locks.sh " @ file://$(echo "$RUNNER_TEMP"/wheel/*.whl)" "$RUNNER_TEMP/locks"
 
+      # The suite's own litellm is older and has no proxy, so only this sees a new one lose the scan or a budget.
+      - name: The locked router lets no planted secret through and no call past a budget
+        if: matrix.python-version == '3.12'
+        run: |
+          set -euo pipefail
+          uv venv --quiet --python 3.12 "$RUNNER_TEMP/router"
+          uv pip install --quiet --no-config --python "$RUNNER_TEMP/router" --no-deps --require-hashes -r "$RUNNER_TEMP/locks/router-host.lock"
+          "$RUNNER_TEMP/router/bin/python" -I tests/router_tools/router_scan_smoke.py
+
       # Strict typing, BLOCKING (alpha-engine-config-I12607). Errors recorded in
       # `.basedpyright/baseline.json` are tolerated; any new one fails. On a PR the
       # baseline may only shrink: a count that grew for any (file, rule) pair means the baseline was

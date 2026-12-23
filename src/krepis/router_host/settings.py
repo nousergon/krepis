@@ -11,10 +11,13 @@ from pydantic import (
     PositiveInt,
     StringConstraints,
     field_validator,
+    model_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.host_units import Deploy
+from krepis.model_registry import Host
 from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
@@ -26,7 +29,10 @@ FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.
 #: Names serve sets itself; a static entry must not shadow them.
 RESERVED_ENV = frozenset({"HOME", "PATH", "AWS_DEFAULT_REGION", "LITELLM_MASTER_KEY", "DATABASE_URL",
                           "LITELLM_MIGRATION_DIR", "DISABLE_SCHEMA_UPDATE", "KREPIS_ROUTER_FOLDER",
-                          "USE_V2_MIGRATION_RESOLVER", "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
+                          "USE_V2_MIGRATION_RESOLVER", "INVOCATION_ID", "PRISMA_BINARY_CACHE_DIR", "PRISMA_NODEENV_CACHE_DIR"})
+#: Starts the name of every variable that holds a provider's key. Not the provider's usual name: with
+#: OPENAI_API_KEY set, litellm would also serve its pass-through routes on that key, past the registry.
+UPSTREAM_KEY = "KREPIS_UPSTREAM_KEY_"
 
 Seconds = Annotated[PositiveInt, Field(strict=True)]
 T = TypeVar("T")
@@ -55,6 +61,26 @@ class Secrets(StrictModel):
     )
 
 
+class Budget(StrictModel):
+    """litellm sends nothing more to the provider once its answers have cost *usd* in the period. It adds up
+    a cost when the answer is complete, so calls under way can go past the limit. It keeps the sum in
+    memory: a restart of the router starts it again from zero. The provider's own limit is the hard one."""
+
+    usd: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+    per: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*(h|d|mo)$")] = Field(
+        description="Hours, days or months, from the start of the router or the first answer after the last period.")
+
+
+class Upstream(StrictModel):
+    """A provider that litellm calls itself, instead of the egress proxy."""
+
+    address: Annotated[str, StringConstraints(
+        pattern=r"^(https://[a-z0-9.-]+|http://127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9_.-]+)*$")] = Field(
+        description="What litellm calls, with any path that the proxy put before litellm's own.")
+    key: ParameterName = Field(description="SSM name of the provider's key.")
+    budget: Budget | None = Field(default=None, description="One limit for all models of the host.")
+
+
 class Inputs(StrictModel):
     """Files beside this one that the proxy config is generated from. A release owns its own copies."""
 
@@ -76,15 +102,26 @@ class Router(StrictModel):
     listen: Listen
     secrets: Secrets
     inputs: Inputs
+    scan_requests: Annotated[bool, Field(strict=True)] = Field(
+        default=False, description="Redact secrets from each request, and serve only routes that can be scanned."
+        " Needs gitleaks in path.")
+    upstreams: dict[Host, Upstream] = Field(
+        default_factory=dict, description="By a row's upstream_host. A host not named here goes through the egress proxy.")
     environment: dict[EnvName, str] = Field(default_factory=dict, description="Static env for litellm.")
 
     @field_validator("environment")
     @classmethod
     def _no_reserved(cls, value: dict[str, str]) -> dict[str, str]:
-        shadowed = sorted(RESERVED_ENV & value.keys())
+        shadowed = sorted(name for name in value if name in RESERVED_ENV or name.startswith(UPSTREAM_KEY))
         if shadowed:
             raise ValueError(f"environment may not set {', '.join(shadowed)}; serve sets them")
         return value
+
+    @model_validator(mode="after")
+    def _upstreams_are_scanned(self) -> Router:
+        if self.upstreams and not self.scan_requests:
+            raise PydanticCustomError("upstreams_need_scan_requests", "upstreams needs scan_requests: true")
+        return self
 
 
 class RestartMetric(StrictModel):
