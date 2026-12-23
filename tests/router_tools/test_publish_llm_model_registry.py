@@ -216,6 +216,13 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
     "billing for an unknown provider": (
         edited("  example-one:\n", "  LEAKED:\n"), "provider_billing names a provider that no model row has"),
     "price as text": (with_extra('cost_per_1m_input: "LEAKED"'), "models.<key>.cost_per_1m_input: float_type"),
+    "long prompt from a length that LiteLLM would ignore": (
+        with_extra("long_prompt: {above_tokens: 250000, cost_per_1m_input: 4, cost_per_1m_output: 15}"),
+        "models.<key>.long_prompt.above_tokens: literal_error"),
+    "long prompt that leaves one rate at the standard price": (
+        with_extra("cost_per_1m_input: 2, cost_per_1m_output: 10, cost_per_1m_cache_read: 1, "
+                   + "long_prompt: {above_tokens: 272000, cost_per_1m_input: 4, cost_per_1m_output: 15}"),
+        "long_prompt must state exactly the rates that the row states"),
     "misspelled capability, which readers take as absent": (
         with_extra("capabilities: {<<: *capabilities, tool_choices: true}"),
         "models.<key>.capabilities.<key>: extra_forbidden"),

@@ -99,6 +99,18 @@ class ResolveCapabilities(BaseModel):
     streaming: Optional[bool] = None
 
 
+class ResolveLongPrompt(BaseModel):
+    """The rates of a whole call whose prompt is longer than ``above_tokens``, in USD per 1M tokens."""
+
+    model_config = ConfigDict(extra="allow")
+
+    above_tokens: int
+    cost_per_1m_input: float
+    cost_per_1m_output: float
+    cost_per_1m_cache_read: Optional[float] = None
+    cost_per_1m_cache_write: Optional[float] = None
+
+
 class ResolveCachePricing(BaseModel):
     """Price card for the resolved entry, in USD per 1M tokens."""
 
@@ -108,6 +120,7 @@ class ResolveCachePricing(BaseModel):
     cost_per_1m_output: Optional[float] = None
     cost_per_1m_cache_read: Optional[float] = None
     cost_per_1m_cache_write: Optional[float] = None
+    long_prompt: Optional[ResolveLongPrompt] = None
 
 
 class SkippedEntry(BaseModel):

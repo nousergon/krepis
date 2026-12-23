@@ -52,7 +52,7 @@ so it is a parameter rather than a branch: an in-process router needs the key's
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime
 import hashlib
 import json
@@ -192,6 +192,25 @@ LITELLM_PRICE_FIELDS = (
     ("cost_per_1m_output", "output_per_1m", "output_cost_per_token"),
     LITELLM_CACHE_READ_PRICE_FIELDS,
 )
+#: Registry key -> LiteLLM key, for every rate a row can state. ``long_prompt`` repeats these keys.
+LITELLM_RATE_KEYS = {
+    **{ours: litellm for ours, _, litellm in LITELLM_PRICE_FIELDS},
+    "cost_per_1m_cache_write": "cache_creation_input_token_cost",
+}
+#: What a resolved answer carries as ``cache_pricing``.
+ROW_PRICE_KEYS = (*LITELLM_RATE_KEYS, "long_prompt")
+
+
+def litellm_prices(entry: Mapping[str, object]) -> Dict[str, float]:
+    """The row's rates as LiteLLM's per-token settings, a long prompt's under LiteLLM's own names for them."""
+    long_prompt = cast("Mapping[str, object]", entry.get("long_prompt") or {})
+    suffix = f"_above_{cast(int, long_prompt['above_tokens']) // 1000}k_tokens" if long_prompt else ""
+    return {
+        litellm + end: float(cast(float, rates[ours])) / 1_000_000.0
+        for rates, end in ((entry, ""), (long_prompt, suffix))
+        for ours, litellm in LITELLM_RATE_KEYS.items()
+        if rates.get(ours) is not None
+    }
 
 
 _MAX_WALK_DEPTH = 8
@@ -648,6 +667,17 @@ class ThinkingLevels(Strict):
         return self
 
 
+class LongPrompt(Strict):
+    """The rates of a whole call whose prompt is longer than ``above_tokens``."""
+
+    #: The thresholds that LiteLLM has settings for; it ignores any other without an error.
+    above_tokens: Literal[200_000, 272_000]
+    cost_per_1m_input: _Price
+    cost_per_1m_output: _Price
+    cost_per_1m_cache_read: Optional[_Price] = None
+    cost_per_1m_cache_write: Optional[_Price] = None
+
+
 class ModelRow(Strict):
     """One API deployment."""
 
@@ -675,6 +705,9 @@ class ModelRow(Strict):
     cost_per_1m_input: Optional[_Price] = None
     cost_per_1m_output: Optional[_Price] = None
     cost_per_1m_cache_read: Optional[_Price] = None
+    #: Only where the provider bills a cache write at its own rate; without it, a write costs the input rate.
+    cost_per_1m_cache_write: Optional[_Price] = None
+    long_prompt: Optional[LongPrompt] = None
     max_context_tokens: Optional[_Count] = None
     max_output_tokens: Optional[_Count] = None
     #: Field -> why ours deliberately differs from, or is missing in, upstream.
@@ -685,6 +718,14 @@ class ModelRow(Strict):
     excluded_from_group: Optional[Name] = None
     excluded_from_group_reason: Optional[Text] = None
     notes: Optional[Text] = None
+
+    @model_validator(mode="after")
+    def _long_prompt_prices_what_the_row_prices(self) -> "ModelRow":
+        if self.long_prompt and any(
+            (getattr(self, key) is None) != (getattr(self.long_prompt, key) is None) for key in LITELLM_RATE_KEYS
+        ):
+            raise refused("long_prompt must state exactly the rates that the row states")
+        return self
 
 
 class GroupVisibility(Strict):
