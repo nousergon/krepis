@@ -1,10 +1,12 @@
 """krepis.edge_secrets against a real nginx, and against a model of one that can fail at any step."""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import stat
@@ -929,3 +931,361 @@ def test_nginx_ends_on_the_deployed_site_however_a_site_change_failed(
         edge.settled()
         assert edge() == 0 and edge.calls == []
     assert point > 4
+
+
+class Router:
+    """litellm 1.114.2's key management, as it answered when these requests were sent to it. Two keys to a page.
+
+    ``fail(number, path)`` may name a status to answer the request with, ``"after"`` carrying it out or not.
+    """
+
+    def __init__(self, master):
+        self.master, self.rows, self.requests, self.fail = master, {}, [], lambda number, path: None
+        router = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle_request(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"] or 0)) or "null")
+                path = self.path.partition("?")[0]
+                router.requests.append((path, body))
+                fault = router.fail(len(router.requests), path)
+                if fault == "before":
+                    status, answer = 500, {}
+                else:
+                    status, answer = router.answer(self.headers["Authorization"][7:], self.path, body)
+                    status = 500 if fault == "after" else status
+                data = json.dumps(answer).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = handle_request
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def row(self, token):
+        return self.rows.get(edge_secrets.key_id(token))
+
+    def admits(self, key):
+        row = self.rows.get(hashlib.sha256(key.encode()).hexdigest())
+        return key == self.master or row is not None and not row["blocked"]
+
+    def answer(self, key, path, body):
+        if not self.admits(key):
+            return 401, {"error": {"message": f"Received={key}"}}
+        if path == "/v1/models":
+            return 200, {"data": []}
+        if key != self.master:
+            return 403, {}
+        if path.startswith("/key/list?"):
+            page = int(path.rpartition("page=")[2])
+            rows = list(self.rows.values())
+            return 200, {"keys": rows[2 * page - 2:2 * page], "total_count": len(rows), "current_page": page,
+                         "total_pages": (len(rows) + 1) // 2}
+        identity = hashlib.sha256(body["key"].encode()).hexdigest() if path == "/key/generate" else body["key"]
+        changes = {name: value for name, value in body.items() if name != "key"}
+        if any(row["key_alias"] == changes.get("key_alias") for other, row in self.rows.items() if other != identity):
+            return 400, {"error": {"message": f"alias exists, {body}"}}
+        if path == "/key/update":
+            self.rows[identity].update(changes)
+        elif identity not in self.rows:  # for a key that exists it answers 200 and changes nothing
+            self.rows[identity] = {"token": identity, "blocked": None, "spend": 0.0, **changes}
+        return 200, {"key": body["key"]}
+
+
+LONG = {"/example/alpha": "alpha.token+one/x==", "/example/beta": "beta-token_two~", "/example/up": "sk-upstream-key"}
+
+
+@pytest.fixture
+def router(edge, store):
+    store.update(LONG)
+    router = Router(LONG["/example/up"])
+    edge.document["router_keys"] = {"url": router.url, "upstream": "consumer"}
+    edge.document["consumers"][0]["key"] = {"max_budget": 5, "budget_duration": "1d", "models": ["low", "low-spare"]}
+    yield router
+    router.stop()
+
+
+def sent(content):
+    """The Authorization header that the file sends for each consumer."""
+    block = content.decode().split("map $router_consumer $router_upstream_authorization {")[1]
+    return dict(re.findall(r'"~\^([a-z-]+)\$" "Bearer (.*)";', block))
+
+
+def test_real_nginx_sends_each_consumer_its_own_key(tmp_path, store, router, edge, monkeypatch):
+    """One consumer spending on another's limit, or a consumer whose name nginx takes for its own word sent as nobody."""
+    if NGINX is None:
+        assert not os.environ.get("CI"), "CI must run this against a real nginx"
+        pytest.skip("nginx is not installed")
+    monkeypatch.undo()
+    monkeypatch.setattr(edge_secrets, "ssm_secret", lambda parameter, *, region: LONG[parameter])
+    seen = []
+    upstream = serve(lambda headers: seen.append(headers["Authorization"]) or b"")
+    with socket.socket() as first, socket.socket() as second:
+        first.bind(("127.0.0.1", 0))
+        second.bind(("127.0.0.1", 0))
+        port, status_port = first.getsockname()[1], second.getsockname()[1]
+    conf = tmp_path / "nginx.conf"
+    temp = "\n".join(f"{kind}_temp_path {tmp_path}/{kind};" for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+    conf.write_text(f"""
+pid {tmp_path}/pid;
+error_log {tmp_path}/error.log;
+events {{}}
+http {{
+  access_log off;
+  {temp}
+  include {edge.live};
+  server {{ listen 127.0.0.1:{status_port}; location = /generation {{ return 200 $router_generation; }} }}
+  server {{
+    listen 127.0.0.1:{port};
+    location / {{
+      if ($router_consumer = "") {{ return 401; }}
+      proxy_set_header Authorization $router_upstream_authorization;
+      proxy_pass http://127.0.0.1:{upstream.server_port};
+    }}
+  }}
+}}""")
+    base = [NGINX, "-p", str(tmp_path), "-c", str(conf)]
+    edge.document["consumers"][1]["name"] = "default"
+    assert edge(status_url=f"http://127.0.0.1:{status_port}/generation", test_command=[*base, "-t"], reload_command=base,
+                confirm_seconds=10) == 0
+    try:
+        for token in ("/example/alpha", "/example/beta"):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            connection.request("GET", "/", headers={"Authorization": f"Bearer {LONG[token]}"})
+            assert connection.getresponse().status == 200
+            connection.close()
+        assert seen == [f"Bearer sk-{LONG['/example/alpha']}", f"Bearer sk-{LONG['/example/beta']}"]
+    finally:
+        subprocess.run([*base, "-s", "stop"], check=True, capture_output=True)
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_keys_are_made_and_seen_before_the_edge_uses_them(edge, store, router):
+    """A file that changes with the settings that only make the keys, or a router asked by an edge without them."""
+    keys = edge.document.pop("router_keys")
+    limits = edge.document["consumers"][0].pop("key")
+    assert edge() == 0
+    before = edge.settled()
+    assert router.requests == []
+    edge.document["consumers"][0]["key"] = limits
+    edge.document["router_keys"] = {**keys, "upstream": "master"}
+    assert edge() == 0 and edge.calls == []
+    assert edge.settled() == before
+    assert router.row(LONG["/example/alpha"]) == {
+        "token": edge_secrets.key_id(LONG["/example/alpha"]), "blocked": None, "spend": 0.0, "key_alias": "alpha",
+        "max_budget": 5, "budget_duration": "1d", "models": ["low", "low-spare"], "allowed_routes": ["llm_api_routes"],
+        "metadata": {"krepis_edge_consumer": "alpha"}}
+    beta = router.row(LONG["/example/beta"])
+    assert (beta["max_budget"], beta["budget_duration"], beta["models"]) == (None, None, [])
+    edge.document["router_keys"] = keys
+    assert edge() == 0 and edge.calls == ["test", "reload"]
+    assert sent(edge.settled()) == {name: f"sk-{LONG[f'/example/{name}']}" for name in ("alpha", "beta")}
+    assert LONG["/example/up"].encode() not in edge.settled()
+
+
+def key_steps(capfd):
+    """What the log says was done to keys."""
+    lines = [json.loads(line) for line in capfd.readouterr().err.splitlines()]
+    return [(line["outcome"], line["consumers"]) for line in lines if line.get("step") == "router_keys"]
+
+
+def test_a_changed_limit_reaches_litellm_and_the_edge_is_not_reloaded(edge, store, router, capfd):
+    """A limit raised, removed or changed by hand that never takes effect or is not logged, or that drops running requests."""
+    assert edge() == 0
+    assert key_steps(capfd) == [("set", ["alpha", "beta"])]
+    row = router.row(LONG["/example/alpha"])
+    count = len(router.requests)
+    assert edge() == 0
+    assert not [path for path, _ in router.requests[count:] if path in ("/key/update", "/key/generate")]
+    assert key_steps(capfd) == []
+    for limits in ({"max_budget": 7.5, "budget_duration": "1d"}, None, {"models": ["low"]}):
+        edge.document["consumers"][0]["key"] = limits or {}
+        assert edge() == 0 and edge.calls == []
+        assert key_steps(capfd) == [("set", ["alpha"])]
+        assert row["max_budget"] == (limits or {}).get("max_budget")
+        assert row["budget_duration"] == (limits or {}).get("budget_duration")
+        assert row["models"] == (limits or {}).get("models", [])
+    row.update(allowed_routes=[], blocked=True)
+    assert edge() == 0 and edge.calls == []
+    assert (row["allowed_routes"], row["blocked"]) == (["llm_api_routes"], False)
+
+
+def answers(status, change=lambda answer: answer):
+    return lambda router, original: lambda key, path, body: (status, change(original(key, path, body)[1]))
+
+
+def without(path, router, original):
+    return lambda key, asked, body: (200, {}) if asked == path else original(key, asked, body)
+
+
+@pytest.mark.parametrize("fault, code, consumer", [
+    (answers(500), "router_keys_unreadable", None),
+    (answers(200, lambda answer: {**answer, "total_count": 9}), "router_keys_unreadable", None),
+    (answers(200, lambda answer: {**answer, "keys": [{**row, "token": None} for row in answer.get("keys", [])]}),
+     "router_keys_unreadable", None),
+    (answers(200, lambda answer: {**answer, "keys": [{"token": row["token"]} for row in answer.get("keys", [])]}),
+     "router_keys_unreadable", None),
+    (lambda router, original: lambda key, path, body: (400, {"error": str(body)}) if body else original(key, path, body),
+     "router_key_refused", "alpha"),
+    (lambda router, original: without("/key/generate", router, original), "router_key_not_applied", "alpha"),
+    (lambda router, original: lambda key, path, body: (401, {"error": key}) if key != router.master else original(key, path, body),
+     "router_key_not_admitted", "alpha"),
+], ids=["no-answer", "a-page-is-missing", "no-identity", "no-settings", "refused", "silently-not-made", "not-admitted"])
+def test_an_edge_never_switches_to_a_key_that_is_not_confirmed(edge, store, router, capfd, fault, code, consumer):
+    """Every consumer locked out by an edge that sends keys litellm does not take."""
+    assert edge() == 0
+    before = edge.settled()
+    store["/example/alpha"] = "fresh-token-of-alpha"
+    healthy = router.answer
+    router.answer = fault(router, healthy)
+    capfd.readouterr()
+    assert edge() == 2
+    record = refusal(capfd, {**store, **LONG})
+    assert (record["code"], record["consumer"], record["rollback"]) == (code, consumer, "served")
+    assert edge.settled() == before and edge.calls == []
+    assert all(router.admits(key) for key in sent(before).values())
+    router.answer = healthy
+    assert edge() == 0
+    assert sent(edge.settled())["alpha"] == "sk-fresh-token-of-alpha"
+
+
+def test_a_router_that_is_down_leaves_the_edge_serving(edge, store, router, capfd):
+    """An edge that stops, or takes a half-made change, because the router restarts."""
+    assert edge() == 0
+    before = edge.settled()
+    router.stop()
+    store["/example/alpha"] = "fresh-token-of-alpha"
+    capfd.readouterr()
+    assert edge() == 2
+    record = refusal(capfd, {**store, **LONG})
+    assert (record["code"], record["rollback"]) == ("router_keys_unreadable", "served")
+    assert edge.settled() == before and edge.calls == []
+
+
+@pytest.mark.parametrize("changes, code", [({"test_command": ["false"]}, "nginx_test_failed"),
+                                           ({"reload_command": ["ignored"]}, "generation_not_served")])
+def test_the_old_key_works_until_the_edge_has_switched(edge, store, router, capfd, changes, code):
+    """A rotation that nginx refuses, with the key that it goes on sending already blocked."""
+    assert edge() == 0
+    before = edge.settled()
+    old, store["/example/alpha"] = store["/example/alpha"], "fresh-token-of-alpha"
+    capfd.readouterr()
+    assert edge(**changes) == 2
+    assert refusal(capfd, {**store, **LONG})["code"] == code
+    assert edge.live.read_bytes() == before
+    assert all(router.admits(key) for key in sent(before).values())
+    capfd.readouterr()
+    assert edge() == 0
+    assert key_steps(capfd) == [("blocked", ["alpha"])]
+    assert not router.admits(f"sk-{old}") and router.row(old)["spend"] == 0.0, "blocked, and still there"
+    assert router.row("fresh-token-of-alpha")["key_alias"] == "alpha"
+    store["/example/alpha"] = old
+    assert edge() == 0
+    assert router.admits(f"sk-{old}") and router.row(old)["key_alias"] == "alpha"
+    assert not router.admits("sk-fresh-token-of-alpha")
+
+
+def test_a_key_that_was_not_made_here_is_never_touched(edge, store, router, capfd):
+    """Another user of the router locked out by the edge's job, or one key's name taken from it."""
+    other = {"token": "f" * 64, "key_alias": "someone", "blocked": None, "metadata": {}, "spend": 1.0}
+    router.rows["f" * 64] = dict(other)
+    assert edge() == 0
+    assert router.rows["f" * 64] == other
+    router.rows["f" * 64]["key_alias"] = "gamma"
+    edge.document["consumers"][0]["name"] = "gamma"
+    capfd.readouterr()
+    assert edge() == 2
+    record = refusal(capfd, {**store, **LONG})
+    assert (record["code"], record["consumer"]) == ("router_key_refused", "gamma")
+    assert router.rows["f" * 64] == {**other, "key_alias": "gamma"}
+
+
+def test_a_key_that_someone_made_of_the_same_token_is_never_adopted(edge, store, router, capfd):
+    """The limit of an operator's own key taken off, and later the key blocked, because it is `sk-` and a consumer's token."""
+    identity = edge_secrets.key_id(LONG["/example/beta"])
+    other = {"token": identity, "key_alias": "by-hand", "blocked": None, "metadata": {"team": "x"}, "spend": 1.0, "max_budget": 3}
+    router.rows[identity] = dict(other)
+    assert edge() == 2
+    record = refusal(capfd, {**store, **LONG})
+    assert (record["code"], record["consumer"]) == ("router_key_not_ours", "beta")
+    assert router.rows == {identity: other}, "refused before any key was made"
+
+
+@pytest.mark.parametrize("fault", ["before", "after"])
+def test_a_run_that_fails_at_any_request_leaves_every_consumer_served_and_the_next_one_finishes(edge, store, router, fault):
+    """Two consumers that trade tokens and a third that is new, cut short with a key blocked or named for another."""
+    edge.document["consumers"].append({"name": "gamma", "parameter": "/example/gamma"})
+    number = 0
+    while True:
+        number += 1
+        router.rows.clear()
+        shutil.rmtree(edge.directory, ignore_errors=True)
+        store.update({**LONG, "/example/gamma": "gamma-token-first"})
+        router.fail = lambda number, path: None
+        assert edge() == 0
+        store.update({"/example/alpha": LONG["/example/beta"], "/example/beta": LONG["/example/alpha"],
+                      "/example/gamma": "gamma-token-second"})
+        router.requests.clear()
+        router.fail = lambda count, path, at=number: fault if count == at else None
+        code = edge()
+        served = sent(edge.settled())
+        assert all(router.admits(key) for key in served.values())
+        if code == 0:
+            break
+        router.fail = lambda number, path: None
+        assert edge() == 0
+        assert sent(edge.settled()) == {name: f"sk-{store[f'/example/{name}']}" for name in ("alpha", "beta", "gamma")}
+        for name in ("alpha", "beta", "gamma"):
+            row = router.row(store[f"/example/{name}"])
+            assert (row["key_alias"], row["metadata"]["krepis_edge_consumer"], bool(row["blocked"])) == (name, name, False)
+        assert (router.row(store["/example/alpha"])["max_budget"], router.row(store["/example/beta"])["max_budget"]) == (5, None)
+        assert not router.admits("sk-gamma-token-first")
+    assert number > 10
+
+
+@pytest.mark.parametrize("flags", [[], ["--check"]])
+@pytest.mark.parametrize("parameter, value, consumer, code", [
+    ("/example/beta", "twelve-chars", "beta", "secret_too_short"),
+    ("/example/up", f"sk-{LONG['/example/alpha']}", "(upstream)", "secret_shared"),
+])
+def test_a_token_that_cannot_be_a_key_of_its_own_is_refused(edge, store, router, capfd, parameter, value, consumer, code, flags):
+    """A consumer whose key is the router's master key, or a token that litellm refuses only once the release is active."""
+    store[parameter] = value
+    edge.configure()
+    assert edge_secrets.main(["--config", str(edge.path), *flags]) == 2
+    record = refusal(capfd, {**store, **LONG})
+    assert (record["consumer"], record["code"]) == (consumer, code)
+    assert router.requests == []
+
+
+@pytest.mark.parametrize("key, router_keys", [
+    ({"max_budget": 5}, None),
+    ({"max_budget": 0}, {}), ({"max_budget": True}, {}), ({"max_budget": float("nan")}, {}), ({"max_budget": None}, {}),
+    ({"budget_duration": "1d"}, {}), ({"max_budget": 5, "budget_duration": "daily"}, {}),
+    ({"models": []}, {}), ({"model": ["low"]}, {}),
+    ({}, {"url": "http://example.com:80"}), ({}, {"url": "http://127.0.0.1:0"}), ({}, {"upstream": "none"}),
+])
+def test_a_limit_that_would_not_be_enforced_is_refused(edge, store, router, capfd, key, router_keys):
+    """A limit that nobody applies, or an empty list of models that litellm reads as all of them."""
+    edge.document["consumers"][0]["key"] = {}
+    assert edge() == 0, "the settings around it are valid"
+    edge.document["consumers"][0]["key"] = key
+    if router_keys is None:
+        del edge.document["router_keys"]
+    else:
+        edge.document["router_keys"].update(router_keys)
+    capfd.readouterr()
+    assert edge() == 2
+    assert refusal(capfd, {**store, **LONG})["code"] == "config_unusable"
