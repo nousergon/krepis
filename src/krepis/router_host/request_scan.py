@@ -37,7 +37,7 @@ SCANNED = frozenset({"/chat/completions", "/v1/chat/completions", "/v1/messages"
 ADMINISTRATION = ("/key/", "/team/", "/user/", "/budget/", "/customer/")
 #: Three scans at once. Each is a gitleaks process in the router's memory; the next request waits its turn.
 SCANS = ThreadPoolExecutor(3, thread_name_prefix="request-scan")
-UNSCANNED = "the router does not scan this route for secrets, so it is not served"
+NOT_SCANNED = "the router does not scan this route for secrets, so it is not served"
 
 Scope = MutableMapping[str, object]
 Receive = Callable[[], Awaitable[Scope]]
@@ -66,13 +66,13 @@ class _Gate:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "websocket":
-            return await send({"type": "websocket.close", "code": 1008, "reason": UNSCANNED})
+            return await send({"type": "websocket.close", "code": 1008, "reason": NOT_SCANNED})
         path = str(scope.get("path"))
         if (scope["type"] != "http" or scope["method"] in {"GET", "HEAD", "OPTIONS"}
                 or path in SCANNED or path.startswith(ADMINISTRATION)):
             return await self.app(scope, receive, send)
         await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
-        await send({"type": "http.response.body", "body": json.dumps({"error": {"message": UNSCANNED}}).encode()})
+        await send({"type": "http.response.body", "body": json.dumps({"error": {"message": NOT_SCANNED}}).encode()})
 
 
 def _redact(data: dict[str, object], call_type: str) -> DLPVerdict:
@@ -102,7 +102,7 @@ class Scan(CustomLogger):
                                   data: dict[str, object], call_type: str) -> dict[str, object]:
         route = user_api_key_dict.request_route
         if route not in SCANNED:
-            raise Refusal(403, UNSCANNED)
+            raise Refusal(403, NOT_SCANNED)
         report = partial(log, "scan_request", route, caller=user_api_key_dict.key_alias)
         try:
             verdict = await asyncio.get_running_loop().run_in_executor(SCANS, _redact, data, call_type)
