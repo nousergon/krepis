@@ -1000,7 +1000,7 @@ def test_proc_unmask_reaches_the_bench_and_the_live_unit_and_admits_only_podmans
     assert "Unmask=" not in live.quadlet(PIN.reference, uid=34, gid=51, memory_max=1, tasks_max=1,
                                          config=tmp_path / "config.json", role=tmp_path / "role",
                                          deployment=deployment, umount=settings.umount, image_spec=tmp_path / "i.json")
-    for bad in ("[/sys/firmware]", "[ALL]", "[/proc/acpi, /proc/acpi]", "/proc/acpi", "[/proc/self]"):
+    for bad in ("[/sys/firmware]", "[ALL]", "[/proc/acpi, /proc/acpi]", "/proc/acpi", "[/proc/self]", "[[/proc/acpi]]"):
         agent_yaml.write_text(base.replace("slot:\n", f"slot:\n  proc_unmask: {bad}\n"))
         git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", bad)
         with pytest.raises(ValueError, match="proc_unmask"):

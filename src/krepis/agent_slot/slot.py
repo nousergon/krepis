@@ -99,8 +99,9 @@ def manifest_prompts(raw: object) -> tuple[Prompt, ...]:
 
 #: The /proc paths Podman masks or mounts read-only by default (containers/common pkg/config). A nested
 #: sandbox (bubblewrap in the agent's image) mounts a fresh procfs, which the kernel refuses while any
-#: of them is covered. Unmasking one leaves it readable, never writable: the container's user
-#: namespace and its dropped capabilities still refuse writes to host kernel state. /sys stays masked.
+#: of them is covered. Host kernel state stays unwritable: the container's user namespace and its dropped
+#: capabilities refuse those writes. Sysctls scoped to the container's own namespaces (`/proc/sys/net`)
+#: become writable by a root user in the container, for that namespace only. /sys stays masked.
 PROC_UNMASKABLE = frozenset({
     "/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/timer_list", "/proc/timer_stats",
     "/proc/sched_debug", "/proc/scsi", "/proc/interrupts", "/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq",
@@ -108,8 +109,9 @@ PROC_UNMASKABLE = frozenset({
 
 
 def manifest_proc_unmask(raw: object, where: str) -> tuple[str, ...]:
-    if not isinstance(raw, list) or any(path not in PROC_UNMASKABLE for path in cast(list[object], raw)) \
-            or len(set(cast(list[str], raw))) != len(cast(list[str], raw)):
+    items = cast(list[object], raw) if isinstance(raw, list) else None
+    if items is None or not all(isinstance(path, str) and path in PROC_UNMASKABLE for path in items) \
+            or len(set(cast(list[str], items))) != len(items):
         raise ValueError(f"{where}: slot.proc_unmask must list distinct paths from Podman's default /proc masks")
     return tuple(cast(list[str], raw))
 
