@@ -182,6 +182,32 @@
     "null"
    ],
    "description": "alpha-engine-config-I13894. True only when the published tier registry could not be read (distinct from a readable registry with no row for the source, which sets registry_drift alone). Implies registry_drift; the emission pages either way. Absent or null on events from older producers."
+  },
+  "send": {
+   "type": [
+    "string",
+    "null"
+   ],
+   "enum": [
+    "page",
+    "silent",
+    "stored",
+    null
+   ],
+   "description": "krepis.alert_send. The component registry row's decision for this emission's kind; null when no row decided. Absent on events from older producers."
+  },
+  "send_rule": {
+   "type": [
+    "string",
+    "null"
+   ],
+   "enum": [
+    "row",
+    "unset",
+    "unreadable",
+    null
+   ],
+   "description": "krepis.alert_send. row: the registry row decided; unset: no row for the kind, so today's routing applied; unreadable: the compiled row index could not be read, so today's routing applied."
   }
  },
  "additionalProperties": false
