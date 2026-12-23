@@ -121,8 +121,8 @@ class StateBackupSettings(StrictModel):
     key_prefix: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")]
     check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
     label: UnitLabel
-    #: Longer than the one-day cadence, or every run would read stale.
-    stale_after_s: Annotated[int, Field(strict=True, gt=86400)]
+    #: Whole minutes, at least one minute past the one-day cadence, so the envelope's grace is never zero.
+    stale_after_s: Annotated[int, Field(strict=True, ge=86460, multiple_of=60)]
 
 
 class LiveSettings(StrictModel):

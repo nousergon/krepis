@@ -1,13 +1,19 @@
 """Render the agent-slot systemd units to a directory."""
 
-from pathlib import Path, PurePosixPath
+from __future__ import annotations
 
-from nousergon_lib.host_release import BUSY, Deployer
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from .deployment import Deployment
-from .settings import StateBackupSettings
+if TYPE_CHECKING:
+    from .deployment import Deployment
+    from .settings import StateBackupSettings
+
+
+class RenderRefused(ValueError):
+    """A renderer refusal containing only fixed text, never configuration values."""
 
 
 def duration(seconds: int) -> str:
@@ -26,11 +32,14 @@ def state_directory(value: str) -> PurePosixPath:
     path = PurePosixPath(value)
     base = PurePosixPath("/var/lib")
     if path == base or not path.is_relative_to(base) or ".." in path.parts:
-        raise ValueError("systemd state directories must be below /var/lib")
+        raise RenderRefused("systemd state directories must be below /var/lib")
     return path.relative_to(base)
 
 
 def render(deployment: Deployment, directory: Path) -> None:
+    # The shared host CLI imports RenderRefused without the agent-slot-host extra.
+    from nousergon_lib.host_release import BUSY, Deployer
+
     unit = deployment.systemd
     agent = deployment.live[unit.agent]
     health = agent.health_publish

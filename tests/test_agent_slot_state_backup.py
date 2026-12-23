@@ -211,7 +211,7 @@ def test_state_backup_units_render_only_when_configured(
 
 
 @pytest.mark.parametrize("field", [{"key_prefix": "/rooted"}, {"key_prefix": "a//b"}, {"key_prefix": "a/../b"},
-                                   {"key_prefix": "trailing/"}, {"stale_after_s": 3600}, {"label": "50% done"}])
+                                   {"key_prefix": "trailing/"}, {"stale_after_s": 3600}, {"stale_after_s": 86430}, {"stale_after_s": 86401}, {"label": "50% done"}])
 def test_state_backup_settings_refuse_a_rooted_prefix_or_short_staleness(field: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         _ = StateBackupSettings.model_validate({**BACKUP.model_dump(), **field})

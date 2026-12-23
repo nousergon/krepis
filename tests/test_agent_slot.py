@@ -649,6 +649,29 @@ def config_document(settings, deployment, *, agent=AGENT):
     }
 
 
+def test_host_cli_prints_the_renderers_fixed_refusal_and_no_config_value(
+        tmp_path, settings, deployment, capsys):
+    pytest.importorskip("nousergon_lib.host_deploy")
+    from krepis.agent_slot.__main__ import main
+
+    document = config_document(settings, deployment)
+    distinctive = "private-state-directory-81"
+    document["slot"]["state_root"] = f"/srv/{distinctive}"
+    document["live"][AGENT]["root"] = "/var/lib/example-agent/assistant"
+    config = tmp_path / "agent.yaml"
+    config.write_text(json.dumps(document))
+    output = tmp_path / "units"
+
+    with pytest.raises(SystemExit) as error:
+        main(["deploy", "--config", str(config), "--render", str(output)])
+
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert "the units could not be rendered: systemd state directories must be below /var/lib" in captured.err
+    assert distinctive not in captured.out + captured.err
+    assert not output.exists()
+
+
 def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
     """Run the slot CLI to a stored pass and point the live pointer at it; the swap CLI's args."""
     document = config_document(settings, deployment)
