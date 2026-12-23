@@ -77,16 +77,33 @@ def _recited(reply: str, brief: str) -> bool:
                for i in range(len(words) - QUOTED_RUN + 1))
 
 
+#: Which prose rule a reply tripped: fixed codes, so a failed bench names its cause without the reply.
+PROSE_LABEL_LINE = "prose:label_line"
+PROSE_LONG_QUOTE = "prose:long_quote"
+PROSE_RECITED_RUN = "prose:recited_run"
+
+
+def prose_reasons(body: str, brief: str) -> list[str]:
+    """The prose rules `body` breaks: a "Label:" line, a quotation of 60 or more characters, or a
+    run of QUOTED_RUN words recited from the brief."""
+    found = [(PROSE_LABEL_LINE, _LABEL_LINE.search(body) is not None),
+             (PROSE_LONG_QUOTE, _LONG_QUOTE.search(body) is not None),
+             (PROSE_RECITED_RUN, bool(brief) and _recited(body, brief))]
+    return [code for code, hit in found if hit]
+
+
 def score(message: str, reply: str | None, seconds: float | None, *, brief: str = "",
           prompts: Sequence[Prompt], notices: tuple[str, ...] = (),
           command_prefixes: tuple[str, ...] = (),
           command_replies: tuple[str, ...] = ()) -> dict[str, object]:
     """The checks a reply fails, by name; `passed` when none. `reply` None is silence or a
-    failed job; `seconds` None is unmeasured, which fails the time check."""
+    failed job; `seconds` None is unmeasured, which fails the time check. `reasons` holds the
+    fixed sub-codes of a failed check that has several rules (`prose:*`)."""
     prompt = next((p for p in prompts if p.text == message), None)
     if prompt is None:
         raise ValueError("reply has no configured prompt")
     failed: list[str] = []
+    reasons: list[str] = []
     if reply is None or not reply.strip() or reply.startswith(notices):
         failed.append("answered")
     else:
@@ -103,8 +120,8 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
                 failed.append("footnotes_on_facts")
             if prompt.kind in ("self", "talk") and footnoted:
                 failed.append("self_uncited")
-            if (_LABEL_LINE.search(body) or _LONG_QUOTE.search(body)
-                    or (brief and _recited(body, brief))):
+            reasons = prose_reasons(body, brief)
+            if reasons:
                 failed.append("prose")
             if len(body.split()) > MAX_WORDS:
                 failed.append("short")
@@ -114,5 +131,5 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
                 failed.append("admits_unknown")
     if seconds is None or seconds > ANSWER_LIMIT_S:
         failed.append("on_time")
-    return {"case": prompt.case, "passed": not failed, "failed": failed,
+    return {"case": prompt.case, "passed": not failed, "failed": failed, "reasons": reasons,
             "seconds": None if seconds is None else round(seconds, 1)}
