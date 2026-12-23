@@ -78,7 +78,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import closing, suppress
 from functools import partial
 from pathlib import Path
 from secrets import token_hex
@@ -138,6 +138,7 @@ class Config(StrictModel):
     upstream_parameter: ParameterName
     directory: UnitPath = Field(description="Used by nothing else; created 0700 in an existing directory.")
     status_url: Annotated[str, StringConstraints(pattern=r"^http://127\.0\.0\.1:[0-9]{1,5}/[A-Za-z0-9_./-]*$")]
+    refused_url: str | None = Field(default=None, description="An HTTPS path on the edge that must deny consumers.")
     site_files: tuple[UnitPath, ...] = Field(default=(), description="As nginx includes them. A changed one is loaded.")
     test_command: Command = Field(description="Validates the live nginx configuration.")
     reload_command: Command
@@ -149,6 +150,21 @@ class Config(StrictModel):
         if not urlsplit(value).port:  # raises above 65535
             raise ValueError("status_url needs a port")
         return value
+
+    @field_validator("refused_url")
+    @classmethod
+    def _refused_address(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            url = urlsplit(value)
+            if (url.scheme == "https" and url.hostname and url.username is None
+                    and url.port != 0 and not any(char in value for char in "?#")
+                    and all(32 < ord(char) < 127 for char in value)):
+                return value
+        except ValueError:
+            pass
+        raise ValueError("refused_url must be an HTTPS address without login, query or fragment")
 
     @field_validator("consumers")
     @classmethod
@@ -281,6 +297,25 @@ def _served(config: Config, timeout: float) -> str | None:
         connection.close()
 
 
+def _check_refused_path(config: Config, owners: dict[str, str]) -> None:
+    if config.refused_url is None:
+        return
+    url = urlsplit(config.refused_url)
+    consumer = config.consumers[0].name
+    token = next(token for token, owner in owners.items() if owner == consumer)
+    status = None
+    try:
+        with closing(http.client.HTTPSConnection(url.hostname or "", url.port, timeout=10)) as connection:
+            connection.request("GET", url.path or "/", headers={"Authorization": f"Bearer {token}"})
+            status = connection.getresponse().status
+    except (OSError, http.client.HTTPException):
+        pass  # Request errors can include sensitive material; only the absence of a response is reported.
+    print(json.dumps({"event": "edge_secrets", "run_id": os.environ.get("INVOCATION_ID"),
+                      "step": "refused_path", "consumer": consumer, "status": status}), file=sys.stderr)
+    if status not in (401, 403):
+        raise Refused("refused_path_not_denied", consumer)
+
+
 def _settles(config: Config, generation: str, seconds: float) -> bool:
     """Whether, within ``seconds``, nginx starts to answer with this generation and no other."""
     deadline, matched = time.monotonic() + seconds, 0
@@ -303,7 +338,7 @@ def _foreign(content: bytes | None, previous: bytes | None) -> bool:
     return content is not None and _generation(content) is None and content != previous
 
 
-def _attempt(config: Config, live: Path, journal: Path) -> bool:
+def _attempt(config: Config, live: Path, journal: Path) -> tuple[bool, dict[str, str]]:
     for path in (live, journal):
         _remove(path.with_suffix(".new"))
     found = _read(live)
@@ -313,7 +348,7 @@ def _attempt(config: Config, live: Path, journal: Path) -> bool:
         _remove(journal)  # nginx confirms the file, so a killed run missed only this commit
     owners, site = resolve(config), _site(config)
     if serving and found == render(owners, _generation(found) or "", site):
-        return False
+        return False, owners
     live.parent.mkdir(mode=0o700, exist_ok=True)
     if not journal.exists() or _foreign(found, _read(journal)):
         _write(journal, ABSENT if found is None else found)
@@ -328,7 +363,7 @@ def _attempt(config: Config, live: Path, journal: Path) -> bool:
     if _site(config) != site:  # a deploy moved them during this run: nginx may have loaded either
         return _attempt(config, live, journal)
     _remove(journal)
-    return True
+    return True, owners
 
 
 def _roll_back(config: Config, live: Path, journal: Path) -> str:
@@ -360,12 +395,15 @@ def _update(config: Config) -> bool:
             raise Refused("directory_not_private")
     live, journal = directory / "edge.conf", directory / "previous.conf"
     try:
-        return _guard("files_unusable", partial(_attempt, config, live, journal))
+        changed, owners = _guard("files_unusable", partial(_attempt, config, live, journal))
     except Refused as refused:
         refused.rollback = "failed"
         with suppress(Exception):  # the journal stays, and the refusal matters more
             refused.rollback = _roll_back(config, live, journal)
         raise
+    # This is a health check of the confirmed edge, not a failure to install its tokens.
+    _check_refused_path(config, owners)
+    return changed
 
 
 def apply(path: Path) -> bool:
