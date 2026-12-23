@@ -23,7 +23,7 @@ from krepis.strict_config import json_document
 
 from . import context as ctx
 from . import image as signed
-from . import metrics, reply_check, secret_files
+from . import metrics, network, reply_check, secret_files
 from .image import Runner
 from .reply_check import Prompt
 from .settings import Settings
@@ -277,7 +277,7 @@ def run_argv(image: str, slot: Slot, run_dir: Path, *, agent: str, cgroup: str,
     """Run the isolated container below the caller's delegated service cgroup."""
     argv = [*podman("run", cgroup=cgroup, binary=settings.podman), "--rm", f"--name=agent-slot-{agent}", "--pull=never",
             "--read-only", "--read-only-tmpfs=true", "--cap-drop=all",
-            "--security-opt=no-new-privileges", "--userns=auto", "--network=host",
+            "--security-opt=no-new-privileges", "--userns=auto", f"--network={network.BRIDGE}",
             f"--volume={run_dir}:{SLOT_MOUNT}:rw,U", f"--volume={run_dir / 'role'}:{ROLE_DIR}:ro,U"]
     argv += [f"--env={k}={v}" for k, v in sorted(slot.env.items())]
     if secrets is not None:

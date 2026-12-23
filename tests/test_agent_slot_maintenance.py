@@ -11,6 +11,7 @@ import pytest
 from krepis.agent_slot import (
     failure_page,
     live,
+    network,
     publish_agens_health,
     slot,
 )
@@ -22,6 +23,7 @@ deployment = test_agent_slot.deployment
 settings = test_agent_slot.settings
 
 NOW = datetime(2025, 1, 2, tzinfo=timezone.utc)
+ISOLATED = network.Isolation(details={"guard_drops": 0, "router_status": 401})
 
 
 @pytest.mark.parametrize(
@@ -43,7 +45,7 @@ def test_health_refuses_missing_stale_or_degraded_heartbeat(tmp_path: Path, body
     path = tmp_path / "heartbeat.json"
     if body is not None:
         path.write_text(body)
-    record = publish_agens_health.health_record(path, NOW, 60, 300, "worker")
+    record = publish_agens_health.health_record(path, NOW, 60, 300, "worker", isolation=ISOLATED)
     assert record["state"] == ("unobserved" if body in (None, "[]") else "degraded")
     assert expected in record["worker"]["reasons"]
 
@@ -73,7 +75,8 @@ def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_pat
         heartbeat.write_text(json.dumps({"updated": now.timestamp() - 60, "connected": True,
                                          "inference_available": True,
                                          "jobs": {"delivered": index, "failed": False}}))
-        record = publish_agens_health.health_record(heartbeat, now, 60, 300, health.details_key)
+        record = publish_agens_health.health_record(heartbeat, now, 60, 300, health.details_key,
+                                                     isolation=ISOLATED)
         if index >= 2:
             window = NOW
         publish_agens_health.publish(record, now=now, settings=settings, health=health, s3=s3,
@@ -120,6 +123,7 @@ def test_health_fails_unit_when_heartbeat_stale(tmp_path: Path, settings: Settin
     monkeypatch.setattr(publish_agens_health, "datetime", Now)
     monkeypatch.setattr(publish_agens_health.slot, "s3_client", lambda _region: s3)
     monkeypatch.setattr(publish_agens_health.metrics, "flush_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(publish_agens_health.network, "probe", lambda *_a, **_k: ISOLATED)
 
     def build(**fields: object) -> dict[str, object]:
         return {**fields, "now": str(fields["now"])}

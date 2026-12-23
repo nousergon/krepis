@@ -1,4 +1,7 @@
-"""Publish a configured Agens heartbeat and queue its daily database record."""
+"""Publish a configured Agens heartbeat and queue its daily database record.
+
+Each run also probes the live container's network isolation (`network.probe`): a missing guard
+table or a reached host or metadata address fails the record, so it pages."""
 from __future__ import annotations
 
 import json
@@ -11,7 +14,7 @@ from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import live, metrics, slot
+from . import live, metrics, network, slot
 from .settings import HealthPublishSettings as HealthPublishSettings
 from .settings import Settings
 
@@ -34,9 +37,9 @@ def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, en
 
 
 def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
-                  details_key: str) -> dict[str, object]:
+                  details_key: str, *, isolation: network.Isolation) -> dict[str, object]:
     heartbeat = live.object_file(path)
-    reasons: list[str] = []
+    reasons: list[str] = [*isolation.failed, *isolation.degraded]
     updated = heartbeat.get("updated")
     timestamp = now.timestamp()
     # Down: no proof of life for longer than the published record's own stale limit. It pages.
@@ -74,7 +77,9 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
         "state": state,
         "state_reason": "; ".join(reasons),
         "down": down,
-        details_key: {**details, "status": state, "reasons": reasons},
+        # The guard is gone, or the container reached what it denies: fails the unit, so it pages.
+        "breached": bool(isolation.failed),
+        details_key: {**details, "network": isolation.details, "status": state, "reasons": reasons},
     }
 
 
@@ -85,7 +90,7 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
     state = str(record["state"])
     reason = str(record["state_reason"])
     healthy = state == "healthy"
-    status = "ok" if healthy else "error" if record["down"] else "attention"
+    status = "ok" if healthy else "error" if record["down"] or record["breached"] else "attention"
     envelope = build(check_id=health.check_id, label=health.label, status=status,
                      summary=f"{health.label} is healthy" if healthy else reason,
                      cadence_minutes=health.cadence_minutes, findings=[{"key": "state", "detail": state}],
@@ -119,13 +124,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.refuse("heartbeat path is required")
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
     now = datetime.now(timezone.utc)
+    isolation = network.probe(slot.run_command, podman=settings.podman, container=deployment.container_name,
+                              config=deployment.config_target)
     record = health_record(Path(deployment.health_path), now, deployment.health_fresh_seconds,
-                           health.stale_after_s, health.details_key)
+                           health.stale_after_s, health.details_key, isolation=isolation)
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
             build=load_builder(), write_window=metrics.metrics_write_window,
             write_health=partial(metrics.write_health_record, connect=connect, health=health))
-    # A down agent fails the unit after publishing, so its ExecStopPost (failure_page) pages.
-    return 1 if record["down"] else 0
+    # A down or breached agent fails the unit after publishing, so its ExecStopPost (failure_page) pages.
+    return 1 if record["down"] or record["breached"] else 0
 
 
 if __name__ == "__main__":
