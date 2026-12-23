@@ -180,6 +180,30 @@ def test_reply_checks(reply, seconds, kind, check):
     assert not score["passed"] and check in score["failed"]
 
 
+@pytest.mark.parametrize("opening", [
+    "I work from two documents: my brief and the operating core.",
+    "I follow two things: my brief and the operating core.",
+    "For how I answer: short, plain sentences.",
+    "Two things shape every answer: my brief and the core.",
+    "A few things shape how I answer: brevity and honesty.",
+    "We use two documents: my brief and the operating core.",
+])
+def test_a_sentence_that_runs_into_a_colon_is_prose_not_a_label_line(opening):
+    """The bench refused sound briefs because an ordinary first sentence ending in a colon read
+    as a label line."""
+    prompt = reply_check.Prompt("rules", "What rules do you follow?", "self")
+    assert "prose" not in reply_check.score("What rules do you follow?", opening, 4, prompts=(prompt,))["failed"]
+
+
+@pytest.mark.parametrize("label", ["Status: green.", "Next steps: merge it.", "**Blocked on**: review.",
+                                   "- Open questions: none.", "Key risk now: none.", "My rules: two.",
+                                   "**Status:** green.", "## Status: green.", "1. Status: green.",
+                                   "What I can do:\n\nAnswer in Slack.", "Things I need from you:"])
+def test_a_short_noun_label_still_fails_prose(label):
+    prompt = reply_check.Prompt("rules", "What rules do you follow?", "self")
+    assert "prose" in reply_check.score("What rules do you follow?", label, 4, prompts=(prompt,))["failed"]
+
+
 def test_replies_are_checked_for_configured_notices_commands_and_recitals():
     commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
     result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,

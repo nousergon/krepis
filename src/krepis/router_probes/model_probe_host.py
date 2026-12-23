@@ -200,13 +200,13 @@ def _requests(settings: RouterProbeSettings) -> Path:
 
 
 def lane_command(argv: Sequence[str], flags: Sequence[str]) -> list[str]:
-    """The router's argv with the lane's flags, unchanged, right after ``exec``. Refused when
-    the argv sets one of them itself, because one of the two would silently lose."""
-    options = {f.partition("=")[0] for f in flags if f.startswith("-")}
-    if "exec" not in argv or options & {a.partition("=")[0] for a in argv}:
-        raise Unmeasured("lane argv has no exec subcommand or already sets one of the lane's flags")
-    at = list(argv).index("exec") + 1
-    return [*argv[:at], *flags, *argv[at:]]
+    """Use the router's command, reporting its refusals as unmeasured."""
+    from krepis import router
+
+    try:
+        return router.agent_command(argv, flags)
+    except ValueError as exc:
+        raise Unmeasured(str(exc)) from exc
 
 
 def grade_codex_events(stdout: bytes) -> Doc:
