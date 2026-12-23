@@ -11,6 +11,9 @@ from krepis.unit_memory import Memory
 
 Account = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
 CONFINED = ("ProtectSystem=strict", "ProtectHome=yes")
+#: The instance metadata service, which serves the host role's credentials. A unit that acts for
+#: anyone but the host denies it (IPAddressDeny=).
+METADATA_SERVICE = "169.254.169.254 fd00:ec2::254"
 
 
 class _Deploy(BaseModel):

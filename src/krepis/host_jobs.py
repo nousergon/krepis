@@ -22,7 +22,7 @@ from pydantic_core import PydanticCustomError
 from krepis import host_cli
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.edge_secrets import Config as EdgeSettings
-from krepis.host_units import CONFINED, Account, Deploy, Units
+from krepis.host_units import CONFINED, METADATA_SERVICE, Account, Deploy, Units
 from krepis.llm_usage.settings import Settings as UsageSettings
 from krepis.router_host.render import PROXY_UNIT
 from krepis.router_probes._common import cause, load_registry
@@ -38,8 +38,6 @@ Calendar = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9*][A-Za-z0-9*:/
 #: A directory that systemd can create for a unit.
 STATE = re.compile(r"/var/lib/([A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*)")
 EDGE_UNIT = "krepis-edge-secrets.service"
-#: The instance role's credentials. A lane acts for a subscription, never for the host.
-METADATA_SERVICE = "169.254.169.254 fd00:ec2::254"
 
 
 class Job(StrictModel):
