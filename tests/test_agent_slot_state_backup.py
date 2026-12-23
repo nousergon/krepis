@@ -139,7 +139,7 @@ def test_failed_backup_publishes_no_ok_and_exits_non_zero(
     assert (settings.bucket, settings.check_path(f"{BACKUP.check_id}/latest.json")) not in s3.objects
     assert (settings.bucket, KEY) not in s3.objects
     # The line names a fixed reason and S3 code, never exception text with paths or names.
-    assert "secret" not in json.dumps(line) and str(deployment.state) not in json.dumps(line)
+    assert "key" not in line and "secret" not in json.dumps(line) and str(deployment.state) not in json.dumps(line)
     if fail:
         assert line["error_code"] == fail
 

@@ -67,7 +67,9 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, backup: Sta
                                 "run_id": f"{backup.check_id}:{now.date().isoformat()}", "key": key}
 
     def failed(reason: str, error: Exception) -> tuple[int, dict[str, object]]:
-        line = {**event, "outcome": "error", "reason": reason, "error_type": type(error).__name__}
+        # The failure line names the agent, check and run, not the object key.
+        line = {k: v for k, v in event.items() if k != "key"} | {
+            "outcome": "error", "reason": reason, "error_type": type(error).__name__}
         if code := error_code(error):
             line["error_code"] = code
         return 1, line
