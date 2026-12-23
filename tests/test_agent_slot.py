@@ -772,3 +772,40 @@ def test_older_publication_retry_never_replaces_a_newer_error_or_stops_the_repai
     assert "publication_retry_failed" in out
     envelope = json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
     assert "older" not in envelope["summary"]
+
+
+def test_refused_merged_release_pages_once_with_its_reason_after_30_minutes(tmp_path, settings, deployment):
+    """A merged release that the deploy refuses must not stay silent (Gen, 2026-12-23: two
+    releases refused on a failed bench case, seen only in the journal for over an hour)."""
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "pending": False})
+    gate = {"verdict": "fail", "reason": "8/10 passed; failed: dm:rules prose", "inputs_sha256": "c" * 64}
+    refused = {"outcome": "refused", "reason": "a stored slot pass is required"}
+    pages, clears, store = [], [], ObjectStore()
+    options = {"settings": settings, "deployment": deployment, "agent": AGENT, "queue_metrics": lambda _: None}
+
+    def tick(now, result):
+        lag, cleared = promote.release_lag(tmp_path, gate, result, now)
+        promote.publish_result(tmp_path, gate, result, store, now, lag=lag, **options)
+        promote.alert_lag(AGENT, tmp_path, lag, cleared, page=lambda *a: pages.append(a),
+                          clear=lambda *a: clears.append(a))
+        return json.loads(store.objects[settings.bucket, "checks/agent-swap-assistant/latest.json"])
+
+    assert tick(1000, refused)["status"] == "attention" and pages == []
+    envelope = tick(1000 + promote.LAG_S, refused)
+    assert envelope["status"] == "error" and envelope["summary"].startswith("newest release not live for 30 min")
+    [(message, source, key)] = pages
+    assert "dm:rules prose" in message and "a stored slot pass is required" in message
+    assert source == "agent-swap-assistant" and key.endswith("rel:" + "c" * 64)
+    tick(1000 + 2 * promote.LAG_S, refused)
+    assert len(pages) == 1  # one page per release, not per run
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "c" * 64, "pending": False})
+    assert tick(1000 + 3 * promote.LAG_S, {"outcome": "unchanged", "reason": "live"})["status"] == "ok"
+    assert [c[2] for c in clears] == [key] and not (tmp_path / promote.LAG_STATE).exists()
+
+
+def test_held_release_behind_main_never_pages(tmp_path):
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "pending": False})
+    gate = {"verdict": "pass", "inputs_sha256": "c" * 64}
+    held = {"outcome": "held", "reason": "hold.json is present"}
+    assert promote.release_lag(tmp_path, gate, held, 0)[0] is None
+    assert promote.release_lag(tmp_path, gate, held, promote.LAG_S * 4)[0] is None
