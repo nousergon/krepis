@@ -351,28 +351,6 @@ class TestAdminDisable:
         assert "disabled" in reason.lower()
 
 
-# ── string collection ─────────────────────────────────────────────────────
-
-
-class TestCollectStrings:
-    def test_recursive_collection(self, monkeypatch):
-        """_collect_strings should find every string leaf at any depth."""
-        monkeypatch.delenv("KREPIS_DLP_DISABLED", raising=False)
-        from krepis.session_dlp import _collect_strings
-
-        value = {
-            "a": "top",
-            "b": [{"c": "nested"}],
-            "d": {"e": {"f": "deep"}},
-            "g": 42,
-            "h": None,
-            "i": True,
-        }
-        out = []
-        _collect_strings(value, out)
-        assert set(out) == {"top", "nested", "deep"}
-
-
 # ── extend-chain resolution in the CACHE SIGNATURE (I8329) ────────────────
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, StringConstraints, model_validator
 
 from krepis.strict_config import yaml_document
 
@@ -17,6 +17,34 @@ UnitLabel = Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f%\"'\\]+$
 Digest = Annotated[str, StringConstraints(pattern=r"^sha256:[a-f0-9]{64}$")]
 #: The digest a deployment file carries until its operator pins a signed image.
 PLACEHOLDER_DIGEST = "sha256:" + "0" * 64
+
+#: Prefixes and suffixes S3 reserves for its own buckets and access points.
+BUCKET_RESERVED_PREFIXES = ("xn--", "sthree-", "amzn-s3-demo-")
+BUCKET_RESERVED_SUFFIXES = ("-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3")
+
+
+def check_bucket_name(value: str) -> str:
+    """The rest of S3's general-purpose bucket rules, which the pattern cannot see; each refusal names
+    the rule, never the value (the models hide their input in errors)."""
+    if ".." in value:
+        raise ValueError("a bucket name has no two dots in a row")
+    if ".-" in value or "-." in value:
+        raise ValueError("a bucket name has no dot next to a hyphen")
+    labels = value.split(".")
+    if len(labels) == 4 and all(label.isdigit() for label in labels):
+        raise ValueError("a bucket name is not an IP address")
+    if value.startswith(BUCKET_RESERVED_PREFIXES):
+        raise ValueError("a bucket name starts with no reserved prefix (xn--, sthree-, amzn-s3-demo-)")
+    if value.endswith(BUCKET_RESERVED_SUFFIXES):
+        raise ValueError("a bucket name ends with no reserved suffix "
+                         "(-s3alias, --ol-s3, .mrap, --x-s3, --table-s3)")
+    return value
+
+
+#: An S3 general-purpose bucket name: 3-63 lowercase letters, digits, dots and hyphens, without the
+#: forms S3 reserves ("Amazon S3 general purpose bucket naming rules").
+S3BucketName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"),
+                         AfterValidator(check_bucket_name)]
 
 
 class StrictModel(BaseModel):
@@ -47,6 +75,22 @@ class ImagePin(StrictModel):
         return f"{self.ref}@{self.digest}"
 
 
+class StateBackupSettings(StrictModel):
+    """A daily, application-consistent copy of the live state database (SQLite online backup API),
+    stored append-only at `{key_prefix}/{agent}/{YYYY-MM-DD}.sqlite` in its own `bucket`: the state holds the agent's
+    private text, so it goes where only the backup writer may put and only its restorers may read, never the bucket
+    the slot shares with other readers."""
+
+    #: S3 bucket name ("Amazon S3 general purpose bucket naming rules").
+    bucket: S3BucketName
+    #: Relative S3 key prefix: no leading or trailing slash, no empty or dot segment.
+    key_prefix: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")]
+    check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
+    label: UnitLabel
+    #: Whole minutes, at least one minute past the one-day cadence, so the envelope's grace is never zero.
+    stale_after_s: Annotated[int, Field(strict=True, ge=86460, multiple_of=60)]
+
+
 class SlotSettings(StrictModel):
     bucket: str
     check_prefix: str
@@ -63,6 +107,17 @@ class SlotSettings(StrictModel):
     command_prefixes: tuple[str, ...] = ()
     command_replies: tuple[str, ...] = ()
     metrics_dsn_parameter: Annotated[str, StringConstraints(pattern=r"^/?[A-Za-z0-9_./-]+$")]
+    #: A daily state backup: the validator below keeps it out of the shared `bucket`. An agent's own
+    #: `live` section gives its backup; the slot's (`Settings.load`) is every agent's, checked there too.
+    state_backup: StateBackupSettings | None = None
+
+    @model_validator(mode="after")
+    def _backup_has_its_own_bucket(self) -> SlotSettings:
+        backup = self.state_backup
+        if backup is not None and backup.bucket == self.bucket:
+            raise ValueError("state_backup.bucket must differ from bucket: the backup holds private text, so it "
+                             "needs a bucket of its own, not the bucket the slot shares with other readers")
+        return self
 
 
 class Settings(SlotSettings):
@@ -93,7 +148,13 @@ class Settings(SlotSettings):
         runtime = Runtime.read(path)
         fields = {**runtime.slot.model_dump(), "layout": runtime.layout, "deploy_root": runtime.deploy.root,
                   "config_folder": PurePosixPath(runtime.deploy.source.config).parent.as_posix()}
-        return cls.model_validate(fields), runtime.live
+        settings = cls.model_validate(fields)
+        # Each agent's backup gets the slot's check too (it is not in the shared bucket), before it runs.
+        for agent in runtime.live.values():
+            backup = agent.state_backup
+            if backup is not None:
+                _ = settings.model_copy(update={"state_backup": backup}).state_backup
+        return settings, runtime.live
 
     def check_path(self, check_id: str) -> str:
         return f"{self.check_prefix.rstrip('/')}/{check_id}"
@@ -111,22 +172,6 @@ class HealthPublishSettings(StrictModel):
     run_key: str = Field(min_length=1, description="Value for both the run key and kind.")
     run_name: str = Field(min_length=1)
     run_source: str = Field(min_length=1)
-
-
-class StateBackupSettings(StrictModel):
-    """A daily, application-consistent copy of the live state database (SQLite online backup API),
-    stored append-only at `{key_prefix}/{agent}/{YYYY-MM-DD}.sqlite` in its own `bucket`: the state holds the agent's
-    private text, so it goes where only the backup writer may put and only its restorers may read, never the bucket
-    the slot shares with other readers."""
-
-    #: S3 bucket name (AWS naming rules: 3-63 lowercase letters, digits, dots and hyphens).
-    bucket: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")]
-    #: Relative S3 key prefix: no leading or trailing slash, no empty or dot segment.
-    key_prefix: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")]
-    check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
-    label: UnitLabel
-    #: Whole minutes, at least one minute past the one-day cadence, so the envelope's grace is never zero.
-    stale_after_s: Annotated[int, Field(strict=True, ge=86460, multiple_of=60)]
 
 
 class LiveSettings(StrictModel):

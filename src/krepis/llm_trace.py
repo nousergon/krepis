@@ -628,7 +628,7 @@ def build_trace_record(
 
     **Content is the post-DLP body.** ``raw_request`` is the exact payload
     :meth:`krepis.llm.LLMClient._dlp_scan_request` scanned and the transport
-    sent; ``krepis.session_dlp`` blocks a body, it never rewrites one, so
+    sent; the client blocks a body, it never rewrites one, so
     ``dlp.redactions`` from krepis is always empty. A redaction made further
     along the wire (a localhost egress proxy) is invisible here and is
     recorded as ``proxy_redaction: "unknown"`` rather than assumed absent.
