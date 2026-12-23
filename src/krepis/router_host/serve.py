@@ -36,10 +36,12 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from functools import partial
 from ipaddress import ip_address
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import IO, NoReturn, cast
 
 import yaml
 
@@ -90,13 +92,46 @@ def base_environment(path: tuple[str, ...]) -> dict[str, str]:
     return {"HOME": os.path.expanduser("~"), "PATH": ":".join((str(VENV / "bin"), *path)), **prisma_environment()}
 
 
+_OUTPUT_LIMIT = 64 * 1024
+_FAILURE_REASONS = {
+    b"permission denied": "permission_denied",
+    b"p1001": "cannot_reach_database",
+    b"could not translate host name": "cannot_reach_database",
+    b"connection refused": "cannot_reach_database",
+    b"password authentication failed": "database_login_refused",
+    b"timed out waiting for": "lock_timeout",
+    b"lock timeout": "lock_timeout",
+    b"p3009": "failed_migration",
+    b"p3018": "failed_migration",
+}
+
+
+def _output_tail(output: IO[bytes]) -> bytearray:
+    tail = bytearray()
+    while chunk := output.read(8192):
+        del tail[:max(0, len(tail) + len(chunk) - _OUTPUT_LIMIT)]
+        tail.extend(chunk)
+    return tail
+
+
 def _run(step: str, argv: list[str], env: Mapping[str, str], *, given: str = "") -> None:
-    done = subprocess.run(argv, check=False, input=given.encode(), stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, env=env)
-    detail = {} if done.returncode == 0 else {"command": shlex.join(argv)}
-    log(step, Path(argv[0]).name, "failed" if detail else "ok", exit=done.returncode, **detail)
-    if detail:
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, env=env) as child, ThreadPoolExecutor(max_workers=1) as pool:
+        assert child.stdin is not None and child.stdout is not None
+        # Drain output while sending stdin: a command can fill either pipe first.
+        captured = pool.submit(_output_tail, child.stdout)
+        with suppress(BrokenPipeError), child.stdin:
+            _ = child.stdin.write(given.encode())
+        tail = captured.result()
+        code = child.wait()
+    target = Path(argv[0]).name
+    if code:
+        folded = tail.lower()
+        reason = next((reason for phrase, reason in _FAILURE_REASONS.items() if phrase in folded),
+                      "out_of_memory" if code == -9 else "unknown")
+        log(step, target, "failed", exit=code, command=shlex.join(argv), reason=reason)
         raise Refused(f"{step} failed")
+    log(step, target, "ok", exit=code)
 
 
 def prepare() -> None:

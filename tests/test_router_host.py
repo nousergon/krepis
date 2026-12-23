@@ -19,6 +19,32 @@ from krepis.router_host import serve as host
 from krepis.router_host.__main__ import main
 from krepis.router_host.settings import Deployment, Router
 
+
+@pytest.mark.parametrize("program, reason", [
+    ("import sys; sys.exit('Permission Denied')", "permission_denied"),
+    ("import sys; sys.exit('P1001')", "cannot_reach_database"),
+    ("import sys; sys.exit('password authentication failed')", "database_login_refused"),
+    ("import sys; sys.exit('lock timeout')", "lock_timeout"),
+    ("import sys; sys.exit('P3018')", "failed_migration"),
+    ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", "out_of_memory"),
+    ("import sys; print('permission denied' + '.' * 65536); sys.exit(1)", "unknown"),
+])
+def test_a_failed_step_names_its_cause(program, reason, capsys):
+    with pytest.raises(host.Refused):
+        host._run("step", [sys.executable, "-c", program], {})
+    assert json.loads(capsys.readouterr().err)["reason"] == reason
+
+
+def test_the_output_of_a_failed_step_never_reaches_the_log(tmp_path, capsys):
+    script = tmp_path / "step.py"
+    fragment = "invented-connection-fragment"
+    script.write_text("import sys\nprint(sys.stdin.read())\nsys.exit('permission denied')\n")
+    with pytest.raises(host.Refused) as error:
+        host._run("step", [sys.executable, str(script)], {}, given=f"scheme://{fragment}/database")
+    captured = capsys.readouterr()
+    assert fragment not in captured.out + captured.err + str(error.value)
+    assert json.loads(captured.err)["reason"] == "permission_denied"
+
 UNITS = Path(__file__).with_name("fixtures") / "router_host_units"
 REGISTRY = Path(__file__).with_name("router_tools") / "fixtures" / "registry.yaml"
 MASTER_KEY = "sk-test-master-value"
