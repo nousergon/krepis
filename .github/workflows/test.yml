@@ -150,8 +150,8 @@ jobs:
           pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
           scripts/host_locks.sh " @ file://$(echo "$RUNNER_TEMP"/wheel/*.whl)" "$RUNNER_TEMP/locks"
 
-      # The suite's own litellm is older and has no proxy, so only this sees a new one lose the scan.
-      - name: A planted secret does not get through the locked router
+      # The suite's own litellm is older and has no proxy, so only this sees a new one lose the scan or a budget.
+      - name: The locked router lets no planted secret through and no call past a budget
         if: matrix.python-version == '3.12'
         run: |
           set -euo pipefail

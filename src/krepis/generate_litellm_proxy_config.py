@@ -280,10 +280,21 @@ def generate(
     canonical_path: Path | None = None,
     git_sha: str | None = None,
     registry_source: str = "working-tree",
+    upstreams: Mapping[str, tuple[str, str | None]] | None = None,
 ) -> dict[str, object]:
-    """Read the registry and return a complete LiteLLM proxy config dict."""
+    """Read the registry and return a complete LiteLLM proxy config dict.
+
+    *upstreams* gives, by ``upstream_host``, the address that litellm calls itself and the variable with
+    its key. With no variable, the host's models are left out. The egress proxy serves every other host."""
     registry = _mr.load_registry(registry_path)
     registry_path = registry.path
+
+    def _upstream(entry: _mr.RegistryEntryArg) -> tuple[str, str | None] | None:
+        return (upstreams or {}).get(entry.get("upstream_host", "")) if entry.get("route") == "egress_proxy" else None
+
+    for row in registry.models.values():
+        if (upstream := _upstream(row)) and upstream[1] is None:
+            row["status"] = "unavailable"  # so every group and fallback leaves it out
 
     groups: dict[str, list[str]] = registry.groups
     models = registry.models
@@ -309,7 +320,9 @@ def generate(
         if api_base:
             params["api_base"] = api_base
 
-        if route == "egress_proxy":
+        if upstream := _upstream(entry):
+            params.update(api_base=upstream[0], api_key=f"os.environ/{upstream[1]}")
+        elif route == "egress_proxy":
             upstream_host = entry.get("upstream_host")
             if upstream_host:
                 params["extra_headers"] = {"X-Upstream-Host": upstream_host}
