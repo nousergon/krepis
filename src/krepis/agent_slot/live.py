@@ -16,7 +16,7 @@ from typing import cast
 
 from krepis.strict_config import json_document
 
-from . import context, secret_files, slot, swap
+from . import context, network, secret_files, slot, swap
 from . import image as signed
 from .image import Release, present
 from .settings import ImagePin, Settings
@@ -85,7 +85,12 @@ def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
     RestartSec x StartLimitBurst exceeds StartLimitIntervalSec, so automatic restarts alone never
     reach systemd's start-limit-hit, after which Restart= no longer applies. Before each start the
     image hook restores a pruned image, verified, so `Pull=never` never runs an unverified one;
-    TimeoutStartSec covers that hook's pull and verify timeouts."""
+    TimeoutStartSec covers that hook's pull and verify timeouts.
+
+    The container joins Podman's default bridge network, so its loopback is its own. The guard unit's
+    host firewall table denies it the host's own addresses and the metadata service; that covers every
+    process in the container, the agent and any sandbox it starts. The unit is bound to the guard
+    (`BindsTo=`): it does not start without it, and stops or restarts with it."""
     name, _, digest = image.rpartition("@")
     if not re.fullmatch(r"[^\s@]+", name) or not swap.DIGEST.fullmatch(digest) or memory_max <= 0 or tasks_max <= 0:
         raise swap.Refused("invalid image digest or qualified service limits")
@@ -99,8 +104,9 @@ def quadlet(image: str, *, uid: int, gid: int, memory_max: int,
         stage += f"ExecStartPre={start}\nExecStopPost=-{stop}\n"
     return f"""[Unit]
 Description={deployment.description}
-After=network-online.target
+After=network-online.target {network.GUARD_UNIT}
 Wants=network-online.target
+BindsTo={network.GUARD_UNIT}
 StartLimitIntervalSec=300
 StartLimitBurst=20
 
@@ -112,7 +118,7 @@ UserNS=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.ima
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=all
-Network=host
+Network={network.BRIDGE}
 Volume={Path(deployment.state).parent}:{Path(deployment.state).parent}:rw
 Volume={config}:{deployment.config_target}:ro
 Volume={role}:{slot.ROLE_DIR}:ro
@@ -124,7 +130,6 @@ TimeoutStartSec={START_TIMEOUT_S}
 TimeoutStopSec=5
 MemoryMax={memory_max}
 TasksMax={tasks_max}
-IPAddressDeny=127.0.0.1/32 ::1/128
 UMask=0077
 
 [Install]

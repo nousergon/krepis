@@ -8,7 +8,6 @@ from typing import Annotated
 from nousergon_lib.host_deploy import Deploy
 from pydantic import (
     Field,
-    IPvAnyNetwork,
     PositiveInt,
     StringConstraints,
     model_validator,
@@ -27,7 +26,9 @@ class SystemdSettings(StrictModel):
     agent: UnitName
     path: tuple[UnitPath, ...] = Field(min_length=1)
     failure_registry: UnitPath
-    ip_address_deny: tuple[IPvAnyNetwork, ...] = ()
+    guard_allow_tcp_ports: tuple[Annotated[int, Field(strict=True, ge=1, le=65535)], ...] = Field(
+        default=(), description="TCP ports of the host's own services that containers on the bridge may reach "
+        "(network.ruleset), such as a model router reached by a name that resolves to a host address.")
     timer_offset_minutes: Annotated[int, Field(strict=True, ge=0, le=4)]
     slot_dead_man_minutes: PositiveInt
     slot_memory: Memory = Field(description="The slot service, its benched container included (Delegate=yes).")
