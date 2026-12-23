@@ -1619,7 +1619,7 @@ class Server:
                         "id": "x", "type": "message", "role": "assistant", "model": body["model"], "stop_sequence": None,
                         "stop_reason": message.get("finish", "end_turn"), "usage": {"input_tokens": 1, "output_tokens": 0},
                         "content": [{"type": "text", "text": message["content"]}] if message["content"] else []})
-                self.reply(status, {"error": {"message": SENTINEL}} if status != 200 else {
+                self.reply(status, {"error": {"message": message.get("error_message", SENTINEL)}} if status != 200 else {
                     "id": "x", "object": "chat.completion", "created": 1, "model": body["model"],
                     "usage": {"prompt_tokens": 1, "completion_tokens": message.get("tokens", 1), "total_tokens": 2},
                     "choices": [{"index": 0, "finish_reason": message.get("finish", "stop"), "message": {
@@ -1748,6 +1748,23 @@ def test_what_the_deployment_does_not_do_is_found_and_what_could_not_be_asked_is
         assert len(declared.edge.asked) == (0 if items in (["input"], ["measurements"]) else 2)  # a refused or lost call is paid for once
     own = "".join(r.getMessage() for r in caplog.records if r.name.startswith("krepis.router_probes"))
     assert SENTINEL not in repr(rec.checks) + own + "".join(capsys.readouterr())
+
+
+@pytest.mark.parametrize("status, message", [(402, {}), (429, {"error_message": "insufficient balance or no resource package"})])
+@pytest.mark.parametrize("server, items", [("edge", [TOOL_ITEM, JSON_ITEM]), ("proxy", [*TOOL_ROUTES, "fallback:high:ec2"])])
+def test_an_account_without_credit_is_named_and_does_not_make_the_check_red(declared, status, message, server, items):
+    _on(server, lambda body: (status, message))(declared)
+    code, found, rec = declared.run()
+    assert (code, rec.checks[0]["status"], rec.alerts) == (3, "attention", [])
+    assert set(found) == set(items)
+    assert all("has no credit" in detail for detail in found.values())
+
+
+def test_a_fallback_that_is_refused_for_another_reason_still_fails(declared):
+    declared.proxy.answer = lambda body: (429, {}) if body["model"] == "m-json" else (200, _message_of(body))
+    code, found, rec = declared.run()
+    assert (code, rec.checks[0]["status"], list(found)) == (3, "error", ["fallback:high:ec2"])
+    assert len(rec.alerts) == 1
 
 
 def test_a_setting_only_one_group_sends_is_asked_though_another_group_shares_its_model(declared):
