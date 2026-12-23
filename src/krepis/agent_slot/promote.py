@@ -28,18 +28,27 @@ from .swap import (
 #: error and pages. A healthy release is kept in the run that first sees it (one health watch,
 #: 15 min), so a lag that outlasts two watches is a refusal or a rollback, not a cutover in progress.
 LAG_S = 30 * 60
-#: The newest benched release that is not live, since when, and whether it has paged.
+#: Since when the agent has been behind: the newest benched release is not live, or not known.
 LAG_STATE = "release-lag.json"
+#: Pages whose lag has ended but whose clear has not been delivered yet; retried every run.
+CLEAR_PENDING = "release-lag-clear.json"
 
 Page = Callable[[str, str, str], None]
 Clear = Callable[[str, str, str], None]
 
 
+def _pending_clears(root: Path) -> list[str]:
+    keys = live.object_file(root / CLEAR_PENDING).get("keys")
+    return [k for k in cast(list[object], keys) if isinstance(k, str)] if isinstance(keys, list) else []
+
+
 def release_lag(root: Path, gate: dict[str, object], result: dict[str, object],
-                now: float) -> tuple[dict[str, object] | None, dict[str, object] | None]:
-    """`(open, cleared)`: the newest benched release when it is not live after this run, and the
-    previous lag record when that lag has ended. A hold keeps the current release on purpose, so it
-    ends a lag instead of opening one. `since` is the first run that left this release not live."""
+                now: float) -> dict[str, object] | None:
+    """Since when the agent has been behind, or None when its newest benched release is live or a
+    hold keeps the current one on purpose. Only those two end a lag: a newer release that is not
+    live either carries `since` on, and a slot record that names no release (main unreadable, pin
+    or release refused) is missing data, so it keeps the lag ageing, or opens one, never clears it.
+    An ended lag that paged leaves its key in CLEAR_PENDING before its record is removed."""
     inputs = gate.get("inputs_sha256")
     newest = f"rel:{inputs}" if isinstance(inputs, str) and INPUTS.fullmatch(inputs) else None
     try:
@@ -47,18 +56,21 @@ def release_lag(root: Path, gate: dict[str, object], result: dict[str, object],
     except Refused:
         current = None  # an unreadable pointer is itself a refusal; the newest release is not live
     prior = live.object_file(root / LAG_STATE)
-    if newest is None or newest == current or result.get("outcome") == "held":
+    if result.get("outcome") == "held" or (newest is not None and newest == current):
+        if prior.get("paged") is True and isinstance(prior.get("key"), str):
+            atomic_json(root / CLEAR_PENDING, {"keys": sorted({*_pending_clears(root), str(prior["key"])})})
         (root / LAG_STATE).unlink(missing_ok=True)
-        return None, (prior or None)
-    since = prior.get("since") if prior.get("release") == newest else None
+        return None
+    since = prior.get("since")
     since = float(since) if isinstance(since, (int, float)) else now
     lag: dict[str, object] = {
-        "release": newest, "since": since, "lag_s": round(now - since, 1),
-        "paged": prior.get("paged") is True and prior.get("release") == newest,
+        "key": prior.get("key") if isinstance(prior.get("key"), str) else f"not-live:{int(since)}",
+        "release": newest or prior.get("release"), "since": since, "lag_s": round(now - since, 1),
+        "paged": prior.get("paged") is True,
         "outcome": result.get("outcome"), "reason": str(result.get("reason") or "")[:300],
         "verdict": gate.get("verdict"), "verdict_reason": str(gate.get("reason") or "")[:300]}
     atomic_json(root / LAG_STATE, lag)
-    return lag, (prior if prior and prior.get("release") != newest else None)
+    return lag
 
 
 def lag_due(lag: dict[str, object] | None) -> bool:
@@ -68,7 +80,9 @@ def lag_due(lag: dict[str, object] | None) -> bool:
 
 def lag_message(agent: str, lag: dict[str, object]) -> str:
     minutes = int(cast(float, lag["lag_s"]) // 60)
-    return (f"{agent}: the newest merged release {str(lag['release'])[4:16]} is not live after {minutes} min. "
+    release = lag.get("release")
+    named = f"release {release[4:16]}" if isinstance(release, str) else "release (the slot record names none)"
+    return (f"{agent}: the newest merged {named} is not live; behind for {minutes} min. "
             f"Swap {lag['outcome']}: {lag['reason']}. Bench {lag['verdict']}: {lag['verdict_reason']}")[:900]
 
 
@@ -78,21 +92,27 @@ LAG_ACTION = ("Fix what the refusal names on main (a failing bench case, or the 
               "passes; or commit the agent's hold file to keep the current release on purpose.")
 
 
-def alert_lag(agent: str, root: Path, lag: dict[str, object] | None, cleared: dict[str, object] | None, *,
-              page: Page, clear: Clear) -> None:
-    """Page once per release that stays not live past LAG_S; clear the page when the lag ends. A
-    failed page stays unpaged in LAG_STATE, so the next run retries it; the log line records it."""
+def alert_lag(agent: str, root: Path, lag: dict[str, object] | None, *, page: Page, clear: Clear) -> None:
+    """Deliver every pending clear, then page once per lag that reaches LAG_S. A failed clear or
+    page stays on disk (CLEAR_PENDING, or `paged` false in LAG_STATE) and is retried next run;
+    the log line records it."""
     source = f"agent-swap-{agent}"
-    if cleared is not None and cleared.get("paged") is True:
-        key = f"{source}:not-live:{cleared.get('release')}"
+    for key in _pending_clears(root):
         try:
-            clear(f"{agent}: release {str(cleared.get('release'))[4:16]} is no longer behind.", source, key)
-        except Exception as error:  # noqa: BLE001 - recorded on the log line below
+            clear(f"{agent}: the newest release is live again (or held on purpose).", source, f"{source}:{key}")
+        except Exception as error:  # noqa: BLE001 - kept in CLEAR_PENDING and retried next run
             print(json.dumps({"event": "agent_swap_lag", "outcome": "clear_error", "error": type(error).__name__}))
+            continue
+        remaining = [k for k in _pending_clears(root) if k != key]
+        if remaining:
+            atomic_json(root / CLEAR_PENDING, {"keys": remaining})
+        else:
+            (root / CLEAR_PENDING).unlink(missing_ok=True)
+        print(json.dumps({"event": "agent_swap_lag", "outcome": "cleared", "key": key}, sort_keys=True))
     if lag is None or not lag_due(lag) or lag.get("paged") is True:
         return
     try:
-        page(lag_message(agent, lag), source, f"{source}:not-live:{lag['release']}")
+        page(lag_message(agent, lag), source, f"{source}:{lag['key']}")
     except Exception as error:  # noqa: BLE001 - kept unpaged in LAG_STATE and retried next run
         print(json.dumps({"event": "agent_swap_lag", "outcome": "page_error", "error": type(error).__name__}))
         return
@@ -256,7 +276,11 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
             return True, result
 
     gate = live.object_file(root / "gate.json")
-    if args.command == "recover" or read_pointer(root).get("pending"):
+    try:
+        interrupted = read_pointer(root).get("pending")
+    except Refused:
+        interrupted = False  # promote refuses an unreadable pointer below, and the release lag ages
+    if args.command == "recover" or interrupted:
         _, result = transaction(lambda: recover(root=root, runtime=runtime))
         if result is not None:
             publish(gate, result, now=time.time())
@@ -304,9 +328,11 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
         result = {"outcome": "refused", "reason": f"{type(exc).__name__}: {exc}"[:300]}
     assert result is not None  # promote always returns a result
     now = time.time()
-    lag, cleared = release_lag(root, gate, result, now)
-    publish(gate, result, now=now, lag=lag)
-    alert_lag(args.agent, root, lag, cleared, page=page, clear=clear)
+    lag = release_lag(root, gate, result, now)
+    try:
+        publish(gate, result, now=now, lag=lag)
+    finally:  # a failed publication must not withhold the page or a pending clear
+        alert_lag(args.agent, root, lag, page=page, clear=clear)
     return 0
 
 
