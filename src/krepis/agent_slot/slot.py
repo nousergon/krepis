@@ -106,7 +106,7 @@ def _secrets(raw: object, where: str, taken: Mapping[str, object]) -> dict[str, 
 
 
 def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Slot:
-    where = f"{layout.agents_dir}/{agent}/agent.yaml"
+    where = layout.manifest(agent)
     _, doc = ctx.manifest_document(repo, commit, agent, layout)
     row = ctx.mapping(doc.get("slot"), f"{where}: slot")
     env = ctx.mapping(row.get("env") or {}, f"{where}: slot.env")
@@ -454,6 +454,7 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
             release = release_fn()  # the pin and the role, read once for the whole run
             record.update(config_release=release.id, image=release.pin.reference, image_digest=release.pin.digest)
             signed.require_pinned(release.pin)
+            ctx.require_release(repo, sha, settings.config_folder, release.id)
             with tempfile.TemporaryDirectory(prefix=f"agent-slot-{agent}-", dir=state_dir) as tmp:
                 work = Path(tmp)
                 inputs = ctx.stage(repo, sha, agent, work / "probe", settings.layout, role=release.role,
@@ -508,12 +509,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("run",))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--repo", type=Path)
     args = parser.parse_args(argv)
     if not ctx.AGENT.fullmatch(args.agent):
         parser.refuse("agent name refused")
     settings, _ = Settings.load(args.config)
-    repo = args.repo or Path(settings.repo)
+    repo = Path(settings.repo)
     state_dir = Path(settings.state_root) / args.agent
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
     store = partial(metrics.store, connect=connect)

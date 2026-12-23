@@ -206,6 +206,7 @@ class BoxRuntime:
             raise swap.Refused("pinned Quadlet generator is not installed")
         image = str(record["image"])
         ensure_image(record, self.run, settings=self.settings, ref=image)
+        context.require_release(self.repo, str(record["ops_sha"]), self.settings.config_folder, release.id)
         image_dir = swap.release_dir(self.root, f"rel:{record['inputs_sha256']}")
         image_dir.mkdir(exist_ok=True)
         staged = image_dir / "ctx"
@@ -219,8 +220,6 @@ class BoxRuntime:
         role = image_dir / "role"
         os.replace(staged / "role", role)
         shutil.rmtree(staged)
-        if object_file(Path(self.deployment.activation_config)).get("enabled") is not True:
-            raise swap.Refused("live agent is not activated")
         manifest = slot.slot_manifest(self.repo, str(record["ops_sha"]), self.agent, self.settings.layout)
         config = cast(dict[str, object], json_document(context.show(self.repo, str(record["ops_sha"]), manifest.config).decode()))
         if not isinstance(config.get("health_path"), str):

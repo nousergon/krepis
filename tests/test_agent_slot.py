@@ -28,7 +28,8 @@ ROLE = b"A short sample brief for the test agent."
 VERIFY = ImageVerify(certificate_identity_regexp=r"^https://example\.com/release/v[0-9]+$",
                      certificate_oidc_issuer="https://example.com/issuer", source_repository="example/agent")
 PIN = ImagePin(ref="registry.example/agent", digest=DIGEST, verify=VERIFY)
-RELEASE = image.Release(id="release-1", pin=PIN, role=ROLE)
+#: The candidate fixture's images/assistant tree id: host_release names a configuration release by it.
+RELEASE = image.Release(id="92f38138b1ebe0dcc3c400cce106df134546e99e", pin=PIN, role=ROLE)
 
 
 @contextmanager
@@ -50,10 +51,10 @@ class ObjectStore:
 
 @pytest.fixture
 def settings(tmp_path):
-    layout = context.Layout(agents_dir="images", policies_repo="project")
-    return Settings(layout=layout, repo=str(tmp_path / "repo"), ref="refs/remotes/origin/main",
+    layout = context.Layout(agents_dir="images")
+    return Settings(layout=layout,
                     bucket="example", check_prefix="checks", region="test-region", podman="podman",
-                    cosign="/usr/bin/cosign", deploy_root=str(tmp_path / "deploy"),
+                    cosign="/usr/bin/cosign", deploy_root=str(tmp_path / "deploy"), config_folder="images/assistant",
                     state_root=str(tmp_path / "state"), slot_secrets=str(tmp_path / "credentials"),
                     slot_cadence=5, metrics_dsn_parameter="/example/postgres-dsn", mount='/usr/bin/mount', umount='/usr/bin/umount')
 
@@ -63,7 +64,7 @@ def deployment(tmp_path):
     return live.LiveSettings(
         unit="assistant.service", bundle_unit=str(tmp_path / "assistant.service"),
         quadlet_path=str(tmp_path / "assistant.container"), generator=str(tmp_path / "generator"),
-        activation_config=str(tmp_path / "enabled.json"), state=str(tmp_path / "state.db"),
+        state=str(tmp_path / "state.db"),
         root=str(tmp_path / "rollouts"), credential_dir=str(tmp_path / "credentials"), python="/usr/bin/python3",
         image_uid=1000, account="assistant", container_name="assistant",
         config_target="/etc/agent/config.json", description="Example assistant",
@@ -80,7 +81,7 @@ def git(repo, *args):
 @pytest.fixture
 def candidate(settings):
     repo = Path(settings.repo)
-    repo.mkdir()
+    repo.mkdir(parents=True)
     git(repo, "init", "-q")
     files = {
         "images/assistant/brief.md": ROLE.decode(),
@@ -99,6 +100,7 @@ def candidate(settings):
     git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "candidate")
     sha = git(repo, "rev-parse", "HEAD")
     git(repo, "update-ref", settings.ref, sha)
+    assert git(repo, "rev-parse", f"{sha}:{settings.config_folder}") == RELEASE.id
     return repo, sha
 
 
@@ -145,7 +147,7 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     second = slot.slot_run(now=datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc), **args)
     assert first["ops_sha"] == sha
     assert first["image"] == PIN.reference and first["signature"] == "verified"
-    assert first["config_release"] == "release-1"
+    assert first["config_release"] == RELEASE.id
     assert [argv[1] for argv in commands[:4]] == ["pull", "version", "verify", "verify-attestation"]
     bench = commands[4]
     assert PIN.reference in bench and "--pull=never" in bench
@@ -420,10 +422,9 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     from types import SimpleNamespace
 
     repo, sha = candidate
-    paths = (Path(deployment.generator), Path(deployment.activation_config), Path(deployment.bundle_unit))
+    paths = (Path(deployment.generator), Path(deployment.bundle_unit))
     paths[0].touch()
-    paths[1].write_text('{"enabled": true}')
-    paths[2].write_text("[Service]\nExecStart=/usr/bin/python3\n")
+    paths[1].write_text("[Service]\nExecStart=/usr/bin/python3\n")
     with closing(sqlite3.connect(deployment.state)) as db:
         db.execute("create table jobs (run text)")
         db.commit()
@@ -465,15 +466,15 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     assert json.loads((release / "image.json").read_text())["pin"] == PIN.model_dump()
     assert runtime.health(0) == "candidate unit is not running"
     runtime.activate(key)
-    assert Path(deployment.quadlet_path).is_file() and not paths[2].exists()
+    assert Path(deployment.quadlet_path).is_file() and not paths[1].exists()
     runtime.activate(None)
-    assert paths[2].read_text().startswith("[Service]") and not Path(deployment.quadlet_path).exists()
+    assert paths[1].read_text().startswith("[Service]") and not Path(deployment.quadlet_path).exists()
     assert sum("start" in argv for argv in calls) == 2
     # A release with no unit file is refused before the running unit is stopped.
     stops = sum("stop" in argv for argv in calls)
     with pytest.raises(swap.UnitMissing):
         runtime.activate("rel:" + "0" * 64)
-    assert sum("stop" in argv for argv in calls) == stops and paths[2].read_text().startswith("[Service]")
+    assert sum("stop" in argv for argv in calls) == stops and paths[1].read_text().startswith("[Service]")
 
 
 def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settings, deployment, monkeypatch):
@@ -486,6 +487,11 @@ def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settin
     with pytest.raises(swap.Refused, match="slot inputs differ"):
         runtime.prepare({"image": PIN.reference, "image_digest": DIGEST, "ops_sha": sha,
                          "inputs_sha256": "c" * 64}, RELEASE)
+    assert not Path(deployment.quadlet_path).exists()
+    # A passed bench whose commit is not the release now deployed is never staged either.
+    with pytest.raises(ValueError, match="source_not_released"):
+        runtime.prepare({"image": PIN.reference, "image_digest": DIGEST, "ops_sha": sha,
+                         "inputs_sha256": "c" * 64}, image.Release(id="0" * 40, pin=PIN, role=ROLE))
     assert not Path(deployment.quadlet_path).exists()
 
 
@@ -562,30 +568,37 @@ def test_secret_files_reports_partial_cleanup_without_replacing_the_result(tmp_p
     assert len(failures) == 1 and "still mounted" in failures[0]
 
 
-def test_packaged_context_preserves_the_pinned_policy(candidate, tmp_path, settings):
-    repo, old = candidate
-    policy = (repo / "images/assistant/brief.md").read_bytes()
-    pin = {"policies": {"repo": "project", "commit": old, "path": "images/assistant/brief.md",
-                        "sha256": hashlib.sha256(policy).hexdigest()}}
-    (repo / "policy.json").write_text(json.dumps(pin))
-    config_path = repo / "images/assistant/settings.json"
-    config = json.loads(config_path.read_text())
-    config["policy_context_sha256"] = pin["policies"]["sha256"]
-    config_path.write_text(json.dumps(config))
+def test_packaged_context_mounts_the_policies_file_from_the_same_commit(candidate, tmp_path, settings):
+    repo, _ = candidate
     agent_yaml = repo / "images/assistant/agent.yaml"
-    agent_yaml.write_text(agent_yaml.read_text().replace("image: {}\n", "image:\n  policies_pin: policy.json\n"))
+    agent_yaml.write_text(agent_yaml.read_text().replace("image: {}\n", "image:\n  policies: policies/core.md\n"))
+    (repo / "policies").mkdir()
+    (repo / "policies/core.md").write_bytes(b"core v1")
     git(repo, "add", ".")
-    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "pin policy")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "policies")
     sha = git(repo, "rev-parse", "HEAD")
+    (repo / "policies/core.md").write_bytes(b"dirty checkout")
     out = tmp_path / "out"
-    context.stage(repo, sha, AGENT, out, settings.layout, role=ROLE, digest=DIGEST)
-    assert (out / "role/pinned-policies.md").read_bytes() == policy
+    staged = context.stage(repo, sha, AGENT, out, settings.layout, role=ROLE, digest=DIGEST)
+    assert (out / "role/pinned-policies.md").read_bytes() == b"core v1"
+    # A policies change is an input change: it makes a new release.
+    before = context.stage(repo, git(repo, "rev-parse", "HEAD~1"), AGENT, tmp_path / "old", settings.layout,
+                           role=ROLE, digest=DIGEST)
+    assert staged["agent_inputs_sha256"] != before["agent_inputs_sha256"]
+
+
+def test_slot_reads_only_the_products_own_checkout(settings):
+    """A slot that read another repository's checkout let a stale copy of the config reach a release."""
+    assert settings.repo == f"{settings.deploy_root}/source" and settings.ref == "HEAD"
+    assert context.Layout(agents_dir=".").manifest("gen") == "gen/agent.yaml"
+    assert context.Layout(agents_dir="images").manifest("gen") == "images/gen/agent.yaml"
 
 
 def config_document(settings, deployment, *, agent=AGENT):
     fields = settings.model_dump()
     layout = fields.pop("layout")
     fields.pop("deploy_root")
+    folder = fields.pop("config_folder")
     health = {
         "check_id": "sample_check",
         "label": "Sample agent health",
@@ -614,7 +627,7 @@ def config_document(settings, deployment, *, agent=AGENT):
             "root": "/srv/example",
             "python": "/usr/bin/python3",
             "release": {"version": "1.2.3", "lock_sha256": "a" * 64},
-            "source": {"repository": "example/host-config", "config": "agent/agent.yaml"},
+            "source": {"repository": "example/host-config", "config": f"{folder}/agent.yaml"},
             "metric": {"namespace": "Example/Infra", "region": "test-region"},
             "lock_path": "agent/host.lock",
             "render": ["{release}/venv/bin/python", "-I", "-m", "krepis.agent_slot", "deploy",
@@ -640,11 +653,11 @@ def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
     """Run the slot CLI to a stored pass and point the live pointer at it; the swap CLI's args."""
     document = config_document(settings, deployment)
     document["deploy"]["root"] = settings.deploy_root
-    folder = tmp_path / "releases" / "tree-1" / "config"
+    folder = tmp_path / "releases" / RELEASE.id / "config"
     folder.mkdir(parents=True)
     (folder / image.ROLE_BRIEF).write_bytes(ROLE)
     (folder / "config.yaml").write_text(json.dumps(document))
-    Path(settings.deploy_root).mkdir()
+    Path(settings.deploy_root).mkdir(exist_ok=True)
     args = ["--config", str(folder / "config.yaml"), "--agent", AGENT]
     cgroup = tmp_path / "cgroup"
     cgroup.write_text("0::/test.service\n")
@@ -660,7 +673,7 @@ def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
     assert slot.main(["run", *args]) == 0
     assert json.loads(capsys.readouterr().out)["verdict"] == "pass"
     record = json.loads(store.objects["example", "checks/agent-slot-assistant/record.json"])
-    assert record["config_release"] == "tree-1"
+    assert record["config_release"] == RELEASE.id
     root = Path(deployment.root)
     root.mkdir()
     swap.atomic_json(root / "pointer.json", {"current": "rel:" + record["inputs_sha256"], "pending": False})
@@ -669,7 +682,7 @@ def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
 
 def test_cli_slot_and_swap_share_config_and_keep_recovery_available(candidate, tmp_path, settings,
                                                                    deployment, monkeypatch, capsys):
-    _ = candidate  # the ops checkout the slot reads
+    _ = candidate  # the product checkout the slot reads
     args, _root, _store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
     monkeypatch.setattr(live.BoxRuntime, "ensure_running", lambda self, pin: None)  # unit active, image local
     assert promote.main(["run", *args]) == 0
