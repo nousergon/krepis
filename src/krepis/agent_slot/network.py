@@ -19,6 +19,7 @@ import json
 import re
 import shutil
 import socket
+import subprocess
 import sys
 from collections.abc import Generator, Iterable
 from contextlib import ExitStack, contextmanager
@@ -86,6 +87,9 @@ GUARD_INCOMPLETE = "network_guard_incomplete"
 ISOLATION_BREACHED = "network_isolation_breached"
 CANARY_UNAVAILABLE = "network_canary_unavailable"
 PROBE_FAILED = "network_probe_failed"
+PROBE_TIMEOUT = "network_probe_timeout"
+#: The guard itself is not loaded whole: these page. Any other refusal only says the probe could not tell.
+GUARD_FAILURES = frozenset({GUARD_MISSING, GUARD_INCOMPLETE, TOOL_MISSING})
 ROUTER_UNREACHABLE = "router_unreachable"
 
 
@@ -124,11 +128,24 @@ def bridge(document: str) -> Bridge:
     return Bridge(interface, gateways)
 
 
-def read_bridge(run: Runner, *, podman: str) -> Bridge:
-    proc = run([podman, "network", "inspect", BRIDGE], timeout=INSPECT_TIMEOUT_S)
+def step(run: Runner, argv: list[str], *, timeout: float, refused: str) -> str:
+    """One command's output, or a fixed reason code: `refused` when it exits non-zero, and
+    PROBE_TIMEOUT or PROBE_FAILED when it cannot be run to the end at all (its timeout, an
+    OSError, undecodable output). Every command here goes through it, so none can escape a caller."""
+    try:
+        proc = run(argv, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Refused(PROBE_TIMEOUT) from None
+    except (subprocess.SubprocessError, OSError, ValueError):
+        raise Refused(PROBE_FAILED) from None
     if proc.returncode:
-        raise Refused(BRIDGE_UNREADABLE)
-    return bridge(proc.stdout)
+        raise Refused(refused)
+    return proc.stdout
+
+
+def read_bridge(run: Runner, *, podman: str) -> Bridge:
+    return bridge(step(run, [podman, "network", "inspect", BRIDGE], timeout=INSPECT_TIMEOUT_S,
+                       refused=BRIDGE_UNREADABLE))
 
 
 def ruleset(interface: str, *, allow_tcp_ports: Iterable[int] = ()) -> str:
@@ -177,10 +194,8 @@ def guard_drops(document: str) -> int:
 
 def check(run: Runner) -> int:
     """The guard's dropped packets; refused when the table is not loaded whole."""
-    proc = run([tool("nft"), "--json", "list", "table", "inet", GUARD_TABLE], timeout=NFT_TIMEOUT_S)
-    if proc.returncode:
-        raise Refused(GUARD_MISSING)
-    return guard_drops(proc.stdout)
+    return guard_drops(step(run, [tool("nft"), "--json", "list", "table", "inet", GUARD_TABLE],
+                            timeout=NFT_TIMEOUT_S, refused=GUARD_MISSING))
 
 
 def host_addresses(document: str) -> frozenset[Address]:
@@ -199,10 +214,8 @@ def host_addresses(document: str) -> frozenset[Address]:
 
 
 def read_host_addresses(run: Runner) -> frozenset[Address]:
-    proc = run([tool("ip"), "-json", "address", "show"], timeout=IP_TIMEOUT_S)
-    if proc.returncode:
-        raise Refused(ADDRESSES_UNREADABLE)
-    return host_addresses(proc.stdout)
+    return host_addresses(step(run, [tool("ip"), "-json", "address", "show"], timeout=IP_TIMEOUT_S,
+                               refused=ADDRESSES_UNREADABLE))
 
 
 def canary_addresses(hosts: Iterable[Address], gateways: Iterable[Address]) -> list[str]:
@@ -261,34 +274,37 @@ def outcome(document: str) -> tuple[list[str], dict[str, object]]:
 def probe(run: Runner, *, podman: str, container: str, config: str) -> Isolation:
     """Check the guard table, then try each target from inside the running container. `podman exec`
     runs in the container's network namespace, so its packets enter from the bridge. `config` is
-    the agent's config inside the container; its `router.base_url` names the router."""
+    the agent's config inside the container; its `router.base_url` names the router.
+
+    It never raises: a step that fails is a fixed reason code, so the health record is always
+    published. A guard that is not loaded whole is `failed`; any other step is `degraded`."""
     failed: list[str] = []
+    degraded: list[str] = []
     details: dict[str, object] = {}
     try:
         details["guard_drops"] = check(run)
     except Refused as refused:
-        failed.append(refused.code)
+        (failed if refused.code in GUARD_FAILURES else degraded).append(refused.code)
     try:
         hosts = read_host_addresses(run)
         gateways = read_bridge(run, podman=podman).gateways
         with canaries(canary_addresses(hosts, gateways)) as targets:
             targets += metadata_targets(hosts)
             details["probed"] = len(targets)
-            proc = run([podman, "exec", container, "node", "-e", PROBE,
-                        json.dumps({"targets": targets, "config": config})], timeout=EXEC_TIMEOUT_S)
-        if proc.returncode:
-            raise Refused(PROBE_FAILED)
-        reached, router = outcome(proc.stdout)
+            output = step(run, [podman, "exec", container, "node", "-e", PROBE,
+                                json.dumps({"targets": targets, "config": config})],
+                          timeout=EXEC_TIMEOUT_S, refused=PROBE_FAILED)
+        reached, router = outcome(output)
     except Refused as refused:
-        return Isolation(tuple(failed), (refused.code,), details)
-    except OSError:
-        return Isolation(tuple(failed), (CANARY_UNAVAILABLE,), details)
+        return Isolation(tuple(failed), tuple(dict.fromkeys([*degraded, refused.code])), details)
+    except OSError:  # a canary that cannot listen; `step` turns a command's OSError into a code
+        return Isolation(tuple(failed), tuple(dict.fromkeys([*degraded, CANARY_UNAVAILABLE])), details)
     failed += [f"{ISOLATION_BREACHED}: {target}" for target in reached]
     status = router.get("status")
     answered = status if type(status) is int else None
     details["router_status"] = answered
-    degraded = [] if answered is not None and answered < 500 else [
-        f"{ROUTER_UNREACHABLE}: {answered if answered is not None else router.get('error')}"]
+    if answered is None or answered >= 500:
+        degraded.append(f"{ROUTER_UNREACHABLE}: {answered if answered is not None else router.get('error')}")
     return Isolation(tuple(failed), tuple(degraded), details)
 
 

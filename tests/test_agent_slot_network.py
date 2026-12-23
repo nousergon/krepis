@@ -350,3 +350,75 @@ def test_every_probe_command_ends_within_the_health_units_budget(monkeypatch: py
     monkeypatch.setattr(network, "canaries", fake_canaries)
     run_probe(timed)
     assert len(timeouts) == 4 and sum(timeouts) <= network.PROBE_BUDGET_S
+
+
+@pytest.mark.parametrize(("error", "code"), [
+    (subprocess.TimeoutExpired(["podman"], 1), network.PROBE_TIMEOUT),
+    (subprocess.CalledProcessError(1, ["podman"]), network.PROBE_FAILED),
+    (PermissionError(13, "denied"), network.PROBE_FAILED),
+    (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"), network.PROBE_FAILED),
+])
+def test_a_probe_command_that_cannot_finish_is_a_fixed_degraded_code(error: Exception, code: str) -> None:
+    run, _ = fake()
+
+    def broken(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        if argv[1:2] == ["exec"]:
+            raise error
+        return run(argv, timeout=timeout)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(network, "canaries", fake_canaries)
+        result = run_probe(broken)
+    assert result.failed == () and result.degraded == (code,)
+
+
+def test_a_guard_check_that_times_out_is_degraded_and_a_missing_guard_still_fails() -> None:
+    run, _ = fake(guard=subprocess.CompletedProcess([], 1, "", ""))
+
+    def slow_nft(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        if Path(argv[0]).name == "nft":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return run(argv, timeout=timeout)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(network, "canaries", fake_canaries)
+        slow = run_probe(slow_nft)
+        assert (slow.failed, slow.degraded) == ((), (network.PROBE_TIMEOUT,))
+        assert slow.details["router_status"] == 401  # the rest of the probe still ran
+        assert run_probe(run).failed == (network.GUARD_MISSING,)
+
+
+def test_health_publishes_when_every_probe_command_times_out(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real runner raises TimeoutExpired; the publisher still writes both records."""
+    doc = test_agent_slot.config_document(settings, deployment, agent="worker")
+    heartbeat = tmp_path / "heartbeat.json"
+    now = datetime(2025, 1, 2, tzinfo=timezone.utc)
+    heartbeat.write_text(json.dumps({"updated": now.timestamp(), "connected": True, "inference_available": True}))
+    doc["live"]["worker"].update(health_path=str(heartbeat), health_fresh_seconds=60)
+    doc["live"]["worker"]["health_publish"].update(metrics_outbox=str(tmp_path / "outbox"))
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(doc))
+    s3 = test_agent_slot.ObjectStore()
+
+    def hung(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        # What subprocess.run raises, through slot.run_command, when a command outlives its timeout.
+        return subprocess.run(["sleep", "5"], capture_output=True, text=True, timeout=0.01, check=False)
+
+    class Now(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return now
+
+    monkeypatch.setattr(publish_agens_health, "datetime", Now)
+    monkeypatch.setattr(publish_agens_health.slot, "run_command", hung)
+    monkeypatch.setattr(publish_agens_health.slot, "s3_client", lambda _region: s3)
+    monkeypatch.setattr(publish_agens_health.metrics, "flush_metrics", lambda *_a, **_k: None)
+    monkeypatch.setattr(publish_agens_health, "import_module", lambda _name: type(
+        "Lib", (), {"build": staticmethod(lambda **fields: {"status": fields["status"], "summary": fields["summary"]})}))
+    health = doc["live"]["worker"]["health_publish"]
+    assert publish_agens_health.main(["--config", str(config), "--agent", "worker"]) == 0
+    envelope = json.loads(s3.objects[settings.bucket, settings.check_path(f"{health['check_id']}/latest.json")])
+    assert envelope == {"status": "attention", "summary": network.PROBE_TIMEOUT}
+    record = json.loads(s3.objects[settings.bucket, settings.check_path(health["record_key"])])
+    assert record["state_reason"] == network.PROBE_TIMEOUT and record["breached"] is False
