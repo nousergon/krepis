@@ -15,6 +15,7 @@ from typing import Protocol, TypeVar, cast
 import yaml
 from pydantic import BaseModel, ValidationError
 
+from krepis.agent_slot.render import RenderRefused
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields
 from krepis.strict_config import yaml_document
@@ -81,6 +82,9 @@ def deployment(parser: ArgumentParser, args: argparse.Namespace, model: type[D],
     if args.command == "deploy":
         try:
             _ = render(loaded, cast(Path, args.render))
+        except RenderRefused as error:
+            # The renderer's own message is fixed text with no input values, so the operator can read it.
+            parser.refuse(f"the units could not be rendered: {error}")
         except (ValueError, OSError) as error:
             parser.refuse(f"the units could not be rendered: {failure(error)}")
     return loaded

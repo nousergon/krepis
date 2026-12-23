@@ -587,6 +587,24 @@ def test_packaged_context_mounts_the_policies_file_from_the_same_commit(candidat
     assert staged["agent_inputs_sha256"] != before["agent_inputs_sha256"]
 
 
+def test_host_cli_prints_the_renderers_fixed_refusal_and_no_config_value(tmp_path, settings, deployment, capsys):
+    from krepis.agent_slot import render
+    from krepis import host_cli
+
+    document = config_document(settings, deployment)
+    distinctive = "unique-value-7c3f9a"
+    document["slot"]["state_root"] = f"/home/agent/{distinctive}/state"
+    config = tmp_path / "config.yaml"
+    config.write_text(json.dumps(document))
+    with pytest.raises(SystemExit) as refused:
+        _ = host_cli.deployment(host_cli.arguments("krepis.agent_slot", None), argparse.Namespace(
+            command="deploy", config=config, render=tmp_path / "units"), live.LiveSettings, render.render)
+    assert refused.value.code == 2
+    err = capsys.readouterr().err
+    assert "systemd state directories must be below /var/lib" in err
+    assert distinctive not in err
+
+
 def test_slot_reads_only_the_products_own_checkout(settings):
     """A slot that read another repository's checkout let a stale copy of the config reach a release."""
     assert settings.repo == f"{settings.deploy_root}/source" and settings.ref == "HEAD"

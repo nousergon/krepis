@@ -9,6 +9,10 @@ from krepis.unit_memory import Memory
 from .deployment import Deployment
 
 
+class RenderRefused(ValueError):
+    """A refusal whose message is fixed text and never quotes a config value."""
+
+
 def duration(seconds: int) -> str:
     if seconds % 3600 == 0:
         return f"{seconds // 3600}h"
@@ -25,7 +29,7 @@ def state_directory(value: str) -> PurePosixPath:
     path = PurePosixPath(value)
     base = PurePosixPath("/var/lib")
     if path == base or not path.is_relative_to(base) or ".." in path.parts:
-        raise ValueError("systemd state directories must be below /var/lib")
+        raise RenderRefused("systemd state directories must be below /var/lib")
     return path.relative_to(base)
 
 
