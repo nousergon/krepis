@@ -226,7 +226,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, Protocol, cast
 
-from krepis import _dedup, alert_tiers, fleet_events, s3_surface
+from krepis import _dedup, alert_send, alert_tiers, fleet_events, s3_surface
 from krepis.logging import redact_secrets
 from krepis.telegram import (
     BRIEF_MAX_CHARS,
@@ -771,6 +771,14 @@ S3_SURFACE = (
 )
 
 
+#: The delivery each registry-row ``send`` value means.
+_SEND_TIER: Final[dict[str, str]] = {
+    alert_send.SEND_PAGE: alert_tiers.TIER_PAGE,
+    alert_send.SEND_SILENT: alert_tiers.TIER_NOTIFY_SILENT,
+    alert_send.SEND_STORED: alert_tiers.TIER_TRACKED_ONLY,
+}
+
+
 class DigestEnvironment(Protocol):
     """The slice of ``nousergon_lib.env.Environment`` the digest writer reads."""
 
@@ -927,6 +935,10 @@ class PublishResult:
     chat_cooldown_held: bool = False
     #: True when no operator action was declared, so it was kept off the chat.
     no_action_held: bool = False
+    #: The component row's decision (``page``/``silent``/``stored``), or None when no row decided.
+    send: str | None = None
+    #: How it was reached: ``row``, ``unset`` (no row: today's routing) or ``unreadable`` (today's routing).
+    send_rule: str | None = None
     #: True when the take-down list (:data:`TAKEDOWN_KEY`) demoted this
     #: emission to tracked-only: an open incident owns its kind.
     taken_down: bool = False
@@ -1449,6 +1461,7 @@ def publish(
     impact: str | None = None,
     action: str | None = None,
     details_url: str | None = None,
+    alert_class: str | None = None,
 ) -> PublishResult:
     """Fan out a failure alert to the operator-surveillance channels.
 
@@ -1827,7 +1840,24 @@ def publish(
     decision = alert_tiers.resolve_tier(source, severity, episode_attributes)
     result.tier = decision.tier
     result.tier_reason = decision.reason
-    result.alert_class = decision.alert_class
+    result.alert_class = alert_class or decision.alert_class
+    # ── Send gate: the component row decides, where it says (alert_send) ─
+    # A row's `send` replaces the tier, the streak gate, the take-down list
+    # and the no-action hold for its kind. A kind with no row, or an
+    # unreadable index, keeps all of them exactly as before.
+    row = alert_send.decide(source, alert_class)
+    result.send, result.send_rule = row.send, row.rule
+    row_decides = row.rule == alert_send.RULE_ROW
+    if row_decides:
+        # A clear is recorded, never pushed: the console shows the condition
+        # ended, and a recovery message is a second alert.
+        result.tier = (
+            alert_tiers.TIER_TRACKED_ONLY if state == ALERT_STATE_CLEARED
+            else _SEND_TIER[cast(str, row.send)]
+        )
+        result.tier_reason = (
+            f"send={row.send} from the registry row of {row.component_id or row.kind}"
+        )
     result.registry_drift = decision.registry_drift
     result.registry_unreadable = decision.registry_unreadable
     if decision.registry_drift:
@@ -1845,7 +1875,8 @@ def publish(
     # before a human could act, so a first detection is delivered silently and
     # only a condition that SURVIVES pages. Errs upward on any uncertainty.
     if (
-        decision.tier == alert_tiers.TIER_PAGE
+        not row_decides
+        and decision.tier == alert_tiers.TIER_PAGE
         and decision.page_after_consecutive > 1
         and state != ALERT_STATE_CLEARED
         and effective_identity
@@ -1870,7 +1901,7 @@ def publish(
                 )
 
     # ── Take-down list (only quietens; never drops the bus event) ────────
-    if result.tier != alert_tiers.TIER_TRACKED_ONLY:
+    if not row_decides and result.tier != alert_tiers.TIER_TRACKED_ONLY:
         down = takedown_for(source, result.alert_class, severity, bucket=bucket)
         if down is not None:
             result.tier = alert_tiers.TIER_TRACKED_ONLY
@@ -1887,6 +1918,7 @@ def publish(
         and state != ALERT_STATE_CLEARED
         and destination is None
         and silent is not False
+        and not row_decides
         and _no_action_held(source, severity, message, action)
     ):
         result.tier = alert_tiers.TIER_TRACKED_ONLY
@@ -1926,6 +1958,9 @@ def publish(
         # log chat delivers to the operator chat rather than dropping the
         # finding (alpha-engine-config-I7857).
         effective_destination = destination
+        if effective_destination is None and row_decides and tier == alert_tiers.TIER_PAGE:
+            # A row's page is for the operator, whatever severity was typed.
+            effective_destination = DESTINATION_OPERATOR_CHAT
         if effective_destination is None and tier == alert_tiers.TIER_NOTIFY_SILENT:
             effective_destination = DESTINATION_LOG_CHAT
         resolved, destination_reason = resolve_destination(
@@ -2067,7 +2102,7 @@ def publish(
                         # now means silent rather than severity-derived.
                         silent=(
                             silent if silent is not None
-                            else (tier != alert_tiers.TIER_PAGE or None)
+                            else (tier != alert_tiers.TIER_PAGE or (False if row_decides else None))
                         ),
                         parse_mode=parse_mode,
                         informational=informational,
@@ -2112,6 +2147,8 @@ def publish(
         alert_class=result.alert_class,
         registry_drift=result.registry_drift,
         registry_unreadable=result.registry_unreadable,
+        send=result.send,
+        send_rule=result.send_rule,
     )
     if telegram and tier == alert_tiers.TIER_TRACKED_ONLY:
         # Only now is it known who holds the record. A sender without AWS
@@ -2173,6 +2210,7 @@ def publish_clear(
     dry_run: bool = False,
     destination: str | None = None,
     console_artifact: str | None = None,
+    alert_class: str | None = None,
 ) -> PublishResult:
     """Publish the terminator for a condition previously alerted on.
 
@@ -2237,6 +2275,7 @@ def publish_clear(
         silent=True,
         destination=destination,
         console_artifact=console_artifact,
+        alert_class=alert_class,
     )
 
 
@@ -2427,6 +2466,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     pub.add_argument(
+        "--alert-class",
+        default=None,
+        help=(
+            "The kind of alert, when one source sends several (e.g. "
+            "box_health.timer_failed). The component registry row's send "
+            "decision is looked up by this, else by --source."
+        ),
+    )
+    pub.add_argument(
         "--identity-key",
         default=None,
         help=(
@@ -2471,6 +2519,15 @@ def main(argv: list[str] | None = None) -> int:
     clr.add_argument(
         "--message", required=True,
         help="What cleared, in the publisher's own words. 'RESOLVED — ' is prepended.",
+    )
+    clr.add_argument(
+        "--alert-class",
+        default=None,
+        help=(
+            "The kind of alert, when one source sends several (e.g. "
+            "box_health.timer_failed). The component registry row's send "
+            "decision is looked up by this, else by --source."
+        ),
     )
     clr.add_argument(
         "--identity-key", required=True,
@@ -2530,6 +2587,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             destination=args.destination,
             console_artifact=args.console_artifact,
+            alert_class=args.alert_class,
         )
         print(
             f"alerts.clear: identity_key={args.identity_key!r} "
@@ -2571,6 +2629,7 @@ def main(argv: list[str] | None = None) -> int:
             impact=args.impact,
             action=args.action,
             details_url=args.details_url,
+            alert_class=args.alert_class,
         )
     except AlertDeliveryError as exc:
         # The CLI is the Bash-caller surface, so the diagnosis goes to stderr

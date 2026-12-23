@@ -455,7 +455,7 @@ class TestProvenanceChangesNothingElse:
     def test_the_emitted_kwargs_are_exactly_the_documented_set(
         self, monkeypatch, ad_hoc_env, fake_boto3
     ):
-        """Pins the emit contract; registry_unreadable (I13894) is the latest addition."""
+        """Pins the emit contract; send and send_rule (the registry-row send gate) are the latest addition."""
         ad_hoc_env()
         fake, _sts, _sns = fake_boto3
         emit = MagicMock(return_value=True)
@@ -464,7 +464,7 @@ class TestProvenanceChangesNothingElse:
         assert set(emit.call_args.kwargs) == {
             "origin", "body", "severity_raw", "source", "dedup_key", "channels",
             "state", "identity_key", "delivery_tier", "alert_class",
-            "registry_drift", "registry_unreadable",
+            "registry_drift", "registry_unreadable", "send", "send_rule",
         }
 
     def test_format_message_itself_is_unchanged(self):
