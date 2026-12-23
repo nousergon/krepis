@@ -81,7 +81,10 @@ def test_a_clear_under_a_row_pushed_a_second_message(index, run):
     assert sends == [] and r.tier == "tracked-only"
 
 
-@pytest.mark.parametrize("kinds, schema", [({}, 1), ({"box-health": {"send": "loud"}}, 1), ({"box-health": {"send": "stored"}}, 2)])
+@pytest.mark.parametrize("kinds, schema", [
+    ({}, 1), ({"box-health": {"send": "loud"}}, 1), ({"box-health": {"send": "stored"}}, 2),
+    ({"box-health": {"send": ["stored"]}}, 1), ({"box-health": {"send": {"x": 1}}}, 1), ({"box-health": "stored"}, 1),
+])
 def test_no_row_or_a_bad_index_changed_todays_routing(index, run, kinds, schema):
     index(kinds, schema)
     publish, sends, events = run

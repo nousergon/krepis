@@ -13,8 +13,8 @@ sender's behaviour exactly as it was (:attr:`SendDecision.rule` says which), so
 nothing goes quiet for want of a row. The unreadable case logs an ERROR once
 per cache period and marks every emission, so it is countable on the bus.
 
-The object sits under ``overseer/`` in the research bucket, which every
-identity that publishes alerts can already read (see :data:`S3_SURFACE`), so
+The object sits under ``overseer/`` in the store the dedup markers use, which
+every identity that publishes alerts can already read (see :data:`S3_SURFACE`), so
 the gate needs no new grant.
 """
 
@@ -24,16 +24,18 @@ import json
 import logging
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final, Mapping, Protocol, cast
+from typing import Final, Protocol, cast
 
-from krepis import s3_surface
+from krepis import _dedup, s3_surface
 
 logger = logging.getLogger(__name__)
 
 S3_SURFACE = (s3_surface.literal("overseer", mode=s3_surface.MODE_READ),)
 
-INDEX_BUCKET: Final[str] = "alpha-engine-research"
+#: The store the dedup markers already use; its one home is ``_dedup``, so this module adds no new bucket fact.
+INDEX_BUCKET: Final[str] = _dedup.DEFAULT_DEDUP_BUCKET
 INDEX_OBJECT: Final[str] = "overseer/alert_send.json"
 #: A local file used instead of the S3 object, for an offline replay.
 INDEX_PATH_ENV: Final[str] = "KREPIS_ALERT_SEND_PATH"
@@ -121,11 +123,14 @@ def decide(source: str | None, alert_class: str | None = None) -> SendDecision:
     if kinds is None:
         return SendDecision(rule=RULE_UNREADABLE, kind=kind)
     entry = kinds.get(kind)
-    send = entry.get("send") if isinstance(entry, Mapping) else None
-    if send not in SENDS:
+    if not isinstance(entry, Mapping):
         return SendDecision(rule=RULE_UNSET, kind=kind)
-    component = entry.get("component_id") if isinstance(entry, Mapping) else None
+    send = entry.get("send")
+    # Any value that is not one of the three words, of any type, is a malformed row: today's behaviour.
+    if not isinstance(send, str) or send not in SENDS:
+        return SendDecision(rule=RULE_UNSET, kind=kind)
+    component = entry.get("component_id")
     return SendDecision(
-        rule=RULE_ROW, send=cast(str, send), kind=kind,
+        rule=RULE_ROW, send=send, kind=kind,
         component_id=component if isinstance(component, str) else None,
     )
