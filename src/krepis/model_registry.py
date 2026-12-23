@@ -671,7 +671,7 @@ class LongPrompt(Strict):
     """The rates of a whole call whose prompt is longer than ``above_tokens``."""
 
     #: The thresholds that LiteLLM has settings for; it ignores any other without an error.
-    above_tokens: Literal[200_000, 272_000]
+    above_tokens: Literal[100_000, 200_000, 272_000]
     cost_per_1m_input: _Price
     cost_per_1m_output: _Price
     cost_per_1m_cache_read: Optional[_Price] = None

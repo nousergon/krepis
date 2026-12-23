@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from typing import get_args
 
 import pytest
 import yaml
-from krepis.model_registry import entry_transport
+from krepis.model_registry import LongPrompt, entry_transport
 
 from krepis import generate_litellm_proxy_config as g
 
@@ -683,6 +685,30 @@ def test_a_long_prompt_and_a_cache_write_are_not_priced_at_the_standard_rate(tmp
         "input_cost_per_token": 2, "input_cost_per_token_above_272k_tokens": 4,
         "output_cost_per_token": 10, "output_cost_per_token_above_272k_tokens": 15,
         "cache_creation_input_token_cost": 2.5, "cache_creation_input_token_cost_above_272k_tokens": 5}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="litellm is older there, and the router host has 3.12")
+@pytest.mark.parametrize("above", get_args(LongPrompt.model_fields["above_tokens"].annotation))
+def test_litellm_charges_the_long_price_from_every_length_that_a_row_can_state(tmp_path, above):
+    """litellm reads the length from the name of a setting, and ignores a length it does not know."""
+    import litellm
+
+    rates = {"cost_per_1m_input": 2, "cost_per_1m_output": 10, "cost_per_1m_cache_read": 1, "cost_per_1m_cache_write": 3}
+    row = _model(**rates, long_prompt={"above_tokens": above, **{name: 5 * rate for name, rate in rates.items()}})
+    [deployment] = g.generate(_write(tmp_path, [row], {}))["model_list"]
+    [served] = litellm.Router([deployment]).get_model_list()
+
+    def cost(prompt):
+        usage = litellm.Usage(prompt_tokens=prompt, completion_tokens=1_000,
+                              prompt_tokens_details={"cached_tokens": 20_000, "cache_creation_tokens": 10_000})
+        return litellm.completion_cost(litellm.ModelResponse(usage=usage), model=served["litellm_params"]["model"],
+                                       custom_pricing=True, router_model_id=served["model_info"]["id"])
+
+    def dollars(prompt):
+        return ((prompt - 30_000) * 2 + 1_000 * 10 + 20_000 * 1 + 10_000 * 3) / 1_000_000
+
+    assert cost(above) == pytest.approx(dollars(above))
+    assert cost(above + 50_000) == pytest.approx(5 * dollars(above + 50_000))
 
 
 def test_no_live_model_list_entry_lacks_a_price_when_its_registry_row_has_one():
