@@ -32,7 +32,7 @@
     "string",
     "null"
    ],
-   "description": "Caller-supplied source identifier, or env attribution (KREPIS_EVENT_SOURCE / AWS_LAMBDA_FUNCTION_NAME), or null."
+   "description": "Caller-supplied source identifier, or env attribution (KREPIS_EVENT_SOURCE / AWS_LAMBDA_FUNCTION_NAME), or a runtime fallback (systemd unit without .service/.timer, launchd label, or workflow file path without @ref), or null."
   },
   "severity": {
    "type": "string",
