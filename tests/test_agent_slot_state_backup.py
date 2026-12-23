@@ -215,3 +215,11 @@ def test_state_backup_units_render_only_when_configured(
 def test_state_backup_settings_refuse_a_rooted_prefix_or_short_staleness(field: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         _ = StateBackupSettings.model_validate({**BACKUP.model_dump(), **field})
+
+
+def test_envelope_cadence_matches_the_daily_timer_so_a_healthy_backup_never_reads_stale() -> None:
+    from krepis.agent_slot import render
+
+    # A once-a-day OnCalendar (every year, month and day at one fixed time) and a one-day envelope cadence.
+    assert render.STATE_BACKUP_CALENDAR.startswith("*-*-* ") and render.STATE_BACKUP_CALENDAR.count(":") == 2
+    assert backup_state.CADENCE_MINUTES == 24 * 60
