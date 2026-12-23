@@ -22,7 +22,7 @@ deployment = test_agent_slot.deployment
 settings = test_agent_slot.settings
 
 NOW = datetime(2025, 1, 2, 4, 17, tzinfo=timezone.utc)
-BACKUP = StateBackupSettings(key_prefix="example/state", check_id="sample_state_backup",
+BACKUP = StateBackupSettings(bucket="example-backups", key_prefix="example/state", check_id="sample_state_backup",
                              label="Sample agent state", stale_after_s=129600)
 KEY = "example/state/assistant/2025-01-02.sqlite"
 
@@ -95,7 +95,9 @@ def test_backup_uploads_once_and_never_overwrites_an_existing_days_object(
     s3 = Store()
     status, line = run(settings, deployment, s3)
     assert status == 0 and line["outcome"] == "uploaded"
-    stored = s3.objects[settings.bucket, KEY]
+    stored = s3.objects[BACKUP.bucket, KEY]
+    # The private copy goes only to the backup's own bucket, never to the bucket the slot shares.
+    assert BACKUP.bucket != settings.bucket and (settings.bucket, KEY) not in s3.objects
     assert s3.puts[0]["IfNoneMatch"] == "*"
     restored = private_tmp.parent / "restored.sqlite"
     restored.write_bytes(stored)
@@ -114,7 +116,7 @@ def test_backup_uploads_once_and_never_overwrites_an_existing_days_object(
         db.commit()
     status, line = run(settings, deployment, s3)
     assert status == 0 and line["outcome"] == "exists"
-    assert s3.objects[settings.bucket, KEY] == stored
+    assert s3.objects[BACKUP.bucket, KEY] == stored
     assert {"key": "outcome", "detail": "exists"} in envelope(s3, settings)["findings"]
     assert [put["Key"] for put in s3.puts].count(KEY) == 1
 
@@ -137,7 +139,7 @@ def test_failed_backup_publishes_no_ok_and_exits_non_zero(
     assert status == 1
     assert line["outcome"] == "error" and line["reason"] == reason
     assert (settings.bucket, settings.check_path(f"{BACKUP.check_id}/latest.json")) not in s3.objects
-    assert (settings.bucket, KEY) not in s3.objects
+    assert (BACKUP.bucket, KEY) not in s3.objects
     # The line names a fixed reason and S3 code, never exception text with paths or names.
     assert "key" not in line and "secret" not in json.dumps(line) and str(deployment.state) not in json.dumps(line)
     if fail:
