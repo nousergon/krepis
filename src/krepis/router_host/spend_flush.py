@@ -22,6 +22,8 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+from litellm.integrations.custom_logger import CustomLogger
+
 from krepis.safe_errors import failure
 
 from .render import PROXY_UNIT
@@ -54,7 +56,7 @@ async def _flush() -> str:
     return "ok"
 
 
-class SpendFlush:
+class SpendFlush(CustomLogger):  # litellm does not start with a callback that is no CustomLogger
     """Installs the shutdown hook. litellm calls ``async_setup_proxy`` once, before it serves."""
 
     async def async_setup_proxy(self) -> None:
