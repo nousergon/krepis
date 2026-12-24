@@ -1,47 +1,9 @@
 """
-SSM send-command + poll-for-completion chokepoint.
+Run a bash script on an EC2 instance over SSM and wait for it to finish.
 
-Consolidation substrate for the ``run_ssm`` bash helper that previously
-appeared as a ~54-line mirror in every dispatcher script that drives a
-spot instance over the SSM transport. The first occurrence shipped in
-alpha-engine-predictor #168 (2026-05-15) as part of the SSH/SCP→SSM
-migration; the second and third occurrences land when alpha-engine-data's
-``spot_data_weekly.sh`` and alpha-engine-backtester's ``spot_backtest.sh``
-migrate off SSH+SCP onto the same SSM transport. Per
-``~/Development/CLAUDE.md`` SOTA sub-sub-rule + the
-``[[feedback_lift_invariants_to_chokepoint_after_second_recurrence]]``
-discipline, the pattern lifts to lib at the second recurrence.
-
-The pre-lift bash shape was::
-
-    run_ssm "<description>" "<bash script>" [timeout_seconds]
-    # 1. base64-encode the script body (transport-safe wrapping of inner
-    #    heredocs / quoting)
-    # 2. aws ssm send-command --document-name AWS-RunShellScript \
-    #      --instance-ids "$INSTANCE_ID" \
-    #      --output-s3-bucket-name "$S3_BUCKET" \
-    #      --output-s3-key-prefix "${S3_STAGING_PREFIX}/ssm-output" \
-    #      --timeout-seconds "$timeout_s" \
-    #      --parameters file://$pfile
-    # 3. while :; do
-    #      aws ssm get-command-invocation --command-id $cmd_id
-    #      stream stdout delta; check Status; break on terminal
-    #    done
-    # 4. on Success → return 0
-    # 5. on Failed/TimedOut/Cancelled → fetch stderr, print, return 1
-
-The Python primitive in this module exposes the same contract — base64
-wrap, send, poll, stream, propagate exit — but lives in one place so
-the polling cadence, error-class handling, and S3 output-key layout
-match across every consumer.
-
-**Why a CLI, not a bash function:**
-
-Per the SOTA / institutional-approach sub-sub-rule ("when mirroring a
-pattern across repos, consider lifting it into ``nousergon-lib``...
-Pure-Bash primitives can stay mirrored unless re-expressible as a
-Python CLI entry callable from Bash, in which case the CLI re-expression
-is the institutional path"). The dispatcher script invokes::
+:func:`run` base64-wraps the script, sends it as one ``AWS-RunShellScript``
+command, polls until the command is terminal, streams the remote stdout as it
+arrives, and returns the outcome as an exit code. A bash caller uses the CLI::
 
     python -m krepis.ssm_dispatcher run \\
       --instance-id "$INSTANCE_ID" \\
@@ -55,54 +17,17 @@ is the institutional path"). The dispatcher script invokes::
     ...
     BOOTSTRAP
 
-Exit code 0 on Success; 1 on terminal non-Success; 2 on bad input. The
-inner script's stdout streams to the dispatcher's stdout as it arrives
-(SSM ``StandardOutputContent`` delta); on terminal non-Success the
-``StandardErrorContent`` is fetched + printed before the dispatcher
-exits.
+Exit code 0 means Success, 1 any other terminal status or a failed send or
+poll, 2 bad input. :func:`run` never raises: it reports and returns 1.
 
-**InvocationDoesNotExist race:**
+**Registration race.** Right after ``send-command``, the first polls can answer
+``InvocationDoesNotExist``. That counts as pending for
+:data:`REGISTRATION_GRACE_SECONDS` and as a failure after that.
 
-After ``send-command`` returns a ``CommandId``, the first poll of
-``get-command-invocation`` can race the SSM control plane's registration
-and return ``InvocationDoesNotExist``. The 2026-05-23 Saturday SF showed
-this exact failure mode at event 16 (MorningEnrich first poll), absorbed
-by the SF Catch but representing a substrate weakness. This module
-treats ``InvocationDoesNotExist`` as a transient "Pending" status for
-the first ~60s after SendCommand (the registration window) and as a
-terminal failure thereafter. Mirrors the bash predecessor's
-``2>/dev/null || echo Pending`` swallow without the all-errors-look-like-Pending
-ambiguity.
-
-**Failure behavior — never raises:**
-
-- Inner command's terminal status maps to exit code 0 (Success) or 1
-  (Failed / TimedOut / Cancelled / TerminalError). The dispatcher
-  script's ``set -e`` then propagates that exit upward to the SF Catch.
-- Subprocess setup failure (boto3 missing, IAM denied at SendCommand
-  time, instance not registered) is logged + returns 1. The caller
-  reads the failure from CloudWatch / SSM history; this module's job
-  is to be a thin transport, not a recovery layer.
-
-**Peak-RSS budget (alpha-engine-config-I7260):**
-
-This module is the fleet's real chokepoint for work that runs ON A SPOT BOX —
-measured 2026-08-13, all three dispatcher repos funnel every remote step
-through ``_spot_common.sh::run_ssm`` into ``krepis.ssm_dispatcher run``. So it
-is where the peak resident set of the remote workload is measured: the script
-body is wrapped by :func:`krepis.rss_budget.wrap_script`, and on terminal
-Success the reading is folded into the stage's console row under
-``ops/checks/ae-rss-<stage>/latest.json``.
-
-This activates only when ``--diagnostics-bucket`` is set — the caller has then
-already declared that this dispatcher may persist run records to that bucket,
-so no consumer gains an S3 write it did not ask for, and none of the three
-dispatcher repos needs a flag change. The wrapper returns the body's exit
-status on every path, and the publication is best-effort and swallowed: an
-observability addition may not fail a stage that did its work. See
-:mod:`krepis.rss_budget` for why the floors it makes falsifiable were guesses,
-and why the thresholds shipped with it are declared initial values rather than
-measurements.
+**Peak memory.** With ``--diagnostics-bucket`` set, the script is wrapped by
+:func:`krepis.rss_budget.wrap_script`, and on Success its peak resident set is
+published to the stage's console record. The wrapper keeps the script's exit
+status, and a failure to measure or publish never fails the stage.
 """
 
 from __future__ import annotations
@@ -122,11 +47,9 @@ from . import resource_kill, rss_budget, s3_surface
 logger = logging.getLogger(__name__)
 
 
-# The SDK boundary. boto3 ships no stubs, so every client this module uses --
-# built here or injected by a caller -- is reached only through the methods the
-# protocols below name, and its responses only through the keys the TypedDicts
-# below name. Both are static descriptions; nothing is validated at runtime, so
-# a malformed response fails exactly where it did before.
+# boto3 ships no stubs. The protocols and TypedDicts below name every client
+# method and response key this module uses. They are static only; nothing is
+# validated at runtime.
 
 
 class _TextSink(Protocol):
@@ -189,8 +112,7 @@ class _SsmClient(Protocol):
         self, *, CommandId: str, InstanceId: str
     ) -> _CommandInvocation: ...
 
-# Status taxonomy from SSM's get-command-invocation. Terminal non-Success
-# statuses all map to exit 1.
+# Terminal statuses of get-command-invocation that map to exit code 1.
 TERMINAL_NON_SUCCESS: Final[frozenset[str]] = frozenset(
     {"Cancelled", "Failed", "TimedOut", "Cancelling", "TerminalError"}
 )
@@ -199,33 +121,21 @@ PENDING_STATUSES: Final[frozenset[str]] = frozenset(
 )
 SUCCESS_STATUS: Final[str] = "Success"
 
-# Window during which InvocationDoesNotExist counts as a registration race
-# rather than a true failure. Mirrors the empirical observation that the
-# SSM control plane has settled by ~30s post-SendCommand under normal
-# conditions; 60s is a defensive ceiling.
+# How long InvocationDoesNotExist counts as a registration race. The service
+# normally settles within about 30 seconds.
 REGISTRATION_GRACE_SECONDS: Final[int] = 60
 
-# Poll cadence — matches the bash predecessor's `sleep 5`.
 DEFAULT_POLL_INTERVAL_SECONDS: Final[float] = 5.0
 
-# StandardOutputContent / StandardErrorContent fields are capped at 24KB
-# in get-command-invocation responses. Beyond the cap the buffer rotates
-# (we detect by a length decrease) and the full log lives in the
-# configured S3 output prefix.
+# SSM caps StandardOutputContent and StandardErrorContent at this size. The full
+# output is only in the configured S3 output prefix.
 SSM_INLINE_OUTPUT_CAP_BYTES: Final[int] = 24 * 1024
 
-# Stdout/stderr tail length captured in the diagnostics JSON written on
-# terminal non-Success. Chosen at 4KB to mirror the typical pre-lift bash
-# diagnostic posture (operators want enough tail to grep the failure
-# signature without consuming the full SSM inline cap); the full log
-# lives in --output-bucket when configured.
+# Length of the stdout and stderr tails in the diagnostics JSON.
 DIAGNOSTICS_TAIL_BYTES: Final[int] = 4 * 1024
 
-#: Declared S3 surface (``krepis.s3_surface``, alpha-engine-config-I8156).
-#: Both namespaces this module touches are named by the caller: SSM's own
-#: command output is read back from ``--output-key-prefix`` and the terminal
-#: diagnostics JSON is written to ``--diagnostics-prefix``. krepis picks
-#: neither, so the grant obligation sits with the dispatching consumer.
+#: Declared S3 surface (``krepis.s3_surface``). The caller names both namespaces,
+#: so the caller also has to grant access to them.
 S3_SURFACE = (
     s3_surface.caller_supplied(
         "--output-key-prefix (read back) and --diagnostics-prefix (written) "
@@ -233,32 +143,10 @@ S3_SURFACE = (
     ),
 )
 
-# alpha-engine-config-I7258: this module is where the REMOTE process's exit
-# status is actually read — `get_command_invocation`'s `ResponseCode` field
-# is the plugin's real shell exit code, set by SSM itself independent of
-# whatever text the remote script printed. It is authoritative in a way
-# text-scraping a "Killed" line never is: a caller's own `if ! cmd; then
-# echo "ERROR: ... failed"; exit 1; fi` launders the true code (137) to a
-# generic 1 in the SCRIPT's own exit, but the SSM agent still reports the
-# plugin's ResponseCode as observed on the box before that laundering
-# happened. Classifying here — "where the remote exit status is read", not
-# where a local dispatcher child is waited on (that's ssm_log_capture, a
-# different chokepoint one hop further out) — is what makes the
-# classification survive a launcher that has not yet been fixed to
-# preserve its own rc.
-#
-# alpha-engine-config-I7442: the codes, the patterns and the verdict now live
-# ONCE, in :mod:`krepis.resource_kill`. This module and ssm_log_capture each
-# carried a private copy and they had already drifted — this one never scanned
-# text, that one never saw SSM's ``TimedOut`` status. Both delegate.
-#
-# I7442 also closes the case ResponseCode alone cannot: on 2026-08-15
-# PredictorBacktest's remote script laundered its own 137 to `exit 1`, so
-# ResponseCode was 1 and this classifier said "not a resource kill". The
-# `Killed` line existed — past the 24KB inline cap, in the S3 output prefix
-# SSM writes for exactly that reason. :func:`_fetch_remote_output_tail` reads
-# the TAIL of that object before returning, so the kill line is classified even
-# when every exit code on the path has been laundered.
+# SSM's ``ResponseCode`` is the exit code of the remote script. A script that
+# replaces a killed child's 137 with 1 hides the kill there too, so the tail of
+# the S3 output is also searched for the shell's "Killed" line.
+# :mod:`krepis.resource_kill` owns the codes, patterns and verdict.
 
 
 def _classify_terminal_failure(
@@ -266,25 +154,20 @@ def _classify_terminal_failure(
 ) -> Optional[str]:
     """Return ``"OOM"``, ``"TIMEOUT"``, or ``None`` for a terminal non-Success.
 
-    Thin delegation to :func:`krepis.resource_kill.classify`; kept as a named
-    function because the consumer contract tests in three repos import it.
+    Delegates to :func:`krepis.resource_kill.classify`. Consumers' contract
+    tests import this name.
     """
     return resource_kill.classify(
         returncode=response_code, status=status, kill_line=kill_line
     )
 
 
-# Bytes read from the END of each SSM S3 output object on a terminal failure.
-# The tail, unconditionally and never the head: SSM's own inline capture keeps
-# the HEAD and that is precisely how the 2026-08-15 log came to be truncated at
-# the failure (`2026-08-15 12:44--output truncated--`). 32KB is comfortably
-# more than the ~1KB of shell/kernel kill output plus the workload's last
-# phase, and one range-get per failed stage is free next to the stage itself.
+# Bytes read from the END of each S3 output object after a failure. The inline
+# capture keeps the head, so the end is the part it can miss.
 REMOTE_TAIL_BYTES: Final[int] = 32 * 1024
 
-# The SSM agent uploads its stdout/stderr objects around the moment the command
-# reaches a terminal status, so the first list can legitimately race it. Bounded
-# and short — this runs on the failure path and must not add minutes to it.
+# SSM uploads the output objects at about the moment the command ends, so the
+# first list can come too early. Kept short: this runs on the failure path.
 REMOTE_TAIL_ATTEMPTS: Final[int] = 4
 REMOTE_TAIL_RETRY_SECONDS: Final[float] = 2.0
 
@@ -301,16 +184,12 @@ def _fetch_remote_output_tail(
 ) -> str:
     """Read the tail of SSM's own S3 upload of the remote stdout/stderr.
 
-    SSM writes the FULL remote output under
+    SSM writes the full remote output under
     ``{key_prefix}/{command_id}/{instance-id}/awsrunShellScript/0.awsrunShellScript/{stdout,stderr}``
-    whenever ``OutputS3BucketName`` is configured — which every alpha-engine
-    launcher sets. That upload is the only copy not subject to the 24KB inline
-    cap, and reading it HERE is what makes it useful: this runs inside the
-    dispatcher, before any launcher EXIT trap has terminated the instance or
-    cleaned the staging prefix the upload lives under.
+    when ``OutputS3BucketName`` is set. Read it before the launcher's EXIT trap
+    runs, which can delete that prefix.
 
-    Returns the concatenated tails, or ``""``. Never raises — a diagnostic
-    read may not change a stage's outcome.
+    Returns the joined tails, or ``""``. Never raises.
     """
     if not bucket or not key_prefix:
         return ""
@@ -350,10 +229,8 @@ def _fetch_remote_output_tail(
             break
         sleep(REMOTE_TAIL_RETRY_SECONDS)
     chunks: List[str] = []
-    # stdout last: bash's own "<script>: line N: <pid> Killed" job-control
-    # message goes to the shell's stderr, but a launcher that redirects 2>&1
-    # puts it on stdout, and resource_kill scans tail-first — so ordering the
-    # blob stderr-then-stdout keeps the most recently written text last.
+    # stdout last: resource_kill searches from the end, and a launcher that
+    # redirects 2>&1 puts bash's "Killed" message on stdout.
     for key in sorted(keys, key=lambda k: (not k.endswith("/stderr"), k)):
         try:
             obj = s3.get_object(
@@ -375,18 +252,13 @@ def _fetch_remote_output_tail(
             )
     return "\n".join(chunks)
 
-# Bytes of streamed stdout retained in memory purely so the peak-RSS sentinel
-# (emitted by the on-box harness AFTER the body exits, so always in the tail)
-# can be recovered on Success. Bounded on purpose: an unbounded accumulator on
-# a multi-hour chatty stage is the exact defect class of
-# alpha-engine-config-I7021 (a warning that fills the capture window and
-# evicts the record beside it).
+# Bytes of streamed stdout kept in memory to find the peak-RSS sentinel, which
+# the harness prints after the script ends. Bounded, because a long stage can
+# print without limit.
 RSS_SENTINEL_TAIL_BYTES: Final[int] = 64 * 1024
 
-# What SSM appends to ``StandardOutputContent`` once the inline field is full.
-# The inline field keeps the HEAD — it does not rotate — so once this marker
-# appears, nothing written later (the harness sentinel included) will ever be
-# visible inline.
+# SSM appends this when the inline field is full. The field keeps the HEAD, so
+# nothing written after the marker ever appears inline.
 SSM_OUTPUT_TRUNCATED_MARKER: Final[str] = "--output truncated--"
 
 
@@ -403,22 +275,10 @@ def _recover_rss_stdout(
 ) -> str:
     """Return the stdout the peak-RSS sentinel should be parsed from.
 
-    alpha-engine-config-I11486. ``StandardOutputContent`` holds only the FIRST
-    ~24KB of the remote stdout, and the harness writes its sentinel as the LAST
-    line — so on every stage chatty enough to matter, the sentinel was never
-    visible inline. Measured on the weekly rehearsal ``rehearsal-2026-09-23-2``:
-    ``full-training``, ``model-zoo-spec``, ``phase1``, ``phase2-only`` and
-    ``rag-ingestion`` all hit ``--output truncated--`` and none of their
-    sentinels arrived. The first two rendered UNOBSERVED; the other three
-    silently inherited the 0.06 GiB ``gitleaks-dlp`` reading from earlier on
-    the same box (see :func:`krepis.rss_budget.build_envelope`).
-
-    SSM's S3 upload of the same stdout is not capped, so when the inline copy
-    carries no sentinel, or was truncated, its TAIL is read here — before
-    returning, while the launcher's staging prefix still exists — with the
-    same bounded reader the failure path uses. Never raises: the tail reader
-    swallows and logs its own failures, and an empty tail simply leaves the row
-    UNOBSERVED, which is the honest rendering.
+    The harness prints its sentinel as the LAST line, and SSM's inline stdout
+    keeps only the first ~24KB. When the inline copy has no sentinel or was
+    truncated, the tail of the uncapped S3 copy is added. Never raises: when that
+    read fails too, the row stays UNOBSERVED.
     """
     if (
         rss_budget.parse_reading(rss_tail) is not None
@@ -440,19 +300,15 @@ def _recover_rss_stdout(
             f"stdout — read from the S3 output copy instead\n"
         )
         err.flush()
-    # Appended AFTER the inline text: parse_reading takes the LAST sentinel,
-    # so the harness's own line from the uncapped copy wins.
+    # After the inline text: parse_reading takes the LAST sentinel, so the one
+    # from the uncapped copy wins.
     return rss_tail + "\n" + remote_tail
 
 
 def _tail_bytes(text: str, max_bytes: int = DIAGNOSTICS_TAIL_BYTES) -> str:
-    """Return the last ``max_bytes`` of ``text``, snapping to a line boundary.
+    """Return the last ``max_bytes`` of ``text``, starting at a line break.
 
-    Used to bound the size of stdout/stderr payloads embedded in the
-    diagnostics JSON. Snap to a newline so the tail starts at a clean
-    line break rather than mid-line — operators grepping for a failure
-    signature get a coherent prefix instead of a truncated token. If no
-    newline exists in the window, the raw byte tail is returned.
+    When the window has no newline, the raw byte tail is returned.
     """
     if not text:
         return ""
@@ -484,19 +340,14 @@ def _ship_diagnostics(
     kill_line: Optional[str] = None,
     remote_tail: Optional[str] = None,
 ) -> tuple[bool, str]:
-    """Write the terminal-non-Success diagnostics JSON to S3.
+    """Write the diagnostics JSON of a failed command to S3.
 
-    Returns ``(ok, detail)``. **Never raises** — mirrors the failure-mode
-    posture of ``krepis.ssm_log_capture._ship_log_to_s3``. Any
-    S3 upload failure (NoCredentialsError, AccessDenied, transient
-    network) is logged to ``stderr_stream`` + swallowed; the inner
-    dispatcher exit code is preserved.
+    Returns ``(ok, detail)``. Never raises: an upload failure is written to
+    ``stderr_stream``, and the caller's exit code stays the same.
 
-    Key shape: ``s3://{bucket}/{prefix}/{YYYY-MM-DD}.json``. The date
-    component is the UTC date at exit-window time. The current spec
-    permits one diagnostics file per ``{prefix}`` per UTC day; consumer
-    dispatchers that need multi-failure-per-day discrimination should
-    incorporate the repo or stage name into ``--diagnostics-prefix``.
+    The key is ``{prefix}/{YYYY-MM-DD}.json`` with the UTC date, so a second
+    failure on the same day overwrites the first. A caller that needs both puts
+    a stage name in ``--diagnostics-prefix``.
     """
     err = stderr_stream if stderr_stream is not None else sys.stderr
     date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -509,17 +360,11 @@ def _ship_diagnostics(
         "stdout_tail": stdout_tail,
         "stderr_tail": stderr_tail,
         "instance_id": instance_id,
-        # alpha-engine-config-I7258: response_code is SSM's ResponseCode
-        # (the remote plugin's real exit code); classification is "OOM" /
-        # "TIMEOUT" / null. Persisted here so a resource kill is still
-        # visibly classified for anyone reading the diagnostics JSON
-        # directly, not only in the stderr line above.
+        # SSM's ResponseCode, and "OOM", "TIMEOUT" or null.
         "response_code": response_code,
         "classification": classification,
-        # alpha-engine-config-I7442: the line the classification was made from,
-        # and the tail of SSM's own S3 output upload. Persisted because this
-        # JSON outlives the staging prefix — before I7442 the only record of a
-        # 4-hour failure was a truncated capture pointing at an emptied prefix.
+        # The line the classification was made from, and the tail of the S3
+        # output. This JSON outlives the staging prefix that holds the original.
         "kill_line": kill_line,
         "remote_tail": remote_tail,
     }
@@ -552,11 +397,8 @@ def _ship_diagnostics(
 def _encode_command_payload(script: str) -> str:
     """Wrap ``script`` for AWS-RunShellScript transport.
 
-    The pre-lift bash helper base64-encoded the script body and emitted
-    a single command ``echo <b64> | base64 -d | bash``. This is the
-    transport-safe wrapping that lets the script contain heredocs,
-    embedded Python, single quotes, etc. without ASL/SSM escaping
-    surface.
+    Base64 lets the script contain heredocs, quotes and embedded code without
+    any escaping for SSM.
     """
     b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
     return f"echo {b64} | base64 -d | bash"
@@ -585,51 +427,34 @@ def run(
     """Send ``script`` to ``instance_id`` via SSM, poll until terminal, stream stdout.
 
     Args:
-        instance_id: target EC2 instance ID (must be SSM-registered).
-        description: short label for SSM history + dispatcher logs.
-        script: bash script body. Will be base64-wrapped + executed as
-            a single AWS-RunShellScript command.
-        timeout_seconds: total command budget in seconds. Applied to BOTH
-            SendCommand's TimeoutSeconds (delivery) and the
-            AWS-RunShellScript ``executionTimeout`` document parameter
-            (runtime) — the latter otherwise defaults to 3600s and
-            silently caps any longer workload.
-        output_bucket: S3 bucket for SSM to write the full stdout/stderr
-            (past the 24KB inline cap). Optional; if unset, only inline
-            output is available.
-        output_key_prefix: S3 key prefix for the SSM output bucket.
+        instance_id: target EC2 instance, which must be registered with SSM.
+        description: short label for the SSM history and the log lines.
+        script: bash script body, run as one AWS-RunShellScript command.
+        timeout_seconds: used both as SendCommand's TimeoutSeconds (delivery)
+            and as the ``executionTimeout`` document parameter (runtime).
+        output_bucket: S3 bucket where SSM writes the full stdout and stderr.
+            Without it, only the inline output (24KB) is available.
+        output_key_prefix: S3 key prefix in ``output_bucket``.
         region: AWS region.
-        poll_interval_seconds: gap between get-command-invocation polls.
-        diagnostics_bucket: S3 bucket for the terminal-non-Success
-            diagnostics JSON (L369). When both ``diagnostics_bucket`` and
-            ``diagnostics_prefix`` are set, every terminal non-Success
-            outcome writes ``{prefix}/{YYYY-MM-DD}.json`` with status +
-            command_id + description + exit_window + stdout/stderr tails
-            + instance_id. Best-effort; S3 failure is swallowed so the
-            inner exit code is preserved.
-        diagnostics_prefix: S3 key prefix for diagnostics JSON. Typical
-            shape from consumer dispatchers: ``_spot_diagnostics/{repo}``.
-        resource_limit: free-text description of the resource bound the
-            LAUNCHER knows and this module cannot see — in practice the spot
-            instance type, e.g. ``"instance-type=c5.4xlarge"``. Rendered into
-            the ``limit=`` field of a classified resource kill alongside this
-            module's own ``executionTimeout``, per sf-pipeline-policy §3
-            obligation 3 ("name the stage, the limit and the observed value").
-        stdout_stream: destination for streamed inner stdout (default:
-            ``sys.stdout``).
-        stderr_stream: destination for the terminal-failure stderr dump
-            (default: ``sys.stderr``).
-        sleep / monotonic: time hooks (overridable for tests).
-        boto3_client: optional boto3 ``ssm`` client (for tests). When
-            ``None``, constructed via ``boto3.client('ssm', region_name=region)``.
-        s3_client: optional boto3 ``s3`` client used only for the
-            diagnostics-write path. When ``None`` and a diagnostics-write
-            is triggered, constructed via ``boto3.client('s3')``.
+        poll_interval_seconds: pause between polls.
+        diagnostics_bucket: S3 bucket for the diagnostics JSON. When this and
+            ``diagnostics_prefix`` are set, every terminal status other than
+            Success writes ``{prefix}/{YYYY-MM-DD}.json``. An S3 failure doesn't
+            change the exit code. Also turns on the peak-memory measurement.
+        diagnostics_prefix: S3 key prefix for the diagnostics JSON.
+        resource_limit: free text for a limit only the launcher knows, such as
+            ``"instance-type=c5.4xlarge"``. Shown in the ``limit=`` field of a
+            classified resource kill, next to ``executionTimeout``.
+        stdout_stream: where the remote stdout goes (default ``sys.stdout``).
+        stderr_stream: where this module's messages and the failure output go
+            (default ``sys.stderr``).
+        sleep / monotonic: time hooks for tests.
+        boto3_client: boto3 ``ssm`` client; built for ``region`` when ``None``.
+        s3_client: boto3 ``s3`` client; built when needed and ``None``.
 
     Returns:
-        ``0`` on terminal Success.
-        ``1`` on any terminal non-Success status, send-command failure,
-        or unrecoverable poll failure.
+        ``0`` on Success. ``1`` on any other terminal status, a failed send or
+        an unrecoverable poll failure.
 
     Never raises.
     """
@@ -653,11 +478,8 @@ def run(
         return 1
     ssm_client = cast("_SsmClient", ssm)
 
-    # Peak-RSS budget (alpha-engine-config-I7260). Gated on the caller having
-    # already opted this dispatcher into writing run records to a bucket, and
-    # skipped for the infrastructure steps whose readings would only dilute the
-    # stage's row. `wrap_script` returns the body's exit status on every path,
-    # including the branch where no interpreter exists to run the harness.
+    # Only when the caller lets this dispatcher write run records, and not for
+    # infrastructure steps, whose readings would dilute the stage's record.
     _rss_stage, _rss_step = rss_budget.split_description(description)
     measure_rss = bool(diagnostics_bucket) and rss_budget.is_publishable_step(
         _rss_step
@@ -666,11 +488,7 @@ def run(
         try:
             script = rss_budget.wrap_script(script)
         except Exception as exc:
-            # (a) swallowed: any failure to BUILD the measurement wrapper.
-            # (b) the unwrapped body is dispatched instead, so the stage runs
-            #     exactly as it did before this feature existed.
-            # (c) recorded at WARNING in the dispatcher's captured log, which
-            #     ssm_log_capture ships to _ssm_logs/<slug>/<date>/.
+            # Measurement must not stop the stage: dispatch the script unwrapped.
             logger.warning(
                 "ssm_dispatcher: could not wrap %r for peak-RSS measurement "
                 "(swallowed; dispatching unwrapped): %s: %s",
@@ -685,13 +503,9 @@ def run(
         "InstanceIds": [instance_id],
         "DocumentName": "AWS-RunShellScript",
         "Comment": description[:100],  # SSM Comment cap is 100 chars
-        # TimeoutSeconds is SSM's DELIVERY timeout (how long the service may
-        # take to hand the command to the agent). The RUNTIME cap is the
-        # document's executionTimeout parameter below — without it,
-        # AWS-RunShellScript applies its own default of 3600s and kills any
-        # longer workload regardless of timeout_seconds (2026-07-18: the
-        # weekly RAGIngestion sweep died at exactly 1h twice while the caller
-        # passed --timeout 14400).
+        # TimeoutSeconds limits only the DELIVERY of the command. The runtime
+        # limit is executionTimeout below; without it AWS-RunShellScript kills
+        # every script after its own default of 3600s.
         "TimeoutSeconds": int(timeout_seconds),
         "Parameters": {
             "commands": [payload],
@@ -725,9 +539,7 @@ def run(
 
     start_monotonic = monotonic()
     last_out_len = 0
-    # Bounded tail of everything streamed, kept only to recover the peak-RSS
-    # sentinel on Success. Scanned from the accumulated DELTAS rather than the
-    # final response, because the 24KB inline field rotates.
+    # Bounded tail of the streamed output, kept to find the peak-RSS sentinel.
     rss_tail = ""
 
     while True:
@@ -743,8 +555,7 @@ def run(
             if code == "InvocationDoesNotExist":
                 elapsed = monotonic() - start_monotonic
                 if elapsed <= REGISTRATION_GRACE_SECONDS:
-                    # Registration race per the 2026-05-23 Saturday SF
-                    # event-16 substrate weakness; keep polling.
+                    # Registration race: keep polling.
                     continue
                 print(
                     f"ssm_dispatcher: {description!r} command {command_id} "
@@ -753,10 +564,7 @@ def run(
                     file=err,
                 )
                 return 1
-            # Other transient classes that the bash predecessor swallowed
-            # via `2>/dev/null || echo Pending`. Be explicit: only the
-            # listed set is treated as transient; anything else is a hard
-            # failure.
+            # Only these codes are transient; anything else is a failure.
             if code in {"ThrottlingException", "RequestLimitExceeded"}:
                 continue
             print(
@@ -777,8 +585,7 @@ def run(
                 rss_tail = (rss_tail + delta)[-RSS_SENTINEL_TAIL_BYTES:]
             last_out_len = len(std_out)
         elif len(std_out) < last_out_len:
-            # 24KB cap rotated the buffer; the full log is in S3 (if
-            # output_bucket was configured).
+            # The capped buffer rotated; the full log is only in S3.
             cap_note = (
                 f"    [ssm {description}] (stdout exceeded "
                 f"{SSM_INLINE_OUTPUT_CAP_BYTES // 1024}KB cap — full log: "
@@ -793,19 +600,15 @@ def run(
             err.write(cap_note)
             err.flush()
             if measure_rss:
-                # The window rotated: this response is a fresh view, not a
-                # delta. Append the whole of it so a sentinel that landed
-                # inside the rotated window is still recoverable.
+                # This response is a new view, not a delta: append all of it,
+                # because the sentinel can be inside the rotated window.
                 rss_tail = (rss_tail + std_out)[-RSS_SENTINEL_TAIL_BYTES:]
             last_out_len = len(std_out)
 
         if status == SUCCESS_STATUS:
             if measure_rss:
-                # SUCCESS ONLY. An OOM-killed process reports no peak RSS —
-                # that is the structural fact this whole path exists because
-                # of (alpha-engine-config-I7260) — so a failed run has nothing
-                # honest to contribute to a budget and must not overwrite the
-                # last row that did.
+                # Success only: a killed process reports no peak RSS, so a
+                # failed run must not overwrite the last real reading.
                 rss_stdout = _recover_rss_stdout(
                     rss_tail,
                     output_bucket=output_bucket,
@@ -836,12 +639,8 @@ def run(
             std_err = inv.get("StandardErrorContent", "") or ""
             response_code = inv.get("ResponseCode")
             elapsed_seconds = monotonic() - start_monotonic
-            # alpha-engine-config-I7442. Read the FULL remote output SSM
-            # uploaded to S3 — tail only, and before anything is torn down.
-            # This is the copy that carries the kill line when the inline 24KB
-            # window has rotated past it, and until now nothing ever read it:
-            # the launcher's EXIT trap deleted the prefix minutes later as part
-            # of handling the very failure it documented.
+            # Read the full output's tail before the launcher tears down the
+            # prefix: the kill line can be past the inline cap.
             remote_tail = _fetch_remote_output_tail(
                 bucket=output_bucket,
                 key_prefix=output_key_prefix,
@@ -856,24 +655,17 @@ def run(
                 status, response_code, kill_line=kill_line
             )
             # Nested-log location is one copy-paste away rather than three
-            # inferences (alpha-engine-config-I7258 obligation 4): the full
-            # remote stdout/stderr — where a bash "Killed" line actually
-            # lives when it exceeds the 24KB inline cap — is under this
-            # exact S3 prefix, always stated, not only on cap-rotation. Since
-            # I7442 that prefix is preserved to `_spot_evidence/` by
-            # `krepis.spot_evidence` rather than deleted, so the hint now
-            # points at something that still exists when it is read.
+            # Always name the S3 prefix of the full output, because a "Killed"
+            # line can be past the inline cap.
             full_log_hint = (
                 f"s3://{output_bucket}/{output_key_prefix}/"
                 if output_bucket
                 else "no --output-bucket configured; only the 24KB inline capture above is available"
             )
             if classification:
-                # sf-pipeline-policy §3 obligation 3: say OOM or TIMEOUT and
-                # name the stage, the limit and the observed value. The limit
-                # this module knows for certain is its own execution budget;
-                # `resource_limit` carries whatever the launcher knows on top
-                # (its instance type), and both are rendered even when unknown.
+                # The cause names the stage, the limit and the observed value. This
+                # module knows only its execution budget; `resource_limit` adds what
+                # the launcher knows.
                 declared_limit = f"executionTimeout={int(timeout_seconds)}s"
                 if resource_limit:
                     declared_limit = f"{resource_limit}, {declared_limit}"
@@ -891,12 +683,8 @@ def run(
                         limit=declared_limit,
                         observed=observed,
                     )
-                    # The trailing segment keeps the exact tokens the pre-I7442
-                    # message carried — SSM step {description!r},
-                    # response_code=, instance=, status= — because sf-watch,
-                    # the ops-alert fan-out and three repos' contract tests
-                    # grep them. New fields were added around them, none
-                    # renamed.
+                    # Keep the tokens "SSM step", response_code=, instance= and
+                    # status=: log watchers and consumers' tests search for them.
                     + f" — SSM step {description!r} terminal status={status} "
                     f"response_code={response_code} instance={instance_id} — "
                     f"full remote log: {full_log_hint}\n"
@@ -908,10 +696,8 @@ def run(
                     f"full remote log: {full_log_hint}\n"
                 )
             if remote_tail:
-                # Unconditional, and the TAIL. The captured `_ssm_logs` copy of
-                # this run previously ended at SSM's own `--output truncated--`
-                # marker — which keeps the HEAD — so the one region of the log
-                # that described the failure was the one region never kept.
+                # Always the tail: SSM's own truncated copy keeps the head, so it
+                # lacks the part that describes the failure.
                 err.write(
                     f"--- remote output tail ({REMOTE_TAIL_BYTES // 1024}KB per "
                     f"stream, read from S3 before teardown) ---\n"
@@ -974,14 +760,11 @@ def run(
 def _classify_boto_exception(exc: BaseException) -> str:
     """Extract the ``Error.Code`` from a botocore ClientError.
 
-    Returns the exception class name when no ``response.Error.Code`` is
-    available (e.g., on non-botocore exceptions). Tests patch this for
-    deterministic InvocationDoesNotExist surfacing.
+    Returns the exception's class name when there is no error code.
     """
     response: object = getattr(exc, "response", None)
     if isinstance(response, dict):
-        # botocore's parsed error body; a malformed "Error" member raises here
-        # exactly as before (cast is a no-op at runtime).
+        # The cast does nothing at runtime; a malformed "Error" raises here.
         code = cast("Mapping[str, Mapping[str, object]]", response).get("Error", {}).get("Code")
         if code:
             return str(code)

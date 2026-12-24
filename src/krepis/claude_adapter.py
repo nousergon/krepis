@@ -114,20 +114,13 @@ class ClaudeAdapter:
         return ContentResult(text, evidence.served_model, evidence.receipt_id)
 
 
-#: Events the pinned CLI (2.1.337) writes around one print turn that report
-#: state and carry neither an answer nor an effect. Measured 2026-12-08 with
-#: `-p --output-format stream-json --verbose`: `active_goal` and
-#: `autocompact_state` before `system/init`, then `system/status`,
-#: `stream_event` deltas, `rate_limit_event` and `system/post_turn_summary`
-#: around the answer. A strict parser that knew only init/assistant/result
-#: refused every real turn (the Gen qualification drill, 00:48Z, line 173).
-#: A turn in which the model thinks also writes `system/thinking_tokens` progress
-#: frames between `system/init` and the answer: the CLI stamps them on a headless
-#: stream-json turn so a consumer can see thinking progress before any reply frame.
-#: The measured turn above did not think, so the list missed it, and Gen's first
-#: answer that thought was refused at 2026-12-08T22:28Z (aec#14905).
-#: Anything else still refuses: a `user` event (a tool result), `system/api_retry`
-#: (a second send), an unknown type from a CLI that was not qualified.
+#: Events the pinned CLI writes around one print turn that report state and
+#: carry neither an answer nor an effect. `active_goal` and `autocompact_state`
+#: come before `system/init`; `system/status`, `stream_event` deltas,
+#: `rate_limit_event` and `system/post_turn_summary` come around the answer;
+#: `system/thinking_tokens` comes between them when the model thinks. Any other
+#: event refuses the turn: a `user` event (a tool result), `system/api_retry` (a
+#: second send), or an unknown type from a CLI that was not qualified.
 INFORMATIONAL_EVENTS = frozenset({"active_goal", "autocompact_state", "stream_event", "rate_limit_event"})
 INFORMATIONAL_SYSTEM = frozenset({"status", "post_turn_summary", "thinking_tokens"})
 

@@ -68,8 +68,8 @@ class ReceiptStore:
     def __init__(self, db: sqlite3.Connection, *, initialize: bool = True) -> None:
         self.db = db
         require_durable(db)
-        # Opening an existing store must not take the writer lock. Every worker
-        # used to execute INSERT OR IGNORE here, racing claims and other opens.
+        # Opening an existing store must not take the writer lock: every worker
+        # would then race the claims and the other opens.
         tables = db.execute(
             "SELECT COUNT(*) FROM main.sqlite_master WHERE type='table' "
             "AND name IN ('native_receipt_schema','native_receipts')").fetchone()[0]
