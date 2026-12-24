@@ -1651,7 +1651,7 @@ def main(argv: list[str] | None = None) -> int:
     # CodeQL taints `script` because the spec has a field called `secrets`.
     # `SsmSecret` carries only a parameter path and an env-var name; the script
     # fetches the value on the box. `test_a_secret_value_can_never_reach_the_rendered_script`
-    # keeps that true. See krepis-PR113.
+    # keeps that true.
     if args.json:
         print(json.dumps({"script": script}))  # codeql[py/clear-text-logging-sensitive-data]
     else:
