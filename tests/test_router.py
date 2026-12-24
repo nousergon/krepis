@@ -440,19 +440,46 @@ class TestUpstreamModel:
 # ── _find_registry ────────────────────────────────────────────────────────
 
 class TestFindRegistry:
-    def test_env_var_wins(self, registry_file):
+    def test_env_var_wins(self, registry_file, monkeypatch):
+        appconfig = mock.Mock(return_value=None)
+        monkeypatch.setattr(_router, "_find_registry_from_appconfig", appconfig)
         with mock.patch.dict(os.environ, {"LLM_MODEL_REGISTRY_PATH": str(registry_file)}):
             found = _router._find_registry()
             assert found == registry_file
+        appconfig.assert_not_called()
 
-    def test_env_var_missing_file_returns_none(self):
+    def test_env_var_missing_file_returns_none(self, registry_file, monkeypatch):
+        appconfig = mock.Mock(return_value=registry_file)
+        monkeypatch.setattr(_router, "_find_registry_from_appconfig", appconfig)
         with mock.patch.dict(os.environ, {"LLM_MODEL_REGISTRY_PATH": "/nonexistent/path.yaml"}):
             found = _router._find_registry()
             assert found is None
+        appconfig.assert_not_called()
+
+    def test_appconfig_is_used_when_no_path_is_set(self, registry_file, monkeypatch):
+        monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
+        appconfig = mock.Mock(return_value=registry_file)
+        monkeypatch.setattr(_router, "_find_registry_from_appconfig", appconfig)
+        assert _router._find_registry() == registry_file
+        appconfig.assert_called_once_with()
+
+    def test_a_registry_in_a_parent_folder_is_never_used(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
+        monkeypatch.delenv("KREPIS_APPCONFIG_APPLICATION", raising=False)
+        registry = tmp_path / "private-docs" / "LLM_MODEL_REGISTRY.yaml"
+        registry.parent.mkdir()
+        registry.write_text("model_groups: {obsolete: [old-model]}\n")
+        working_directory = tmp_path / "project" / "work"
+        working_directory.mkdir(parents=True)
+        monkeypatch.chdir(working_directory)
+        assert _router._find_registry() is None
+        with pytest.raises(FileNotFoundError, match="cannot enumerate model groups"):
+            _router.registry_groups()
 
     def test_returns_none_when_no_registry_found(self, monkeypatch, tmp_path):
-        """No env var, no private-docs/ walk match → None."""
+        """No explicit path or AppConfig configuration → None."""
         monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
+        monkeypatch.delenv("KREPIS_APPCONFIG_APPLICATION", raising=False)
         monkeypatch.chdir(tmp_path)
         found = _router._find_registry()
         assert found is None
@@ -482,7 +509,7 @@ class TestGetRouter:
             _router._router = None
 
     def test_router_raises_when_no_registry_found(self, monkeypatch, tmp_path):
-        """Without LLM_MODEL_REGISTRY_PATH or a walk match, get_router raises."""
+        """Without a configured registry, get_router raises."""
         monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
         monkeypatch.chdir(tmp_path)
         _router._router = None
@@ -2736,17 +2763,14 @@ class TestAppConfigFailureIsObservable:
         assert "AppConfig registry resolution FAILED" in caplog.text
 
     def test_the_warning_says_the_fallback_cannot_help(self, monkeypatch, caplog):
-        """\"Falling through to the filesystem walk\" reads as recovery. In a
-        Lambda or on a fresh spot box that walk finds nothing, so the message
-        has to say so — otherwise the next reader treats the raise that
-        follows as the real fault."""
+        """The warning explains that no cached registry means a later raise."""
         import boto3 as _b3
 
         self._optin(monkeypatch)
         monkeypatch.setattr(_b3, "client", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
         with caplog.at_level("WARNING", logger="krepis.router"):
             _router._find_registry_from_appconfig()
-        assert "finds nothing" in caplog.text
+        assert "If no cached registry is available the caller raises" in caplog.text
         assert "LLM_MODEL_REGISTRY_PATH" in caplog.text
 
     def test_an_empty_configuration_also_warns(self, monkeypatch, caplog):
@@ -2771,8 +2795,7 @@ class TestAppConfigFailureIsObservable:
         assert "EMPTY configuration" in caplog.text
 
     def test_no_warning_when_appconfig_was_never_opted_into(self, monkeypatch, caplog):
-        """Environments with a local checkout never set the opt-in and must
-        stay quiet — this branch is not reachable for them."""
+        """AppConfig stays quiet when the application is not configured."""
         monkeypatch.delenv("KREPIS_APPCONFIG_APPLICATION", raising=False)
         with caplog.at_level("WARNING", logger="krepis.router"):
             assert _router._find_registry_from_appconfig() is None

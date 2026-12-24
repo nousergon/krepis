@@ -29,9 +29,7 @@ Usage::
     model = resolve_group("high")  # → "deepseek-v4-pro"
 
 Registry lookup
-    By default reads ``$LLM_MODEL_REGISTRY_PATH`` (env var).  If unset,
-    walks up from *cwd* looking for
-    ``private-docs/LLM_MODEL_REGISTRY.yaml`` (alpha-engine-config path).
+    Reads ``$LLM_MODEL_REGISTRY_PATH`` (env var), or AWS AppConfig if unset.
     Failing that it FAILS CLOSED — there is exactly one source of truth
     (model-router-policy R1), so a built-in model list would be a
     per-consumer copy of the registry and is deliberately absent. This
@@ -71,8 +69,6 @@ if TYPE_CHECKING:
     from krepis.model_registry import RegistryMapping
 
 logger = logging.getLogger(__name__)
-
-_MAX_WALK_DEPTH = 8
 
 # ── Resolution contract version ──────────────────────────────────────────
 # The dict returned by resolve_group_structured() / `resolve <group> --json`
@@ -632,15 +628,12 @@ def _find_registry() -> Optional[Path]:
     2. AWS AppConfig — when ``KREPIS_APPCONFIG_APPLICATION`` is set, polls
        AppConfig for the registry content and caches it to a local temp file
        (config-I5199 AppConfig resolution path per Brian's 2026-07-28 ruling).
-       Cached with the AppConfig poll interval as TTL; falls through to disk
-       on any error (AppConfig unreachable, no config deployed, etc.).
-    3. Walk up from cwd for ``private-docs/LLM_MODEL_REGISTRY.yaml``
-       (alpha-engine-config convention)
+       Cached with the AppConfig poll interval as TTL; an existing cached
+       file remains available on polling errors.
 
     Returns ``None`` if none is found — the caller (:func:`get_router`)
     raises :exc:`FileNotFoundError` rather than falling back to a stale
-    duplicate.  There is exactly ONE source of truth for model groupings,
-    and it lives in ``alpha-engine-config/private-docs/``.
+    duplicate. The registry must be explicitly configured.
     """
     env_path = os.environ.get("LLM_MODEL_REGISTRY_PATH")
     if env_path:
@@ -648,38 +641,14 @@ def _find_registry() -> Optional[Path]:
         return p if p.exists() else None
 
     # ── Tier 2: AppConfig (config-I4799, Brian's 2026-07-28 Option-A ruling) ─
-    # AppConfig distributes the class→model mapping to consumers that cannot
-    # reach the private alpha-engine-config repo on disk (public repos, Lambda
-    # runtimes).  Opt-in: only activates when KREPIS_APPCONFIG_APPLICATION is
-    # set, so environments that have a local checkout are unaffected.
-    appconfig_path = _find_registry_from_appconfig()
-    if appconfig_path:
-        return appconfig_path
-
-    # Walk up from cwd looking for alpha-engine-config/private-docs/
-    cwd = Path.cwd().resolve()
-    for _ in range(_MAX_WALK_DEPTH):
-        candidate = cwd / "private-docs" / "LLM_MODEL_REGISTRY.yaml"
-        if candidate.exists():
-            return candidate
-        # Also check the nested alpha-engine-config path
-        candidate2 = cwd / "alpha-engine-config" / "private-docs" / "LLM_MODEL_REGISTRY.yaml"
-        if candidate2.exists():
-            return candidate2
-        parent = cwd.parent
-        if parent == cwd:
-            break
-        cwd = parent
-
-    return None
+    # AppConfig is opt-in and is consulted only when no explicit path is set.
+    return _find_registry_from_appconfig()
 
 
 # ── AppConfig registry resolution (config-I4799) ──────────────────────────
 
-# AppConfig env-var opt-in — these MUST all be set for the AppConfig path to
-# activate.  Environments with a local alpha-engine-config checkout are
-# unaffected (the filesystem walk wins for them; AppConfig is only tried
-# when the walk-up fails).
+# AppConfig opt-in: the application must be set; profile and environment
+# have defaults. An explicit registry path takes precedence.
 _APPCONFIG_ENV_APPLICATION = "KREPIS_APPCONFIG_APPLICATION"
 _APPCONFIG_ENV_CONFIG_PROFILE = "KREPIS_APPCONFIG_CONFIG_PROFILE"
 _APPCONFIG_ENV_ENVIRONMENT = "KREPIS_APPCONFIG_ENVIRONMENT"
@@ -701,13 +670,11 @@ def _find_registry_from_appconfig() -> Optional[Path]:
 
     Returns a :class:`Path` to the cached registry file on success, or
     ``None`` when AppConfig is not configured / not reachable / has no
-    deployed configuration — the caller falls through to the filesystem walk.
+    deployed configuration and no applicable cached registry is available.
 
     Thread-safe: guarded by the module-level ``_router_lock`` so concurrent
     callers don't race on the cache file.  Errors are logged and swallowed —
-    the AppConfig path is a best-effort distribution mechanism, and a
-    transient AppConfig outage must not prevent a run that has a local
-    checkout from working (the filesystem walk is the fallback).
+    an existing cached registry can still be served on polling errors.
     """
     global _appconfig_cached_path, _appconfig_next_poll_s
 
@@ -763,9 +730,8 @@ def _find_registry_from_appconfig() -> Optional[Path]:
                 logger.warning(
                     "AppConfig returned an EMPTY configuration for %s/%s/%s "
                     "— nothing is deployed to that profile/environment. "
-                    "Falling through to the filesystem walk, which finds "
-                    "nothing in an environment with no alpha-engine-config "
-                    "checkout.",
+                    "No registry is available; the caller raises "
+                    "FileNotFoundError.",
                     app_id, config_profile, environment,
                 )
                 return None
@@ -812,15 +778,11 @@ def _find_registry_from_appconfig() -> Optional[Path]:
             # Enabling Lambda's own DEBUG log level does not help, because
             # setup_logging clears the root handlers and re-pins the level.
             #
-            # The message must also say what the fallback WILL do, because in
-            # a Lambda or on a stock-AMI box the filesystem walk cannot
-            # succeed — "falling through" reads as recovery when it is
-            # actually the last step before a confusing raise.
+            # Say what happens without a cached registry so the later
+            # FileNotFoundError does not obscure the polling failure.
             logger.warning(
-                "AppConfig registry resolution FAILED for %s/%s/%s — falling "
-                "through to the filesystem walk, which finds nothing in an "
-                "environment with no alpha-engine-config checkout (a Lambda, "
-                "a fresh spot box). If no registry is found the caller raises "
+                "AppConfig registry resolution FAILED for %s/%s/%s. "
+                "If no cached registry is available the caller raises "
                 "FileNotFoundError naming LLM_MODEL_REGISTRY_PATH, which is "
                 "not the cause. Check the role's appconfigdata: "
                 "StartConfigurationSession / GetLatestConfiguration grants "
@@ -1182,10 +1144,8 @@ def get_router() -> Any:
     """Return the module-level Router singleton, built from LLM_MODEL_REGISTRY.yaml.
 
     Raises :exc:`FileNotFoundError` if no registry file can be found —
-    there is no hardcoded fallback.  The single source of truth lives in
-    ``alpha-engine-config/private-docs/LLM_MODEL_REGISTRY.yaml``; set
-    ``$LLM_MODEL_REGISTRY_PATH`` to point at it explicitly, or run from
-    within a repo whose ``private-docs/`` directory contains the file.
+    there is no hardcoded fallback. Set ``$LLM_MODEL_REGISTRY_PATH`` to
+    point at the registry explicitly, or configure AWS AppConfig.
     """
     global _router, _router_lock
     if _router is not None:
@@ -1220,10 +1180,7 @@ def get_router() -> Any:
         if not reg_path:
             raise FileNotFoundError(
                 "LLM_MODEL_REGISTRY.yaml not found — set "
-                "LLM_MODEL_REGISTRY_PATH or run from within a repo "
-                "whose private-docs/ directory contains the file.  "
-                "The canonical copy lives in "
-                "alpha-engine-config/private-docs/LLM_MODEL_REGISTRY.yaml."
+                "LLM_MODEL_REGISTRY_PATH or configure AWS AppConfig."
             )
 
         logger.info("building Router from %s", reg_path)
@@ -1390,8 +1347,7 @@ def served_model_for_deployment(deployment_name: str) -> Optional[str]:
         raise FileNotFoundError(
             "LLM_MODEL_REGISTRY.yaml not found — cannot resolve deployment "
             f"name {deployment_name!r} to its upstream model. Set "
-            "LLM_MODEL_REGISTRY_PATH or run from within a repo whose "
-            "private-docs/ directory contains the file."
+            "LLM_MODEL_REGISTRY_PATH or configure AWS AppConfig."
         )
     from . import model_registry as _mr
 
@@ -1452,8 +1408,7 @@ def registry_groups() -> tuple[str, ...]:
     if not reg_path:
         raise FileNotFoundError(
             "LLM_MODEL_REGISTRY.yaml not found — cannot enumerate model "
-            "groups. Set LLM_MODEL_REGISTRY_PATH or run from within a repo "
-            "whose private-docs/ directory contains the file."
+            "groups. Set LLM_MODEL_REGISTRY_PATH or configure AWS AppConfig."
         )
     from . import model_registry as _mr
 
@@ -1666,8 +1621,7 @@ def _resolve_group_json(
     if not reg_path:
         raise FileNotFoundError(
             "LLM_MODEL_REGISTRY.yaml not found — set "
-            "LLM_MODEL_REGISTRY_PATH or run from within a repo "
-            "whose private-docs/ directory contains the file."
+            "LLM_MODEL_REGISTRY_PATH or configure AWS AppConfig."
         )
 
     from . import model_registry as _mr
@@ -2838,8 +2792,7 @@ def _resolve_model_json(
     if not reg_path:
         raise FileNotFoundError(
             "LLM_MODEL_REGISTRY.yaml not found — set "
-            "LLM_MODEL_REGISTRY_PATH or run from within a repo "
-            "whose private-docs/ directory contains the file."
+            "LLM_MODEL_REGISTRY_PATH or configure AWS AppConfig."
         )
 
     from . import model_registry as _mr
