@@ -1283,6 +1283,10 @@ def test_the_style_trend_counts_only_graded_benches_and_a_reused_verdict_leaves_
     ("88 PRs merged this week.¹", "88 PRs merged.²", True),
     ("88 merged since 12-21.¹", "88 merged in the last 7 days, to Dec 24 at 14:05.¹", True),
     ("88 merged in 2026.¹", "201 merged, per https://example.com/pulls?q=1.¹", False),
+    # The same window written two ways is not a disagreement: every day of a range is a date.
+    ("88 PRs merged Dec 21–27.¹", "88 PRs merged 21–27 Dec.¹", True),
+    ("88 PRs merged from December 21st to January 3rd.¹", "88 PRs merged 21-27 December.¹", True),
+    ("88 PRs merged Dec 21–27.¹", "201 PRs merged 21–27 Dec.¹", False),
 ])
 def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, mention, agrees, capsys):
     """Asked the same count by DM and by mention, Gen once answered 88 and 201: one was a wrong fact

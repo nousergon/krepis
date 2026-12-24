@@ -124,10 +124,16 @@ PAIR_CHECK = "consistent"
 _NUMBER = re.compile(r"(?<![0-9.,])[0-9][0-9,]*(?:\.[0-9]+)?")
 #: Dates, times, years and links say when or where, not how many: two right answers may phrase the
 #: window differently ("since 12-21", "this week"), so they are not compared.
-_WHEN = re.compile(r"https?://\S+|\b[0-9]{1,4}[-/][0-9]{1,2}(?:[-/][0-9]{1,4})?\b|\b[0-9]{1,2}:[0-9]{2}\b"
-                   r"|\b(?:19|20)[0-9]{2}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.? [0-9]{1,2}\b"
-                   r"|\b[0-9]{1,2} (?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b"
-                   r"|\b(?:last|past|next) [0-9]+ \w+", re.IGNORECASE)
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_DAY = r"[0-9]{1,2}(?:st|nd|rd|th)?"
+_TO = r"\s*(?:[-\u2013\u2014/]|\bto\b|\bthrough\b|\buntil\b)\s*"
+#: A whole date phrase, with every day in a range: "Dec 21-27", "21-27 Dec", "Dec 21 to Jan 3", "12-21".
+_WHEN = re.compile(
+    r"https?://\S+"
+    rf"|\b{_MONTH}\s+{_DAY}(?:{_TO}(?:{_MONTH}\s+)?{_DAY})*\b"
+    rf"|\b{_DAY}(?:{_TO}{_DAY})*\s+{_MONTH}(?![a-z])"
+    r"|\b[0-9]{1,4}[-/\u2013][0-9]{1,2}(?:[-/][0-9]{1,4})?\b|\b[0-9]{1,2}:[0-9]{2}\b"
+    r"|\b(?:19|20)[0-9]{2}\b|\b(?:last|past|next) [0-9]+ \w+", re.IGNORECASE)
 
 
 def numbers(reply: str) -> frozenset[str]:
