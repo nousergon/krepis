@@ -1,36 +1,20 @@
-"""The per-call LLM trace record (``llm_trace.v1``) and its source citations.
+"""One trace record per LLM call (``llm_trace.v1``), with its source citations.
 
-**Why this exists.** :mod:`krepis.cost` gives every call a *cost* record:
-tokens, model and USD. That answers "what did it cost". It cannot answer
-"what did the model see, what did it say, and which sources did it rely on",
-and an evaluation needs exactly those three things. This module builds the
-record that can: one JSONL row per logical call, carrying
+A row says what the model saw, what it answered and which sources it used:
 
-- OpenTelemetry GenAI semantic-convention attribute names (``gen_ai.*``), so
-  an OTLP exporter can be added later without touching a single caller;
-- W3C trace-context ids (32-hex ``trace_id``, 16-hex ``span_id``), so a run
-  that makes many calls reconstructs as one trace;
-- latency, the provider response id and the route facts the adapter
-  already knows (served deployment, fallback, attempts, streaming);
-- content as **sha256 references** to content-addressed blobs (the exact
-  request that was sent, and the response), never inline;
-- ``citations[]``: every source injected into the prompt, each with a stable
-  source id, the sha256 of the exact injected text, and its character
-  offsets in the rendered prompt.
+- OpenTelemetry GenAI attribute names (``gen_ai.*``) and W3C trace-context ids, so
+  that the calls of one run form one trace;
+- latency and routing facts;
+- content as sha256 references to blobs, never inline;
+- ``citations``: every source in the prompt, with a stable id, the sha256 of the
+  injected text and its character offsets in the prompt.
 
-**Citations are computed, not inferred.** :class:`SourceBlock` and
-:func:`render_sources` put sources into the prompt with stable delimiters
-and record each source's ``content_sha256`` and offsets *while rendering*.
-Whether the output cited a source is a deterministic parse of ``[cid]``
-markers (:func:`cited_cids`), never a model judgment. Two runs over the same
-inputs produce the same citation records byte for byte.
+Citations are computed, not judged by a model. :func:`render_sources` records hashes
+and offsets while it builds the prompt, and :func:`cited_cids` parses the ``[cid]``
+markers in the answer.
 
-**Nothing fleet-specific is baked in.** Where the rows go is
-:mod:`krepis.trace_sink`'s business, configured by the consumer.
-
-The builder is pure: given the same inputs it returns the same row. The
-non-deterministic inputs (clock, span id) are parameters, which is what lets
-the golden-record tests pin the shape exactly.
+The record builder is pure: clock and ids are parameters. :mod:`krepis.trace_sink`
+writes the rows.
 """
 
 from __future__ import annotations
@@ -82,48 +66,39 @@ __all__ = [
     "record_emission_failure",
 ]
 
-#: Version tag carried on every row. Readers dispatch on it; a change to the
-#: row's meaning is a new version, never an edit to this one.
+#: Version of a row. A change to the meaning of a field needs a new version.
 TRACE_SCHEMA_VERSION = "llm_trace.v1"
 
-#: The namespace every fleet-specific field lives under, so nothing outside
-#: OpenTelemetry's own vocabulary sits beside ``gen_ai.*``.
+#: Namespace of every field that OpenTelemetry does not define.
 EXTENSION_NAMESPACE = "krepis"
 
-#: An orchestrator that already has a W3C trace id exports it here, so every
-#: call in its run joins the same trace.
+#: A W3C trace id set by an orchestrator, so that all calls of its run share a trace.
 TRACE_ID_ENV_VAR = "KREPIS_TRACE_ID"
-#: The W3C ``traceparent`` carried as an environment variable (the
-#: OpenTelemetry environment-carrier convention). Wins over
-#: :data:`TRACE_ID_ENV_VAR` because it also names the parent span.
+#: The W3C ``traceparent`` as an environment variable. It wins over
+#: :data:`TRACE_ID_ENV_VAR`, because it also names the parent span.
 TRACEPARENT_ENV_VAR = "TRACEPARENT"
-#: ``full`` (default) or ``hash_only``. ``hash_only`` keeps every hash and
-#: every citation record but writes no content blob — for a consumer whose
-#: content may not be retained (a multi-tenant product without per-tenant
-#: consent, for example).
+#: ``full`` (default) or ``hash_only``. ``hash_only`` keeps hashes and citations but no
+#: content, for text that must not be retained.
 CAPTURE_ENV_VAR = "KREPIS_TRACE_CAPTURE"
 
 CAPTURE_FULL = "full"
 CAPTURE_HASH_ONLY = "hash_only"
 _CAPTURE_MODES = frozenset({CAPTURE_FULL, CAPTURE_HASH_ONLY})
 
-#: What a cited source IS. Closed on purpose: a free-text kind is a join key
-#: nobody can rely on.
+#: Allowed kinds of a source. Closed, so that readers can join on it.
 SOURCE_KINDS = frozenset(
     {"rag_chunk", "web", "s3_object", "artifact", "metric", "doc"}
 )
 
-#: An instruction a caller MAY append to its prompt so the model's citations
-#: come back in the form :func:`cited_cids` parses. Not injected
-#: automatically: the prompt belongs to the caller.
+#: Text that a caller can add to its prompt, so that the model cites sources in the
+#: form that :func:`cited_cids` parses. It is never added automatically.
 CITATION_INSTRUCTION = (
     "When a statement relies on a source, cite it inline by its cid in "
     "square brackets, for example [c1] or [c1, c3]."
 )
 
-#: The normalized message list a span indexes into is ``[system, user]`` —
-#: the OpenTelemetry ``gen_ai.input.messages`` order with the system
-#: instructions first. Sources are always rendered into the user turn.
+#: The normalized message list is ``[system, user]``; sources are always in the user
+#: message.
 USER_MESSAGE_INDEX = 1
 
 _CID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
@@ -151,11 +126,10 @@ def record_emission_failure() -> int:
 
 
 def emission_failures() -> int:
-    """Trace records this process failed to build or hand to its sink.
+    """Return how many trace records this process failed to build or write.
 
-    The counter a caller (or a run-end summary) asserts on. Emission never
-    raises into the LLM call, so this, the ERROR log line and
-    ``LLMResult.trace_emission_error`` are the surfaces a loss shows up on.
+    A failure never raises into the LLM call; it shows up here, in an ERROR log
+    line and in ``LLMResult.trace_emission_error``.
     """
     with _FAILURES_LOCK:
         return _FAILURES
@@ -173,11 +147,10 @@ class TraceBlob:
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
-    """The one serialization every content hash is taken over.
+    """Return the serialization that every content hash is taken over.
 
-    Sorted keys, no insignificant whitespace, UTF-8 without ASCII escaping.
-    Non-JSON values fall back to ``str()`` so a request carrying an SDK
-    object still hashes, deterministically, rather than failing the trace.
+    Sorted keys, no extra whitespace, UTF-8. Values that JSON cannot represent
+    become their ``str()``.
     """
     return json.dumps(
         obj,
@@ -204,12 +177,9 @@ def new_span_id(rand: Any = os.urandom) -> str:
 
 
 def derive_trace_id(run_id: str) -> str:
-    """A W3C trace id derived from ``run_id``, stable across processes.
+    """Return a W3C trace id derived from ``run_id``.
 
-    Every call in a run therefore shares one trace id without anyone having
-    to propagate it — the run id is already exported to every stage
-    (``KREPIS_RUN_ID``), and deriving rather than minting is what keeps two
-    processes of the same run on the same trace.
+    All processes of a run get the same id without passing it on.
     """
     value = hashlib.sha256(f"krepis-trace:{run_id}".encode("utf-8")).hexdigest()[:32]
     return value if value != "0" * 32 else "0" * 31 + "1"
@@ -222,9 +192,7 @@ class TraceContext:
     trace_id: str
     parent_span_id: Optional[str] = None
     run_id: Optional[str] = None
-    #: How ``trace_id`` was obtained: ``traceparent``, ``env``, ``run_id``
-    #: or ``random``. Recorded so a reader can tell a deliberately
-    #: propagated trace from a per-call one.
+    #: Origin of ``trace_id``: ``traceparent``, ``env``, ``run_id`` or ``random``.
     source: str = "random"
 
 
@@ -234,12 +202,10 @@ def resolve_trace_context(
     environ: Optional[Mapping[str, str]] = None,
     rand: Any = os.urandom,
 ) -> TraceContext:
-    """Resolve the trace context for one call.
+    """Return the trace context for one call.
 
-    Order: a valid ``TRACEPARENT`` (trace id and parent span); a valid
-    ``KREPIS_TRACE_ID``; a trace id derived from ``run_id``; a random one.
-    A malformed value is logged and ignored, as the W3C specification
-    requires of an invalid ``traceparent`` — it never fails the call.
+    Order: a valid ``TRACEPARENT``, a valid ``KREPIS_TRACE_ID``, an id derived from
+    ``run_id``, a random id. A malformed value is logged and ignored.
     """
     env = os.environ if environ is None else environ
     traceparent = (env.get(TRACEPARENT_ENV_VAR) or "").strip().lower()
@@ -280,11 +246,9 @@ def resolve_trace_context(
 
 
 def resolve_capture_mode(environ: Optional[Mapping[str, str]] = None) -> str:
-    """The process capture mode from :data:`CAPTURE_ENV_VAR`.
+    """Return the capture mode from :data:`CAPTURE_ENV_VAR`.
 
-    An unknown value resolves to ``hash_only`` — the conservative reading,
-    because the variable exists to restrict what is retained, and guessing
-    ``full`` on a typo would retain exactly what someone tried to exclude.
+    An unknown value means ``hash_only``, so that a typo does not retain content.
     """
     env = os.environ if environ is None else environ
     raw = (env.get(CAPTURE_ENV_VAR) or "").strip().lower()
@@ -300,7 +264,7 @@ def resolve_capture_mode(environ: Optional[Mapping[str, str]] = None) -> str:
 
 
 def isoformat_utc(moment: datetime) -> str:
-    """``YYYY-MM-DDTHH:MM:SS.mmmZ`` — one timestamp format on every row."""
+    """Format a datetime as ``YYYY-MM-DDTHH:MM:SS.mmmZ``; a naive one is taken as UTC."""
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     moment = moment.astimezone(timezone.utc)
@@ -312,22 +276,21 @@ def isoformat_utc(moment: datetime) -> str:
 
 @dataclass(frozen=True)
 class SourceBlock:
-    """One source a caller injects into a prompt.
+    """One source that a caller puts into a prompt.
 
     Args:
-        cid: The citation id the model sees and cites (``c1``). Unique per
-            call; letters, digits, ``_ . -``; at most 64 characters.
+        cid: The id that the model cites (``c1``). Unique per call; letters, digits
+            and ``_ . -``; at most 64 characters.
         kind: One of :data:`SOURCE_KINDS`.
-        source_id: The stable identity of the source in its own store — a
-            chunk id, an S3 key, a URL. This is the join key evals use.
-        text: The exact text injected. Its sha256 is recorded, so pass what
-            the model will read, not a longer original.
+        source_id: The stable id of the source in its own store, such as a chunk
+            id, an object key or a URL.
+        text: The exact text that the model reads. Its sha256 is recorded.
         document_id: The parent document, when the source is a part of one.
-        uri: Where a human can find it.
-        version: The source's version (an S3 VersionId, a filing date).
-        retrieval: How it was retrieved — ``method``, ``rank``, ``score``,
+        uri: Where a person can find it.
+        version: The version of the source.
+        retrieval: How it was found: ``method``, ``rank``, ``score``,
             ``rerank_score``, ``query_sha256``, ``retrieved_at``.
-        meta: Anything else worth keeping. Must be JSON-serializable.
+        meta: Anything else, JSON-serializable.
     """
 
     cid: str
@@ -357,8 +320,7 @@ class SourceBlock:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "SourceBlock":
-        """Build from a plain mapping — the shape a library without a krepis
-        dependency can return (``RetrievalResult.as_source()``, say)."""
+        """Build a block from a mapping; raises ``ValueError`` for an unknown key."""
         known = {
             "cid", "kind", "source_id", "text", "document_id", "uri",
             "version", "retrieval", "meta",
@@ -371,7 +333,7 @@ class SourceBlock:
 
 @dataclass(frozen=True)
 class RenderedSource:
-    """One source as rendered: its block and where its text landed."""
+    """A source and the place of its text in the prompt."""
 
     block: SourceBlock
     content_sha256: str
@@ -397,16 +359,14 @@ _CLOSE_TAG = "\n</source>"
 def render_sources(
     blocks: Iterable[Any], *, separator: str = "\n\n"
 ) -> RenderedSources:
-    """Render sources into one prompt section, recording hashes and offsets.
+    """Render sources into one prompt section, with hashes and offsets.
 
-    Each source becomes ``<source cid="c1">\\n{text}\\n</source>``. The text
-    is inserted unchanged — its sha256 is of exactly these characters — and
-    its ``[char_start, char_end)`` offsets are Python string indices
-    (Unicode code points) into :attr:`RenderedSources.text`.
+    Each source becomes ``<source cid="c1">\\n{text}\\n</source>`` with its text
+    unchanged. ``[char_start, char_end)`` are string indices into
+    :attr:`RenderedSources.text`.
 
-    Accepts :class:`SourceBlock` or mappings (see
-    :meth:`SourceBlock.from_mapping`). A repeated ``cid`` raises, because two
-    sources answering to one citation id make every citation of it ambiguous.
+    Accepts :class:`SourceBlock` objects or mappings. Raises ``ValueError`` for a
+    repeated ``cid``.
     """
     parts: List[str] = []
     rendered: List[RenderedSource] = []
@@ -439,18 +399,15 @@ def render_sources(
 def bind_sources(
     user_content: str, sources: Any
 ) -> Tuple[str, Tuple[RenderedSource, ...]]:
-    """Place ``sources`` in ``user_content`` and return absolute offsets.
+    """Put ``sources`` into ``user_content``; return the text and its sources.
 
-    - ``None`` or empty: ``user_content`` unchanged, no sources.
-    - A sequence of :class:`SourceBlock` (or mappings): rendered with
-      :func:`render_sources` and PREPENDED to ``user_content``, separated by
-      a blank line.
-    - A :class:`RenderedSources` the caller already embedded in its own
-      template: located in ``user_content``. It must occur exactly once —
-      zero or several occurrences raise ``ValueError`` before any spend,
-      because an offset into the wrong place is a citation to the wrong text.
+    - ``None`` or empty: the text is unchanged.
+    - A sequence of :class:`SourceBlock` or mappings: rendered and placed before
+      the text.
+    - A :class:`RenderedSources` that the caller has already put into the text: it
+      must occur exactly once, otherwise ``ValueError``.
 
-    Offsets in the result are relative to the returned user content.
+    The offsets are relative to the returned text.
     """
     if sources is None:
         return user_content, ()
@@ -487,11 +444,9 @@ def bind_sources(
 
 
 def cited_cids(text: str, known: Iterable[str]) -> List[str]:
-    """The ``known`` cids that ``text`` cites with ``[cid]`` markers.
+    """Return the ``known`` cids that ``text`` cites as ``[cid]``, in order.
 
-    Deterministic and order-preserving (first citation first). A marker
-    naming an unknown cid is ignored: ``[1]`` in a numbered list is not a
-    citation of anything this call injected.
+    Other markers are ignored: ``[1]`` can be a list number.
     """
     known_set = set(known)
     found: List[str] = []
@@ -507,12 +462,11 @@ def cited_cids(text: str, known: Iterable[str]) -> List[str]:
 
 
 def usage_unreported(usage: object) -> bool:
-    """Whether *usage* lacks a complete count, so its zeros mean "not reported".
+    """Return True if ``usage`` has no complete count, so its zeros are unknown.
 
-    The one definition, for a provider's own usage block and for the
-    :class:`krepis.llm.LLMUsage` accumulated from them. A block reports usage
-    when it carries both an input and an output count, zero included. An
-    accumulator that counted no response and holds no tokens measured nothing.
+    Accepts a provider's usage block or a :class:`krepis.llm.LLMUsage`. A block is
+    complete with an input and an output count, zero included. An accumulated
+    usage with no attempt and no tokens is not.
     """
     if usage is None or getattr(usage, "usage_unknown", None) is True:
         return True
@@ -604,43 +558,26 @@ def build_trace_record(
     library_version: Optional[str] = None,
     error: Optional[BaseException] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, TraceBlob]]:
-    """Build one ``llm_trace.v1`` row and the blobs it references.
+    """Build one ``llm_trace.v1`` row and the blobs it refers to.
 
-    Pure: every non-deterministic input (clock, span id) is a parameter.
+    Returns ``(row, blobs)``; ``blobs`` maps sha256 to :class:`TraceBlob` and is
+    empty under ``hash_only``. The function is pure.
 
-    **Shape** (llm-platform-policy § Call trace record). The top level holds
-    what OpenTelemetry and W3C trace context define: ``trace_id``,
-    ``span_id``, ``parent_span_id``, timing, ``gen_ai`` (GenAI semantic
-    convention attribute names, verbatim) and ``error`` (``error.type``).
-    Everything fleet-specific — call site, run, subject, route facts, content
-    hashes, citations, DLP — sits under the ``krepis`` extension namespace
-    and never renames a ``gen_ai.*`` field.
+    The top level holds what OpenTelemetry and W3C define. Everything else is
+    under the ``krepis`` namespace.
 
-    **A call that raised is traced too** (``error`` set): ``result`` is then
-    a stand-in carrying the request that reached the transport, if any, and
-    there is no output. ``error.message`` is omitted whenever the DLP scan
-    blocked or errored, so a matched value can never reach a trace, and
-    whenever the record is ``hash_only`` (declared, or downgraded from
-    ``full``): an exception's text can quote the model's output or the
-    prompt (a structured-output ``LLMError`` names the invalid payload, a
-    provider 400 can echo the request), and ``hash_only`` promises no body
-    text of either. ``error.type`` is always kept.
+    **Failed calls** are traced with ``error``; ``result`` then carries the request
+    as far as it was built. ``error.message`` is left out when the DLP scan blocked
+    or failed, and under ``hash_only``, because an exception can quote the prompt
+    or the output.
 
-    **Content is the post-DLP body.** ``raw_request`` is the exact payload
-    :meth:`krepis.llm.LLMClient._dlp_scan_request` scanned and the transport
-    sent; the client blocks a body, it never rewrites one, so
-    ``dlp.redactions`` from krepis is always empty. A redaction made further
-    along the wire (a localhost egress proxy) is invisible here and is
-    recorded as ``proxy_redaction: "unknown"`` rather than assumed absent.
+    **Content is kept only when it was scanned and passed.** With a
+    ``dlp_verdict`` other than ``"ok"`` the row becomes ``hash_only``. The client
+    blocks a request and never rewrites it, so ``dlp.redactions`` is empty. A proxy
+    further along can redact without this module knowing, hence
+    ``proxy_redaction: "unknown"``.
 
-    **Bodies are kept only for a body that was scanned and passed.** A
-    result whose ``dlp_verdict`` is anything but ``"ok"`` (DLP disabled, or
-    a path that did not scan) is downgraded to ``hash_only``: the hashes and
-    citation records stay, no body is written. Fail-closed for content,
-    never for the call.
-
-    Returns ``(row, blobs)`` where ``blobs`` maps sha256 → :class:`TraceBlob`
-    and is empty under ``hash_only``.
+    Raises ``ValueError`` for a malformed ``span_id`` or an unknown ``capture``.
     """
     if not _HEX16_RE.match(span_id or ""):
         raise ValueError(f"span_id must be 16 lowercase hex; got {span_id!r}")
@@ -656,8 +593,7 @@ def build_trace_record(
 
     raw_request = getattr(result, "raw_request", None) or {}
     request_bytes = canonical_json_bytes(raw_request)
-    # A call that raised before reaching the transport (a DLP block, a
-    # config error) sent nothing; it has no input to hash.
+    # A call that failed before the transport sent nothing.
     input_sha = sha256_hex(request_bytes) if (raw_request or error is None) else None
     output_bytes = canonical_json_bytes(_output_body(result)) if error is None else None
     output_sha = sha256_hex(output_bytes) if output_bytes is not None else None
@@ -682,8 +618,7 @@ def build_trace_record(
     cited = cited_cids(scan_text, known)
     citations: List[Dict[str, Any]] = [_source_entry(s, cited) for s in sources]
 
-    # Web citations a grounded call RETURNED. They were not injected, so they
-    # carry no span; the snippet is what is hashed (and kept, under `full`).
+    # Web citations come from the answer, not from the prompt, so they have no span.
     for index, web in enumerate(getattr(result, "citations", None) or [], start=1):
         url = (web or {}).get("url") or ""
         snippet = (web or {}).get("snippet")
@@ -732,9 +667,7 @@ def build_trace_record(
         if dlp_verdict in ("dlp_block", "scan_error"):
             message = None  # a DLP reason may quote what it matched
         elif capture == CAPTURE_HASH_ONLY:
-            # An exception's text can quote the output or the prompt
-            # (alpha-engine-config-I12312, found building metron-ops-PR367);
-            # hash_only writes no body text, so it writes no message either.
+            # So can any exception text quote the prompt or the output.
             message = None
         error_entry = {"type": type(error).__name__, "message": message}
 
@@ -746,14 +679,12 @@ def build_trace_record(
         "usage": usage_ext,
         "route": {
             "registry_id": getattr(result, "registry_id", None),
-            # The thinking level the call sent (aec#15760), so spend groups by
-            # level; `default` when the model declares no levels.
+            # `default` when the model declares no levels.
             "thinking_level": getattr(result, "thinking_level", None),
             "served_deployment": getattr(result, "served_deployment", None),
             "served_provider": getattr(result, "served_provider", None),
             "fallback_used": getattr(result, "fallback_used", False),
-            # LiteLLM's spend log keys its row on the response id, so on the
-            # router edge this IS the join to the edge's spend export.
+            # LiteLLM keys its spend log on the response id.
             "edge_request_id": (
                 response_id if provider == ROUTER_EDGE_PROVIDER else None
             ),
