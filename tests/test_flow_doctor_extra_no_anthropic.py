@@ -28,11 +28,7 @@ _PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
 def _flow_doctor_extra_requirement() -> str:
     """Return the literal requirement string(s) declared for the
-    ``flow_doctor`` optional-dependency extra in ``pyproject.toml``.
-
-    Regex, not tomllib — matches the stdlib-free convention already used by
-    ``tests/test_version_pin.py`` for reading this same file.
-    """
+    ``flow_doctor`` optional-dependency extra in ``pyproject.toml``."""
     text = _PYPROJECT.read_text()
     match = re.search(
         r'^flow_doctor\s*=\s*\[\s*"([^"]+)"\s*\]', text, re.MULTILINE

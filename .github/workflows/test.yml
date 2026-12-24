@@ -166,7 +166,7 @@ jobs:
           if [ -n "${BASE_REF}" ]; then
             fetched=0
             for attempt in 1 2 3; do
-              if git fetch --quiet --depth=1 origin "${BASE_REF}"; then fetched=1; break; fi
+              if git fetch --quiet origin "${BASE_REF}"; then fetched=1; break; fi
               sleep 5
             done
             if [ "${fetched}" -ne 1 ]; then
