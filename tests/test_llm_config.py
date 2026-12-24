@@ -1,5 +1,7 @@
 """Tests for ``krepis.llm_config`` — spec parsing + env→SSM→default resolution."""
 
+import json
+
 import pytest
 
 from krepis.llm_config import (
@@ -72,6 +74,96 @@ class TestParseJson:
     def test_reasoning_defaults_to_none(self):
         spec = parse_model_spec('{"provider": "openai", "model": "x"}')
         assert spec.reasoning is None
+
+
+#: (field, wrong value, the type the error must name, the type it found).
+#: A wrong value for each of the ten JSON fields: a dataclass checks no type,
+#: so each of these used to be accepted here and fail inside a provider call.
+_WRONG_TYPED_FIELDS = [
+    ("provider", 7, "a string", "int"),
+    ("model", ["x"], "a string", "list"),
+    ("max_tokens", "invalid", "an integer", "str"),
+    ("base_url", 42, "a string or null", "int"),
+    ("api_key_env", True, "a string or null", "bool"),
+    ("reasoning", "low", "an object or null", "str"),
+    ("structured_outputs", "yes", "true or false", "str"),
+    ("supports_automatic_prefix_caching", 1, "true or false", "int"),
+    ("supports_streaming", [], "true or false", "list"),
+    ("supports_prompt_caching", "yes", "true, false or null", "str"),
+]
+
+
+class TestWrongFieldTypeIsRefusedAtReadTime:
+    """A wrong value type is refused where the setting is read, with the
+    field's name, its expected type and the source — never from inside a
+    provider call, far from the setting that caused it.
+    """
+
+    @pytest.mark.parametrize(
+        ("field", "wrong", "expected", "found"),
+        _WRONG_TYPED_FIELDS,
+        ids=[row[0] for row in _WRONG_TYPED_FIELDS],
+    )
+    def test_wrong_type_raises_and_names_field_and_type(
+        self, field, wrong, expected, found
+    ):
+        good = {"provider": "openai", "model": "example"}
+        spec_object = {**good, field: wrong}
+        with pytest.raises(LLMConfigError) as exc:
+            parse_model_spec(json.dumps(spec_object), source="ssm /p/llm")
+        message = str(exc.value)
+        assert repr(field) in message, "the error must name the field"
+        assert expected in message, "the error must name the expected type"
+        assert found in message, "the error must name the type it found"
+        assert "ssm /p/llm" in message, "the error must name the source"
+
+    def test_the_value_itself_is_not_printed(self):
+        # The wrong value may be credential-shaped; only its type is reported.
+        with pytest.raises(LLMConfigError) as exc:
+            parse_model_spec(
+                '{"provider": "openai", "model": "example", "max_tokens": "sk-abc123"}'
+            )
+        assert "sk-abc123" not in str(exc.value)
+        assert "str" in str(exc.value)
+
+    @pytest.mark.parametrize("wrong", [True, False])
+    def test_a_boolean_is_not_an_integer_for_max_tokens(self, wrong):
+        with pytest.raises(LLMConfigError, match="max_tokens"):
+            parse_model_spec(
+                json.dumps(
+                    {"provider": "openai", "model": "example", "max_tokens": wrong}
+                )
+            )
+
+    @pytest.mark.parametrize("field", ["provider", "model", "max_tokens",
+                                       "structured_outputs", "supports_streaming",
+                                       "supports_automatic_prefix_caching"])
+    def test_null_is_refused_where_the_field_has_no_null(self, field):
+        with pytest.raises(LLMConfigError, match=f"{field}.*may not be null"):
+            parse_model_spec(
+                json.dumps({"provider": "openai", "model": "example", field: None})
+            )
+
+    def test_the_right_types_give_the_same_spec_as_before(self):
+        spec = parse_model_spec(
+            '{"provider": "openrouter", "model": "moonshotai/kimi-k2.6", '
+            '"max_tokens": 8192, "base_url": null, "api_key_env": null, '
+            '"reasoning": {"effort": "low"}, "structured_outputs": false, '
+            '"supports_automatic_prefix_caching": true, '
+            '"supports_prompt_caching": false, "supports_streaming": false}'
+        )
+        assert spec == ModelSpec(
+            provider="openrouter",
+            model="moonshotai/kimi-k2.6",
+            max_tokens=8192,
+            base_url=None,
+            api_key_env=None,
+            reasoning={"effort": "low"},
+            structured_outputs=False,
+            supports_automatic_prefix_caching=True,
+            supports_prompt_caching=False,
+            supports_streaming=False,
+        )
 
 
 # ── ModelSpec transport / resolution ──────────────────────────────────────

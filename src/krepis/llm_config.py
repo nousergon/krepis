@@ -30,7 +30,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Dict, Optional, Union, cast
+from typing import Callable, Dict, Optional, Protocol, Union
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,7 @@ class ProviderDefaults:
 
 # Any other provider name needs an explicit ``base_url`` and ``api_key_env``,
 # and uses the OpenAI-compatible transport.
-PROVIDER_REGISTRY: dict = {
+PROVIDER_REGISTRY: Dict[str, ProviderDefaults] = {
     "anthropic": ProviderDefaults(
         transport=TRANSPORT_ANTHROPIC,
         base_url=None,
@@ -106,7 +106,7 @@ PROVIDER_REGISTRY: dict = {
 
 def provider_transport(provider: str) -> str:
     """Which SDK drives *provider*; an unknown one is a custom OpenAI-compatible endpoint."""
-    defaults = cast("dict[str, ProviderDefaults]", PROVIDER_REGISTRY).get(provider)
+    defaults = PROVIDER_REGISTRY.get(provider)
     return TRANSPORT_OPENAI if defaults is None else defaults.transport
 
 
@@ -290,18 +290,165 @@ class ModelSpec:
         )
 
 
-_SPEC_JSON_FIELDS = {
-    "provider",
-    "model",
-    "max_tokens",
-    "base_url",
-    "structured_outputs",
-    "api_key_env",
-    "reasoning",
-    "supports_automatic_prefix_caching",
-    "supports_prompt_caching",
-    "supports_streaming",
+#: What the error of a wrong-typed field names as the expected type.
+_EXPECTED_STRING = "a string"
+_EXPECTED_INTEGER = "an integer"
+_EXPECTED_STRING_OR_NULL = "a string or null"
+_EXPECTED_OBJECT_OR_NULL = "an object or null"
+_EXPECTED_BOOLEAN = "true or false"
+_EXPECTED_BOOLEAN_OR_NULL = "true, false or null"
+
+
+def _is_string(value: object) -> bool:
+    return isinstance(value, str)
+
+
+def _is_integer(value: object) -> bool:
+    # ``True`` is an ``int`` in Python, but it is not a token count.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_boolean(value: object) -> bool:
+    return isinstance(value, bool)
+
+
+def _is_string_or_null(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _is_object_or_null(value: object) -> bool:
+    return value is None or isinstance(value, dict)
+
+
+def _is_boolean_or_null(value: object) -> bool:
+    return value is None or isinstance(value, bool)
+
+
+@dataclass(frozen=True)
+class _JsonFieldCheck:
+    """One JSON field's typed check: what it accepts, and what the error says."""
+
+    accepts_null: bool
+    #: Whether *value* has the field's type.
+    accepts: Callable[[object], bool]
+    #: The expected type, named in the error.
+    expected: str
+
+
+#: The only table: field name -> its check. :data:`_SPEC_JSON_FIELDS` and the
+#: per-field errors are both read from it, so each name is written once.
+_SPEC_JSON_CHECKS: Dict[str, _JsonFieldCheck] = {
+    "provider": _JsonFieldCheck(False, _is_string, _EXPECTED_STRING),
+    "model": _JsonFieldCheck(False, _is_string, _EXPECTED_STRING),
+    "max_tokens": _JsonFieldCheck(False, _is_integer, _EXPECTED_INTEGER),
+    "base_url": _JsonFieldCheck(True, _is_string_or_null, _EXPECTED_STRING_OR_NULL),
+    "api_key_env": _JsonFieldCheck(
+        True, _is_string_or_null, _EXPECTED_STRING_OR_NULL
+    ),
+    "reasoning": _JsonFieldCheck(True, _is_object_or_null, _EXPECTED_OBJECT_OR_NULL),
+    "structured_outputs": _JsonFieldCheck(False, _is_boolean, _EXPECTED_BOOLEAN),
+    "supports_automatic_prefix_caching": _JsonFieldCheck(
+        False, _is_boolean, _EXPECTED_BOOLEAN
+    ),
+    "supports_streaming": _JsonFieldCheck(False, _is_boolean, _EXPECTED_BOOLEAN),
+    "supports_prompt_caching": _JsonFieldCheck(
+        True, _is_boolean_or_null, _EXPECTED_BOOLEAN_OR_NULL
+    ),
 }
+
+#: The fields a JSON model spec may carry.
+_SPEC_JSON_FIELDS = frozenset(_SPEC_JSON_CHECKS)
+
+
+def _refuse_wrong_json_types(raw: Dict[str, object], where: str) -> None:
+    """Raise :exc:`LLMConfigError` for the first field whose value has the wrong type.
+
+    The error names the field, the expected type and the source; it never
+    repeats the value, which may be a credential-shaped string.
+    """
+    for name, check in _SPEC_JSON_CHECKS.items():
+        if name not in raw:
+            continue
+        value = raw[name]
+        if check.accepts(value):
+            continue
+        forbidden = "" if check.accepts_null else " (it may not be null)"
+        found = "null" if value is None else type(value).__name__
+        raise LLMConfigError(
+            f"model spec JSON field {name!r} must be {check.expected}"
+            f"{forbidden}; got {found}{where}"
+        )
+
+
+def _field_string(fields: Dict[str, object], name: str) -> str:
+    """Read a present string field, checked by :func:`_refuse_wrong_json_types`."""
+    value = fields[name]
+    if isinstance(value, str):
+        return value
+    raise AssertionError(f"checked field {name!r} is not a str")
+
+
+def _field_optional_string(fields: Dict[str, object], name: str) -> Optional[str]:
+    value = fields.get(name)
+    if value is None or isinstance(value, str):
+        return value
+    raise AssertionError(f"checked field {name!r} is not a str or None")
+
+
+def _field_int(fields: Dict[str, object], name: str, *, default: int) -> int:
+    value = fields.get(name)
+    if value is None:
+        return default
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    raise AssertionError(f"checked field {name!r} is not an int")
+
+
+def _field_optional_object(
+    fields: Dict[str, object], name: str
+) -> Optional[Dict[str, object]]:
+    value = fields.get(name)
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return {**value}
+    raise AssertionError(f"checked field {name!r} is not an object or None")
+
+
+def _field_bool(fields: Dict[str, object], name: str, *, default: bool) -> bool:
+    value = fields.get(name)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    raise AssertionError(f"checked field {name!r} is not a bool")
+
+
+def _field_optional_bool(fields: Dict[str, object], name: str) -> Optional[bool]:
+    value = fields.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    raise AssertionError(f"checked field {name!r} is not a bool or None")
+
+
+def _model_spec_from_json(fields: Dict[str, object]) -> ModelSpec:
+    """Build the :class:`ModelSpec` of a JSON object whose types are already checked."""
+    return ModelSpec(
+        provider=_field_string(fields, "provider"),
+        model=_field_string(fields, "model"),
+        max_tokens=_field_int(fields, "max_tokens", default=4096),
+        base_url=_field_optional_string(fields, "base_url"),
+        api_key_env=_field_optional_string(fields, "api_key_env"),
+        reasoning=_field_optional_object(fields, "reasoning"),
+        structured_outputs=_field_bool(fields, "structured_outputs", default=True),
+        supports_automatic_prefix_caching=_field_bool(
+            fields, "supports_automatic_prefix_caching", default=False
+        ),
+        supports_streaming=_field_bool(fields, "supports_streaming", default=True),
+        supports_prompt_caching=_field_optional_bool(fields, "supports_prompt_caching"),
+    )
 
 
 def parse_model_spec(value: str, *, source: str = "") -> ModelSpec:
@@ -337,12 +484,9 @@ def parse_model_spec(value: str, *, source: str = "") -> ModelSpec:
                 f"model spec JSON must include 'provider' and 'model'{where}: "
                 f"{text!r}"
             )
-        try:
-            return ModelSpec(**cast("Dict[str, Any]", raw))  # pyright: ignore[reportExplicitAny]
-        except TypeError as exc:  # wrong value types
-            raise LLMConfigError(
-                f"model spec JSON has invalid field value(s){where}: {exc}"
-            ) from exc
+        json_fields: Dict[str, object] = {**raw}
+        _refuse_wrong_json_types(json_fields, where)
+        return _model_spec_from_json(json_fields)
 
     # Only the first colon separates: OpenRouter slugs have their own suffix
     # (':floor', ':online').
@@ -363,7 +507,7 @@ def parse_model_spec(value: str, *, source: str = "") -> ModelSpec:
 # ── Runtime resolution (env → SSM → default) ─────────────────────────────
 
 # param name -> (monotonic expiry, ModelSpec)
-_SPEC_CACHE: dict = {}
+_SPEC_CACHE: Dict[str, tuple[float, ModelSpec]] = {}
 _SPEC_CACHE_LOCK = threading.Lock()
 
 
@@ -373,16 +517,36 @@ def clear_spec_cache() -> None:
         _SPEC_CACHE.clear()
 
 
-def _read_ssm_parameter(name: str, ssm_client: Any) -> str:
+class _SSMClient(Protocol):
+    """The one SSM call this module makes; a boto3 ``ssm`` client satisfies it."""
+
+    def get_parameter(self, *, Name: str, WithDecryption: bool) -> Dict[str, object]: ...  # noqa: N803 — boto3 shape
+
+
+def _read_ssm_parameter(name: str, ssm_client: Optional[_SSMClient]) -> str:
     client = ssm_client
     if client is None:
         import boto3
 
         from krepis.aws_region import resolve_region
 
-        client = boto3.client("ssm", region_name=resolve_region())
-    resp = client.get_parameter(Name=name, WithDecryption=True)
-    return resp["Parameter"]["Value"]
+        # boto3 ships no type information, so the client it returns is
+        # ``Unknown``; the ``_SSMClient`` annotation is what holds it to the one
+        # member this module uses, and it is checked against that protocol.
+        boto_client: _SSMClient = boto3.client(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportAssignmentType]
+            "ssm", region_name=resolve_region()
+        )
+        client = boto_client
+    resp: Dict[str, object] = client.get_parameter(Name=name, WithDecryption=True)
+    # The stubbed boto3 leaves this member ``Unknown``; the narrowing below is
+    # what proves the shape.
+    parameter = resp["Parameter"]
+    if isinstance(parameter, dict):
+        parameter_fields: Dict[str, object] = {**parameter}
+        value = parameter_fields.get("Value")
+        if isinstance(value, str):
+            return value
+    raise LLMConfigError(f"SSM parameter {name!r} carries no string 'Value'")
 
 
 def resolve_model_spec(
@@ -391,7 +555,7 @@ def resolve_model_spec(
     env_var: Optional[str] = None,
     default: Optional[ModelSpec] = None,
     ttl_seconds: int = 60,
-    ssm_client: Any = None,
+    ssm_client: Optional[_SSMClient] = None,
     max_tokens: Optional[int] = None,
 ) -> ModelSpec:
     """Resolve the active :class:`ModelSpec` for a product or tier.
