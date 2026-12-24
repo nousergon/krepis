@@ -1,30 +1,17 @@
-"""Is this process part of a pipeline REHEARSAL, and where do its records go?
+"""Is this process part of a pipeline rehearsal, and where do its records go?
 
-A rehearsal is a full run of a scheduled pipeline launched by hand, at any
-time, to prove the pipeline works before the scheduled run needs it. It runs
-the same code as the scheduled run and must never write the scheduled run's
-records: a rehearsal that overwrites a live verdict, health row or console row
-makes the live surface describe a run that did not happen in production.
+A rehearsal is a full run of a scheduled pipeline, started by hand to prove that it
+works. It must not write the records of the scheduled run.
 
-**The signal.** The orchestrator names a rehearsal execution
-``rehearsal-<date>-<n>``, and :mod:`krepis.ssm_log_capture` exports that name to
-its child process as ``RUN_TOKEN``. So a process is a rehearsal when the
-execution name it was given, or ``RUN_TOKEN``, starts with
-:data:`REHEARSAL_PREFIX`. ``AE_PIPELINE_ROLE=rehearsal`` is the explicit
-override for a hand-launched process that has no execution name. The same
-three inputs are what the pipeline repos already key their own rehearsal
-guards on, so a process is never a rehearsal to one layer and live to another.
+A process is a rehearsal when its execution name, or ``RUN_TOKEN`` (set by
+:mod:`krepis.ssm_log_capture`), starts with :data:`REHEARSAL_PREFIX`, or when
+``AE_PIPELINE_ROLE=rehearsal`` is set and there is no execution name.
 
-**Where its records go.** :func:`namespaced_key` puts a rehearsal's record
-under a ``.rehearsal/<token>/`` segment directly below the record's own
-top-level prefix (``_stage_coverage/x/y.json`` becomes
-``_stage_coverage/.rehearsal/<token>/x/y.json``). Readers of the live record
-address it by its exact key or a date partition, so they never see the
-rehearsal's copy. Staying below the same top-level prefix also means a role
-that may write the live record may write the rehearsal's copy, so isolating a
-rehearsal never needs a wider grant.
+:func:`namespaced_key` moves a record under ``.rehearsal/<token>/`` inside its own
+top-level prefix. Readers of the live record do not see it there, and a role that can
+write the live record can also write the copy.
 
-Everything here is pure: no I/O and no AWS client.
+Nothing here does I/O.
 """
 
 from __future__ import annotations
@@ -61,14 +48,11 @@ def rehearsal_token(
     *,
     env: Optional[Mapping[str, str]] = None,
 ) -> Optional[str]:
-    """The rehearsal's execution name, or ``None`` when this is not a rehearsal.
+    """Return the rehearsal's execution name, or ``None`` if this is not one.
 
-    ``execution_name`` (a bare name or an execution ARN) wins when given. A
-    production execution name that is passed explicitly is authoritative: it
-    is not overridden by a stray ``RUN_TOKEN`` in the environment. When it is
-    absent, ``RUN_TOKEN`` decides, then ``AE_PIPELINE_ROLE=rehearsal``.
-
-    The returned token is safe to use as one S3 path segment.
+    ``execution_name`` is a name or an execution ARN. When it is given,
+    ``RUN_TOKEN`` and ``AE_PIPELINE_ROLE`` are not looked at. The result is safe as
+    one S3 path segment.
     """
     env = os.environ if env is None else env
     name = _name_from(execution_name)
@@ -91,12 +75,10 @@ def is_rehearsal(
 
 
 def namespaced_key(key: str, token: Optional[str]) -> str:
-    """``key`` as a rehearsal's copy of it, or ``key`` itself when ``token`` is None.
+    """Return the key of a rehearsal's copy, or ``key`` when ``token`` is None.
 
-    ``_stage_coverage/2026-10-15/Backtester.json`` with token
-    ``rehearsal-2026-10-16-2`` becomes
-    ``_stage_coverage/.rehearsal/rehearsal-2026-10-16-2/2026-10-15/Backtester.json``.
-    A key with no ``/`` gets the segment in front of it.
+    ``a/b.json`` becomes ``a/.rehearsal/<token>/b.json``. A key without a ``/``
+    gets the segment in front.
     """
     if not token:
         return key
