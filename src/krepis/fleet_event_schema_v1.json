@@ -49,7 +49,7 @@
     "string",
     "null"
    ],
-   "description": "The caller's free-form severity string before normalization; null when the origin supplies no severity (for example webpush.send_push)."
+   "description": "The caller's free-form severity string before normalization; null when the origin supplies no severity (for example a producer that has no severity concept)."
   },
   "body": {
    "type": "string",
@@ -61,7 +61,7 @@
     "string",
     "null"
    ],
-   "description": "The alert's dedup key when the caller used one; the Overseer drain groups incidents by it."
+   "description": "The alert's dedup key when the caller used one; the overseer drain groups incidents by it."
   },
   "state": {
    "type": [
@@ -74,7 +74,7 @@
     "cleared",
     null
    ],
-   "description": "Condition lifecycle for this emission (alpha-engine-config-I8105). 'opened' = the condition was absent at the previous observation; 'still_open' = present then and now; 'cleared' = present then, absent now \u2014 the terminator. null when the origin tracks no condition (direct Telegram sends, one-shot event producers); null is NOT 'open'."
+   "description": "Condition lifecycle for this emission. 'opened' = the condition was absent at the previous observation; 'still_open' = present then and now; 'cleared' = present then, absent now \u2014 the terminator. null when the origin tracks no condition (direct Telegram sends, one-shot event producers); null is NOT 'open'."
   },
   "identity_key": {
    "type": [
@@ -160,28 +160,28 @@
     "tracked-only",
     null
    ],
-   "description": "alpha-engine-config-I6751. The DELIVERY tier this emission resolved to from the alert-class registry keyed on `source` \u2014 not from the severity string. null when the emitting origin has no tier concept (direct Telegram sends)."
+   "description": "The DELIVERY tier this emission resolved to from the alert-class registry keyed on `source` \u2014 not from the severity string. null when the emitting origin has no tier concept (direct Telegram sends)."
   },
   "alert_class": {
    "type": [
     "string",
     "null"
    ],
-   "description": "alpha-engine-config-I6751. The playbooks.yaml alert_classes row that owns this source, when one matched; null when none did (see registry_drift)."
+   "description": "The alert-class registry row that owns this source, when one matched; null when none did (see registry_drift)."
   },
   "registry_drift": {
    "type": [
     "boolean",
     "null"
    ],
-   "description": "alpha-engine-config-I6751. True when the source had no alert_classes row or the published tier registry was unreadable. Such an emission PAGES as the fail-upward default; this field is what makes the gap countable."
+   "description": "True when the source had no alert-class row or the published tier registry was unreadable. Such an emission PAGES as the fail-upward default; this field is what makes the gap countable."
   },
   "registry_unreadable": {
    "type": [
     "boolean",
     "null"
    ],
-   "description": "alpha-engine-config-I13894. True only when the published tier registry could not be read (distinct from a readable registry with no row for the source, which sets registry_drift alone). Implies registry_drift; the emission pages either way. Absent or null on events from older producers."
+   "description": "True only when the published tier registry could not be read (distinct from a readable registry with no row for the source, which sets registry_drift alone). Implies registry_drift; the emission pages either way. Absent or null on events from older producers."
   },
   "send": {
    "type": [

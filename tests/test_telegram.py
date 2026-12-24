@@ -64,12 +64,13 @@ class TestEscapeMarkdown:
         assert result == "a\\_b \\`c\\` \\[d\\]"
 
     def test_the_identifier_survives_escaping(self):
-        """An identifier that the reader is expected to copy into a command,
-        such as a file path, must arrive intact, so its underscores are not
-        substituted."""
-        escaped = tg._escape_markdown("/home/ec2-user/flow-doctor/flow_doctor.db")
-        assert escaped.replace("\\", "") == "/home/ec2-user/flow-doctor/flow_doctor.db"
-        assert "flow-doctor.db" not in escaped.replace("\\", "").rsplit("/", 1)[-1]
+        """Escaping is not substitution: an identifier the reader is expected
+        to copy into a command, such as a file path, must arrive intact, so its
+        underscores are escaped rather than replaced with another character."""
+        original = "/srv/jobs/health/health_check.db"
+        escaped = tg._escape_markdown(original)
+        assert escaped.replace("\\", "") == original
+        assert "health-check.db" not in escaped.replace("\\", "").rsplit("/", 1)[-1]
 
     def test_a_backslash_in_the_input_cannot_neutralise_an_escape(self):
         """Escaping `_` after a caller-supplied backslash would emit `\\_`
@@ -154,14 +155,14 @@ class TestSendMessageHappyPath:
         # Telegram rejects a text over the hard limit with a 400, and another
         # channel's success can mask that. send_message must never hand the API
         # a payload over the limit.
-        oversized = "🚨 substrate-health-daily.service failed. Last 30 journal lines:\n" + (
+        oversized = "🚨 example-service.service failed. Last 30 journal lines:\n" + (
             "line of journal output\n" * 400
         )
         assert len(oversized) > tg.TELEGRAM_MESSAGE_MAX_CHARS
         tg.send_message(oversized)
         payload = mock_post.call_args.kwargs["json"]
         assert len(payload["text"]) <= tg.TELEGRAM_MESSAGE_MAX_CHARS
-        assert payload["text"].startswith("🚨 substrate-health-daily.service failed")
+        assert payload["text"].startswith("🚨 example-service.service failed")
 
 
 # ── send_message — disable_notification flag ────────────────────────────────
@@ -302,8 +303,7 @@ class TestSendRollup:
 
 class TestErrorBodyLogging:
     """Non-200 bodies must never be logged raw: an HTML/proxy error page can
-    echo the request URL, which embeds the bot token (CodeQL
-    py/clear-text-logging-sensitive-data)."""
+    echo the request URL, which embeds the bot token."""
 
     def test_telegram_json_description_is_logged(self, configured_env, mock_post, caplog):
         mock_post.return_value.status_code = 400
@@ -336,15 +336,15 @@ _ENTITY_400 = (
     'offset 355"}'
 )
 
-# A git fetch summary interpolated into a bold failure template adds a lone
-# `*` in ` * branch`, leaving a bold entity open that `_escape_markdown`
-# cannot fix without breaking intentional bold.
+# Arbitrary interpolated output (here a git fetch summary) adds a lone `*` in
+# ` * branch`, leaving a bold entity open that `_escape_markdown` cannot fix
+# without breaking intentional bold.
 _REAL_DROPPED_MESSAGE = (
-    "*Fleet-SF Watch — AUTO-FIX*\n"
-    "Weekly Freshness SF: FAILED\n"
-    "Cause: `From https://github.com/nousergon/crucible-backtester\n"
+    "*Fleet Watch — AUTO-FIX*\n"
+    "Weekly Freshness: FAILED\n"
+    "Cause: `From https://github.com/example-org/example-repo\n"
     " * branch            main       -> FETCH_HEAD\n"
-    "ssm_log_capture: ERROR: [backtester] failed (rc=75)`"
+    "log_capture: ERROR: [worker] failed (rc=75)`"
 )
 
 
@@ -691,33 +691,36 @@ class TestResolutionLine:
     def test_declared_resolution_is_rendered_between_fix_and_action(self, configured_env, mock_post):
         tg.send_message(
             "boom", parse_mode=None,
-            resolution="alpha-engine-config#123 — widen the retry window",
+            resolution="example-repo#123 — widen the retry window",
         )
         lines = self._sent(mock_post).splitlines()
-        assert lines[-2] == "Resolution: alpha-engine-config#123 — widen the retry window"
+        assert lines[-2] == "Resolution: example-repo#123 — widen the retry window"
         assert lines[-3].startswith("Auto-fix:")
         assert lines[-1] == "You: nothing."
 
     def test_callers_line_wins_and_is_not_duplicated(self, configured_env, mock_post):
-        tg.send_message("boom\nResolution: aec#9 — fix it", parse_mode=None, resolution="other")
+        tg.send_message(
+            "boom\nResolution: example-repo#9 — fix it",
+            parse_mode=None, resolution="other",
+        )
         text = self._sent(mock_post)
         assert text.count("Resolution:") == 1
-        assert "aec#9" in text
+        assert "example-repo#9" in text
 
     def test_declared_lines_go_directly_under_callers_auto_fix_line(self, configured_env, mock_post):
         tg.send_message(
             "boom\n\nAuto-fix: retry at 06:10\n\nmore detail", parse_mode=None,
-            resolution="aec#1", action="approve the PR",
+            resolution="example-repo#1", action="approve the PR",
         )
         lines = self._sent(mock_post).splitlines()
         i = next(n for n, line in enumerate(lines) if line.startswith("Auto-fix:"))
-        assert lines[i + 1] == "Resolution: aec#1"
+        assert lines[i + 1] == "Resolution: example-repo#1"
         assert lines[i + 2] == "You: approve the PR"
 
     def test_callers_own_footer_gets_no_defaults(self, configured_env, mock_post):
         """A hand-written Auto-fix line owns the footer: no default You line
         that could contradict it."""
-        tg.send_message("boom\nAuto-fix: none; Brian's call", parse_mode=None)
+        tg.send_message("boom\nAuto-fix: none; the operator decides", parse_mode=None)
         text = self._sent(mock_post)
         assert "You:" not in text
         assert "Resolution:" not in text
@@ -728,20 +731,20 @@ class TestResolutionLine:
 
     def test_survives_truncation(self, configured_env, mock_post):
         long_body = "y" * (tg.TELEGRAM_MESSAGE_MAX_CHARS + 500)
-        tg.send_message(long_body, parse_mode=None, resolution="aec#1 — plan")
+        tg.send_message(long_body, parse_mode=None, resolution="example-repo#1 — plan")
         text = self._sent(mock_post)
         assert len(text) <= tg.TELEGRAM_MESSAGE_MAX_CHARS
-        assert text.endswith("Resolution: aec#1 — plan\nYou: nothing.")
+        assert text.endswith("Resolution: example-repo#1 — plan\nYou: nothing.")
 
     def test_callers_lines_survive_truncation(self, configured_env, mock_post):
         body = (
-            "head\nAuto-fix: retry\nResolution: aec#2 — plan\n"
+            "head\nAuto-fix: retry\nResolution: example-repo#2 — plan\n"
             + "z" * (tg.TELEGRAM_MESSAGE_MAX_CHARS + 500)
         )
         tg.send_message(body, parse_mode=None)
         text = self._sent(mock_post)
         assert len(text) <= tg.TELEGRAM_MESSAGE_MAX_CHARS
-        assert text.endswith("Auto-fix: retry\nResolution: aec#2 — plan")
+        assert text.endswith("Auto-fix: retry\nResolution: example-repo#2 — plan")
 
     def test_default_never_invents_an_issue_number(self):
         assert "#" not in tg.DEFAULT_RESOLUTION
@@ -758,14 +761,14 @@ class TestImpactAndActionLines:
         tg.send_message(
             "router: 3 entries unfunded", parse_mode=None,
             impact="calls to them fail over to one provider",
-            auto_fix="none", resolution="aec#9", action="top up GLM: <link>",
+            auto_fix="none", resolution="example-repo#9", action="top up the key: <link>",
         )
         assert self._sent(mock_post) == (
             "router: 3 entries unfunded\n\n"
             "Impact: calls to them fail over to one provider\n"
             "Auto-fix: none\n"
-            "Resolution: aec#9\n"
-            "You: top up GLM: <link>"
+            "Resolution: example-repo#9\n"
+            "You: top up the key: <link>"
         )
 
     def test_impact_goes_above_callers_auto_fix_line(self, configured_env, mock_post):
