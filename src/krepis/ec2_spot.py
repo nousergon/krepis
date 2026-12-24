@@ -23,7 +23,7 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Sequence
+from typing import TYPE_CHECKING, Final, Protocol, Sequence, TypedDict
 
 from botocore.exceptions import ClientError
 
@@ -31,6 +31,93 @@ if TYPE_CHECKING:
     import boto3
 
 logger = logging.getLogger(__name__)
+
+
+class _Tag(TypedDict):
+    Key: str
+    Value: str
+
+
+class _InstanceState(TypedDict, total=False):
+    Name: str
+
+
+class _Reason(TypedDict, total=False):
+    Code: str
+
+
+class _Instance(TypedDict, total=False):
+    InstanceId: str
+    ClientToken: str
+    Tags: list[_Tag] | None
+    State: _InstanceState | None
+    StateReason: _Reason | None
+    StateTransitionReason: str | None
+
+
+class _Reservation(TypedDict, total=False):
+    Instances: list[_Instance]
+
+
+class _DescribeInstancesResponse(TypedDict, total=False):
+    Reservations: list[_Reservation]
+    NextToken: str
+
+
+class _LaunchedInstance(TypedDict):
+    InstanceId: str
+
+
+class _RunInstancesResponse(TypedDict):
+    Instances: list[_LaunchedInstance]
+
+
+class _SpotRequest(TypedDict, total=False):
+    Status: _Reason | None
+
+
+class _SpotRequestsResponse(TypedDict, total=False):
+    SpotInstanceRequests: list[_SpotRequest] | None
+
+
+class _ErrorDetails(TypedDict, total=False):
+    Code: str
+    Message: str
+
+
+class _ErrorResponse(TypedDict, total=False):
+    Error: _ErrorDetails
+
+
+class _EC2Client(Protocol):
+    """Static boundary for boto3's untyped client and the replies we read.
+
+    Do not runtime-check this protocol: callers may supply a client with only
+    the methods needed by their operation. boto3 validates request parameters.
+    """
+
+    def run_instances(self, **kwargs: object) -> _RunInstancesResponse: ...
+
+    def describe_instances(self, **kwargs: object) -> _DescribeInstancesResponse: ...
+
+    def describe_spot_instance_requests(self, **kwargs: object) -> _SpotRequestsResponse: ...
+
+
+def _ec2_client(session: boto3.Session | None, region: str) -> _EC2Client:
+    """Keep the untyped SDK factory at one boundary, without extra validation."""
+    import boto3
+
+    # boto3 generates this service client dynamically; its inferred return type
+    # cannot express the EC2 API. Keep this SDK boundary static: validating all
+    # protocol methods here would reject clients implementing only the operation
+    # being used, including the existing launch-only test clients.
+    return (session or boto3).client("ec2", region_name=region)  # pyright: ignore[reportUnknownMemberType, reportReturnType, reportUnknownVariableType] - dynamically generated EC2 client has no usable SDK type
+
+
+def _error_response(exc: ClientError) -> _ErrorResponse:
+    """Describe the SDK error payload without changing its values or defaults."""
+    return exc.response
+
 
 # RunInstances error codes that mean "this combination is out of capacity, try
 # another". Anything else is a hard error.
@@ -215,16 +302,14 @@ def find_by_idempotency_key(
     Raises whatever DescribeInstances raises: a failed probe is not "no
     instance".
     """
-    import boto3
-
     tokens = _all_tokens(idempotency_key, instance_types, subnets)
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    ec2 = _ec2_client(session, region)
     ordered = sorted(tokens)
     for start in range(0, len(ordered), _PROBE_CHUNK):
         chunk = ordered[start : start + _PROBE_CHUNK]
         next_token: str | None = None
         while True:
-            call: dict = {"Filters": [{"Name": "client-token", "Values": chunk}]}
+            call: dict[str, object] = {"Filters": [{"Name": "client-token", "Values": chunk}]}
             if next_token:
                 call["NextToken"] = next_token
             resp = ec2.describe_instances(**call)
@@ -434,8 +519,8 @@ def _build_run_instances_kwargs(
     extra_tags: dict[str, str] | None = None,
     user_data: str | None = None,
     client_token: str | None = None,
-) -> dict:
-    kwargs: dict = {
+) -> dict[str, object]:
+    kwargs: dict[str, object] = {
         "ImageId": image_id,
         "InstanceType": instance_type,
         "KeyName": key_name,
@@ -463,7 +548,7 @@ def _build_run_instances_kwargs(
     # Tags go in the RunInstances call, not in a later create_tags, so the box
     # is never visible untagged to deduplication or cleanup. AWS applies the
     # last of two equal keys, so extra_tags wins over Name.
-    tags = []
+    tags: list[_Tag] = []
     if tag_name:
         tags.append({"Key": "Name", "Value": tag_name})
     if extra_tags:
@@ -542,9 +627,7 @@ def launch(
         raise ValueError("subnets must be non-empty")
     _check_user_data(user_data)
 
-    import boto3
-
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    ec2 = _ec2_client(session, region)
     sg_ids = list(security_group_ids)
 
     capacity_attempts: list[str] = []
@@ -578,7 +661,8 @@ def launch(
             try:
                 resp = ec2.run_instances(**kwargs)
             except ClientError as exc:
-                err = exc.response.get("Error", {})
+                response = _error_response(exc)
+                err = response.get("Error", {})
                 code = err.get("Code", "UnknownError")
                 msg = err.get("Message", str(exc))
                 if code in QUOTA_ERROR_CODES:
@@ -667,9 +751,7 @@ def classify_termination(
     3. the instance is shutting-down/terminated with a "Service initiated"
        ``StateTransitionReason``.
     """
-    import boto3
-
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    ec2 = _ec2_client(session, region)
     result = {
         "classification": "unknown",
         "state": "",
