@@ -45,6 +45,20 @@ def _execution(value: object) -> None:
         raise ValueError("durable execution identity required")
 
 
+def require_durable(db: sqlite3.Connection) -> None:
+    """Refuse a journal that cannot be an independent, synchronous disk journal.
+
+    One copy only: a fix to a durability check that misses a second copy lets a
+    paid call be sent twice. Callers pass their own autocommit connection."""
+    if db.isolation_level is not None or db.in_transaction:
+        raise ValueError("independent autocommit connection required")
+    main = next(row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main")
+    mode = db.execute("PRAGMA main.journal_mode").fetchone()[0]
+    sync = db.execute("PRAGMA main.synchronous").fetchone()[0]
+    if not main or mode not in {"wal", "delete", "truncate", "persist"} or sync < 2:
+        raise ValueError("durable synchronous disk-backed journal required")
+
+
 class ReceiptStore:
     """Independent disk-backed SQLite connection; share files, not connections.
 
@@ -53,7 +67,7 @@ class ReceiptStore:
 
     def __init__(self, db: sqlite3.Connection, *, initialize: bool = True) -> None:
         self.db = db
-        self._durable()
+        require_durable(db)
         # Opening an existing store must not take the writer lock. Every worker
         # used to execute INSERT OR IGNORE here, racing claims and other opens.
         tables = db.execute(
@@ -87,15 +101,6 @@ class ReceiptStore:
                 db.execute("ROLLBACK")
             raise
 
-    def _durable(self) -> None:
-        if self.db.isolation_level is not None or self.db.in_transaction:
-            raise ValueError("independent autocommit connection required")
-        main = next(row[2] for row in self.db.execute("PRAGMA database_list") if row[1] == "main")
-        mode = self.db.execute("PRAGMA main.journal_mode").fetchone()[0]
-        sync = self.db.execute("PRAGMA main.synchronous").fetchone()[0]
-        if not main or mode not in {"wal", "delete", "truncate", "persist"} or sync < 2:
-            raise ValueError("durable synchronous disk-backed journal required")
-
     def authorize(self, execution_id: str, adapter_id: str, qualification_ref: str,
                   upstream: str, *, expires_at: float) -> None:
         """Trusted dispatcher only; a duplicate identity is never re-authorized."""
@@ -104,7 +109,7 @@ class ReceiptStore:
             _text(value)
         if isinstance(expires_at, bool) or not math.isfinite(expires_at) or expires_at <= time.time():
             raise ValueError("future finite authorization deadline required")
-        self._durable()
+        require_durable(self.db)
         try:
             _ = self.db.execute(
                 "INSERT INTO main.native_receipts(execution_id,adapter_id,qualification_ref,upstream,expires_at,state) "
@@ -118,7 +123,7 @@ class ReceiptStore:
         _execution(execution_id)
         _text(thread_id)
         _text(upstream)
-        self._durable()
+        require_durable(self.db)
         receipt = uuid.uuid4().hex
         _ = self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -141,7 +146,7 @@ class ReceiptStore:
         """Trusted egress only, after decoding a complete successful response."""
         for value in (receipt_id, served_model, response_id):
             _text(value)
-        self._durable()
+        require_durable(self.db)
         result = self.db.execute(
             "UPDATE main.native_receipts SET state='completed',served_model=?,response_id=? "
             "WHERE receipt_id=? AND state='claimed'",
