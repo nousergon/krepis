@@ -131,20 +131,22 @@ jobs:
 
       # publish.yml attaches these locks to every release. A requirement that cannot resolve, or
       # install by hash, fails here instead of after the version is out.
-      - name: Host locks compile and install
+      - name: Build the wheel that the locks install
+        id: wheel
         run: |
           set -euo pipefail
-          pip install --quiet uv==0.11.32
           pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
-          scripts/host_locks.sh " @ file://$(echo "$RUNNER_TEMP"/wheel/*.whl)" "$RUNNER_TEMP/locks"
+          echo "path=$(echo "$RUNNER_TEMP"/wheel/*.whl)" >> "$GITHUB_OUTPUT"
+      - uses: nousergon/nousergon-lib/.github/actions/host-locks@6440177d6292554e044552c01d6bdd06c0567075
+        with:
+          package: krepis
+          wheel: ${{ steps.wheel.outputs.path }}
+          verify: router/bin/litellm --version
 
       # The suite's own litellm is older and has no proxy, so only this sees a new one lose the scan or a budget.
       - name: The locked router lets no planted secret through and no call past a budget
         run: |
-          set -euo pipefail
-          uv venv --quiet --python 3.12 "$RUNNER_TEMP/router"
-          uv pip install --quiet --no-config --python "$RUNNER_TEMP/router" --no-deps --require-hashes -r "$RUNNER_TEMP/locks/router-host.lock"
-          "$RUNNER_TEMP/router/bin/python" -I tests/router_tools/router_scan_smoke.py
+          "$RUNNER_TEMP/host-environments/router/bin/python" -I tests/router_tools/router_scan_smoke.py
 
       # Strict typing, BLOCKING (alpha-engine-config-I12607). Errors recorded in
       # `.basedpyright/baseline.json` are tolerated; any new one fails. On a PR the
