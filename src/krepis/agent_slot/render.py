@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import job, network
+from . import job, lead, network
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -248,6 +248,9 @@ WantedBy=timers.target
         (f"{health_base}.timer", health_timer),
         (f"agent-job-{unit.agent}@.service", job_service),
     ]
+    if agent.leads is not None:
+        units += lead_units(agent.leads.check_minutes, agent=unit.agent, python=python, config=config, path=path,
+                            failure_page=failure_page, registry=unit.failure_registry, limits=unit.health_memory)
     if agent.state_backup is not None:
         units += state_backup_units(agent.state_backup, agent=unit.agent, python=python, config=config,
                                     failure_page=failure_page, registry=unit.failure_registry,
@@ -255,6 +258,41 @@ WantedBy=timers.target
     directory.mkdir(parents=True, exist_ok=True)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
+
+
+def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
+               registry: str, limits: Memory) -> list[tuple[str, str]]:
+    """`agent-lead-<agent>@check` on its timer, and `@fire-<track>` started by hand: each runs `agens lead` in its own
+    container with the lead's credentials (`krepis.agent_slot.lead`), and pages through `failure_page` on failure."""
+    service = f"""[Unit]
+Description=Agent {agent}: track lead %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{failure_page} lead {config} --agent {agent}
+TimeoutStartSec={lead.RUN_TIMEOUT_S + 2 * 60}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description=Check agent {agent}'s track leads every {check_minutes} minutes
+X-DeadManStaleness={duration(3 * check_minutes * 60)}
+
+[Timer]
+OnCalendar=*:0/{check_minutes}
+AccuracySec=30s
+Unit=agent-lead-{agent}@check.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return [(f"agent-lead-{agent}@.service", service), (f"agent-lead-{agent}-check.timer", timer)]
 
 
 #: The daily backup's fixed off-peak start, after the overnight batch and before the US day.

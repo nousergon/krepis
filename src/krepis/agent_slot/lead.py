@@ -1,0 +1,156 @@
+"""Run one `agens lead` command for an agent (live `leads`) in its own short-lived container.
+
+The rendered `agent-lead-<agent>@<op>.service` runs this: `check` on its timer, `fire-<track>` when started by hand
+or by the executor. The container runs the live container's own image (by its image id) with the live config and
+state directory, plus the lead's credentials on a ramfs mounted at LEAD_MOUNT. The live container never mounts that
+directory, so the Agens process that calls the model, and its sandbox, cannot read the routine token: Agens refuses
+to start `serve` while it can. The credentials are written before the run and removed after it, whatever the outcome.
+Success publishes an `ok` envelope; a failure prints one structured line with a fixed reason and exits non-zero, and
+the unit's `failure_page` stop hook pages."""
+from __future__ import annotations
+
+import json
+import pwd
+import re
+import subprocess
+from collections.abc import Callable
+from datetime import datetime, timezone
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+from krepis.safe_arguments import ArgumentParser
+
+from . import network, secret_files
+from .job import agens_line
+
+if TYPE_CHECKING:
+    from . import slot
+    from .image import Runner
+    from .publish_agens_health import BuildEnvelope
+    from .settings import LiveSettings, Settings
+
+#: Where the lead's credential files appear in its container (and only there).
+LEAD_MOUNT = "/run/agent-lead-secrets"
+#: `check`, or `fire-<track issue number>`: the unit instance names this module accepts.
+OP = re.compile(r"check|fire-([1-9][0-9]{0,8})")
+#: A fire answers once its session exists; a check reads a few pages of comments per running fire.
+RUN_TIMEOUT_S = 4 * 60
+
+
+def check_id(agent: str) -> str:
+    return f"agent-lead-{agent}"
+
+
+def label(agent: str) -> str:
+    return f"Agent {agent}: track leads"
+
+
+def lead_args(op: str) -> list[str]:
+    """The `agens lead` arguments for a unit instance name; ValueError for any other name."""
+    match = OP.fullmatch(op)
+    if match is None:
+        raise ValueError("lead operation refused")
+    return ["check"] if match.group(1) is None else ["fire", "--track", match.group(1)]
+
+
+def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, command: Runner,
+        resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
+        s3: slot.ObjectStore, build: BuildEnvelope, now: datetime, mounts: str = "/proc/self/mounts",
+        identity: Callable[[str], tuple[int, int]] | None = None) -> tuple[int, dict[str, object]]:
+    """One lead command: its exit status and the structured line `main` prints."""
+    from .publish_agens_health import publish_envelope
+
+    leads = deployment.leads
+    event: dict[str, object] = {"event": "agent_lead", "agent": agent, "op": op, "check_id": check_id(agent)}
+
+    def failed(reason: str, **detail: object) -> tuple[int, dict[str, object]]:
+        return 1, {**event, "outcome": "error", "reason": reason, **detail}
+
+    if leads is None:
+        return failed("leads_not_configured")
+    args = lead_args(op)
+    inspected = command([settings.podman, "container", "inspect", "--format",
+                         "{{json .Image}}\t{{json .Config.Entrypoint}}\t{{json .Mounts}}",
+                         deployment.container_name], timeout=60)
+    try:
+        image, entrypoint, binds = (cast(object, json.loads(part)) for part in inspected.stdout.strip().split("\t"))
+    except ValueError:
+        return failed("container_not_running")
+    state_dir = str(Path(deployment.state).parent)
+    # The live container's own state and config mounts, by destination: the lead reads the same config and database.
+    sources: dict[str, str] = {}
+    for bind in cast(list[object], binds) if isinstance(binds, list) else []:
+        if isinstance(bind, dict):
+            entry = cast(dict[str, object], bind)
+            sources[str(entry.get("Destination"))] = str(entry.get("Source"))
+    command_line = cast(list[object], entrypoint) if isinstance(entrypoint, list) else []
+    if inspected.returncode != 0 or not isinstance(image, str) or not command_line \
+            or not all(isinstance(part, str) for part in command_line) \
+            or state_dir not in sources or deployment.config_target not in sources:
+        return failed("container_not_running")
+    uid, gid = (identity or _account)(deployment.account)
+    directory = Path(leads.credential_dir)
+    try:
+        secret_files.write(directory, leads.secrets, resolve, uid=uid, gid=gid, mounts=mounts, mount=mount)
+    except secret_files.Refused as error:
+        _ = secret_files.remove(directory, mounts=mounts, release=release)
+        return failed("credentials_unavailable", detail=str(error)[:200])
+    try:
+        argv = [settings.podman, "run", "--rm", "--pull=never", f"--network={network.BRIDGE}", "--read-only",
+                "--cap-drop=all", "--security-opt=no-new-privileges",
+                f"--userns=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1",
+                f"--volume={sources[state_dir]}:{state_dir}:rw",
+                f"--volume={sources[deployment.config_target]}:{deployment.config_target}:ro",
+                f"--volume={directory}:{LEAD_MOUNT}:ro", f"--entrypoint={json.dumps(command_line)}",
+                image, "lead", *args, "--config", deployment.config_target]
+        try:
+            result = command(argv, timeout=RUN_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return failed("lead_timeout")
+    finally:
+        cleanup = secret_files.remove(directory, mounts=mounts, release=release)
+    if cleanup:
+        return failed("credential_cleanup_failed", detail="; ".join(cleanup)[:200])
+    if result.returncode != 0:
+        return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout))
+    try:
+        envelope = build(check_id=check_id(agent), label=label(agent), status="ok",
+                         summary=f"{label(agent)}: {op} done", cadence_minutes=leads.check_minutes,
+                         findings=[{"key": "op", "detail": op}], now=now)
+        publish_envelope(s3, settings, check_id(agent), envelope)
+    except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+        return failed("publish_failed", error_type=type(error).__name__)
+    return 0, {**event, "outcome": "ok", "published": True}
+
+
+def _account(name: str) -> tuple[int, int]:
+    entry = pwd.getpwnam(name)
+    return entry.pw_uid, entry.pw_gid
+
+
+def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:
+    from . import slot
+    from .publish_agens_health import load_builder
+    from .settings import Settings
+
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--agent", required=True)
+    parser.add_argument("--op", required=True)
+    args = parser.parse_args(argv)
+    settings, agents = Settings.load(args.config)
+    deployment = agents.get(args.agent)
+    if deployment is None or not OP.fullmatch(args.op):
+        parser.refuse("a live agent and a lead operation are required")
+    status, line = run(settings=settings, agent=args.agent, op=args.op, deployment=deployment,
+                       command=slot.run_command, resolve=partial(secret_files.ssm_secret, region=settings.region),
+                       mount=partial(secret_files.mount_ramfs, binary=settings.mount),
+                       release=partial(secret_files.unmount, binary=settings.umount),
+                       s3=s3 or slot.s3_client(settings.region), build=load_builder(), now=datetime.now(timezone.utc))
+    print(json.dumps(line, sort_keys=True))
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

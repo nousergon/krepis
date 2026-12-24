@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document, yaml_document
 
-from . import backup_state, job, slot
+from . import backup_state, job, lead, slot
 from .settings import LiveSettings, Settings, StrictModel
 
 #: Results that are not failures: success, and an ExecCondition= skip (systemd.service(5)).
@@ -58,6 +58,11 @@ def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str,
             raise ValueError("a job unit needs its job name")
         return job.check_id(agent, job_name), job.FAILED_CADENCE_MINUTES, job.label(agent, job_name)
     deployment = agents.get(agent)
+    if unit == "lead":
+        leads = deployment.leads if deployment is not None else None
+        if leads is None:
+            raise ValueError("agent has no lead settings")
+        return lead.check_id(agent), leads.check_minutes, lead.label(agent)
     if unit == "state-backup":
         backup = deployment.state_backup if deployment is not None else None
         if backup is None:
@@ -137,7 +142,7 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, page: Page = default_page) -> int:
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job"))
+    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job", "lead"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--job")

@@ -79,6 +79,19 @@ class ImagePin(StrictModel):
         return f"{self.ref}@{self.digest}"
 
 
+class LeadSettings(StrictModel):
+    """`agens lead` for this agent (track leads fired as Claude Code routines), run in its own short-lived container
+    from the live image: the lead's credentials are mounted there and never into the live container, so the process
+    that calls the model cannot read them (Agens refuses to start when it can)."""
+
+    #: Host directory for the lead's credential files: its own ramfs, written before each run and removed after.
+    credential_dir: str
+    #: Credential file name in the container -> SSM parameter, as `live.secrets`.
+    secrets: dict[str, str]
+    #: How often `lead check` runs, in whole minutes.
+    check_minutes: Annotated[int, Field(strict=True, ge=1, le=60)] = 5
+
+
 class StateBackupSettings(StrictModel):
     """A daily, application-consistent copy of the live state database (SQLite online backup API),
     stored append-only at `{key_prefix}/{agent}/{YYYY-MM-DD}.sqlite` in its own `bucket`: the state holds the agent's
@@ -203,6 +216,7 @@ class LiveSettings(StrictModel):
 
     health_publish: HealthPublishSettings | None = None
     state_backup: StateBackupSettings | None = None
+    leads: LeadSettings | None = None
 
 
 class DeploySource(BaseModel):

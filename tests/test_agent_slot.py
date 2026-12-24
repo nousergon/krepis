@@ -1304,3 +1304,83 @@ def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, me
         lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         assert {line["excerpt"] for line in lines} == {dm, mention}
         assert slot.verdict_of(cases)[0] == "fail"
+
+
+def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_token(tmp_path, settings, deployment):
+    """The routine token is mounted only into the lead's short-lived container, written just before the run and
+    removed after it even when the run fails; an unknown operation never reaches podman."""
+    import os
+    from datetime import datetime, timezone
+
+    from krepis.agent_slot import failure_page, lead, render, secret_files
+    from krepis.agent_slot.settings import LeadSettings
+    from krepis.unit_memory import Memory
+
+    mounts = tmp_path / "mounts"
+    mounts.write_text("none / ext4 rw 0 0\n")
+    credentials = tmp_path / "lead-credentials"
+    leads = LeadSettings(credential_dir=str(credentials), secrets={"ROUTINE_TOKEN": "/example/routine-token"})
+    deployment = deployment.model_copy(update={"leads": leads})
+    state_dir = str(Path(deployment.state).parent)
+    binds = json.dumps([{"Destination": state_dir, "Source": "/srv/state"},
+                        {"Destination": deployment.config_target, "Source": "/srv/config.json"},
+                        {"Destination": secret_files.MOUNT, "Source": "/srv/live-credentials"}])
+    published = []
+
+    class Store:
+        def put_object(self, **kwargs):
+            published.append(json.loads(kwargs["Body"]))
+
+    def mount(directory):
+        mounts.write_text(mounts.read_text() + f"{secret_files.MEMORY_FS} {directory} {secret_files.MEMORY_FS} rw 0 0\n")
+
+    def release(directory):
+        mounts.write_text("".join(line + "\n" for line in mounts.read_text().splitlines()
+                                  if line.split()[1] != str(directory)))
+
+    def command_for(exit_code):
+        calls, seen = [], []
+
+        def command(argv, *, timeout):
+            calls.append(argv)
+            if "inspect" in argv:
+                return subprocess.CompletedProcess(argv, 0, f'"sha256:abc"\t["node", "cli.js"]\t{binds}\n', "")
+            seen.append((credentials / "ROUTINE_TOKEN").read_text())
+            return subprocess.CompletedProcess(argv, exit_code, '{"outcome": "refused", "reason": "busy"}\n', "")
+        return calls, seen, command
+
+    def run(command, op="fire-42"):
+        return lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment, command=command,
+                        resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=Store(),
+                        build=lambda **kwargs: {"status": kwargs["status"]}, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
+                        mounts=str(mounts), identity=lambda _: (os.getuid(), os.getgid()))
+
+    calls, seen, command = command_for(0)
+    status, line = run(command)
+    assert (status, line["outcome"], published) == (0, "ok", [{"status": "ok"}])
+    assert seen == ["value-of-/example/routine-token"] and not credentials.exists()
+    argv = calls[-1]
+    assert argv[:3] == ["podman", "run", "--rm"]
+    assert argv[argv.index("sha256:abc") + 1:] == ["lead", "fire", "--track", "42", "--config", deployment.config_target]
+    volumes = [part for part in argv if part.startswith("--volume=")]
+    assert volumes == [f"--volume=/srv/state:{state_dir}:rw", f"--volume=/srv/config.json:{deployment.config_target}:ro",
+                       f"--volume={credentials}:{lead.LEAD_MOUNT}:ro"]
+    assert '--entrypoint=["node", "cli.js"]' in argv and "--cap-drop=all" in argv
+
+    calls, seen, command = command_for(3)
+    status, line = run(command, op="check")
+    assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"outcome": "refused", "reason": "busy"})
+    assert calls[-1][-3:] == ["check", "--config", deployment.config_target] and not credentials.exists()
+
+    with pytest.raises(ValueError, match="refused"):
+        run(command_for(0)[2], op="fire-1;rm")
+
+    # The units: a check timer and a template service, both paging through the same check id.
+    units = render.lead_units(5, agent=AGENT, python="/usr/bin/python3 -I", config="--config /etc/agent.yaml",
+                              path="PATH=/usr/bin", failure_page="/usr/bin/python3 -I -m krepis.agent_slot.failure_page",
+                              registry="/etc/pages", limits=Memory(high="96M", max="128M"))
+    names = dict(units)
+    assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.failure_page lead --config /etc/agent.yaml --agent {AGENT}" \
+        in names[f"agent-lead-{AGENT}@.service"]
+    assert f"Unit=agent-lead-{AGENT}@check.service" in names[f"agent-lead-{AGENT}-check.timer"]
+    assert failure_page.identity(settings, {AGENT: deployment}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
