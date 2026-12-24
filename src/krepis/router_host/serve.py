@@ -65,8 +65,6 @@ READY_POLL_S = 1.0
 FOLDER = "KREPIS_ROUTER_FOLDER"
 #: litellm imports it by name; it can't be imported here, because only litellm's environment has litellm.
 SCAN = "krepis.router_host.request_scan"
-#: litellm imports it by name too. Without it, a stop closes the key store before the spend it holds is written.
-SPEND_FLUSH = "krepis.router_host.spend_flush.flush"
 REPORT_TIMEOUT_S = 30
 #: Fails unless the generated client loads and its engine runs. An import alone passes with no engine.
 PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.utils import ensure;"
@@ -238,13 +236,8 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     if not all(deployment["litellm_params"]["api_key"] in keys for deployment in deployments):
         raise Refused("a model takes its key from a variable that the router does not set")
     _limit_spend(router, config)
-    # litellm calls these in this order, so the scan comes first, as it did alone.
-    callbacks = [f"{SCAN}.scan"] if router.scan_requests else []
-    if router.has_key_store:
-        # Without a key store nothing waits to be written, and the config stays as it was.
-        callbacks.append(SPEND_FLUSH)
-    if callbacks:
-        cast("dict[str, object]", config["litellm_settings"])["callbacks"] = callbacks
+    if router.scan_requests:
+        cast("dict[str, object]", config["litellm_settings"])["callbacks"] = [f"{SCAN}.scan"]
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
 
 
