@@ -7,6 +7,7 @@ import re
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 
@@ -114,6 +115,15 @@ def lose(conn, request_id):
             EXECUTE FUNCTION calls.lose()""")
 
 
+def test_a_call_that_reuses_the_id_of_a_cleared_one_is_never_sent(router, run):
+    serve(router, "a", at=DAY - timedelta(days=8))
+    run()
+    router.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"')
+    serve(router, "a")
+    assert run()[2].startswith("sent 1; ")
+    assert len(ours(router)) == 2
+
+
 def test_a_call_that_the_insert_lost_leaves_the_check_healthy(router, run):
     serve(router, "a")
     run()
@@ -146,9 +156,10 @@ CALLER = {"callsite_id": "review.pr", "trace_id": "t", "span_id": "s", "run_id":
      ("success", "openai", "openai/m-beta", "low", "probe", "review.pr", None, None, None, 1, 7)),
     ("fallback_served", {"original_model_group": None}, [],  # The group on the row is the fallback's own.
      ("success", "openai", "openai/m-beta", None, "probe", None, None, None, None, 1, None)),
-    ("budget_refused", {}, [], ("failure", "", "low", "", None, None, None, None, None, None, None)),
+    ("budget_refused", {}, [], ("failure", "", "low", "low", None, None, None, None, None, None, None)),
     ("chatgpt_served", {}, [], ("success", "chatgpt", "gpt-6-astra", "gpt-6-astra", "praxis", None, None, None, None, None, None)),
-], ids=["success", "fallback", "fallback without its group", "refused", "chatgpt"])
+    ("name_not_offered", {}, [], ("failure", "", "unknown-model", None, ANY, None, None, None, None, None, None)),
+], ids=["success", "fallback", "fallback without its group", "refused", "chatgpt", "no such group"])
 def test_a_call_is_filed_under_the_wrong_group_app_or_call_site(router, run, kind, metadata, tags, expected):
     serve(router, "a", row={**CAPTURED[kind], "request_tags": json.dumps(tags)}, **metadata)
     assert run()[0] == 0
@@ -198,6 +209,27 @@ def test_clearing_deletes_a_call_that_is_young_or_that_our_table_lacks(router, r
     assert ours(router) == [("a",), ("b",)]
 
 
+def test_clearing_deletes_a_later_call_that_took_the_id_of_a_cleared_one(router, run, monkeypatch):
+    serve(router, "a", at=DAY - timedelta(days=9))
+    run()
+    router.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"')
+    real = cli.clear
+
+    def replaced(*args):  # Another run clears the call, and LiteLLM stores a new one under its id.
+        router.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"')
+        serve(router, "a", at=DAY - timedelta(days=7, hours=20))
+        router.cursor().execute("INSERT INTO \"LiteLLM_SpendLogToolIndex\" VALUES ('a', 'tool')")
+        real(*args)
+
+    serve(router, "a", at=DAY - timedelta(days=8))
+    serve(router, "now")
+    monkeypatch.setattr(cli, "clear", replaced)
+    assert run(clear_after_days=7)[0] == 0
+    cursor = router.cursor()
+    cursor.execute('SELECT "startTime" FROM "LiteLLM_SpendLogs" JOIN "LiteLLM_SpendLogToolIndex" USING (request_id)')
+    assert cursor.fetchall() == [(DAY - timedelta(days=7, hours=20),)]
+
+
 def test_a_run_killed_before_or_while_it_clears_loses_a_call(router, run, monkeypatch):
     monkeypatch.setattr(sync_module, "CLEAR_BATCH", 1)
     for name in "abc":
@@ -206,7 +238,8 @@ def test_a_run_killed_before_or_while_it_clears_loses_a_call(router, run, monkey
 
     def killed(source, calls, run_id):
         class Dying:
-            rowcount = 1
+            def fetchall(self):
+                return [(1,)]
 
             def execute(self, sql, params):
                 batches.append(params)
