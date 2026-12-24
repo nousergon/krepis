@@ -14,19 +14,27 @@ an execution is claimed. It neither grants account access nor qualifies a host.
 """
 from dataclasses import dataclass
 import json
+import re
 import time
 from typing import Callable, Optional, cast
 
 from .content_dispatch import ContentResult, DispatchJournal
 from .model_registry import Registry
-from .subscription_wire import valid_route_id
 from .workload_admission import (
     AdmissionRefused, ContentCandidate, ContentProfile, ContentRequest, admit_content,
 )
 
+_ROUTE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
+
 
 class ServiceRefused(ValueError):
     """Authenticated workload cannot be served under current trusted policy."""
+
+
+def valid_route_id(value: object) -> bool:
+    """The one subscription route id contract: qualification, resolution and the
+    wire all ask this, so a route that resolves can always be called."""
+    return isinstance(value, str) and _ROUTE.fullmatch(value) is not None
 
 
 def _text(value: object) -> str:

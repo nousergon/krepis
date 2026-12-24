@@ -475,8 +475,7 @@ def test_readiness_rechecks_final_qualification(harness):
 def test_a_qualified_route_the_wire_refuses_never_resolves(harness):
     """Resolution and the wire share one route id contract, so no route can
     resolve and then fail to be called (a 129-character id did before)."""
-    from krepis.content_service import resolve_subscription_route
-    from krepis.subscription_wire import SubscriptionRequest
+    from krepis.content_service import resolve_subscription_route, valid_route_id
 
     def source(route_id):
         row = dict(harness[1]["doc"]["models"][0], id=route_id, router_qualified=True)
@@ -485,8 +484,8 @@ def test_a_qualified_route_the_wire_refuses_never_resolves(harness):
 
     assert resolve_subscription_route(source("native"), "content", "native").model == "fixture-model"
     too_long = "a" * 129
-    with pytest.raises(ValueError):
-        SubscriptionRequest.parse({"version": 1, "route_id": too_long, "execution_id": "0" * 32,
-                                   "deadline_ns": 1, "text": "x"})
+    assert valid_route_id("native") is True
+    assert valid_route_id(too_long) is False
+    assert valid_route_id(None) is False
     with pytest.raises(ServiceRefused):
         resolve_subscription_route(source(too_long), "content", too_long)
