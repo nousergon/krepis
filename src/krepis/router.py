@@ -2419,7 +2419,7 @@ def _route_to_spec(
             structured_outputs if structured_outputs is not None
             else params.get("structured_outputs", True)
         ),
-        reasoning=params.get("reasoning"),
+        reasoning=cast("dict[str, object] | None", cast("dict[str, object]", params).get("reasoning")),
         # The model's declared levels and the one chosen at resolution, sent
         # by LLMClient through `krepis.thinking.select` (aec#15760). A group
         # route declares none, so only the default can be sent on it.
