@@ -3419,7 +3419,7 @@ def _messages_cli(argv: list[str], stdin: str) -> int:
                                     user_id=cast("str | None", user_id))
         except ValueError:
             # Certain and nothing sent: a request that is not a conversation ending in a user turn.
-            raise cm.CreditRefusal("request is not a user-ending conversation; nothing sent") from None
+            raise cm.CreditRefusal(f"request is not a user-ending conversation; {cm.NOTHING_SENT}") from None
         answer = cm.send(route, body, reserve_microusd=int(str(options["--reserve-microusd"])),
                          timeout=float(str(options["--timeout"])), trace_id=cast("str | None", trace_id))
     except cm.CreditRefusal as exc:

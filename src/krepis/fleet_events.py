@@ -185,6 +185,8 @@ def _build_detail(
     alert_class: Optional[str] = None,
     registry_drift: Optional[bool] = None,
     registry_unreadable: Optional[bool] = None,
+    send: Optional[str] = None,
+    send_rule: Optional[str] = None,
 ) -> Dict[str, object]:
     hostname: Optional[str]
     try:
@@ -220,6 +222,11 @@ def _build_detail(
         # Distinguishes "registry could not be read" from "readable registry,
         # no row for this source"; both set registry_drift and both page.
         "registry_unreadable": registry_unreadable,
+        # The component row's send decision and how it was reached
+        # (krepis.alert_send): `row`, `unset` or `unreadable`, so the sends
+        # no row decided are countable.
+        "send": send,
+        "send_rule": send_rule,
         "disable_notification": disable_notification,
         "runtime": _runtime(hostname),
     }
@@ -338,6 +345,8 @@ def emit_alert_event(
     alert_class: Optional[str] = None,
     registry_drift: Optional[bool] = None,
     registry_unreadable: Optional[bool] = None,
+    send: Optional[str] = None,
+    send_rule: Optional[str] = None,
 ) -> bool:
     """Emit one structured alert event to the Overseer intake. Never raises.
 
@@ -388,6 +397,8 @@ def emit_alert_event(
         alert_class=alert_class,
         registry_drift=registry_drift,
         registry_unreadable=registry_unreadable,
+        send=send,
+        send_rule=send_rule,
     )
 
     try:

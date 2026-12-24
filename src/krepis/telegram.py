@@ -64,7 +64,7 @@ from typing import Final
 
 import requests
 
-from krepis import fleet_events
+from krepis import alert_send, fleet_events
 from krepis.logging import redact_secrets
 from krepis.secrets import get_secret
 
@@ -852,6 +852,34 @@ def send_message(
         )
         return False
 
+    # ── Send gate for a direct send (krepis.alert_send) ──────────────────
+    # A send inside alerts.publish was already decided there (its emission is
+    # suppressed here). A direct send whose source has a registry row obeys
+    # it: stored is recorded on the bus and not sent, silent loses the buzz.
+    # No row, or an unreadable index, leaves the send exactly as before.
+    row: alert_send.SendDecision | None = None
+    if source and not fleet_events.emission_suppressed():
+        row = alert_send.decide(source)
+        if row.send == alert_send.SEND_STORED:
+            fleet_events.emit_alert_event(
+                origin="telegram.send_message",
+                body=redact_secrets(text),
+                severity_raw=_emit_severity(severity, disable_notification),
+                source=source,
+                dedup_key=None,
+                channels={"sns": None, "telegram": None},
+                disable_notification=disable_notification,
+                send=row.send,
+                send_rule=row.rule,
+            )
+            logger.info("telegram.send_message: not sent, source=%s send=stored", source)
+            # Delivered to its declared surface (the bus record), as a
+            # tracked-only publish reports ok: a caller's failure branch must
+            # not fire for a finding its row says to store.
+            return True
+        if row.send == alert_send.SEND_SILENT:
+            disable_notification = True
+
     # Escaping is per mode, and truncation runs BEFORE escaping (so the escape
     # sequences the transport adds are never what pushes a body over the
     # limit, and never what gets cut in half). HTML is the one mode where the
@@ -1033,6 +1061,8 @@ def send_message(
             dedup_key=None,
             channels={"sns": None, "telegram": ok},
             disable_notification=disable_notification,
+            send=row.send if row else None,
+            send_rule=row.rule if row else None,
         )
 
     return ok

@@ -35,15 +35,11 @@ import os
 import random
 import re
 import string
+import tomllib
 
 import pytest
 
 import krepis.session_dlp as session_dlp
-
-try:  # 3.11+
-    import tomllib
-except ImportError:  # pragma: no cover - 3.9/3.10 legs; tomli ships with pytest there
-    import tomli as tomllib  # type: ignore[no-redef]
 
 #: Exactly the reconciled rule set. Adding or removing a rule is a change to a
 #: security control in four repos at once, so it has to be made here on purpose.
@@ -51,6 +47,7 @@ RECONCILED_RULE_IDS = (
     "nousergon-telegram-bot-token",
     "nousergon-openrouter-api-key",
     "nousergon-anthropic-api-key",
+    "nousergon-anthropic-oauth-token",
     "nousergon-deepseek-api-key",
     "nousergon-aws-session-token",
     "nousergon-ibkr-config-credential-line",
@@ -136,6 +133,7 @@ class TestReconciledRuleset:
 _B62 = string.ascii_letters + string.digits
 _UPPER = string.ascii_uppercase + string.digits
 _ANTHROPIC = "sk-" + "ant-" + "api03-"
+_ANTHROPIC_OAUTH = "sk-" + "ant-" + "oat01-"
 _AKIA = "AK" + "IA"
 
 
@@ -206,3 +204,15 @@ class TestReconciledRulesOnTheRealEngine:
         with open(_packaged("gitleaks-custom.toml"), encoding="utf-8") as fh:
             verdict, reason = packaged_scan(fh.read())
         assert verdict == session_dlp.DLP_OK, reason
+
+    def test_claude_plan_oauth_token_is_blocked(self, packaged_scan):
+        for _ in range(5):
+            verdict, reason = packaged_scan(f"x {_ANTHROPIC_OAUTH}{_r(8, _B62 + '_-')} y")
+            assert verdict == session_dlp.DLP_BLOCKED, reason
+            verdict, reason = packaged_scan(f"{_ANTHROPIC_OAUTH}{_r(95, _B62 + '_-')}AA")
+            assert verdict == session_dlp.DLP_BLOCKED, reason
+        verdict, reason = packaged_scan(f'the prefix is "{_ANTHROPIC_OAUTH}" then a body')
+        assert verdict == session_dlp.DLP_OK, reason
+        verdict, reason = packaged_scan(f"see {_ANTHROPIC_OAUTH}{_r(5)} here")
+        assert verdict == session_dlp.DLP_OK, reason
+

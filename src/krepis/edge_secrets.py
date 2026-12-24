@@ -64,6 +64,14 @@ Exit 2 means that the store's current secrets may not be the ones served; the un
 fails, and its failure alarm is the signal. The log line holds fixed codes and consumer
 names, never exception, library or command output. ``also_refused`` lists the further
 unusable secrets, so one run names all of them, or all up to one that cannot be read.
+
+``router_keys`` gives each consumer its own litellm key (``krepis.edge_keys``), limited by
+its ``key``. Each run makes, corrects and tries every key before it renders the file, so an
+edge never sends a key that litellm refuses. With ``upstream: consumer`` that key replaces
+the consumer's token, and with ``master`` the file is the same as without this section. Only
+once nginx serves the current tokens is a key blocked that was made here for another one. It
+is not deleted, so its spend keeps an owner. If litellm does not answer, the run is refused
+and the edge goes on with the file it serves.
 """
 
 from __future__ import annotations
@@ -85,11 +93,13 @@ from secrets import token_hex
 from typing import Annotated, TypeVar, cast
 from urllib.parse import urlsplit
 
-from pydantic import Field, StringConstraints, field_validator
+from pydantic import AfterValidator, Field, StringConstraints, field_validator, model_validator
 
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel, UnitPath
+from krepis.edge_keys import SHORTEST_KEY, Keys, Limits, RouterKeys, ask, key_id, key_of, port_named
 from krepis.host_cli import section
+from krepis.router_host.settings import Filled
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
 
@@ -128,6 +138,7 @@ class Refused(Exception):
 class Consumer(StrictModel):
     name: ConsumerName
     parameter: ParameterName
+    key: Annotated[Limits | None, Filled] = None
 
 
 class Config(StrictModel):
@@ -137,19 +148,14 @@ class Config(StrictModel):
     consumers: tuple[Consumer, ...] = Field(min_length=1)
     upstream_parameter: ParameterName
     directory: UnitPath = Field(description="Used by nothing else; created 0700 in an existing directory.")
-    status_url: Annotated[str, StringConstraints(pattern=r"^http://127\.0\.0\.1:[0-9]{1,5}/[A-Za-z0-9_./-]*$")]
+    status_url: Annotated[str, StringConstraints(pattern=r"^http://127\.0\.0\.1:[0-9]{1,5}/[A-Za-z0-9_./-]*$"),
+                          AfterValidator(port_named)]
     refused_url: str | None = Field(default=None, description="An HTTPS path on the edge that must deny consumers.")
     site_files: tuple[UnitPath, ...] = Field(default=(), description="As nginx includes them. A changed one is loaded.")
     test_command: Command = Field(description="Validates the live nginx configuration.")
     reload_command: Command
     confirm_seconds: Annotated[float, Field(ge=ANSWERS * INTERVAL, le=600)] = 15
-
-    @field_validator("status_url")
-    @classmethod
-    def _port(cls, value: str) -> str:
-        if not urlsplit(value).port:  # raises above 65535
-            raise ValueError("status_url needs a port")
-        return value
+    router_keys: Annotated[RouterKeys | None, Filled] = Field(default=None, description="Keep a litellm key for each consumer.")
 
     @field_validator("refused_url")
     @classmethod
@@ -172,6 +178,12 @@ class Config(StrictModel):
         if len({consumer.name for consumer in value}) != len(value):
             raise ValueError("a consumer name is listed twice")
         return value
+
+    @model_validator(mode="after")
+    def _a_limit_is_enforced(self) -> Config:
+        if self.router_keys is None and any(consumer.key for consumer in self.consumers):
+            raise ValueError("a consumer's key needs router_keys")
+        return self
 
 
 def _guard(code: str, action: Callable[[], T], consumer: str | None = None) -> T:
@@ -196,7 +208,10 @@ def resolve(config: Config) -> dict[str, str]:
             value = _guard("secret_unresolved", partial(ssm_secret, parameter, region=config.region), owner).strip()
             if not TOKEN.fullmatch(value):
                 raise Refused("secret_not_a_token", owner)
-            if value in owners:
+            if config.router_keys and owner != UPSTREAM and len(key_of(value)) < SHORTEST_KEY:
+                raise Refused("secret_too_short", owner)
+            # A consumer whose own key is the upstream key would have all its rights.
+            if value in owners or config.router_keys and owner == UPSTREAM and value in map(key_of, owners):
                 raise Refused("secret_shared", owner)
             owners[value] = owner
         except Refused as refused:
@@ -223,18 +238,63 @@ def _same_site(config: Config, content: bytes) -> bool:
     return False
 
 
-def render(owners: dict[str, str], generation: str, site: str = "") -> bytes:
+def _log_keys(outcome: str, consumers: list[str]) -> None:
+    if consumers:
+        print(json.dumps({"event": "edge_secrets", "run_id": os.environ.get("INVOCATION_ID"), "step": "router_keys",
+                          "outcome": outcome, "consumers": consumers}, sort_keys=True), file=sys.stderr)
+
+
+def _keep_keys(config: Config, owners: dict[str, str]) -> Keys | None:
+    """Give every consumer its key, and return them once litellm lists each as configured and admits it."""
+    if config.router_keys is None:
+        return None
+    *tokens, upstream = owners
+    keys = Keys(config.router_keys.url, upstream)
+    keys.read()
+    wanted = [(token, consumer.name, consumer.key or Limits()) for token, consumer in zip(tokens, config.consumers)]
+    for token, name, _ in wanted:
+        if key_id(token) in keys.records and keys.owner(key_id(token)) is None:
+            raise Refused("router_key_not_ours", name)  # a limit that someone else set would go
+    if changed := [each[1] for each in wanted if keys.differs(*each)]:
+        holders = {key_id(token): name for token, name, _ in wanted}
+        for identity, record in keys.records.items():
+            if keys.owner(identity) and record["key_alias"] in holders.values() and record["key_alias"] != holders.get(identity):
+                _guard("router_key_refused", partial(keys.free_alias, identity), keys.owner(identity))
+        for each in wanted:
+            _guard("router_key_refused", partial(keys.make, *each), each[1])
+        keys.read()
+    for token, name, limits in wanted:
+        if keys.differs(token, name, limits):
+            raise Refused("router_key_not_applied", name)
+        _guard("router_key_not_admitted", partial(keys.admits, token), name)
+    _log_keys("set", changed)
+    return keys
+
+
+def _block_replaced(keys: Keys | None, owners: dict[str, str]) -> None:
+    if keys is None:
+        return
+    current = set(map(key_id, owners))
+    for identity, record in keys.records.items():
+        if identity not in current and (owner := keys.owner(identity)) and not record["blocked"]:
+            _guard("router_key_not_blocked", partial(keys.update, identity, {"blocked": True}), owner)
+            _log_keys("blocked", [owner])
+
+
+def render(owners: dict[str, str], generation: str, site: str = "", *, own_keys: bool = False) -> bytes:
     *tokens, upstream = owners
     # A regex because nginx compares plain map strings without regard to case; only the scheme may vary.
     rows = "".join(f'    "~^(?i:Bearer)\\s+{re.escape(token)}$" "{owners[token]}";\n' for token in tokens)
+    # A regex here too: a plain "default" or "include" would be nginx's own word, not a consumer.
+    sent = "".join(f'    "~^{owners[token]}$" "Bearer {key_of(token)}";\n' for token in tokens) if own_keys else (
+        f'    default "Bearer {upstream}";\n')
     return f"""# Generated by krepis.edge_secrets. Do not edit.
 {site}map "" $router_generation {{ default "{generation}"; }}
 map $http_authorization $router_consumer {{
     default "";
 {rows}}}
 map $router_consumer $router_upstream_authorization {{
-    default "Bearer {upstream}";
-    "" "";
+{sent}    "" "";
 }}
 """.encode()
 
@@ -283,18 +343,13 @@ def _generation(content: bytes | None) -> str | None:
 
 
 def _served(config: Config, timeout: float) -> str | None:
-    """The generation nginx reports, None if none of ours. http.client because it ignores proxy variables."""
-    url = urlsplit(config.status_url)
-    connection = http.client.HTTPConnection("127.0.0.1", url.port, timeout=timeout)
+    """The generation nginx reports, None if none of ours."""
     try:
-        connection.request("GET", url.path)
-        response = connection.getresponse()
-        body = response.read(64).decode()
-        return body if response.status == 200 and re.fullmatch("[0-9a-f]{16}", body) else None
+        status, answer = ask(config.status_url, timeout=timeout, limit=64)
+        body = answer.decode()
+        return body if status == 200 and re.fullmatch("[0-9a-f]{16}", body) else None
     except Exception:  # noqa: BLE001 - unknown is never a match
         return None
-    finally:
-        connection.close()
 
 
 def _check_refused_path(config: Config, owners: dict[str, str]) -> None:
@@ -347,13 +402,17 @@ def _attempt(config: Config, live: Path, journal: Path) -> tuple[bool, dict[str,
     if serving:
         _remove(journal)  # nginx confirms the file, so a killed run missed only this commit
     owners, site = resolve(config), _site(config)
-    if serving and found == render(owners, _generation(found) or "", site):
+    keys = _guard("router_keys_unreadable", partial(_keep_keys, config, owners))
+    own_keys = config.router_keys is not None and config.router_keys.upstream == "consumer"
+    draw = partial(render, owners, site=site, own_keys=own_keys)
+    if serving and found == draw(generation=_generation(found) or ""):
+        _block_replaced(keys, owners)
         return False, owners
     live.parent.mkdir(mode=0o700, exist_ok=True)
     if not journal.exists() or _foreign(found, _read(journal)):
         _write(journal, ABSENT if found is None else found)
     generation = token_hex(8)
-    _write(live, render(owners, generation, site))
+    _write(live, draw(generation=generation))
     if not _run(config.test_command):
         raise Refused("nginx_test_failed")
     if not _run(config.reload_command):
@@ -363,6 +422,7 @@ def _attempt(config: Config, live: Path, journal: Path) -> tuple[bool, dict[str,
     if _site(config) != site:  # a deploy moved them during this run: nginx may have loaded either
         return _attempt(config, live, journal)
     _remove(journal)
+    _block_replaced(keys, owners)
     return True, owners
 
 
