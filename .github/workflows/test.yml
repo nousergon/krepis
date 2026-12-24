@@ -213,7 +213,7 @@ jobs:
         env:
           FLEET_DIR: ${{ github.workspace }}/.fleet
           KREPIS_TEST_DSN: postgresql://postgres:test@localhost:5432/postgres
-        run: python -m pytest -q --cov=krepis --cov-report=term-missing --cov-fail-under=90
+        run: python -m pytest -q -n auto --cov=krepis --cov-report=term-missing --cov-fail-under=90
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
   # branch. PR-branch reds stay silent. Reusable workflow + transport

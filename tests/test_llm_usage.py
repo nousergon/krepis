@@ -65,6 +65,8 @@ def connection():
         pytest.skip("set KREPIS_TEST_DSN to a scratch PostgreSQL database")
     psycopg2 = pytest.importorskip("psycopg2")
     with closing(psycopg2.connect(dsn)) as conn:
+        # One database for every pytest worker: a test waits here until the one before it has closed.
+        conn.cursor().execute("SELECT pg_advisory_lock(1)")
         conn.cursor().execute("""
             DROP SCHEMA IF EXISTS usage CASCADE; DROP TABLE IF EXISTS "LiteLLM_SpendLogs"; CREATE SCHEMA usage;
             SET timezone = 'Asia/Tokyo';
