@@ -1,18 +1,8 @@
-"""The nine capabilities the Overseer substrate needed (alpha-engine-config-I7374).
+"""The optional capabilities of the spot bootstrap.
 
-`alpha-engine-config` carries SEVEN `infrastructure/*_spot_bootstrap.sh` files,
-~4,059 lines, plus an eighth artifact — `overseer_spot_bootstrap.sh` — that is a
-RIVAL unification of the other six behind a `case "$PLAYBOOK"`. Two rival
-unifications is worse than either, and Brian ruled on 2026-08-14 that the one
-which survives is this module: it is already the fleet's renderer for the data
-plane, and it is a pure function testable without a live spot.
-
-Nine capabilities stood between that ruling and a cutover. Each is tested here
-twice — present once declared, and ABSENT from
-`tests/golden/pre_extension_bootstrap.sh`, which this module rendered before the
-extension existed. That golden is also what proves the extension is additive:
-`krepis.spot_bootstrap` went from zero call sites to two live ones on
-2026-08-14, so this landed under production consumers.
+Each is tested here twice: present once declared, and ABSENT from
+`tests/golden/pre_extension_bootstrap.sh`, a script rendered without them. That
+golden also proves that the capabilities are additive.
 """
 
 from __future__ import annotations
@@ -66,7 +56,7 @@ def _pre_extension_spec() -> SpotBootstrapSpec:
 
 
 def _overseer_spec(**kw) -> SpotBootstrapSpec:
-    """A full agent playbook — the widest shape the Overseer runs."""
+    """A full agent playbook, the widest shape."""
     base = dict(
         checkout="/home/ec2-user/alpha-engine-config",
         clone=False,
@@ -115,11 +105,8 @@ def _overseer_spec(**kw) -> SpotBootstrapSpec:
 
 
 def test_a_spec_written_before_the_extension_renders_byte_identically():
-    """`krepis.spot_bootstrap` had ZERO call sites until 2026-08-14 and two by
-    the end of that day (`nousergon-data`, `crucible-predictor`). Every
-    capability below is additive, and this is the assertion that says so in
-    BYTES rather than in a changelog: the golden was produced by this module as
-    it stood before the extension.
+    """Every capability below is additive: without it the rendered script has the
+    same BYTES as the golden.
     """
     assert render_bootstrap(_pre_extension_spec()) == _GOLDEN.read_text()
 
@@ -129,8 +116,7 @@ def test_a_spec_written_before_the_extension_renders_byte_identically():
 
 def test_the_deadman_is_armed_before_anything_that_can_fail():
     """A bootstrap that dies before arming its cap leaves a box with no
-    watchdog, no marker and no ceiling — measured 2026-07-28 as 11 ci-watch
-    plus 1 sf-watch boxes alive with dead charters."""
+    watchdog, no marker and no ceiling."""
     script = render_bootstrap(_overseer_spec())
     deadman = script.index("--unit=ci-watch-deadman")
     for later in ("--unit=ci-watch-hard-timeout", "exec > >(tee", "get_secret()"):
@@ -139,9 +125,8 @@ def test_the_deadman_is_armed_before_anything_that_can_fail():
 
 def test_the_deadman_does_not_replace_the_hard_cap_or_the_liveness_watchdog():
     """Three guarantees, three different questions: the box was abandoned
-    before the cap armed / the workload hung / the SSM agent died. Each fork
-    the fleet has shipped carried some subset and was uncovered against the
-    others' failure mode."""
+    before the cap armed / the workload hung / the SSM agent died. None of them
+    covers another's failure mode."""
     script = render_bootstrap(_overseer_spec())
     assert "--unit=ci-watch-deadman" in script
     assert "--unit=ci-watch-hard-timeout" in script
@@ -168,10 +153,8 @@ def test_the_deadman_warns_rather_than_aborting_when_it_cannot_arm():
 
 
 def test_no_terminating_timer_kills_silently_when_there_is_a_run_log():
-    """The defect this closes: four of the seven Overseer bootstraps armed
-    their watchdog straight at `/sbin/shutdown -h now`, so a watchdog kill was
-    indistinguishable from a clean exit — and every one of the four HAD a run
-    log it could have stamped.
+    """A watchdog aimed straight at `/sbin/shutdown -h now` makes a watchdog kill
+    indistinguishable from a clean exit.
 
     Derived, not enumerated: every `systemd-run` line in the render is checked,
     so a timer added later cannot reintroduce the gap by being new.
@@ -248,8 +231,7 @@ def test_a_record_hook_alone_is_enough_to_route_every_timer():
 def test_the_run_log_is_flushed_before_it_is_read():
     """`tee` behind a process substitution holds bytes in a pipe. A size check
     read at trap time is FALSE on a file that is non-empty milliseconds later,
-    which is how the previous guard skipped every upload while reporting
-    nothing (alpha-engine-config-I5512)."""
+    so a guard on the size would skip the upload and report nothing."""
     script = render_bootstrap(_overseer_spec())
     ship = script.split("_ship_run_log() {", 1)[1].split("\n}", 1)[0]
     assert ship.index("_flush_run_log") < ship.index("-s /var/log/ci-watch-run.log")
@@ -285,11 +267,9 @@ def test_a_signal_death_ships_the_log_too():
 
 
 def test_a_config_runner_shaped_workload_gets_a_log_and_a_kill_record():
-    """The second named defect of alpha-engine-config-I7374:
-    `config_runner_spot_bootstrap.sh` ships NO run log and writes NO run record,
-    so when it fails there is nothing to read — its only output is an SSM
-    invocation that truncates and expires. A NON-AGENT workload, with no proxy
-    and no privilege drop, must still get both.
+    """A NON-AGENT workload, with no proxy and no privilege drop, must still ship
+    a run log and write a run record. Otherwise its only output is an SSM
+    invocation that truncates and expires.
     """
     spec = SpotBootstrapSpec(
         checkout="/home/ec2-user/alpha-engine-config",
@@ -309,7 +289,7 @@ def test_a_config_runner_shaped_workload_gets_a_log_and_a_kill_record():
     assert "config-runner-record-kill deadman" in script
 
 
-# ── 3a. Run-log gzip option (alpha-engine-config-I11359) ─────────────────
+# ── 3a. Run-log gzip option ──────────────────────────────────────────────
 
 
 def test_gzip_defaults_off_so_existing_callers_render_unchanged():
@@ -539,7 +519,7 @@ def test_the_workload_runs_as_a_non_root_user_with_a_named_env():
 
 def test_a_secret_never_crosses_the_boundary_in_argv():
     """`runuser -- env NAME=VALUE` is world-readable in /proc for the life of
-    the process (alpha-engine-config-I4949/I4956)."""
+    the process."""
     script = render_bootstrap(_overseer_spec())
     drop = script.split("runuser -u ec2-user", 1)[1]
     assert "GH_TOKEN=" not in drop
@@ -579,8 +559,7 @@ def test_the_checkout_is_handed_to_the_run_user_before_the_drop():
 
 
 def test_no_clone_mode_asserts_the_checkout_rather_than_assuming_it():
-    """Six of the seven Overseer bootstraps derive a repo root from `$0` and
-    trust it. A dispatcher prelude that half-failed leaves a directory that
+    """A repo root derived from `$0` can't be trusted. A dispatcher prelude that half-failed leaves a directory that
     exists and is not a checkout, which is indistinguishable from success to a
     `dirname $0` — and the workload then dies on a missing file minutes later,
     in another process."""
@@ -610,7 +589,7 @@ def test_a_spec_without_a_checkout_is_refused():
 def test_the_exit_trap_defers_the_shutdown_so_ssm_can_report_first():
     """Shutting down immediately races the SSM agent's final-status callback:
     when shutdown wins, a command that genuinely succeeded is reported
-    Failed/Undeliverable (alpha-engine-config#1472). Sleeping does NOT fix it —
+    Failed/Undeliverable. Sleeping does NOT fix it:
     the agent only starts the callback after the monitored process exits, so a
     blocking sleep merely delays when the race begins."""
     script = render_bootstrap(_overseer_spec())
@@ -730,9 +709,8 @@ def _table_file(tmp_path, suffix=".json"):
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml"])
 def test_a_workload_table_renders_every_row_through_one_procedure(tmp_path, suffix):
-    """The Overseer's rival unification is a `case "$PLAYBOOK"` in Bash, whose
-    per-playbook differences cannot be asserted without a live spot. Here they
-    are rows, and a row cannot fork a procedure."""
+    """The differences between workloads are rows of a table, and a row cannot
+    fork a procedure."""
     table = load_workloads(_table_file(tmp_path, suffix))
     assert sorted(table) == ["ci-watch", "config-runner"]
     for name, spec in table.items():
@@ -781,12 +759,10 @@ def test_a_table_without_workloads_is_refused(tmp_path):
 
 def test_the_renderer_knows_no_workload_names():
     """The procedure lives here; the table lives with the consumer. A playbook
-    name in the renderer's CODE is the fork starting again.
+    name in the renderer's CODE is a fork.
 
-    Docstrings and comments are stripped first, on purpose: the rationale for
-    several of these blocks IS an incident on a named lane, and a check that
-    forbade naming it would forbid explaining why the block exists — the same
-    mistake `_strip_comments` exists to avoid in the fork detector.
+    Docstrings and comments are stripped first: they may explain why a block
+    exists.
     """
     import ast
 
@@ -840,14 +816,11 @@ def test_cli_requires_both_spec_file_and_workload(tmp_path):
 
 
 class TestEveryCapabilityIsNew:
-    """Evidence that each capability FAILS against the pre-extension module.
+    """Evidence that each capability is ABSENT without its field.
 
-    `tests/golden/pre_extension_bootstrap.sh` was rendered by this module as it
-    stood at `origin/main` before alpha-engine-config-I7374, from
+    `tests/golden/pre_extension_bootstrap.sh` is the script of
     `_pre_extension_spec()`. Every marker below is absent there and present once
-    the corresponding field is declared — so "the extension added this" is
-    measured against the previous implementation rather than asserted about the
-    current one.
+    the corresponding field is declared.
     """
 
     MARKERS = {
@@ -874,7 +847,7 @@ class TestEveryCapabilityIsNew:
         assert marker in render_bootstrap(_overseer_spec()), capability
 
 
-# ── 10. Pre-exec hook (alpha-engine-config-I8131) ─────────────────────────
+# ── 10. Pre-exec hook ─────────────────────────────────────────────────────
 
 _PRE_EXEC_MARKER = "# spec.pre_exec_hook"
 _HOOK = 'install -d -o ec2-user "$HOME/.workload-venv" && touch /tmp/pre-exec-ran'

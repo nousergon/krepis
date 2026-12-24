@@ -1,16 +1,12 @@
 """
 Unit tests for ``krepis.ssm_log_capture``.
 
-Pins the institutional-chokepoint contract that the 8 Saturday-SF spot
-states + the weekday + EOD SF MorningEnrich states will rely on after
-the 2026-05-22 lift from inline-bash-trap to lib CLI:
-
 * inner exit code propagates verbatim
 * stdout AND stderr are tee'd to the local log file AND the parent
   stdout (the SSM script-line-output that lands in CloudWatch /
   StandardOutputContent up to the 24KB cap)
 * S3 upload happens regardless of inner exit status (success OR failure)
-* S3 upload failure is swallowed (logged at WARNING) — the SF Catch must
+* S3 upload failure is swallowed (logged at WARNING): the caller must
   see the true inner exit, not a secondary log-capture failure that
   would mask it
 * subprocess setup failure (binary not found, etc.) returns 127 and
@@ -303,7 +299,7 @@ class TestModuleEntrypoint:
 
 
 class TestFormatSubprocessFailure:
-    """§116 rule 4 "no naked rc" chokepoint — :func:`format_subprocess_failure`."""
+    """No naked exit code: :func:`format_subprocess_failure`."""
 
     def test_includes_step_name(self):
         msg = ssm_log_capture.format_subprocess_failure(
@@ -343,7 +339,7 @@ class TestFormatSubprocessFailure:
 
 
 class TestCorrelationIdResolution:
-    """§116 rule 6 correlation-id resolution — :func:`_resolve_correlation_id`."""
+    """Correlation-id resolution: :func:`_resolve_correlation_id`."""
 
     def test_cli_arg_takes_precedence(self):
         result = ssm_log_capture._resolve_correlation_id("cli-token-abc")
@@ -395,7 +391,7 @@ class TestExitKeyWithCorrelationId:
 
 
 class TestFailureMessageOnNonZeroExit:
-    """``run()`` prints a formatted failure message on non-zero exit (§116 rule 4)."""
+    """``run()`` prints a formatted failure message on non-zero exit."""
 
     def test_formatted_failure_on_nonzero(self, isolated_logfile, fake_boto3, capsys):
         fake, _ = fake_boto3
@@ -469,10 +465,9 @@ class TestCorrelationIdInLogAndKey:
 
 
 class TestCliCorrelationIdAutoGeneration:
-    """§116 rule 6 chokepoint degrades gracefully (config#4223): with neither
-    --correlation-id nor $RUN_TOKEN, the CLI auto-generates an id (best-effort
-    $SSM_COMMAND_ID, else uuid4) and logs a WARNING instead of refusing to run
-    — a hard failure is what killed the 2026-07-25 weekly SF mid-execution."""
+    """With neither --correlation-id nor $RUN_TOKEN, the CLI generates an id
+    (best-effort $SSM_COMMAND_ID, else uuid4) and logs a WARNING instead of
+    refusing to run: a missing id must not kill the workload."""
 
     def test_missing_correlation_id_auto_generates_and_runs(
         self, isolated_logfile, fake_boto3, monkeypatch
@@ -597,20 +592,12 @@ class TestStepNameInCli:
 
 class TestCorrelationIdReachesTheChild:
     """The resolved correlation id must be exported to the inner command as
-    ``$RUN_TOKEN`` (alpha-engine-config-I5956).
+    ``$RUN_TOKEN``.
 
-    Resolution reads env -> CLI. Without this export the reverse direction
-    does not exist, so a correlation id supplied as a CLI flag names only the
+    Without this export a correlation id supplied as a CLI flag names only the
     parent's own log. A launcher that then dispatches nested work to a second
-    box reads ``$RUN_TOKEN``, finds it unset, and mints its own id — which is
-    what happened on 2026-07-31: the whole PredictorTraining branch shipped
-    under a fabricated ``spot-reference-20260731`` and its failure was
-    unfindable by the execution that owned it.
-
-    Reverting ``_child_env`` to the pre-fix
-    ``env=env if env is not None else os.environ.copy()`` makes
-    ``test_cli_correlation_id_is_visible_to_the_child`` fail — the guard is
-    demonstrated failing, per overseer-policy invariant 13.
+    box finds ``$RUN_TOKEN`` unset and mints its own id, and the nested logs
+    can't be found from the execution that owns them.
     """
 
     ECHO_RUN_TOKEN = [
@@ -622,7 +609,7 @@ class TestCorrelationIdReachesTheChild:
     def test_cli_correlation_id_is_visible_to_the_child(
         self, isolated_logfile, fake_boto3, monkeypatch
     ):
-        """THE REGRESSION: passed by flag, read by the child from the env."""
+        """Passed by flag, read by the child from the env."""
         monkeypatch.delenv(ssm_log_capture.CORRELATION_ID_ENV_VAR, raising=False)
         fake, _ = fake_boto3
         with patch.dict("sys.modules", {"boto3": fake}):
@@ -650,8 +637,7 @@ class TestCorrelationIdReachesTheChild:
     def test_cli_arg_wins_over_env_for_the_child_too(
         self, isolated_logfile, fake_boto3, monkeypatch
     ):
-        """The child must see the SAME id the parent's log and S3 key carry —
-        otherwise parent and nested logs disagree, which is the bug."""
+        """The child must see the SAME id the parent's log and S3 key carry."""
         monkeypatch.setenv(ssm_log_capture.CORRELATION_ID_ENV_VAR, "stale-env-value")
         fake, _ = fake_boto3
         with patch.dict("sys.modules", {"boto3": fake}):
@@ -720,16 +706,8 @@ class TestChildEnvUnit:
 class TestFailureMessageNamesTheCause:
     """The last line of a failing run is the exit path, not the cause.
 
-    2026-08-11, weekly SF `ed3c8b3d`: DataPhase1 logged
-
-        ERROR [data-collector] historical_constituents phase failed: No
-        'Selected changes to the list' table found ...
-
-    at 22:05, ran on for fifteen more minutes, and exited with `failed to
-    run commands: exit status 1` as its last line. That last line is what
-    the failure message carried, and what reached the Telegram alert and the
-    SF `cause` field was a git-fetch banner. Diagnosing it took a manual
-    `aws s3 cp` of the whole log (alpha-engine-config-I6945).
+    A process can log an ERROR, run on for minutes, and end with an unrelated
+    line. The failure message must carry the ERROR.
     """
 
     _CAUSE = (
@@ -797,21 +775,12 @@ class TestFailureMessageNamesTheCause:
 
 
 class TestResourceKillClassification:
-    """alpha-engine-config-I7258: an OOM or timeout is a HARD FAIL, NAMED as a
-    resource kill in what the operator reads (Brian's 2026-08-13 ruling) —
-    never folded into a generic "failed" message alongside an application
-    logic error.
+    """An OOM or timeout is a hard failure, NAMED as a resource kill in what the
+    operator reads, never folded into a generic "failed" message alongside an
+    application logic error.
 
-    Measured 2026-08-13, `watch-rerun-2026-08-13-2` / `EvaluatorDiagnostics`:
-    a process SIGKILLed by the kernel OOM path on a 4GB c5.large produced
-
-        ERROR: evaluate.py failed. Spot run marked FAILED.
-        (last output: Instance terminated; S3 staging cleaned.)
-
-    — no "OOM", "Killed", "memory", or exit signal anywhere in it, because
-    (a) rc=137 was never classified and (b) the cleanup trap's own terminal
-    echo ("Instance terminated; S3 staging cleaned.") is the ALWAYS-last
-    line on every exit path and was never distinguished from a real cause.
+    A launcher's cleanup trap prints its own line last on every exit path, so
+    the last output line never names the kill.
     """
 
     _KILL_LINE = (
@@ -821,15 +790,10 @@ class TestResourceKillClassification:
     _TRAP_LINE = "Instance terminated; S3 staging cleaned."
 
     def test_pre_fix_rc137_was_never_named_a_resource_kill(self):
-        """Documents the exact pre-fix defect this issue reports.
+        """The message for rc=137 names the kill also without a ``kill_line``.
 
-        Reproduces the observed message shape verbatim (rc=137, a generic
-        cause_line, the trap's line as last_output_line, no kill_line
-        threaded through) and shows what the OLD single-bucket cause
-        scanner produced: nothing that says OOM/Killed/resource kill.
-        This class of call (no ``kill_line`` argument) is exactly what
-        every existing caller passed before this fix — the assertion
-        below is what SHOULD be true, and failed against krepis <0.60.0.
+        The cause line is generic and the last output line is the cleanup
+        trap's, so nothing but the exit code says OOM.
         """
         msg = ssm_log_capture.format_subprocess_failure(
             "evaluate.py",
@@ -864,9 +828,8 @@ class TestResourceKillClassification:
         assert "RESOURCE KILL (TIMEOUT)" in msg
 
     def test_kill_line_alone_classifies_even_when_rc_was_laundered_to_one(self):
-        # The exact failure mode: an intermediate `if ! cmd; then exit 1;
-        # fi` collapsed the real 137 down to a bare 1 before this layer
-        # ever saw it — but the kernel's own "Killed" message survived in
+        # An intermediate `if ! cmd; then exit 1; fi` collapsed the real 137
+        # down to a bare 1, but the kernel's own "Killed" message survived in
         # the captured output.
         msg = ssm_log_capture.format_subprocess_failure(
             "evaluate.py", returncode=1,
@@ -877,7 +840,7 @@ class TestResourceKillClassification:
         assert self._KILL_LINE in msg
 
     def test_kill_line_leads_over_a_later_generic_cause_line(self):
-        # The real regression: a later, more generic ERROR-shaped line
+        # A later, more generic ERROR-shaped line
         # (an SSM transport's own "terminal status=Failed") must not
         # out-compete the one line that actually names the kill.
         msg = ssm_log_capture.format_subprocess_failure(
@@ -930,9 +893,7 @@ class TestResourceKillClassification:
 class TestResourceKillThroughTheRealFormattingPath:
     """Drives a DELIBERATELY OOM-killed (SIGKILL) real subprocess through
     :func:`ssm_log_capture.run` end to end and asserts the operator-visible
-    stderr message names the resource kill. This is the acceptance test
-    for alpha-engine-config-I7258 — it exercises the real capture/scan/
-    format path, not a hand-built ``format_subprocess_failure`` call.
+    stderr message names the resource kill.
     """
 
     def test_a_sigkilled_child_is_named_a_resource_kill_in_the_real_output(
@@ -966,9 +927,8 @@ class TestResourceKillThroughTheRealFormattingPath:
 
 
 # A child that leaks a background descendant holding the inherited stdout pipe,
-# prints, and then exits non-zero. This is `spot_predictor_training.sh` in
-# miniature: `_heartbeat_start` backgrounds a process, the next step fails, and
-# the failure path never stops it (alpha-engine-config-I6948).
+# prints, and then exits non-zero: for example a launcher that starts a
+# heartbeat and doesn't stop it on the failure path.
 _LEAKS_A_BACKGROUND_HOLDER = (
     "import subprocess, sys\n"
     # Inherits this process's stdout — i.e. the capture pipe's write end.
@@ -984,16 +944,10 @@ _EXITS_CLEANLY = "import sys; print('all done'); sys.exit(0)\n"
 class TestOrphanHoldoverDoesNotHangTheCapture:
     """A leaked background process must not outlive the capture.
 
-    Regression pin for alpha-engine-config-I6948. `run()` used to read the
-    child's stdout until EOF, and EOF needs EVERY write-end holder to close.
-    One leaked `krepis.heartbeat emit ... &` therefore held the pipe open after
-    the workload had already failed, and the SSM command ran to its full
-    `executionTimeout` before being SIGKILLed — `ResponseCode 137`, no log
-    shipped, and a 142-second failure reported as a 90-minute overrun.
-
-    Measured on ne-weekly-freshness-pipeline/watch-rerun-2026-08-10-9,
-    2026-08-11: PredictorTraining entered 15:22:14 PT, smoke failed 15:24:36,
-    SSM killed the command at 16:52:14 (5400s exactly).
+    EOF on the child's stdout needs EVERY write-end holder to close. A leaked
+    `krepis.heartbeat emit ... &` would hold the pipe open after the workload
+    has already failed, and the SSM command would run to its full
+    `executionTimeout`.
     """
 
     @pytest.fixture(autouse=True)
@@ -1055,7 +1009,7 @@ class TestOrphanHoldoverDoesNotHangTheCapture:
         self, isolated_logfile, fake_boto3, capfd
     ):
         # The orphan is the exit path; the ImportError is the cause. A reader
-        # given only the exit path debugs the wrong thing (config-I6945).
+        # given only the exit path debugs the wrong thing.
         fake, _ = fake_boto3
         with patch.dict("sys.modules", {"boto3": fake}):
             ssm_log_capture.run(
@@ -1094,10 +1048,8 @@ class TestOrphanHoldoverDoesNotHangTheCapture:
 
 
 class TestOrphanBreakerDoesNotDisturbTheNormalPath:
-    """The breaker must cost nothing when there is no orphan.
-
-    A hang-breaker that fires on healthy runs would truncate every log in the
-    fleet, so both directions are pinned.
+    """The breaker must cost nothing when there is no orphan: one that fires on
+    healthy runs would truncate their logs.
     """
 
     def test_clean_exit_returns_immediately_without_spending_the_drain_budget(

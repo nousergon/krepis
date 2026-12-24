@@ -180,7 +180,7 @@ class TestContentHashParity:
         assert content_hash(msgs) == expected
 
 
-# ── projection from an llm_trace.v1 row (alpha-engine-config-I12312) ───────
+# ── projection from an llm_trace.v1 row ─────────────────────────────────────
 
 _T0 = datetime(2026, 10, 31, 9, 0, 0, tzinfo=timezone.utc)
 _T1 = datetime(2026, 10, 31, 9, 0, 1, 250000, tzinfo=timezone.utc)

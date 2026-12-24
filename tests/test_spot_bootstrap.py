@@ -1,18 +1,8 @@
-"""The three defects that cost three weekly runs, asserted (config-I6922).
+"""The rendered bootstrap script, asserted as a string.
 
-`krepis.spot_bootstrap` exists because the same Bash heredoc lived in two
-repos and diverged. On 2026-08-11 `ne-weekly-freshness-pipeline` failed three
-times running, each on a different defect inside that one script, each
-invisible until the previous was fixed:
-
-    run 5   rc=137 at PT5M0.0s      systemctl blocked on a Type=oneshot unit
-    run 6   python3.12 not found    the script asserted an absent interpreter
-    run 7   fatal: repository ''    an interpolated var that was never exported
-
-Two of the three had already been fixed in the other repo's copy, 16 and 23
-hours earlier. These tests are what makes a fourth port unnecessary: the
-defects are properties of the rendered string, so they fail here in
-milliseconds instead of on a live spot in three hours.
+A defect of the script otherwise shows only on a live instance. The main ones:
+systemctl blocks on a Type=oneshot unit, the script asserts an interpreter that
+the image doesn't ship, or it interpolates a variable that was never exported.
 """
 
 from __future__ import annotations
@@ -76,8 +66,8 @@ def test_enabling_the_watchdog_is_time_bounded_and_says_why_on_failure():
 
 
 def test_the_interpreter_is_installed_before_it_is_asserted():
-    """Order is the defect. Asserting first is a precondition on an AMI we
-    do not build; the AL2023 spot image does not ship python3.12."""
+    """Order matters. The AL2023 image does not ship python3.12, so the script
+    installs it before it asserts it."""
     script = render_bootstrap(_spec())
     install = script.index("dnf install")
     assert_at = script.index("not found after dnf install")
@@ -258,18 +248,15 @@ def test_cli_render_deps_emits_the_deps_script(capsys):
     assert "cd /home/ec2-user/data" in out
 
 
-# ── Parity with the two live Bash copies ─────────────────────────────────
+# ── Parity with the live Bash copies ─────────────────────────────────────
 #
-# The cutover only holds if the rendered script does what the copies it
-# replaces do. These read the live files from sibling checkouts.
+# The rendered script must do what the copies it replaces do. These tests
+# read the live files from sibling checkouts.
 #
-# alpha-engine-config-I7619: a bare `pytest.skip` on absence is a SILENT
-# GREEN on every CI run forever — CI never has the fleet checked out, so
-# this parity guard would report success while never once executing. `CI`
-# is asserted present and the sibling absent is now a hard failure there;
-# a dev laptop without the sibling checked out still gets a named skip.
-# `FLEET_DIR` lets CI provision an explicit fleet root instead of relying
-# on `Path.home() / "Development"`.
+# In CI an absent sibling is a hard failure: a skip there would report success
+# while never once executing. Without `CI` it is a named skip. `FLEET_DIR`
+# names the directory with the checkouts instead of
+# `Path.home() / "Development"`.
 
 import os  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -325,17 +312,10 @@ def test_the_rendered_script_carries_every_hardening_the_live_copy_has(repo: str
 
 
 def test_the_live_copies_no_longer_carry_the_defects_this_module_encodes():
-    """Both Bash copies were fixed on 2026-08-11. If either regresses before
-    the cutover completes, this is where it shows — the module is not the
-    only thing that has to stay correct while two implementations coexist.
-
-    nousergon-data has since finished the consolidation (config-I7372,
-    config-I6922): its copy no longer carries an inline bootstrap/deps
-    duplicate at all — it calls ``python -m krepis.spot_bootstrap render`` /
-    ``render-deps`` at runtime, so none of the original defects (oneshot
-    watchdog, missing dnf install) can recur there by construction. The
-    inline-defect assertions only still apply to a copy that still carries
-    its own duplicate logic (crucible-predictor, as of this writing).
+    """A copy that still carries its own inline bootstrap must have the fixes
+    too. A copy that calls ``python -m krepis.spot_bootstrap render`` /
+    ``render-deps`` at runtime can't have the defects, so the assertions apply
+    only to a copy with duplicate logic.
     """
     for repo, path in _COPIES.items():
         _require_live_copy(repo, path)
@@ -375,7 +355,7 @@ def test_cli_json_mode_emits_a_parseable_envelope(capsys):
     assert "Type=simple" in payload["script"]
 
 
-# ── Run 12: the deps step that discarded the evidence (config-I6949) ─────
+# ── The deps step must keep the evidence ────────────────────────────────
 
 
 def test_install_deps_does_not_pipe_the_install_through_tail():
@@ -410,14 +390,7 @@ def test_install_deps_FAILS_on_a_dropped_extra_rather_than_only_reporting_it():
 
     pip emits `WARNING: ... does not provide the extra` on a SUCCESSFUL exit,
     so a step that only greps it passes, and the failure lands later as an
-    ImportError in a different process with the install log gone. That is
-    exactly how config#6963 reached production (`ModuleNotFoundError: No module
-    named 'flow_doctor'` out of krepis.logging.setup_logging).
-
-    The predictor's `_spot_common.sh` already carried this hard-fail; this
-    renderer did not, which made the fleet copy WEAKER than the consumer it is
-    meant to replace. config-I6922: a consumer cannot be migrated onto a shared
-    implementation that drops behaviour it already has.
+    ImportError in a different process with the install log gone.
     """
     deps = render_install_deps(_spec())
     extra_guard = deps.split("does not provide the extra", 1)[1]
@@ -439,16 +412,11 @@ def test_install_deps_keeps_pip_check_non_fatal():
     assert "||" in tail.splitlines()[0] or "WARNING" in tail
 
 
-# ── The superset the forks needed (config-I4992 / I6922 phase 2) ─────────
-#
-# Three capabilities existed only in a fork, and each was a reason that fork
-# stayed forked. `shared-code-policy` §3.1: prove the destination is a
-# SUPERSET before closing a fork, or the consolidation un-ships the losing
-# copy's behaviour.
+# ── Optional capabilities ───────────────────────────────────────────────
 
 
 def test_a_hard_runtime_cap_is_rendered_when_asked():
-    """`crucible-backtester`'s fork capped runtime and nothing else did."""
+    """The renderer can cap the runtime."""
     script = render_bootstrap(_spec(max_runtime_seconds=7200))
     assert "systemd-run --on-active=7200" in script
     assert "shutdown -h now" in script
@@ -590,12 +558,9 @@ def _write(tmp_path, rel: str, body: str) -> Path:
 
 
 def test_the_detector_finds_a_fork_that_shares_no_marker_with_the_others(tmp_path):
-    """The measured miss, reproduced.
-
-    `crucible-backtester`'s copy was invisible to the fleet sweep because the
-    sweep grepped for `ec2-spot-watchdog` and that copy had never adopted the
-    unit. Its actual content — a transient timer, an interpreter install, a
-    clone — is what identifies it.
+    """A copy is identified by its content (a transient timer, an interpreter
+    install, a clone), not by the name of a unit that it may never have
+    adopted.
     """
     _write(tmp_path, "infrastructure/_spot_common.sh", """
 systemd-run --on-active=${MAX_RUNTIME_SECONDS} --unit=alpha-engine-watchdog /sbin/shutdown -h now
@@ -640,12 +605,10 @@ def test_one_category_alone_is_not_a_bootstrap(tmp_path):
 
 
 def test_supervising_a_box_somebody_else_provisioned_is_not_a_bootstrap(tmp_path):
-    """The measured false positive, pinned.
-
-    `nousergon-data/infrastructure/preflight_sweep.sh` arms a hard-timeout
-    timer on an already-running box. Counting `systemd-run --on-active` and
-    the `shutdown -h now` it invokes as two independent signatures made one
-    act look like two and flagged it. A false positive earns the detector an
+    """A script that arms a hard-timeout timer on an already-running box is not a
+    bootstrap. Counting `systemd-run --on-active` and
+    the `shutdown -h now` it invokes as two independent signatures would make one
+    act look like two. A false positive earns the detector an
     exemption list, and an exemption list is where the next real fork hides —
     so the categories exist to keep the list empty.
     """
@@ -693,13 +656,12 @@ git clone https://x/y.git /home/ec2-user/y
 
 
 def test_a_comment_naming_the_module_does_not_clear_a_fork(tmp_path):
-    """The measured false negative, pinned.
+    """A comment that names the module is not an adoption.
 
-    Both surviving `_spot_common.sh` forks carry a comment reading "The fleet
-    copy is krepis.spot_bootstrap.render_install_deps; keep the two in step."
-    The first cut of this scan matched the module NAME and therefore cleared
-    the two files it was written to find — a detector reporting green on its
-    own subject. Adoption is an invocation.
+    A copy can carry a comment that points to
+    krepis.spot_bootstrap.render_install_deps. A scan that matches the module
+    NAME would clear exactly the files it has to find. Adoption is an
+    invocation.
     """
     _write(tmp_path, "infrastructure/_spot_common.sh", """
 # The fleet copy is krepis.spot_bootstrap.render_install_deps; keep the two in
@@ -722,14 +684,11 @@ echo hi
     assert scan_for_inline_bootstraps(tmp_path) == []
 
 
-# ── I7378: the clear is regional, not file-level ─────────────────────────────
+# ── The clear is regional, not file-level ───────────────────────────────────
 #
-# `_DELEGATES` used to clear the WHOLE FILE on a match (`continue` before any
-# signature was evaluated) — every file that adopted the cutover this scanner
-# exists to enforce became permanently exempt from it, delegate invocation or
-# not. The corpus shape below (render call via backslash-continued flags,
-# `aws ssm send-command` on its own line, a heredoc-restated fork after it) is
-# the real shape every post-alpha-engine-config-I7372 launcher takes.
+# A delegate invocation must not exempt the WHOLE FILE. The corpus shape below
+# (render call via backslash-continued flags, `aws ssm send-command` on its own
+# line, a heredoc-restated fork after it) is the shape of a real launcher.
 
 
 def test_a_file_that_delegates_AND_still_carries_a_heredoc_fork_is_a_finding(tmp_path):
@@ -770,11 +729,10 @@ git clone https://x/y.git /home/ec2-user/y
     assert [f.path.name for f in found] == ["rogue.sh"]
 
 
-# ── Per-execution code pin (alpha-engine-config-I11570) ──────────────────────
+# ── Per-execution code pin ──────────────────────────────────────────────────
 #
-# A clone at `--branch main` resolves main when the box boots. The weekly data
-# collection boots one box per workload, and a retry boots another, so one
-# execution ran two nousergon-data SHAs. `pin_sha` makes the launcher's choice
+# A clone at `--branch main` resolves main when the box boots, so two boxes of
+# one execution can run two SHAs. `pin_sha` makes the launcher's choice
 # the bootstrap's contract, and these tests execute the rendered clone block
 # against a real local repository rather than only grepping its text.
 

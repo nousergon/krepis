@@ -1,15 +1,11 @@
 """``krepis[anthropic]`` and ``krepis[openai]`` pin their SDK EXACTLY, never with a floor.
 
-alpha-engine-config-I15858 (decision card
-cmsg_01N3B1WSaV2QaHy37cD37vyxUYHBWs8Rdw43W9xdquTskM) for ``anthropic``, and
-alpha-engine-config-I14953 for ``openai``: a shared krepis venv that keeps an
-exact version for every distribution, and must not name a provider SDK
-itself, names only ``krepis[<extra>]==<version>``. Each extra is then the
-single place its SDK version is declared. A floor (the old ``anthropic>=0.40``
-or ``openai>=1.40``) would let a fresh venv build resolve an SDK version nobody
-reviewed, and the venv's exact-pin check refuses to install it.
+A shared venv that keeps an exact version for every distribution names only
+``krepis[<extra>]==<version>``, so each extra is the single place its SDK
+version is declared. A floor would let a fresh venv build resolve an SDK version
+nobody reviewed, and the venv's exact-pin check refuses to install it.
 
-Reads the live ``pyproject.toml`` with a regex (the stdlib-free convention of
+Reads the live ``pyproject.toml`` with a regex (the convention of
 ``tests/test_flow_doctor_extra_no_anthropic.py``), so the guard follows the
 file rather than a copy of it.
 """

@@ -1,8 +1,7 @@
-"""A rehearsal's bookkeeping never lands at a live key (alpha-engine-config-I12351).
+"""A rehearsal's bookkeeping never lands at a live key.
 
-`rehearsal-2026-10-16-2` wrote 19 live ``_stage_coverage/<date>/<Stage>.json``
-verdicts and six live ``ops/checks/ae-rss-*/latest.json`` console rows. These
-tests pin the two chokepoints that wrote them, plus the pure helper both use.
+These tests pin the two places that write such records, plus the pure helper
+both use.
 """
 
 from __future__ import annotations

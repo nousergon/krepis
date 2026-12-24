@@ -1,24 +1,14 @@
 """The DLP ruleset ships INSIDE krepis, so no execution context can lack it.
 
-Why this file exists
---------------------
-``krepis.session_dlp`` is the in-process DLP tier — the only outbound-content
+``krepis.session_dlp`` is the in-process DLP tier, the only outbound-content
 control on any path that cannot reach the localhost egress proxy (Lambda,
-ephemeral EC2 spot boxes, CI runners; ``alpha-engine-config-I4927``). It is
-fail-closed by design, so an absent ruleset does not degrade the control, it
-stops every outbound LLM call in that context.
+ephemeral EC2 spot boxes, CI runners). It is fail-closed by design, so an absent
+ruleset does not degrade the control, it stops every outbound LLM call in that
+context.
 
-Until 2026-09-09 the ruleset was resolved only from ``$KREPIS_GITLEAKS_DIR`` or
-an ``/opt/*-llm-routing`` directory an operator had to provision per substrate.
-Four substrates were filed as missing it and none were fixed
-(``alpha-engine-config-I7913`` laptop, ``-I7719`` CI runner, ``-I9972``
-crucible-v2 spot box, ``-I9407`` backtester tests); a fifth — the
-data-collector flow-doctor diagnosis path, on ephemeral EC2 data boxes — ran
-broken for 27 days with the failure text visible only inside alert bodies.
-
-These tests hold the property that makes that class unrepeatable: the ruleset
-is package data, it is reachable through the installed package, and the
-resolver ends at it rather than at a path that may not exist.
+These tests pin that the ruleset is package data, that it is reachable through
+the installed package, and that the resolver ends at it rather than at a path
+that may not exist.
 """
 
 from __future__ import annotations
@@ -43,9 +33,8 @@ class TestPackagedRuleset:
         """gitleaks resolves ``[extend].path`` against the PROCESS CWD.
 
         The scan runs with ``cwd=GITLEAKS_DIR``, so the extend target must sit
-        in the same directory. A chain that resolves only from a checkout is
-        the exact condition that took the dashboard box's egress to zero
-        (alpha-engine-config-I4451 / -I4471 / -I8267).
+        in the same directory. A chain that resolves only from a checkout stops
+        all egress on an installed host.
         """
         d = session_dlp.packaged_gitleaks_dir()
         assert session_dlp._verify_gitleaks_config_chain_at(d) is None
@@ -117,11 +106,9 @@ class TestPreflight:
         assert pf.ruleset_matches_packaged is True
 
     def test_administratively_disabled_is_not_ready(self, monkeypatch):
-        """``KREPIS_DLP_DISABLED`` must never read as a healthy control.
-
-        alpha-engine-config-I10001: a process with the fleet's only
-        Lambda-path DLP control switched off is otherwise indistinguishable
-        from one scanning cleanly.
+        """``KREPIS_DLP_DISABLED`` must never read as a healthy control: a
+        process with DLP switched off must be distinguishable from one scanning
+        cleanly.
         """
         monkeypatch.setenv("KREPIS_DLP_DISABLED", "1")
         assert session_dlp.preflight().ready is False
@@ -129,11 +116,8 @@ class TestPreflight:
     def test_missing_binary_is_reported_as_not_ready_with_a_reason(
         self, monkeypatch
     ):
-        """The binary is the half krepis cannot ship, so it must be SAID.
-
-        Measured 2026-08-19 on the crucible-research thinktank spot box: a
-        whole run aborted on ``gitleaks binary not found on PATH``, discovered
-        by the run failing rather than by any readiness check.
+        """The binary is the half krepis cannot ship, so it must be SAID: a
+        readiness check finds its absence, not a failing run.
         """
         monkeypatch.setattr(session_dlp.shutil, "which", lambda _n: None)
         pf = session_dlp.preflight()
@@ -143,9 +127,8 @@ class TestPreflight:
     def test_chain_hash_changes_when_the_extended_ruleset_changes(self, tmp_path):
         """Hashing the entry file alone would read identical across two rulesets.
 
-        Every fleet-specific secret shape lives in the EXTENDED file, so a
-        signature blind to it cannot detect the divergence it exists to
-        report (alpha-engine-config-I9712).
+        The custom secret shapes live in the EXTENDED file, so a signature blind
+        to it cannot detect the divergence it exists to report.
         """
         d = tmp_path / "cfg"
         d.mkdir()

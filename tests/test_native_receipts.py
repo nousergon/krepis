@@ -63,9 +63,9 @@ def test_concurrent_workers_cannot_send_twice(tmp_path):
     m, path, _, _ = fixture(tmp_path)
     def claim(_):
         # The loser must wait out the winner's durable commit and then see the row
-        # already claimed. A 0.1 s busy timeout was shorter than one fsync'd commit on
-        # a loaded CI runner, so the loser's BEGIN IMMEDIATE raised "database is
-        # locked" before it ever read the claim (krepis#354 CI, 2026-12-08).
+        # already claimed. A busy timeout shorter than one fsync'd commit on a
+        # loaded machine makes the loser's BEGIN IMMEDIATE raise "database is
+        # locked" before it ever reads the claim.
         with connect(path, timeout=10) as db:
             try:
                 return m.ReceiptStore(db).claim(EXECUTION, 'thread', 'upstream.test')

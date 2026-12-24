@@ -76,7 +76,7 @@ def test_anthropic_level_sends_adaptive_thinking_and_an_effort():
         "high", {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}})
 
 
-# ── no level: the router's default, medium (Brian 2026-12-09) ────────────
+# ── no level: the router's default, medium ───────────────────────────────
 
 
 @pytest.mark.parametrize("block", [GEMINI, EFFORT])

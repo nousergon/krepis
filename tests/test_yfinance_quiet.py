@@ -1,10 +1,4 @@
-"""Cross-repo yfinance log-noise chokepoint (krepis.yfinance_quiet).
-
-Canonical primitive lifted from nousergon-data's in-repo
-``collectors/yfinance_quiet.py`` (extracted from metron_market_data.py when the
-config#1029 PCKM-storm bug class recurred through prices.py — 2026-06-19 PCAR).
-Toward nousergon/alpha-engine-config#1161.
-"""
+"""Tests for ``krepis.yfinance_quiet``."""
 
 from __future__ import annotations
 

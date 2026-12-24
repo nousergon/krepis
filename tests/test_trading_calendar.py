@@ -46,13 +46,12 @@ class TestIsTradingDay:
         assert is_trading_day(date(2026, 7, 2)) is True
 
     def test_national_day_of_mourning_2025_01_09(self):
-        """alpha-engine-config-I9998: NYSE was closed for President
-        Carter's National Day of Mourning; the table did not carry it."""
+        """NYSE was closed for President Carter's National Day of Mourning."""
         assert is_trading_day(date(2025, 1, 9)) is False
 
     def test_raises_past_calendar_coverage(self):
-        """alpha-engine-config-I9998 §2: the table must fail loud past its
-        verified range, not silently answer True for every weekday."""
+        """The table must fail loud past its verified range, not silently answer
+        True for every weekday."""
         past = NYSE_CALENDAR_COVERS_THROUGH + timedelta(days=1)
         with pytest.raises(TradingCalendarExpiredError) as exc_info:
             is_trading_day(past)
@@ -102,10 +101,8 @@ class TestEarlyCloses:
         assert date(2027, 12, 24) not in NYSE_EARLY_CLOSES
 
     def test_last_closed_trading_day_on_early_close_afternoon(self):
-        """alpha-engine-config-I9998 §3: at 14:00 ET on an early-close day
-        (day after Thanksgiving, closes 13:00) the session has already
-        closed. Measured against origin/main before the fix: returned
-        2026-11-25, two days early."""
+        """At 14:00 ET on an early-close day (day after Thanksgiving, closes
+        13:00) the session has already closed."""
         assert date(2026, 11, 27) in NYSE_EARLY_CLOSES
         at_2pm = datetime(2026, 11, 27, 14, 0, tzinfo=_ET)
         assert last_closed_trading_day(at_2pm) == date(2026, 11, 27)
@@ -209,11 +206,8 @@ def test_add_trading_days_table(eval_date, horizon, expected):
 
 
 class TestIsMarketHours:
-    """alpha-engine-config-I7111 — the session predicate lifted out of
-    ``crucible-executor/executor/market_hours.py``.
-
-    The boundary cases are the point: two live Step Functions pipelines gate
-    on this, and the postclose one is *triggered at* 16:00:0x ET.
+    """The session predicate. The boundary cases are the point: a caller can be
+    *triggered at* 16:00:0x ET.
     """
 
     # 2026-08-12 is a Wednesday and not an NYSE holiday.
@@ -242,7 +236,7 @@ class TestIsMarketHours:
         assert is_market_hours(datetime(2026, 8, 12, 8, 15, tzinfo=_ET)) is False
 
     def test_postclose_settlement_window_is_closed(self):
-        # Every observed eod-* execution start, 2026-07-08..2026-08-12.
+        # A job triggered at the close starts a few seconds after it.
         assert is_market_hours(datetime(2026, 8, 12, 16, 0, 4, tzinfo=_ET)) is False
         assert is_market_hours(datetime(2026, 8, 12, 16, 0, 56, tzinfo=_ET)) is False
 
@@ -291,19 +285,15 @@ class TestIsMarketHours:
         assert is_market_hours() is is_market_hours(datetime.now(_ET))
 
     def test_unused_holiday_import_is_the_single_table(self):
-        # The executor's duplicate copy is deleted in crucible-executor;
-        # this asserts the surviving table is the one this module owns.
+        # This asserts that the table is the one this module owns.
         assert date(2026, 11, 26) in NYSE_HOLIDAYS  # Thanksgiving
         assert is_market_hours(datetime(2026, 11, 26, 12, 0, tzinfo=_ET)) is False
 
 
 class TestCalendarLowerBound:
-    """The guard's missing half (alpha-engine-config-I10127).
-
-    `is_trading_day` raised past the table's END and answered freely before
-    its START, so every 2024 weekday read as a session — including Labor Day
-    2024, which failed a `crucible data.heal` backfill on 2026-09-07 with a
-    panel that correctly carried no rows for a closed market.
+    """`is_trading_day` must raise before the table's START as well as past its
+    END: outside the table every weekday would read as a session, holidays
+    included.
     """
 
     def test_labor_day_2024_is_not_a_trading_day(self):

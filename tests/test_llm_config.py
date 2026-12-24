@@ -208,16 +208,11 @@ class TestResolve:
 
 
 class TestInProcessLitellmProviderIsRefused:
-    """`provider="litellm"` selects the in-process LiteLLM Router, which calls
-    upstream providers directly from the consumer. A consumer naming it always
-    means "the model group", so the name is refused with a pointer rather than
-    honoured.
-
-    Live cost of not doing this (2026-08-08): morning-signal set the provider
-    on 2026-08-02 and every episode for six days aborted its primary on
-    `ModuleNotFoundError: No module named 'litellm'`, then silently aired on a
-    direct-provider fallback. The transport that name selects had never run
-    once, and nothing distinguished that from a provider outage.
+    """`provider="litellm"` would select the in-process LiteLLM Router, which
+    calls upstream providers directly from the consumer. A consumer naming it
+    always means "the model group", so the name is refused with a pointer. An
+    error at the first call instead would look like a provider outage to a
+    consumer with a fallback.
     """
 
     def test_construction_raises(self):
@@ -262,11 +257,9 @@ class TestInProcessLitellmProviderIsRefused:
 
 
 class TestInProcessLitellmTransportIsRetired:
-    """The transport `provider="litellm"` used to select is gone
-    (alpha-engine-config-I6665). These assert it cannot come back quietly —
-    a re-added registry entry or transport branch would restore consumer-side
-    direct egress, which is the condition I6367 rules out, and would do it
-    without anyone naming the decision.
+    """There is no in-process LiteLLM transport. These assert it cannot come
+    back quietly: a registry entry or transport branch for it would restore
+    consumer-side direct egress.
     """
 
     def test_litellm_is_not_in_the_provider_registry(self):

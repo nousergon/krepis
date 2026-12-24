@@ -1,18 +1,11 @@
 """Reconcile krepis's static NYSE calendar against exchange_calendars.
 
-alpha-engine-config-I9998: the static table in trading_calendar.py is a
-hand-maintained holiday set with no mechanism forcing it to stay right. This
-test is that mechanism — it fails CI the moment ``NYSE_HOLIDAYS`` or
-``NYSE_EARLY_CLOSES`` diverges from an authoritative source over the whole
-declared coverage range, rather than relying on someone noticing.
+The static table in trading_calendar.py is a hand-maintained holiday set. This
+test fails CI the moment ``NYSE_HOLIDAYS`` or ``NYSE_EARLY_CLOSES`` diverges
+from an authoritative source over the whole declared coverage range.
 
-``exchange_calendars`` is a dev-only dependency (see pyproject.toml) — it is
-never installed at runtime, so it does not reach any consumer that
-``pip install``s krepis for an unrelated primitive.
-
-This test is what actually FOUND the missing July-3rd early closes during
-authoring (day before Independence Day, when July 4 falls Tue-Fri) — they
-were not in the hand-built table until this script pointed at them.
+``exchange_calendars`` is a dev-only dependency (see pyproject.toml): it is
+never installed at runtime, so it does not reach any consumer.
 """
 from __future__ import annotations
 
@@ -29,8 +22,7 @@ from krepis.trading_calendar import (
 
 # The DECLARED range, both edges, read off the module rather than typed here:
 # a start literal of its own would let the table grow backwards without the
-# reconciliation following it, which is how the pre-2025 years came to be
-# absent from a table nothing complained about (alpha-engine-config-I10127).
+# reconciliation following it.
 _RANGE_START = NYSE_CALENDAR_COVERS_FROM
 _ET = __import__("zoneinfo").ZoneInfo("America/New_York")
 
