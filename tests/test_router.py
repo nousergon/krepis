@@ -274,6 +274,12 @@ def capability_registry_file():
 
 
 @pytest.fixture(autouse=True)
+def _no_router_secret_lookup(monkeypatch):
+    """Registry tests do not need a live provider key, even with an empty cache."""
+    monkeypatch.setattr("krepis.secrets.get_secret", lambda *a, **kw: None)
+
+
+@pytest.fixture(autouse=True)
 def _patch_egress_probe():
     """Mock the egress proxy health probe so tests don't depend on a running
     proxy (config#4923).  All egress_proxy routes appear healthy."""

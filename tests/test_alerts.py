@@ -1395,6 +1395,7 @@ class TestPublishClear:
             alerts.publish_clear("all good", identity_key="")
 
     def test_clear_is_info_cleared_silent_and_undeduped(self, monkeypatch):
+        monkeypatch.setattr(alerts.alert_tiers, "clear_streak", lambda *a: None)
         captured = {}
 
         def _fake_publish(message, **kwargs):
@@ -1938,6 +1939,7 @@ class TestPublishClearRouting:
         assert any(r.levelname == "WARNING" for r in caplog.records)
 
     def test_clear_passes_routing_arguments_through(self, monkeypatch):
+        monkeypatch.setattr(alerts.alert_tiers, "clear_streak", lambda *a: None)
         captured = {}
 
         def _fake_publish(message, **kwargs):

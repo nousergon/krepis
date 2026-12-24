@@ -46,6 +46,8 @@ def _allow_real_path(monkeypatch):
 
 
 def _stub_transports(monkeypatch, *, sns_ok: bool, telegram_ok: bool, event_ok: bool):
+    monkeypatch.setattr(alerts.alert_tiers, "_load_registry", lambda: None)
+    monkeypatch.setattr(alerts, "_fetch_takedown_list", lambda bucket: None)
     monkeypatch.setattr(
         alerts, "_resolve_sns_topic_arn",
         lambda explicit: "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts",
