@@ -77,6 +77,11 @@ PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.uti
 LITELLM_LOADS = """import asyncio, sys, yaml; from litellm import Router; config = yaml.safe_load(sys.stdin)
 async def load(): Router(model_list=config['model_list'], ignore_invalid_deployments=False, **config['router_settings'])
 asyncio.run(load())"""
+#: Fails on what the proxy itself refuses when it starts, such as a callback that it can't call. The Router never sees that.
+PROXY_LOADS = """import asyncio, sys, tempfile; from litellm.proxy.proxy_server import ProxyConfig
+with tempfile.NamedTemporaryFile('w', suffix='.yaml') as file:
+    file.write(sys.stdin.read()); file.flush()
+    asyncio.run(ProxyConfig().load_config(router=None, config_file_path=file.name))"""
 
 
 class Refused(Exception):
@@ -235,7 +240,7 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     _limit_spend(router, config)
     # litellm calls these in this order, so the scan comes first, as it did alone.
     callbacks = [f"{SCAN}.scan"] if router.scan_requests else []
-    if router.secrets.database_url is not None:
+    if router.has_key_store:
         # Without a key store nothing waits to be written, and the config stays as it was.
         callbacks.append(SPEND_FLUSH)
     if callbacks:
@@ -262,6 +267,7 @@ def qualify(router: Router, folder: Path, *, fetch: Callable[[str], str] | None 
     env, python = _litellm_environment(router), str(VENV / "bin" / "python")
     _run("check_litellm", [str(VENV / "bin" / "litellm"), "--version"], env)
     _run("check_litellm_config", [python, "-I", "-c", LITELLM_LOADS], {**env, **keys}, given=config)
+    _run("check_proxy_config", [python, "-I", "-c", PROXY_LOADS], {**env, **keys}, given=config)
     if router.scan_requests:
         _run("check_request_scan", [python, "-I", "-m", SCAN], env)
     if router.has_key_store:

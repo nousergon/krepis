@@ -2,8 +2,9 @@
 provider, and spend that provider's budget.
 
 A new litellm that moves the hook, or a route past it, would send secrets on without an error, and one that
-counts cost under another name would go on past a budget. Neither shows elsewhere: the test suite's own
-environment has an older litellm without its proxy.
+counts cost under another name would go on past a budget. One that no longer takes the callback which writes the
+spend at a stop would not start. None of it shows elsewhere: the test suite's own environment has an older litellm
+without its proxy.
 """
 import atexit
 import json
@@ -20,7 +21,7 @@ import requests
 import yaml
 from backports import zstd
 
-from krepis.router_host.serve import qualify, serve
+from krepis.router_host.serve import SPEND_FLUSH, qualify, serve
 from krepis.router_host.settings import Router
 
 SECRET = "sk-ant-api03-" + "planted" * 3
@@ -101,6 +102,10 @@ def start(root, environment):
     started = []
 
     def execve(program, argv, env):
+        config = Path(argv[argv.index("--config") + 1])
+        settings = yaml.safe_load(config.read_text())
+        settings["litellm_settings"]["callbacks"].append(SPEND_FLUSH)  # a router with a key store has it
+        config.write_text(yaml.safe_dump(settings))
         log = (root / "log").open("ab")
         started.append(subprocess.Popen([sys.executable, "-c", START, provider, *argv[1:]], env=env, stdout=log, stderr=log))
         atexit.register(started[0].kill)
@@ -168,6 +173,7 @@ with tempfile.TemporaryDirectory() as folder:
           "a deployment's id is no way past the budget")
     router.terminate()
     router.wait()
+    check('"outcome": "no_key_store"' in (root / "log").read_text(), "a stop calls the write of the spend first")
     router, address = start(root, {"KREPIS_DLP_DISABLED": "1"})
     received.clear()
     answer = requests.post(f"{address}/v1/chat/completions", json=CHAT, headers=MASTER, timeout=60)

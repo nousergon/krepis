@@ -523,7 +523,9 @@ def test_the_real_litellm_must_accept_every_deployment(
 ) -> None:
     """The proxy starts without a deployment it refuses, and without every alias of it."""
     programs(litellm=0, python=0)
-    (tmp_path / "bin" / "python").write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    # The suite's litellm has no proxy: router_scan_smoke.py loads the config with the one that is released.
+    (tmp_path / "bin" / "python").write_text(
+        f'#!/bin/sh\ncase "$3" in *ProxyConfig*) exit 0;; esac\nexec {sys.executable} "$@"\n')
     config = release(tmp_path)
     damage(config.parent)
     assert main(["qualify", "--config", str(config)]) == code
@@ -575,6 +577,7 @@ def test_the_router_with_a_key_store_flushes_its_spend(callbacks: Callable[..., 
     flush = "krepis.router_host.spend_flush.flush"
     assert callbacks(document()) is None  # no key store: nothing waits to be written
     assert callbacks(KEY_STORE) == [flush]
+    assert callbacks(_set("router", local_database=LOCAL_DATABASE)) == [flush]
     assert callbacks(_set("router", scan_requests=True)) == ["krepis.router_host.request_scan.scan"]
     scanned = _set("router", scan_requests=True,
                    secrets={"master_key": "/example/router/master-key", "database_url": "/example/router/dsn"})
