@@ -551,6 +551,20 @@ def test_the_scan_switch_adds_the_scan_and_nothing_else_and_a_broken_scanner_is_
     assert [main(["qualify", "--config", str(config)]) for config in (off, on)] == [0, 1]
 
 
+def test_the_router_with_a_key_store_flushes_its_spend(tmp_path: Path) -> None:
+    scan = "krepis.router_host.request_scan.scan"
+    flush = "krepis.router_host.spend_flush.flush"
+    for database in (False, True):
+        for scanning in (False, True):
+            doc = _set("router", scan_requests=scanning)
+            if database:
+                doc["router"]["secrets"] = KEY_STORE["router"]["secrets"]
+            router, folder = loaded(release(tmp_path / f"{database}-{scanning}", doc))
+            config = yaml.safe_load(host.proxy_config(router, folder))
+            expected = ([scan] if scanning else []) + ([flush] if database else [])
+            assert config.get("litellm_settings", {}).get("callbacks") == (expected or None)
+
+
 @pytest.mark.parametrize("exit_code", [0, 1])
 def test_prepare_generates_the_client_inside_the_environment_and_reports_a_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, programs: Callable[..., Path], exit_code: int,
