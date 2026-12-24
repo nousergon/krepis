@@ -218,8 +218,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prog="python -m krepis.resource_kill",
         description=(
             "Classify a terminal failure as an OOM / TIMEOUT resource kill and "
-            "render the operator-facing cause line required by "
-            "sf-pipeline-policy §3 (alpha-engine-config-I7442)."
+            "render the operator-facing cause line."
         ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
