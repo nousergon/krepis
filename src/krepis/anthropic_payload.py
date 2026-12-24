@@ -7,7 +7,62 @@ request shape that the API always rejects fails before it is sent.
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
+from typing import TypedDict, cast
+
+
+class CacheControl(TypedDict):
+    """A ``cache_control`` marker on a content block."""
+
+    type: str
+
+
+class SystemBlock(TypedDict, total=False):
+    """A ``system`` content block, as the module builds it."""
+
+    type: str
+    text: str
+    cache_control: CacheControl
+
+
+class UserMessage(TypedDict):
+    """A single-turn user message, as the module builds it."""
+
+    role: str
+    content: str
+
+
+class WebSearchTool(TypedDict):
+    """The ``web_search_20250305`` tool spec."""
+
+    type: str
+    name: str
+    max_uses: int
+
+
+class MessagesPayload(TypedDict, total=False):
+    """Keyword arguments for ``client.messages.create()``, as built here.
+
+    ``extra`` may replace any key with a value of another type, so only the keys
+    that this module always writes keep their declared type.
+    """
+
+    system: list[SystemBlock]
+    messages: list[UserMessage]
+
+
+class BatchRequestParams(TypedDict, total=False):
+    """``params`` of one ``client.messages.batches.create()`` request entry."""
+
+    system: list[SystemBlock]
+    messages: list[UserMessage]
+
+
+class BatchRequestEntry(TypedDict):
+    """One entry for ``client.messages.batches.create(requests=[...])``."""
+
+    custom_id: str
+    params: Mapping[str, object]
 
 
 # Type prefixes of the server-side tools. Their tool loop needs a conversation that
@@ -37,40 +92,74 @@ class PayloadInvariantError(ValueError):
     """A ``messages.create()`` payload has a shape that the API always rejects."""
 
 
-def _has_server_tool(tools: list[dict] | None) -> bool:
-    if not tools:
+def _as_object_list(value: object) -> list[object] | None:
+    """Return ``value`` as a list whose items are typed ``object``, or ``None``.
+
+    Casting the list (not the entries) keeps a value of any shape still reachable
+    for the ``isinstance`` tests that follow.
+    """
+    if not isinstance(value, list):
+        return None
+    return cast("list[object]", value)
+
+
+def _as_object_mapping(value: object) -> Mapping[str, object] | None:
+    """Return ``value`` as a string-keyed mapping, or ``None``."""
+    if not isinstance(value, Mapping):
+        return None
+    return cast("Mapping[str, object]", value)
+
+
+def _has_server_tool(tools: Mapping[str, object]) -> bool:
+    raw = _as_object_list(tools.get("tools"))
+    if not raw:
         return False
-    return any(
-        any(t.get("type", "").startswith(p) for p in SERVER_TOOL_PREFIXES)
-        for t in tools
-    )
+    for t in raw:
+        tool = _as_object_mapping(t)
+        if tool is None:
+            continue
+        tool_type = tool.get("type", "")
+        if isinstance(tool_type, str) and any(
+            tool_type.startswith(p) for p in SERVER_TOOL_PREFIXES
+        ):
+            return True
+    return False
 
 
-def _count_cache_breakpoints(payload: dict[str, Any]) -> int:
+def _count_cache_breakpoints(payload: Mapping[str, object]) -> int:
     """Count the ``cache_control`` markers in ``system`` and in all messages.
 
     A marker counts against the limit also when its segment is too short to cache.
     """
     count = 0
-    for block in (payload.get("system") or []):
-        if isinstance(block, dict) and "cache_control" in block:
+    system = _as_object_list(payload.get("system")) or []
+    for block in system:
+        block_mapping = _as_object_mapping(block)
+        if block_mapping is not None and "cache_control" in block_mapping:
             count += 1
-    for msg in (payload.get("messages") or []):
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and "cache_control" in block:
+    for msg in _as_object_list(payload.get("messages")) or []:
+        message = _as_object_mapping(msg)
+        if message is None:
+            continue
+        content = message.get("content")
+        content_list = _as_object_list(content)
+        if content_list is not None:
+            for block in content_list:
+                block_mapping = _as_object_mapping(block)
+                if block_mapping is not None and "cache_control" in block_mapping:
                     count += 1
-        elif isinstance(content, dict) and "cache_control" in content:
-            count += 1
+        else:
+            content_mapping = _as_object_mapping(content)
+            if content_mapping is not None and "cache_control" in content_mapping:
+                count += 1
     return count
 
 
 def ensure_message_breakpoint_spacing(
-    messages: list[dict[str, Any]],
+    messages: list[dict[str, object]],
     *,
     supports_explicit_breakpoints: bool = True,
-) -> list[dict[str, Any]]:
+) -> list[dict[str, object]]:
     """Add ``cache_control`` markers to long ``messages`` and return them.
 
     The API finds a cached prefix only within :data:`_LOOKBACK_WINDOW` content
@@ -86,18 +175,21 @@ def ensure_message_breakpoint_spacing(
 
     blocks_since_breakpoint = 0
     for msg in messages:
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if not isinstance(content, list):
+        content: object = msg.get("content")
+        content_list = _as_object_list(content)
+        if content_list is None:
             # Text content is one block and cannot carry a marker.
-            if isinstance(content, dict) and "cache_control" in content:
-                blocks_since_breakpoint = 0
-            elif isinstance(content, dict):
-                blocks_since_breakpoint += 1
+            content_mapping = _as_object_mapping(content)
+            if content_mapping is not None:
+                if "cache_control" in content_mapping:
+                    blocks_since_breakpoint = 0
+                else:
+                    blocks_since_breakpoint += 1
             elif isinstance(content, str):
                 blocks_since_breakpoint += 1
             continue
 
-        for block in content:
+        for block in content_list:
             if not isinstance(block, dict):
                 blocks_since_breakpoint += 1
                 continue
@@ -113,18 +205,23 @@ def ensure_message_breakpoint_spacing(
     return messages
 
 
-def validate_payload(payload: dict[str, Any]) -> None:
+def validate_payload(payload: Mapping[str, object]) -> None:
     """Raise :exc:`PayloadInvariantError` on a payload that the API always rejects.
 
     - A server-side tool (:data:`SERVER_TOOL_PREFIXES`) together with a trailing
       assistant message.
     - More than :data:`MAX_CACHE_BREAKPOINTS` ``cache_control`` markers.
     """
-    messages = payload.get("messages") or []
-    tools = payload.get("tools") or []
+    messages = _as_object_list(payload.get("messages")) or []
 
-    if _has_server_tool(tools):
-        last_role = messages[-1]["role"] if messages else None
+    if _has_server_tool(payload):
+        last_role = None
+        if messages:
+            last = _as_object_mapping(messages[-1])
+            if last is not None:
+                role = last.get("role")
+                if isinstance(role, str):
+                    last_role = role
         if last_role == "assistant":
             raise PayloadInvariantError(
                 "Anthropic payload invariant violated: server-side tools "
@@ -151,7 +248,7 @@ def build_web_search_tool(
     *,
     max_uses: int = DEFAULT_WEB_SEARCH_MAX_USES,
     name: str = "web_search",
-) -> dict[str, Any]:
+) -> WebSearchTool:
     """Return the ``web_search_20250305`` tool spec with a cap on searches."""
     return {
         "type": "web_search_20250305",
@@ -166,10 +263,10 @@ def build_messages_payload(
     system_prompt: str,
     user_content: str,
     max_tokens: int,
-    tools: list[dict] | None = None,
+    tools: list[Mapping[str, object]] | None = None,
     cache_system: bool = True,
-    extra: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    extra: Mapping[str, object] | None = None,
+) -> MessagesPayload:
     """Return checked keyword arguments for ``client.messages.create()``.
 
     Put text that changes per call into ``user_content``, so that the system
@@ -179,11 +276,11 @@ def build_messages_payload(
 
     Raises :exc:`PayloadInvariantError` on a shape that the API always rejects.
     """
-    system_block: dict[str, Any] = {"type": "text", "text": system_prompt}
+    system_block: SystemBlock = {"type": "text", "text": system_prompt}
     if cache_system:
         system_block["cache_control"] = {"type": "ephemeral"}
 
-    payload: dict[str, Any] = {
+    payload: dict[str, object] = {
         "model": model,
         "max_tokens": max_tokens,
         "system": [system_block],
@@ -195,7 +292,7 @@ def build_messages_payload(
         payload.update(extra)
 
     validate_payload(payload)
-    return payload
+    return cast("MessagesPayload", payload)
 
 
 def build_batches_request_params(
@@ -204,12 +301,12 @@ def build_batches_request_params(
     model: str,
     max_tokens: int,
     user_content: str,
-    tools: list[dict] | None = None,
-    tool_choice: dict[str, Any] | None = None,
+    tools: list[Mapping[str, object]] | None = None,
+    tool_choice: Mapping[str, object] | None = None,
     system_prompt: str | None = None,
     cache_system: bool = False,
-    extra: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    extra: Mapping[str, object] | None = None,
+) -> BatchRequestEntry:
     """Return one entry for ``client.messages.batches.create(requests=[...])``.
 
     The result is ``{"custom_id": ..., "params": ...}``. ``custom_id`` must be
@@ -219,13 +316,13 @@ def build_batches_request_params(
 
     Raises :exc:`PayloadInvariantError` on a shape that the API always rejects.
     """
-    params: dict[str, Any] = {
+    params: dict[str, object] = {
         "model": model,
         "max_tokens": max_tokens,
         "messages": [{"role": "user", "content": user_content}],
     }
     if system_prompt is not None:
-        system_block: dict[str, Any] = {"type": "text", "text": system_prompt}
+        system_block: SystemBlock = {"type": "text", "text": system_prompt}
         if cache_system:
             system_block["cache_control"] = {"type": "ephemeral"}
         params["system"] = [system_block]
