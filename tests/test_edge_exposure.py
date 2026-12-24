@@ -42,7 +42,7 @@ def edge(tmp_path, monkeypatch):
     """Start a TLS edge: ``edge(answer, days, trusted)`` returns its config."""
     servers = []
 
-    def start(answer=lambda authorization: 401, days=60, trusted=True):
+    def start(answer=lambda authorization: 401, days=60, trusted=True, ready=200):
         key = ec.generate_private_key(ec.SECP256R1())
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
         now = datetime.now(timezone.utc)
@@ -62,7 +62,7 @@ def edge(tmp_path, monkeypatch):
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                self.send_response(answer(self.headers.get("Authorization")))
+                self.send_response(ready if self.path == "/ready" else answer(self.headers.get("Authorization")))
                 self.end_headers()
 
             def log_message(self, *args):
@@ -249,3 +249,34 @@ def test_each_log_line_names_the_metric_of_the_door_it_measured(edge, published,
         probe.run(probe.Config.parse({**door, "metric_name": metric}))
         assert json.loads(capsys.readouterr().out)["metric"] == metric
     assert published == [("Test", "door_a_violations", 0.0), ("Test", "door_b_violations", 0.0)]
+
+
+def _ready_config(config):
+    return {**config, "ready_url": config["edge_url"].replace("/health", "/ready"), "unready_metric_name": "unready"}
+
+
+@pytest.mark.parametrize("status, unready", [(200, None), (503, "HTTP 503"), (502, "HTTP 502"), (401, "HTTP 401")])
+def test_a_shut_door_with_a_dead_service_behind_it_is_reported(edge, published, tmp_path, status, unready):
+    """The edge refuses by itself, so the exposure count stays 0 while every real call fails."""
+    config = _ready_config(edge(ready=status))
+    assert probe.handler(config, None)["unready"] == unready
+    assert published == [("Test", "edge_exposure_violations", 0.0), ("Test", "unready", float(unready is not None))]
+    assert _main(tmp_path, config) == (0 if unready is None else 1)
+
+
+def test_an_edge_that_does_not_answer_still_publishes_not_ready(published):
+    """With the host down no exposure can be measured; the outage must not wait for the missing-data alarm."""
+    with pytest.raises(RuntimeError):
+        probe.handler(_ready_config(_config(_free_port())), None)
+    assert published == [("Test", "unready", 1.0)]
+
+
+@pytest.mark.parametrize("change", [
+    {"unready_metric_name": ""}, {"ready_url": ""}, {"unready_metric_name": "edge_exposure_violations"},
+    {"ready_url": "http://localhost/ready"},
+], ids=["no-metric", "no-url", "same-metric", "plaintext"])
+def test_a_readiness_config_that_would_report_nothing_is_refused(edge, published, tmp_path, change):
+    config = _ready_config(edge())
+    assert probe.Config.parse(config).ready_url
+    assert _main(tmp_path, {**config, **change}) == 2
+    assert published == []
