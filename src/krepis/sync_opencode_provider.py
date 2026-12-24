@@ -84,7 +84,7 @@ def main() -> None:
     block = _provider_block(cfg, path)
     have = cast("dict[str, object]", block.get("models") or {})
     try:
-        registry_path = find_registry(configured_only=True)
+        registry_path = find_registry()
     except FileNotFoundError as exc:
         _fail(str(exc))
     if "--working-tree" in argv:

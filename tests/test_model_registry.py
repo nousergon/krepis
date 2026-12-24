@@ -307,10 +307,45 @@ def test_a_missing_explicit_path_raises_rather_than_falling_back(tmp_path):
         mr.find_registry(tmp_path / "nope.yaml")
 
 
-def test_a_missing_env_path_raises_rather_than_walking_up(tmp_path, monkeypatch):
+def test_a_missing_env_path_raises_rather_than_falling_back(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(tmp_path / "nope.yaml"))
     with pytest.raises(mr.RegistryNotFoundError):
         mr.find_registry()
+
+
+def test_a_registry_in_a_parent_folder_is_never_used(tmp_path, monkeypatch):
+    """A leftover checkout above the working directory cannot supply an old model list."""
+    (tmp_path / "model-list.yaml").write_text(FIXTURE)
+    work = tmp_path / "work" / "nested"
+    work.mkdir(parents=True)
+    monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
+    monkeypatch.chdir(work)
+    with pytest.raises(mr.RegistryNotFoundError, match="LLM_MODEL_REGISTRY_PATH"):
+        mr.find_registry()
+
+
+def test_no_setting_names_the_variable_and_no_repository(tmp_path, monkeypatch):
+    """The error tells the caller what to set, without pointing at any repo."""
+    monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(mr.RegistryNotFoundError) as exc:
+        mr.find_registry()
+    assert "LLM_MODEL_REGISTRY_PATH" in str(exc.value)
+    assert "private-docs" not in str(exc.value)
+
+
+def test_an_explicit_path_is_taken_before_the_variable(tmp_path, monkeypatch):
+    explicit = tmp_path / "explicit.yaml"
+    explicit.write_text(FIXTURE)
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(tmp_path / "from-env.yaml"))
+    assert mr.find_registry(explicit) == explicit
+
+
+def test_a_set_variable_names_the_registry_to_use(tmp_path, monkeypatch):
+    registry = tmp_path / "from-env.yaml"
+    registry.write_text(FIXTURE)
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry))
+    assert mr.find_registry() == registry
 
 
 def test_discovery_failure_is_distinguishable_from_any_other_file_error(tmp_path, monkeypatch):
