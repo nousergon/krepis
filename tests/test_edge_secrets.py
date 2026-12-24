@@ -1161,6 +1161,98 @@ def test_an_edge_never_switches_to_a_key_that_is_not_confirmed(edge, store, rout
     assert sent(edge.settled())["alpha"] == "sk-fresh-token-of-alpha"
 
 
+@pytest.mark.parametrize("status", [502, 503])
+def test_a_router_that_is_restarting_does_not_fail_the_run(edge, store, router, status):
+    """A brief router restart must not fail a run or change the serving edge while it waits."""
+    assert edge() == 0
+    before = edge.settled()
+    store["/example/alpha"] = "fresh-token-of-alpha"
+    healthy = router.answer
+    attempts = []
+
+    def restarting(key, path, body):
+        if len(attempts) < 3:
+            attempts.append(edge.now)
+            assert edge.settled() == before and edge.calls == []
+            return status, {}
+        return healthy(key, path, body)
+
+    router.answer = restarting
+    assert edge() == 0
+    assert len(attempts) == 3
+    assert attempts[-1] - attempts[0] >= 2 * edge_secrets.INTERVAL - 1e-9
+    assert sent(edge.settled())["alpha"] == "sk-fresh-token-of-alpha"
+
+
+def test_a_router_that_stays_down_still_fails_the_run(edge, store, router, capfd, monkeypatch):
+    """Waiting for readiness expires with the existing refusal and the old edge still serving."""
+    assert edge() == 0
+    before = edge.settled()
+    store["/example/alpha"] = "fresh-token-of-alpha"
+    monkeypatch.setattr(edge_secrets, "ROUTER_WAIT", 0.2)
+    attempts = []
+
+    def down(key, path, body):
+        attempts.append(edge.now)
+        return 503, {}
+
+    router.answer = down
+    capfd.readouterr()
+    assert edge() == 2
+    assert attempts[-1] - attempts[0] == pytest.approx(edge_secrets.ROUTER_WAIT)
+    assert len(attempts) > 1
+    record = refusal(capfd, {**store, **LONG})
+    assert (record["code"], record["rollback"]) == ("router_keys_unreadable", "served")
+    assert edge.settled() == before and edge.calls == []
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError(), ConnectionResetError()])
+def test_a_connection_interrupted_by_restart_is_retried(edge, store, router, monkeypatch, error):
+    """Connection refusal and reset during startup must get the same readiness wait as HTTP 503."""
+    read = edge_secrets.Keys.read
+    attempts = []
+
+    def restarting(keys):
+        attempts.append(edge.now)
+        if len(attempts) == 1:
+            raise error
+        return read(keys)
+
+    monkeypatch.setattr(edge_secrets.Keys, "read", restarting)
+    assert edge() == 0
+    assert attempts[1] - attempts[0] == pytest.approx(edge_secrets.INTERVAL)
+
+
+@pytest.mark.parametrize("error", [OSError("HTTP 401"), OSError("HTTP 500"), TimeoutError(), ValueError()])
+def test_a_non_readiness_failure_is_not_retried(edge, store, router, monkeypatch, error):
+    """Authentication, malformed responses and other failures must not be hidden by startup retries."""
+    attempts = []
+
+    def broken(keys):
+        attempts.append(edge.now)
+        raise error
+
+    monkeypatch.setattr(edge_secrets.Keys, "read", broken)
+    assert edge() == 2
+    assert attempts == [0.0] and edge.now == 0.0
+
+
+def test_a_later_key_read_does_not_wait_for_readiness(edge, store, router, monkeypatch):
+    """A failure after keys were changed must be refused without another startup wait."""
+    read = edge_secrets.Keys.read
+    attempts = []
+
+    def interrupted(keys):
+        attempts.append(edge.now)
+        if len(attempts) > 1:
+            raise OSError("HTTP 503")
+        return read(keys)
+
+    monkeypatch.setattr(edge_secrets.Keys, "read", interrupted)
+    assert edge() == 2
+    assert attempts == [0.0, 0.0] and edge.now == 0.0
+
+
 def test_a_router_that_is_down_leaves_the_edge_serving(edge, store, router, capfd):
     """An edge that stops, or takes a half-made change, because the router restarts."""
     assert edge() == 0

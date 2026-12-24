@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import yaml
 
+from krepis.edge_secrets import ROUTER_WAIT
 from krepis.host_jobs import main
 
 UNITS = Path(__file__).with_name("fixtures") / "host_jobs_units"
@@ -108,7 +109,17 @@ def render(tmp_path: Path, doc: Doc) -> dict[str, str]:
 
 def test_a_changed_unit_is_seen_in_review(tmp_path: Path) -> None:
     """A wrong user, limit, order or missing timer that nobody looked at."""
-    assert render(tmp_path, document()) == {path.name: path.read_text() for path in UNITS.iterdir()}
+    expected = {path.name: path.read_text() for path in UNITS.iterdir()}
+    expected["krepis-edge-secrets.service"] = expected["krepis-edge-secrets.service"].replace(
+        "TimeoutStartSec=420\n", f"TimeoutStartSec={420 + ROUTER_WAIT}\n")
+    assert render(tmp_path, document()) == expected
+
+
+def test_the_unit_outlives_the_wait_for_the_router(tmp_path: Path) -> None:
+    """systemd killing a healthy run that waited for the router to restart."""
+    unit = render(tmp_path, document())["krepis-edge-secrets.service"]
+    limit = next(int(line.split("=", 1)[1]) for line in unit.splitlines() if line.startswith("TimeoutStartSec="))
+    assert limit >= 420 + ROUTER_WAIT
 
 
 @pytest.mark.parametrize("section", JOBS)
