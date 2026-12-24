@@ -311,8 +311,6 @@ class ModelSpec:
     # no header. Without it such an entry had no spec at all, so every caller
     # built its own HTTP transport to reach it.
     upstream_host: Optional[str] = None
-    # Retained for callers that constructed specs before fallback used router headers.
-    primary_upstream_model: Optional[str] = None
     # LiteLLM's opaque model_info.id, if supplied by the resolved route.
     primary_deployment_id: Optional[str] = None
     router_group: Optional[str] = None

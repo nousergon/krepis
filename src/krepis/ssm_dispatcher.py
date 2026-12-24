@@ -445,10 +445,6 @@ def _recover_rss_stdout(
     return rss_tail + "\n" + remote_tail
 
 
-class SsmDispatchError(Exception):
-    """Non-recoverable SSM send-command / poll failure."""
-
-
 def _tail_bytes(text: str, max_bytes: int = DIAGNOSTICS_TAIL_BYTES) -> str:
     """Return the last ``max_bytes`` of ``text``, snapping to a line boundary.
 
