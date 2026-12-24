@@ -22,8 +22,9 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Sequence
+from typing import TYPE_CHECKING, Final, Protocol, Sequence, TypedDict, Unpack
 
 from botocore.exceptions import ClientError
 
@@ -31,6 +32,179 @@ if TYPE_CHECKING:
     import boto3
 
 logger = logging.getLogger(__name__)
+
+# ── The EC2 surface this module uses ─────────────────────────────────────────
+# boto3 ships no type information, so its ``client()`` returns an untyped
+# value. The calls are made through :class:`_EC2Session` and their replies are
+# read through the ``TypedDict``\\ s below, which declare exactly the keys this
+# module reads. A real ``ec2`` client (or a moto/boto3 mock of one) satisfies
+# both, and so does any object that serves these calls, such as the fakes the
+# tests pass in. Request parameters are unchanged.
+
+
+class _TagDict(TypedDict, total=False):
+    Key: str
+    Value: str
+
+
+class _InstanceStateDict(TypedDict, total=False):
+    Name: str
+
+
+class _StateReasonDict(TypedDict, total=False):
+    Code: str
+
+
+class _InstanceDict(TypedDict, total=False):
+    InstanceId: str
+    ClientToken: str
+    Tags: list[_TagDict]
+    State: _InstanceStateDict
+    StateReason: _StateReasonDict
+    StateTransitionReason: str
+
+
+class _ReservationDict(TypedDict, total=False):
+    Instances: list[_InstanceDict]
+
+
+class _DescribeInstancesResponse(TypedDict, total=False):
+    Reservations: list[_ReservationDict]
+    NextToken: str
+
+
+class _SpotRequestStatusDict(TypedDict, total=False):
+    Code: str
+
+
+class _SpotInstanceRequestDict(TypedDict, total=False):
+    Status: _SpotRequestStatusDict
+
+
+class _DescribeSpotInstanceRequestsResponse(TypedDict, total=False):
+    SpotInstanceRequests: list[_SpotInstanceRequestDict]
+
+
+class _RunInstancesResponse(TypedDict, total=False):
+    Instances: list[_InstanceDict]
+
+
+class _DescribeInstancesFilters(TypedDict, total=False):
+    Filters: list[dict[str, object]]
+    NextToken: str
+    InstanceIds: list[str]
+
+
+class _EbsDict(TypedDict):
+    VolumeSize: int
+    VolumeType: str
+
+
+class _BlockDeviceMappingDict(TypedDict):
+    DeviceName: str
+    Ebs: _EbsDict
+
+
+class _IamInstanceProfileDict(TypedDict):
+    Name: str
+
+
+class _SpotOptionsDict(TypedDict):
+    SpotInstanceType: str
+    InstanceInterruptionBehavior: str
+
+
+class _InstanceMarketOptionsDict(TypedDict):
+    MarketType: str
+    SpotOptions: _SpotOptionsDict
+
+
+class _TagSpecificationDict(TypedDict):
+    ResourceType: str
+    Tags: list[_TagDict]
+
+
+class _RunInstancesKwargs(TypedDict, total=False):
+    ImageId: str
+    InstanceType: str
+    KeyName: str
+    SecurityGroupIds: list[str]
+    SubnetId: str
+    IamInstanceProfile: _IamInstanceProfileDict
+    MinCount: int
+    MaxCount: int
+    InstanceInitiatedShutdownBehavior: str
+    BlockDeviceMappings: list[_BlockDeviceMappingDict]
+    InstanceMarketOptions: _InstanceMarketOptionsDict
+    TagSpecifications: list[_TagSpecificationDict]
+    UserData: str
+    ClientToken: str
+
+
+class _DescribeSpotInstanceRequestsKwargs(TypedDict):
+    Filters: list[dict[str, object]]
+
+
+class _EC2Client(Protocol):
+    """The three EC2 calls this module makes, with the replies it reads.
+
+    The parameter dicts are exactly the ones sent today; the replies are read
+    through the ``TypedDict``\\ s above. boto3's declared input types name more
+    parameters, which the module never sends.
+    """
+
+    def run_instances(
+        self, **kwargs: Unpack[_RunInstancesKwargs]
+    ) -> _RunInstancesResponse: ...
+
+    def describe_instances(
+        self, **kwargs: Unpack[_DescribeInstancesFilters]
+    ) -> _DescribeInstancesResponse: ...
+
+    def describe_spot_instance_requests(
+        self, **kwargs: Unpack[_DescribeSpotInstanceRequestsKwargs]
+    ) -> _DescribeSpotInstanceRequestsResponse: ...
+
+
+class _EC2Session(Protocol):
+    """What ``boto3`` and a ``boto3.Session`` both offer: ``client()``."""
+
+    def client(self, service_name: str, *, region_name: str) -> _EC2Client: ...
+
+
+_EMPTY_TEXT: Final[str] = ""
+
+
+def _ec2_client(session: boto3.Session | None, region: str) -> _EC2Client:
+    """The EC2 client for ``session`` (or boto3's default session).
+
+    boto3 declares neither the client's type nor its methods' arguments, so
+    the lookup is made through :class:`_EC2Session` and the result is held to
+    :class:`_EC2Client` here, the one place that would otherwise return an
+    untyped value. Nothing about which calls are made changes.
+    """
+    import boto3
+
+    # boto3 ships no type information; _EC2Session is the type this module
+    # relies on, and both a session and the module provide it unwrapped.
+    factory: _EC2Session = session if session is not None else boto3  # pyright: ignore[reportAssignmentType] - boto3's module and Session declare no client() type
+    return factory.client("ec2", region_name=region)
+
+
+def _as_dict(value: object) -> dict[str, object]:
+    """``value`` as a plain ``dict`` when it is a mapping, else ``{}``."""
+    if not isinstance(value, Mapping):
+        return {}
+    described: dict[str, object] = {}
+    # A boto3 reply is an untyped mapping; its keys are strings.
+    for key, item in value.items():  # pyright: ignore[reportUnknownVariableType] - a boto3 reply's keys are untyped
+        described[str(key)] = item  # pyright: ignore[reportUnknownArgumentType] - a boto3 reply's values are untyped (a code, a message)
+    return described
+
+
+def _text(value: object) -> str:
+    """``value`` when it is a string, else ``""``."""
+    return value if isinstance(value, str) else _EMPTY_TEXT
 
 # RunInstances error codes that mean "this combination is out of capacity, try
 # another". Anything else is a hard error.
@@ -215,36 +389,43 @@ def find_by_idempotency_key(
     Raises whatever DescribeInstances raises: a failed probe is not "no
     instance".
     """
-    import boto3
-
     tokens = _all_tokens(idempotency_key, instance_types, subnets)
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    ec2 = _ec2_client(session, region)
     ordered = sorted(tokens)
     for start in range(0, len(ordered), _PROBE_CHUNK):
         chunk = ordered[start : start + _PROBE_CHUNK]
         next_token: str | None = None
         while True:
-            call: dict = {"Filters": [{"Name": "client-token", "Values": chunk}]}
+            call: _DescribeInstancesFilters = {
+                "Filters": [{"Name": "client-token", "Values": chunk}]
+            }
             if next_token:
                 call["NextToken"] = next_token
             resp = ec2.describe_instances(**call)
-            for reservation in resp.get("Reservations", []):
-                for inst in reservation.get("Instances", []):
+            for reservation in resp.get("Reservations", None) or []:
+                for inst in reservation.get("Instances", None) or []:
                     iid = inst.get("InstanceId")
                     if not iid:
                         continue
                     market = tokens.get(inst.get("ClientToken", ""))
                     if market is None:
-                        tags = {
-                            t.get("Key"): t.get("Value")
-                            for t in inst.get("Tags", []) or []
-                        }
-                        market = tags.get(LAUNCH_MARKET_TAG, "unknown")
+                        market = _instance_tags(inst).get(LAUNCH_MARKET_TAG, "unknown")
                     return iid, market
             next_token = resp.get("NextToken")
             if not next_token:
                 break
     return None
+
+
+def _instance_tags(inst: _InstanceDict) -> dict[str, str]:
+    """``{Key: Value}`` of an instance's tags, skipping entries without a key."""
+    tags: dict[str, str] = {}
+    for tag in inst.get("Tags", None) or []:
+        key = tag.get("Key")
+        if not key:
+            continue
+        tags[key] = tag.get("Value", "")
+    return tags
 
 
 @dataclass(frozen=True)
@@ -434,8 +615,8 @@ def _build_run_instances_kwargs(
     extra_tags: dict[str, str] | None = None,
     user_data: str | None = None,
     client_token: str | None = None,
-) -> dict:
-    kwargs: dict = {
+) -> _RunInstancesKwargs:
+    kwargs: _RunInstancesKwargs = {
         "ImageId": image_id,
         "InstanceType": instance_type,
         "KeyName": key_name,
@@ -463,7 +644,7 @@ def _build_run_instances_kwargs(
     # Tags go in the RunInstances call, not in a later create_tags, so the box
     # is never visible untagged to deduplication or cleanup. AWS applies the
     # last of two equal keys, so extra_tags wins over Name.
-    tags = []
+    tags: list[_TagDict] = []
     if tag_name:
         tags.append({"Key": "Name", "Value": tag_name})
     if extra_tags:
@@ -542,9 +723,7 @@ def launch(
         raise ValueError("subnets must be non-empty")
     _check_user_data(user_data)
 
-    import boto3
-
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    ec2 = _ec2_client(session, region)
     sg_ids = list(security_group_ids)
 
     capacity_attempts: list[str] = []
@@ -578,9 +757,13 @@ def launch(
             try:
                 resp = ec2.run_instances(**kwargs)
             except ClientError as exc:
-                err = exc.response.get("Error", {})
-                code = err.get("Code", "UnknownError")
-                msg = err.get("Message", str(exc))
+                # ``ClientError.response`` is untyped (botocore); the part read
+                # here is ``{"Error": {"Code": ..., "Message": ...}}``.
+                recorded: object = exc.response
+                response = _as_dict(recorded)
+                err = _as_dict(response.get("Error"))
+                code = _text(err.get("Code", "UnknownError"))
+                msg = _text(err.get("Message", str(exc)))
                 if code in QUOTA_ERROR_CODES:
                     logger.warning(
                         "ec2_spot: %s (account-wide spot quota) for %s@%s — "
@@ -622,7 +805,17 @@ def launch(
                     f"{code} ({instance_type}@{subnet_id}): {msg}"
                 ) from exc
 
-            instance_id = resp["Instances"][0]["InstanceId"]
+            instances = resp.get("Instances", None) or []
+            if not instances:
+                raise SpotLaunchError(
+                    f"RunInstances returned no instance for {instance_type}@{subnet_id}"
+                )
+            instance_id = instances[0].get("InstanceId")
+            if not instance_id:
+                raise SpotLaunchError(
+                    f"RunInstances returned no instance id for "
+                    f"{instance_type}@{subnet_id}"
+                )
             logger.info(
                 "ec2_spot: launched %s as %s in %s",
                 instance_type,
