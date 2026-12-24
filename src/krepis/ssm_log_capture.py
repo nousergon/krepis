@@ -544,8 +544,7 @@ def main(argv: list[str] | None = None) -> int:
             "file + parent stdout, ship the log to S3 on exit, propagate "
             "the inner exit code. The institutional replacement for the "
             "inline `trap 'aws s3 cp ...' EXIT` pattern that broke under "
-            "ASL States.Array escape semantics (alpha-engine-data PR #244 "
-            "→ this lift)."
+            "ASL States.Array escape semantics."
         ),
     )
     subparsers = parser.add_subparsers(dest="cmd", required=True)

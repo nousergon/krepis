@@ -55,7 +55,7 @@ if [ ! -d /home/ec2-user/data/.git ]; then
 fi
 if [ ! -d /home/ec2-user/executor/.git ]; then
   rm -rf /home/ec2-user/executor
-  git clone --depth 1 --branch main https://github.com/nousergon/crucible-executor.git /home/ec2-user/executor
+  git clone --depth 1 --branch main https://github.com/nousergon/example-repo.git /home/ec2-user/executor
 fi
 
 mkdir -p /home/ec2-user/data

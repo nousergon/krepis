@@ -2,8 +2,7 @@
 
 Consolidation substrate for the **"invoke a Lambda with bounded retry on the
 throttle / reserved-concurrency-limit class, then fail loud"** idiom that was
-mirrored across four alpha-engine ``deploy.sh`` canary blocks (crucible-research,
-nousergon-data, crucible-predictor, crucible-evaluator — config#1494).
+repeated in each ``deploy.sh`` canary block.
 
 A canary ``aws lambda invoke`` can hit ``TooManyRequestsException`` /
 ``ReservedFunctionConcurrentInvocationLimitExceeded`` when the function's
@@ -12,7 +11,7 @@ concurrency slot is momentarily occupied — an overlapping deploy's canary
 dispatched) or an in-flight scheduled invocation. The AWS CLI's own retry
 (max 2, seconds-scale) can't outwait an in-flight execution, and under
 ``set -euo pipefail`` the invoke's non-zero exit aborted the whole deploy on a
-transient smoke-test throttle (bit crucible-research CI 2026-07-01, config#1493).
+transient smoke-test throttle.
 Each ``deploy.sh`` grew its own Bash copy of "retry ONLY on the throttle signal,
 bounded exp backoff + jitter, fail loud on exhaustion." This module is the
 single source of truth for that policy so the four callsites stop drifting.
@@ -276,13 +275,9 @@ def merge_lambda_environment(
     are printed. The values never reach stdout, a command line, or a shell
     trace.
 
-    Why this lives in krepis rather than in each ``deploy.sh``: three
-    alpha-engine repos need the same merge to turn on cost telemetry
-    (``alpha-engine-config-I7179``), and the Bash+heredoc form of it had
-    already been written once in crucible-research. A second and third copy
-    is the drift mechanism ``shared-code-policy`` names, and this one is
-    re-expressible as a Python CLI entry, which is where the fleet rule
-    stops permitting a mirrored Bash primitive.
+    Why this lives in krepis rather than in each ``deploy.sh``: several
+    repositories need the same merge, and a second copy in Bash drifts from
+    the first.
     """
     if not updates:
         raise LambdaEnvMergeError("merge_lambda_environment called with no updates")
@@ -347,8 +342,7 @@ class LambdaAliasPinnedError(LambdaEnvMergeError):
     ``update-function-configuration`` mutates ``$LATEST`` only. A function
     invoked through an alias pinned to a PUBLISHED version keeps serving the
     frozen environment of that version, so the edit appears to succeed and
-    changes nothing — the L4497 footgun, documented at length in
-    ``crucible-predictor/config.py`` after an env flip silently did nothing.
+    changes nothing.
     An edit that cannot take effect is a failure, not a success, so this is
     raised rather than logged (fleet rule: fail loud, no silent swallows).
     """
@@ -467,22 +461,13 @@ def remove_lambda_environment_keys(
             "can be true, so stating two is a caller bug, not a preference"
         )
     # `defer_publish` is a statement about what the CALLER does next, so the
-    # alias state cannot change the outcome — and enumerating it anyway cost
-    # the crucible-predictor deploy a PARTIAL run on 2026-08-21 (run
-    # 32509752554): `github-actions-lambda-deploy` holds no `lambda:ListAliases`,
-    # so this raised, `publish-version` and the alias move never happened, and
-    # the live alias served a stale image while main had moved on. Asking for
-    # an IAM action to answer a question the caller already answered is the
-    # wrong trade (alpha-engine-config-I7925).
-    # `assert_unaliased` is the same trade for the other true case, added for
-    # alpha-engine-config-I8037. `crucible-research`'s alerts Lambda has NO
-    # alias and no version promotion, so its deploy deliberately does not pass
-    # `--defer-publish` — its own comment says why: there is no later publish
-    # step to carry a deferred edit. 0.59.24 therefore did not help it, and
-    # two deploys failed on the same AccessDenied with 0.59.24 installed (runs
-    # 32512239555 and 32514368875). A caller that is correct had no
-    # expressible path: it cannot claim a publish it does not perform, and it
-    # cannot enumerate aliases it is not permitted to read.
+    # alias state cannot change the outcome. Enumerating it anyway would need
+    # `lambda:ListAliases`: a deploy role without it would stop here, before
+    # `publish-version` and the alias move, and the live alias would keep
+    # serving the old image.
+    # `assert_unaliased` is the same trade for a function with no alias and no
+    # version promotion: its deploy has no later publish step, so it cannot
+    # claim `defer_publish`, and it may not be permitted to read aliases.
     #
     # `_pinned_aliases` still raises for anyone who claims NEITHER — guessing
     # "no aliases" on an enumeration failure is the silent no-op this whole

@@ -85,7 +85,7 @@ def test_every_program_krepis_executes_is_a_declared_runtime_prerequisite():
         f"{MANIFEST.relative_to(REPO)} does not declare them under "
         "runtime_prerequisites. A program krepis runs is part of its runtime "
         "contract with every consumer: declare it, then answer for it in each "
-        "consumer's `provides` (nous-ergon-ops-I738)."
+        "consumer's `provides`."
     )
 
 
@@ -107,7 +107,7 @@ def test_every_consumer_answers_for_every_prerequisite():
         assert not missing, (
             f"{consumer['repo']} does not declare it provides {sorted(missing)}. Check that "
             "consumer's test job and deploy image carry it, fix them if not, and only then "
-            "add it to `provides` (nous-ergon-ops-I738)."
+            "add it to `provides`."
         )
         for key in ("repo", "python", "requirements", "test"):
             assert consumer.get(key), f"{consumer.get('repo')} is missing `{key}`"

@@ -39,37 +39,32 @@ Issues = "https://github.com/nousergon/krepis/issues"
 # `krepis[flow_doctor]` + `from krepis.logging import setup_logging`, no AGPL
 # nousergon-lib required.
 #
-# krepis.logging touches exactly two names off the bare `flow_doctor`
-# package root — `flow_doctor.FlowDoctor.from_config()` and
+# krepis.logging touches exactly two names off the bare `flow_doctor` package
+# root — `flow_doctor.FlowDoctor.from_config()` and
 # `flow_doctor.FlowDoctorHandler(...)` (src/krepis/logging.py) — both are
-# base-package exports needing no extra. The old `[diagnosis,s3]` extras
-# pulled the `anthropic` SDK (diagnosis) and `boto3` (s3 storage backend)
-# onto every `krepis[flow_doctor]` consumer regardless of whether it uses
-# LLM diagnosis or an S3 dedup store — neither is krepis's own glue, both
-# are a consumer's own flow-doctor.yaml choice. flow-doctor 0.15.0 removed
-# the `anthropic` distribution outright and the `diagnosis` extra with it
-# (alpha-engine-config-I7722); a consumer that wants LLM diagnosis or S3
-# storage now names `flow-doctor[diagnosis-openai]`, `flow-doctor[router]`,
-# or `flow-doctor[s3]` itself. No upper bound: 0.8.1 through 0.15.0's
-# CHANGELOG carries no change to `FlowDoctor.from_config()` or
-# `FlowDoctorHandler`'s constructor signature, the only surface krepis
-# touches (0.15.0 breaks `diagnosis.provider` defaults and the `anthropic`
-# transport, neither reachable from krepis's own glue).
+# base-package exports needing no extra. The old `[diagnosis,s3]` extras pulled
+# the `anthropic` SDK (diagnosis) and `boto3` (s3 storage backend) onto every
+# `krepis[flow_doctor]` consumer regardless of whether it uses LLM diagnosis or
+# an S3 dedup store — neither is krepis's own glue, both are a consumer's own
+# flow-doctor.yaml choice. flow-doctor 0.15.0 removed the `anthropic`
+# distribution outright and the `diagnosis` extra with it; a consumer that
+# wants LLM diagnosis or S3 storage now names `flow-doctor[diagnosis-openai]`,
+# `flow-doctor[router]`, or `flow-doctor[s3]` itself. No upper bound: 0.8.1
+# through 0.15.0's CHANGELOG carries no change to `FlowDoctor.from_config()` or
+# `FlowDoctorHandler`'s constructor signature, the only surface krepis touches
+# (0.15.0 breaks `diagnosis.provider` defaults and the `anthropic` transport,
+# neither reachable from krepis's own glue).
 #
-# FLOOR RAISED TO 0.16.0 AND LOAD-BEARING (alpha-engine-config-I8298). Below
-# it, `TelegramNotifier.validate()` raises a transport failure as a config
-# error, and `TimeoutError` is not a `URLError` subclass so a read timeout
-# escaped its handler entirely and propagated out of `FlowDoctor.__init__`
-# under `strict`. `setup_logging` here is called at MODULE level by every
-# Lambda handler in the fleet and `_is_deployed()` makes `strict` True in
-# every deployed runtime, so on 2026-08-24 roughly 90 seconds of an
-# unresponsive api.telegram.org failed the IMPORT of
-# alpha-engine-predictor-inference five times and the postclose trading
-# pipeline ran with MarketHoursGate and DeployDriftCheck both degraded.
-# 0.16.0 splits verdict from transport and bounds the preflight. Do not
-# lower this floor: krepis is the layer that puts flow-doctor on the import
-# path, so krepis is the layer that owes consumers a version where being on
-# that path is safe.
+# FLOOR RAISED TO 0.16.0 AND LOAD-BEARING. Below it,
+# `TelegramNotifier.validate()` raises a transport failure as a config error,
+# and `TimeoutError` is not a `URLError` subclass so a read timeout escaped its
+# handler entirely and propagated out of `FlowDoctor.__init__` under `strict`.
+# Lambda handlers call `setup_logging` at MODULE level and `_is_deployed()`
+# makes `strict` True in every deployed runtime, so an unresponsive
+# api.telegram.org would fail the IMPORT of the handler. 0.16.0 splits verdict
+# from transport and bounds the preflight. Do not lower this floor: krepis is
+# the layer that puts flow-doctor on the import path, so krepis is the layer
+# that owes consumers a version where being on that path is safe.
 flow_doctor = ["flow-doctor>=0.16.0"]
 # krepis.llm transports. Both SDKs are lazy-imported at call time, so a
 # consumer installs only the transport(s) its ModelSpec can resolve to:
@@ -78,22 +73,17 @@ flow_doctor = ["flow-doctor>=0.16.0"]
 # intended to ship in 0.9.0 with krepis.llm; a silently-no-op'd edit
 # dropped them from the merged pyproject — restored in 0.9.1.)
 #
-# The `anthropic` extra pins the SDK EXACTLY, not with a floor (Brian's
-# ruling, decision card cmsg_01N3B1WSaV2QaHy37cD37vyxUYHBWs8Rdw43W9xdquTskM;
-# alpha-engine-config-I15858). The dashboard box's shared krepis venv must
-# keep an exact SDK version (its EXACT-PINS rule) without naming the
-# provider distribution itself, so the venv names only `krepis[anthropic]`
-# and this line is the one place the SDK version is declared. 0.112.0 is the
-# version that venv runs today. Raising it is a krepis release, which is the
-# point: the SDK version moves only through this file's review and CI.
+# The `anthropic` extra pins the SDK EXACTLY, not with a floor. A shared krepis
+# venv must keep an exact SDK version without naming the provider distribution
+# itself, so the venv names only `krepis[anthropic]` and this line is the one
+# place the SDK version is declared. Raising it is a krepis release, which is
+# the point: the SDK version moves only through this file's review and CI.
 #
-# The `openai` extra is pinned exactly for the same reason
-# (alpha-engine-config-I14953). The router edge and every OpenAI-compatible
-# native egress row are called on the openai transport, so a venv that can
-# only name `krepis[...]` needs this extra to carry the SDK, and the EXACT-PINS
-# rule refuses a floor. Without it that venv held no `openai` at all and
-# every such call raised ModuleNotFoundError at call time. 3.51.0 is the
-# version uv.lock already resolves, so krepis's own CI has run on it.
+# The `openai` extra is pinned exactly for the same reason. The router edge and
+# every OpenAI-compatible native egress row are called on the openai transport,
+# so a venv that can only name `krepis[...]` needs this extra to carry the SDK.
+# Without it every such call raises ModuleNotFoundError at call time. 3.51.0 is
+# the version uv.lock already resolves, so krepis's own CI has run on it.
 anthropic = ["anthropic==0.112.0"]
 openai = ["openai==3.51.0"]
 # krepis.webpush's send_push() transport. Lazy-imported at call time (same
@@ -118,32 +108,31 @@ dev = [
     "psutil>=6",
     # tests/test_llm_usage.py runs the packaged SQL on a real PostgreSQL server.
     "psycopg2-binary>=2.9.10",
-    # litellm 1.109.0 and later are excluded: the router moved its
-    # fallback walk into `router_python_core`, so the `litellm.router.run_async_fallback`
-    # seam tests/test_router_contract_errors.py patches is no longer the one
-    # that runs, and the real walk raises `KeyError: 'metadata'` from
-    # `_core_log_retry` (logged as "Error occurred while trying to do
-    # fallbacks - 'metadata'"), failing the 503/429 positive controls. Measured
+    # litellm 1.109.0 and later are excluded: the router moved its fallback
+    # walk into `router_python_core`, so the
+    # `litellm.router.run_async_fallback` seam
+    # tests/test_router_contract_errors.py patches is no longer the one that
+    # runs, and the real walk raises `KeyError: 'metadata'` from
+    # `_core_log_retry` (logged as "Error occurred while trying to do fallbacks -
+    # 'metadata'"), failing the 503/429 positive controls. Measured
     # 2026-11-12 on 3.12: 1.108.4 and 1.108.6 pass (25/25); 1.109.0 and 1.109.1
     # fail 2; 1.110.0rc2 fails 4 (the 400 fail-fast control as well). The
     # request path through `acompletion` still falls back correctly on 1.109.1,
-    # so this guards the contract seam, not a production outage
-    # (alpha-engine-config-I13364). Remove when the seam is re-pointed at the
-    # new module and the suite passes on the newest release.
+    # so this guards the contract seam, not a production outage. Remove when
+    # the seam is re-pointed at the new module and the suite passes on the
+    # newest release.
     "litellm>=1.0,<1.109",
     # Validates the router resolve contract against resolve_schema.json.
     # Declared (not merely assumed present) so the contract test RUNS in CI
     # instead of importorskip'ing itself into silence -- an unrun guard is
-    # how the I4453 field rename reached four consumers unnoticed.
+    # how a field rename reaches consumers unnoticed.
     "jsonschema>=4.0",
-    # tests/test_trading_calendar_reconciliation.py reconciles
-    # NYSE_HOLIDAYS + NYSE_EARLY_CLOSES against the reference calendar for
-    # the whole declared range and fails CI on divergence
-    # (alpha-engine-config-I9998). Dev-only -- never a runtime dependency
-    # of krepis itself; see trading_calendar.py's module docstring for why
-    # the full runtime swap was rejected (pulls numpy/pandas onto every
-    # consumer, including Lambdas that install krepis for unrelated
-    # primitives).
+    # tests/test_trading_calendar_reconciliation.py reconciles NYSE_HOLIDAYS +
+    # NYSE_EARLY_CLOSES against the reference calendar for the whole declared
+    # range and fails CI on divergence. Dev-only -- never a runtime dependency
+    # of krepis itself; see trading_calendar.py's module docstring for why the
+    # full runtime swap was rejected (pulls numpy/pandas onto every consumer,
+    # including Lambdas that install krepis for unrelated primitives).
     "exchange_calendars>=4.0",
 ]
 
@@ -170,21 +159,22 @@ where = ["src"]
 "krepis.router_calls" = ["*.sql"]
 
 [tool.uv]
-# uv.lock is the DEV lockfile only: CI and every consumer install with pip against the ranges above, never from it.
-# Security floor for the dev lock (alpha-engine-config-I12703). filelock below
-# 4.2.1 carries the advisory krepis-PR266 cleared, and every litellm from
-# 1.104.0 on caps `filelock<4.0`, so Dependabot's minor group (krepis-PR268,
-# litellm 1.103.9 -> 1.106.2) silently re-locked filelock 4.2.4 -> 3.32.7 and the
-# filelock security update went red again (run 40821269127, 2026-10-29). The
-# constraint makes that downgrade unresolvable instead of silent: litellm stays
-# on the 1.103 line, which already clears every litellm GHSA (the newest fix
-# is 1.88.6), until a litellm release accepts filelock 4. Dev lock only; consumers
-# install with pip against the ranges above.
-# litellm>=1.88.6 is the same kind of floor (alpha-engine-config-I12703): the
-# Dependabot majors group (krepis-PR271, anthropic 2 + openai 3) re-locked
-# litellm 1.103.10 -> 1.83.0: current litellm caps `openai<3.0.0`, so the
-# resolver backtracked to 1.83.0, which accepts openai 3 and re-opens all 14
-# GHSAs. 1.88.6 is the newest fix among them; openai stays on 2.x here.
+# uv.lock is the DEV lockfile only: CI and every consumer install with pip
+# against the ranges above, never from it.
+#
+# Security floor for the dev lock.
+# filelock below 4.2.1 carries a security advisory, and every litellm from
+# 1.104.0 on caps `filelock<4.0`, so a grouped update that raises litellm
+# silently re-locks filelock to a 3.x version. The constraint makes that
+# downgrade unresolvable instead of silent: litellm stays on the 1.103 line,
+# which already clears every litellm GHSA (the newest fix is 1.88.6), until a
+# litellm release accepts filelock 4. Dev lock only; consumers install with pip
+# against the ranges above.
+#
+# litellm>=1.88.6 is the same kind of floor: current
+# litellm caps `openai<3.0.0`, so an update that raises openai to 3 makes the
+# resolver backtrack to litellm 1.83.0, which accepts openai 3 and re-opens all
+# 14 GHSAs. 1.88.6 is the newest fix among them; openai stays on 2.x here.
 constraint-dependencies = ["filelock>=4.2.1", "litellm>=1.88.6"]
 
 [tool.pytest.ini_options]
@@ -204,8 +194,7 @@ ignore = ["ANN401", "E731"]  # basedpyright's reportExplicitAny owns `Any`; a na
 "!src/**" = ["ANN"]
 
 [tool.basedpyright]
-# Strict typing gate (fleet strict-typing rollout, alpha-engine-config-I12607).
-# CI runs it as a BLOCKING step in the existing test job.
+# Strict typing gate. CI runs it as a BLOCKING step in the existing test job.
 #
 # `.basedpyright/baseline.json` records the errors that existed when the gate was
 # switched on. basedpyright ignores exactly those and fails on any NEW error, so

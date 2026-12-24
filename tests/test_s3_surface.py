@@ -203,8 +203,8 @@ def test_every_module_that_writes_to_s3_declares_a_surface() -> None:
         "S3_SURFACE:\n"
         + "\n".join(f"  - krepis/{n}.py" for n in undeclared)
         + "\n\nEvery consumer's IAM contract reads these declarations to "
-        "learn which prefixes a krepis import obliges its role to grant "
-        "(alpha-engine-config-I8156). An undeclared writer is invisible to "
+        "learn which prefixes a krepis import obliges its role to grant. "
+        "An undeclared writer is invisible to "
         "every one of them, and the failure mode is a fail-soft ERROR log "
         "nobody reads.\n\nResolution: add a module-level\n"
         "    S3_SURFACE = (s3_surface.literal('<top-level-prefix>'),)\n"
