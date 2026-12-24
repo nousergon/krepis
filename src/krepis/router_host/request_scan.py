@@ -39,8 +39,8 @@ SCANNED = frozenset({"/chat/completions", "/v1/chat/completions", "/v1/messages"
 CODEX_MODELS = "/backend-api/codex/models"
 #: Keys and budgets. No route below these sends anything to a provider.
 ADMINISTRATION = ("/key/", "/team/", "/user/", "/budget/", "/customer/")
-#: Three scans at once. Each is a gitleaks process in the router's memory; the next request waits its turn.
-SCANS = ThreadPoolExecutor(3, thread_name_prefix="request-scan")
+#: Requests that wait at once for `session_dlp`'s one gitleaks process, which scans all of them together.
+SCANS = ThreadPoolExecutor(32, thread_name_prefix="request-scan")
 TOLD = Told()
 #: Seconds for a scan and its wait: only a scanner that hangs takes this long.
 SCAN_S = 60
