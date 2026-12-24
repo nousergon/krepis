@@ -394,6 +394,7 @@ class TestResourceKillClassification:
             output_key_prefix="tmp/spot_evaluator/20260813-i-077d2a5479affe1d3/ssm-output",
             stdout_stream=io.StringIO(), stderr_stream=err,
             sleep=lambda s: None, boto3_client=ssm,
+            s3_client=MagicMock(),
         )
         text = err.getvalue()
         assert (

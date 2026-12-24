@@ -117,7 +117,9 @@ class TestPublishEndToEnd:
         # this is the documented re-enable for a test that mocks the transport.
         monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
 
-    def test_publish_html_payload(self, configured):
+    def test_publish_html_payload(self, configured, monkeypatch):
+        monkeypatch.setattr(alerts.alert_tiers, "_load_registry", lambda: None)
+        monkeypatch.setattr(alerts, "_fetch_takedown_list", lambda bucket: None)
         with patch.object(tg.requests, "post") as post:
             post.return_value = MagicMock(status_code=200, text="ok")
             result = alerts.publish(
