@@ -14,8 +14,8 @@ THINKING = {"wire": "openai", "default": "high", "levels": ["low", "medium", "hi
             "source": "https://example.invalid/thinking"}
 
 
-def _result(text, reasoning=0, level="medium"):
-    usage = SimpleNamespace(output_tokens=40, reasoning_tokens=reasoning)
+def _result(text, reasoning=0, level="medium", output_tokens=3):
+    usage = SimpleNamespace(output_tokens=output_tokens, reasoning_tokens=reasoning)
     return SimpleNamespace(text=text, model="served", usage=usage, thinking_level=level)
 
 
@@ -94,9 +94,63 @@ def test_a_call_that_raises_names_its_exception_class_not_its_message(monkeypatc
 
 def test_declared_thinking_never_reported_is_not_observed_not_failed(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
-    client = FakeClient([_result("391"), _result("391")])
+    client = FakeClient([_result("391"), _result("391"), _result("401")])
     got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
     assert (got.status, got.thinking) == ("ok", "not_observed")
+
+
+@pytest.mark.parametrize("reply,thinking,detail", [
+    (_result("401", reasoning=120), "observed", ""),
+    (_result("401", output_tokens=300), "observed", ""),
+    (_result("401"), "not_observed", ""),
+    (_result("wrong", reasoning=120), "observed", ""),
+    (_result("", reasoning=120), "observed", ""),
+    (TimeoutError("private provider text"), "not_observed", "steps: call_timeout"),
+])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_model_that_answers_an_easy_question_without_thinking_is_reported_every_day(
+        monkeypatch, reply, thinking, detail, streaming):
+    monkeypatch.setattr(router, "resolve_model_spec",
+                        lambda mid, exec_context: (_spec(THINKING, streaming=streaming), {}))
+    initial = 2 if streaming else 1
+    client = FakeClient([*[_result("391") for _ in range(initial)], reply])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.reason, got.thinking, got.detail) == ("ok", None, thinking, detail)
+    assert len(client.calls) == len(got.calls) == initial + 1
+    assert client.calls[-1] == {
+        "system": "Reply with only the final number.",
+        "user_content": "How many integers from 1 to 2000 are divisible by 6 or 10 but not by 15?",
+        "max_tokens": 8192, "cache_system": False, "stream": False,
+    }
+    call = got.calls[-1]
+    assert call["question"] == "steps" and call["elapsed_ms"] >= 0
+    if not isinstance(reply, BaseException):
+        assert call["output_tokens"] == reply.usage.output_tokens
+        assert call["reasoning_tokens"] == reply.usage.reasoning_tokens
+        assert call["status"] == "ok" and call["reason"] is None
+
+
+@pytest.mark.parametrize("text,output_tokens,extra", [
+    ("391", 19, True),
+    ("391", 20, False),
+    ("391é", 21, True),
+    ("391é", 22, False),
+])
+def test_hidden_thinking_uses_utf8_bytes_and_a_strict_margin(monkeypatch, text, output_tokens, extra):
+    monkeypatch.setattr(router, "resolve_model_spec",
+                        lambda mid, exec_context: (_spec(THINKING, streaming=False), {}))
+    client = FakeClient([_result(text, output_tokens=output_tokens), _result("401")])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert len(client.calls) == (2 if extra else 1)
+    assert got.thinking == ("not_observed" if extra else "observed")
+
+
+def test_failed_graded_call_does_not_trigger_a_steps_call(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    client = FakeClient([_result("390"), _result("391")])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.reason, got.thinking) == ("fail", "wrong_answer", "not_observed")
+    assert len(client.calls) == 2
 
 
 def test_undeclared_model_is_called_once(monkeypatch):
