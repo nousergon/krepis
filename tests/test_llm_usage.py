@@ -22,6 +22,7 @@ from krepis.llm_trace import TraceContext, build_trace_record
 from krepis.llm_usage import __main__ as cli
 from krepis.llm_usage import daily
 from krepis.llm_usage.settings import DailySettings, Settings
+from krepis.router_calls.sync import create_table
 
 DAY = date(2030, 3, 9)  # The 23-hour day: New York clocks change on 2030-03-10.
 NOW = datetime(2030, 3, 11, 1, 30, tzinfo=timezone.utc)
@@ -31,6 +32,7 @@ llm_usage:
   daily:
     dsn_parameter: example-dsn
     table: usage.calls_day
+    router_calls_table: usage.router_calls
     trace_table: usage.traces
     timezone: America/New_York
     day_start_hour: 19
@@ -68,15 +70,13 @@ def connection():
         # One database for every pytest worker: a test waits here until the one before it has closed.
         conn.cursor().execute("SELECT pg_advisory_lock(1)")
         conn.cursor().execute("""
-            DROP SCHEMA IF EXISTS usage CASCADE; DROP SCHEMA IF EXISTS console CASCADE; DROP TABLE IF EXISTS "LiteLLM_SpendLogs"; CREATE SCHEMA usage;
+            DROP SCHEMA IF EXISTS usage CASCADE; DROP SCHEMA IF EXISTS console CASCADE; CREATE SCHEMA usage;
             SET timezone = 'Asia/Tokyo';
-            CREATE TABLE "LiteLLM_SpendLogs" (request_id text, model text, "startTime" timestamp, "endTime" timestamp,
-                status text, prompt_tokens int, completion_tokens int, spend double precision, metadata jsonb,
-                request_tags jsonb, cache_hit text, custom_llm_provider text);
             CREATE TABLE usage.traces (call_id text, trace_id text, span_id text, started_at timestamptz,
                 duration_ms double precision, callsite text, request_model text, response_model text, status text,
                 tokens_in bigint, tokens_out bigint, tokens_cached bigint, cost_usd_estimate double precision,
                 run_id text, record jsonb, provider text DEFAULT 'example')""")
+        create_table(conn.cursor(), "usage.router_calls")
         yield conn
 
 
@@ -84,12 +84,13 @@ START, END = datetime(2030, 3, 10, 0, tzinfo=timezone.utc), datetime(2030, 3, 10
 MIDDAY = START + timedelta(hours=5)
 
 
-def router(conn, request_id, *, at=MIDDAY, status="success", tokens=100, out=10, spend=0.5, caller=None, tags=(),
-           cache_hit="", model="model-a", provider="openai", **metadata):
-    at = at.replace(tzinfo=None)
-    conn.cursor().execute('INSERT INTO "LiteLLM_SpendLogs" VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', (
-        request_id, model, at, at + timedelta(seconds=2), status, tokens, out, spend,
-        json.dumps({"spend_logs_metadata": caller, **metadata}), json.dumps(list(tags)), cache_hit, provider))
+def router(conn, request_id, *, at=MIDDAY, status="success", tokens=100, out=10, spend=0.5, cache_hit="", model="model-a",
+           provider="openai", **columns):
+    row = {"request_id": request_id, "started_at": at, "ended_at": at + timedelta(seconds=2), "status": status,
+           "call_type": "acompletion", "model": model, "provider": provider, "input_tokens": tokens, "output_tokens": out,
+           "total_tokens": tokens + out, "spend_usd": spend, "cache_hit": cache_hit, **columns}
+    conn.cursor().execute(f"INSERT INTO usage.router_calls ({', '.join(row)}) VALUES ({', '.join(['%s'] * len(row))})",
+                          [*row.values()])
 
 
 def trace(conn, span, *, status="success", cost=0.25, edge=None, at=MIDDAY, usage=None, tokens=40, provider="example"):
@@ -103,7 +104,7 @@ def steady(conn, source, start=START - timedelta(days=4), end=START + timedelta(
     """A failed call without usage every ten hours: it proves the source was up and adds only to the call counts."""
     while start < end:
         if source == "router":
-            router(conn, f"beat-{start}", at=start, status="failure", tokens=0, out=0, spend=0, tags=["callsite:beat"])
+            router(conn, f"beat-{start}", at=start, status="failure", tokens=0, out=0, spend=0, callsite="beat")
         else:
             conn.cursor().execute("INSERT INTO usage.traces VALUES (%s,'t',%s,%s,NULL,'beat','beat',NULL,'failed',0,0,0,"
                                   "NULL,NULL,'{}')", (f"beat-{start}", f"beat-{start}", start))
@@ -144,11 +145,10 @@ def states(rows, day=DAY):
 
 def test_failures_missing_prices_and_calls_seen_twice_are_not_misreported(connection, settings):
     history(connection)
-    router(connection, "a", caller={"callsite_id": "review.pr", "run_id": "r1"}, attempted_fallbacks=1,
-           usage_object={"prompt_tokens_details": {"cached_tokens": 60}})
-    router(connection, "b", tags=["callsite:review.pr"], tokens=300, spend=0)
+    router(connection, "a", callsite="review.pr", run_id="r1", fallbacks=1, cached_tokens=60)
+    router(connection, "b", callsite="review.pr", tokens=300, spend=0)
     router(connection, "c", status="failure", tokens=0, out=0, spend=0)
-    router(connection, "d", caller={"trace_id": "t", "span_id": "same-span"})
+    router(connection, "d", trace_id="t", span_id="same-span")
     trace(connection, "same-span", provider=ROUTER_EDGE_PROVIDER)
     trace(connection, "same-edge", edge="a", provider=ROUTER_EDGE_PROVIDER)
     trace(connection, "refused", status="failed", cost=None, provider=ROUTER_EDGE_PROVIDER)
@@ -175,10 +175,10 @@ def test_failures_missing_prices_and_calls_seen_twice_are_not_misreported(connec
 
 def test_a_reported_zero_is_kept_and_an_unreported_figure_is_unknown(connection, settings):
     history(connection)
-    router(connection, "zero-output", tags=["callsite:zero"], out=0)
-    router(connection, "with-output", tags=["callsite:zero"], out=100)
-    router(connection, "cached", tags=["callsite:cached"], spend=0, cache_hit="True")
-    router(connection, "no-usage", tags=["callsite:none"], tokens=0, out=0, spend=0, status=None)
+    router(connection, "zero-output", callsite="zero", out=0)
+    router(connection, "with-output", callsite="zero", out=100)
+    router(connection, "cached", callsite="cached", spend=0, cache_hit="True")
+    router(connection, "no-usage", callsite="none", tokens=0, out=0, spend=0, status=None)
     trace(connection, "never-finished", status="started", cost=None)
     rows, _ = run(connection, settings)
     day = str(DAY)
@@ -202,7 +202,7 @@ def test_a_call_on_two_sides_of_a_boundary_is_counted_once_whenever_its_router_r
 
     def arrives():
         router(connection, "straddle", at=START + timedelta(seconds=routed), spend=5,
-               caller=None if identity else {"trace_id": "t", "span_id": "s"})
+               **({} if identity else {"trace_id": "t", "span_id": "s"}))
 
     def counted(rows):
         return {day: calls(rows, day) for day in {date.fromisoformat(key[0]) for key in rows} if calls(rows, day)}
@@ -211,7 +211,7 @@ def test_a_call_on_two_sides_of_a_boundary_is_counted_once_whenever_its_router_r
     arrives()
     rows, error = run(connection, settings)
     assert (error, counted(rows)) == (None, {day: 1})
-    connection.cursor().execute("DROP TABLE usage.calls_day CASCADE; DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'straddle'")
+    connection.cursor().execute("DROP TABLE usage.calls_day CASCADE; DELETE FROM usage.router_calls WHERE request_id = 'straddle'")
 
     rows, error = run(connection, settings)
     assert (error, counted(rows)) == (f"usage unknown for {traced_on}: no complete record from router", {})
@@ -246,7 +246,7 @@ def test_an_earlier_day_that_also_lost_a_call_is_kept_and_named(connection, sett
     if neighbour == "partial":
         trace(connection, "lost", at=START - timedelta(hours=2), provider=ROUTER_EDGE_PROVIDER)
     stored, _ = run(connection, settings)
-    connection.cursor().execute("DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'a'")
+    connection.cursor().execute("DELETE FROM usage.router_calls WHERE request_id = 'a'")
     connection.commit()
     trace(connection, "late")
     summary = daily.run(connection, settings.daily, lambda _: None, now=NOW + timedelta(days=8))
@@ -262,11 +262,10 @@ def test_an_earlier_day_that_also_lost_a_call_is_kept_and_named(connection, sett
 def test_a_traced_call_with_fewer_router_rows_than_answers_is_unrecorded(
         connection, settings, status, answers, rows_there, state):
     history(connection)
-    caller = {"trace_id": "t", "span_id": "s"}
     trace(connection, "s", status=status, provider=ROUTER_EDGE_PROVIDER, usage=answers is not None and {"attempts": answers})
-    router(connection, "refused", status="failure", spend=0, caller=caller)  # A row, but of no answer.
+    router(connection, "refused", status="failure", spend=0, trace_id="t", span_id="s")  # A row, but of no answer.
     for n in range(rows_there):
-        router(connection, f"answer-{n}", spend=5, caller=caller)
+        router(connection, f"answer-{n}", spend=5, trace_id="t", span_id="s")
     rows, _ = run(connection, settings)
     assert (states(rows)[0], calls(rows)) == (state, 1 + rows_there)
 
@@ -274,7 +273,7 @@ def test_a_traced_call_with_fewer_router_rows_than_answers_is_unrecorded(
 @pytest.mark.parametrize("identity", [{"edge": "a"}, {}], ids=["request id", "span"])
 def test_a_trace_that_names_the_upstream_provider_is_not_counted_beside_its_router_row(connection, settings, identity):
     history(connection)
-    router(connection, "a", spend=5, caller=None if identity else {"trace_id": "t", "span_id": "s"})
+    router(connection, "a", spend=5, **({} if identity else {"trace_id": "t", "span_id": "s"}))
     trace(connection, "s", cost=5, **identity)
     rows, error = run(connection, settings)
     assert (error, calls(rows), total(rows)["spend_usd"]) == (None, 1, 5)
@@ -286,7 +285,7 @@ def test_a_router_row_lost_from_the_day_before_does_not_count_its_call_twice(con
     router(connection, "straddle", at=START - timedelta(seconds=1), spend=5)
     trace(connection, "s", at=START + timedelta(seconds=1), cost=5, edge="straddle", provider=ROUTER_EDGE_PROVIDER)
     stored, _ = run(connection, settings)
-    connection.cursor().execute("DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'straddle'")
+    connection.cursor().execute("DELETE FROM usage.router_calls WHERE request_id = 'straddle'")
     rows, error = run(connection, settings, now=NOW + later)
     before = DAY - timedelta(days=1)
     assert error == "usage unknown for 2030-03-09: no complete record from router" + (
@@ -365,7 +364,7 @@ def day_rows(rows, day=DAY):
     return {key: {**row, "written_at": None} for key, row in rows.items() if key[0] == str(day)}
 
 
-@pytest.mark.parametrize("purged", ['"LiteLLM_SpendLogs"', "usage.traces"])
+@pytest.mark.parametrize("purged", ["usage.router_calls", "usage.traces"])
 def test_a_stored_day_is_never_rewritten_once_a_source_may_have_dropped_a_call(connection, settings, purged):
     """Even when a late call restores the count and the first instant of the day."""
     steady(connection, "router", end=NOW + timedelta(days=30))
@@ -376,8 +375,7 @@ def test_a_stored_day_is_never_rewritten_once_a_source_may_have_dropped_a_call(c
     stored, error = run(connection, kept)
     assert (error, total(stored)["spend_usd"]) == (None, 50)
     later = END + timedelta(days=20)
-    column = "\"startTime\" AT TIME ZONE 'UTC'" if purged.startswith('"') else "started_at"
-    connection.cursor().execute(f"DELETE FROM {purged} WHERE {column} < %s", (START + timedelta(hours=2),))
+    connection.cursor().execute(f"DELETE FROM {purged} WHERE started_at < %s", (START + timedelta(hours=2),))
     router(connection, "late", at=START, spend=1)
     trace(connection, "late", at=START, cost=1)
     rows, error = run(connection, kept, now=later, since=DAY)
@@ -387,13 +385,13 @@ def test_a_stored_day_is_never_rewritten_once_a_source_may_have_dropped_a_call(c
         "usage unknown for 2030-03-10: no complete record from router, trace", day_rows(stored))
 
 
-@pytest.mark.parametrize("lost", ['"LiteLLM_SpendLogs"', "usage.traces", "\"LiteLLM_SpendLogs\" WHERE request_id = 'a'",
+@pytest.mark.parametrize("lost", ["usage.router_calls", "usage.traces", "usage.router_calls WHERE request_id = 'a'",
                                   "usage.traces WHERE span_id = 'a'"])
 @pytest.mark.parametrize("since", [None, DAY - timedelta(days=1)])
 def test_a_stored_day_is_kept_when_a_source_loses_calls(connection, settings, lost, since):
     """Within the retention that the config promises: emptied, or one call that leaves no gap."""
     history(connection)
-    router(connection, "a", spend=7, caller={"trace_id": "t", "span_id": "a"})
+    router(connection, "a", spend=7, trace_id="t", span_id="a")
     trace(connection, "a", cost=25)
     stored, _ = run(connection, settings)
     connection.cursor().execute(f"DELETE FROM {lost}")
@@ -411,7 +409,7 @@ def test_a_partial_day_is_kept_too_when_a_source_loses_its_calls(connection, set
     stored, error = run(connection, settings)
     unknown = "usage unknown for 2030-03-07, 2030-03-08, 2030-03-09: no complete record from trace"
     assert (error, states(stored), total(stored)["spend_usd"]) == (unknown, ["complete", "partial", "partial"], 7)
-    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"')
+    connection.cursor().execute('DELETE FROM usage.router_calls')
     rows, error = run(connection, settings)
     assert rows == stored
     assert error == (f"{unknown}; stored days kept, a source has fewer calls for them than before: "
@@ -526,8 +524,8 @@ def test_the_check_says_what_the_table_says_whichever_run_died(
     """No run is needed to pass an outage on: each one reads it from the table, or computes the day it missed."""
     import psycopg2
     history(connection)
-    connection.cursor().execute('DELETE FROM "LiteLLM_SpendLogs" WHERE "startTime" BETWEEN %s AND %s',
-                                (START.replace(tzinfo=None), START.replace(tzinfo=None) + timedelta(hours=16)))
+    connection.cursor().execute('DELETE FROM usage.router_calls WHERE started_at BETWEEN %s AND %s',
+                                (START, START + timedelta(hours=16)))
     for hour in (1, 16):
         router(connection, f"edge-{hour}", at=START + timedelta(hours=hour))
     connection.commit()
@@ -625,33 +623,32 @@ def test_a_failed_call_traced_by_krepis_has_unknown_usage(connection, settings):
 
 def test_a_call_site_named_all_is_not_a_total(connection, settings):
     history(connection)
-    router(connection, "a", tags=["callsite:ALL"], model="ALL")
+    router(connection, "a", callsite="ALL", model="ALL")
     rows, error = run(connection, settings)
     assert (error, rows[str(DAY), "router", "unattributed", "ALL"]["calls"]) == (None, 1)
 
 
 def test_a_router_call_without_a_call_site_is_named_by_its_key(connection, settings):
     history(connection)
-    router(connection, "alias-only", user_api_key_alias="draft-worker")  # "draft" makes it a draft.
-    router(connection, "plain", user_api_key_alias="batch")
-    router(connection, "tagged", tags=["callsite:review"], user_api_key_alias="batch")
-    router(connection, "empty-site", caller={"callsite_id": ""}, user_api_key_alias="batch")
-    router(connection, "total", user_api_key_alias="ALL")
+    router(connection, "alias-only", app="draft-worker")  # "draft" makes it a draft.
+    router(connection, "plain", app="batch")
+    router(connection, "tagged", callsite="review", app="batch")
+    router(connection, "total", app="ALL")
     rows, error = run(connection, settings)
     day = str(DAY)
     assert error is None
     assert {category: rows[day, "router", category, "model-a"]["calls"]
             for category in ("drafts", "batch", "reviews", "unattributed")} == {
-        "drafts": 1, "batch": 2, "reviews": 1, "unattributed": 1}
+        "drafts": 1, "batch": 1, "reviews": 1, "unattributed": 1}
 
 
 def test_a_console_login_that_reads_only_its_schema_sees_each_apps_calls(connection, settings):
     """A call site shared by two apps is split by their keys; without a key the configured category names the app."""
     history(connection)
-    router(connection, "a", tags=["callsite:review.pr"], user_api_key_alias="app-a", spend=1)
-    router(connection, "b", tags=["callsite:review.pr"], user_api_key_alias="app-b", spend=2, status="failure")
-    router(connection, "c", tags=["callsite:review.pr"], spend=4)
-    router(connection, "d", tags=["callsite:other"], user_api_key_alias="ALL", spend=8)
+    router(connection, "a", callsite="review.pr", app="app-a", spend=1)
+    router(connection, "b", callsite="review.pr", app="app-b", spend=2, status="failure")
+    router(connection, "c", callsite="review.pr", spend=4)
+    router(connection, "d", callsite="other", app="ALL", spend=8)
     trace(connection, "e", cost=16)
     cursor = connection.cursor()
     cursor.execute("DROP ROLE IF EXISTS usage_console_read; CREATE ROLE usage_console_read; CREATE SCHEMA console;"
@@ -676,7 +673,7 @@ def test_a_console_login_that_reads_only_its_schema_sees_each_apps_calls(connect
 
 def test_a_table_stored_before_apps_keeps_its_days_and_gains_them(connection, settings):
     history(connection)
-    router(connection, "a", user_api_key_alias="batch")
+    router(connection, "a", app="batch")
     stored, _ = run(connection, settings)
     connection.cursor().execute("DROP SCHEMA console CASCADE; ALTER TABLE usage.calls_day DROP app, "
                                 "ADD PRIMARY KEY (day, source, category, model)")

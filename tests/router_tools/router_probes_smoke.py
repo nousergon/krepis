@@ -56,7 +56,8 @@ row = {"status": "active", "reachable_from": ["ec2"], "model": "m", "route": "eg
 (root / "settings.yaml").write_text(yaml.safe_dump({"router_probes": {
     "region": "us-east-1", "exec_context": "ec2", "registry_path": str(root / "registry.yaml"),
     "router_url": "https://localhost:1", "router_credential_secret": "SMOKE_KEY", "metrics_dsn_parameter": "/x/DSN",
-    "results_bucket": "bucket-x", "funded_depth_prefix": "fd", "spend_export_prefix": "spend", "state_dir": str(root),
+    "results_bucket": "bucket-x", "funded_depth_prefix": "fd", "spend_export_prefix": "spend", "router_calls_table": "x.call",
+    "state_dir": str(root),
     "request_timeout_s": 5}}))
 for name in ("requests", "spend"):
     (root / name).mkdir(mode=0o755)

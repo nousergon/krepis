@@ -21,6 +21,7 @@ from pydantic import (
 )
 
 from krepis.host_cli import section
+from krepis.llm_usage.settings import Relation
 
 #: An https origin with no path: the router's authenticated edge.
 Origin = Annotated[str, StringConstraints(pattern=r"^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$")]
@@ -57,6 +58,8 @@ class RouterProbeSettings(_Strict):
     router_url: Origin
     router_credential_secret: SecretName
     metrics_dsn_parameter: Parameter
+    #: Existing table that ``krepis.router_calls`` fills, in that database.
+    router_calls_table: Relation
     results_bucket: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")]
     funded_depth_prefix: Prefix
     spend_export_prefix: Prefix

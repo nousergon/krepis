@@ -30,6 +30,7 @@ class S3Object(StrictModel):
 class DailySettings(StrictModel):
     dsn_parameter: Name
     table: Relation = Field(description="Table this package creates and owns.")
+    router_calls_table: Relation = Field(description="Existing table that krepis.router_calls fills.")
     trace_table: Relation = Field(description="Existing table of llm_trace.v1 rows.")
     console_schema: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_]*$")] = Field(
         default="console", description="Schema of the view through which a console reads the table, under the table's name.")
@@ -60,7 +61,7 @@ class DailySettings(StrictModel):
 
     @model_validator(mode="after")
     def view_is_not_the_table(self) -> DailySettings:
-        if self.view in (self.table, self.trace_table):
+        if self.view in (self.table, self.router_calls_table, self.trace_table):
             raise ValueError("console_schema must not be the schema of the tables")
         return self
 
