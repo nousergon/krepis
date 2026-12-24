@@ -23,7 +23,7 @@ import time
 from typing import Callable, Optional, cast
 
 from .content_dispatch import ContentResult
-from .native_cli import run_supervised, validate_worker
+from .native_cli import ServedEvidence, admit, receipt, run_supervised, validate_worker
 from .workload_admission import ContentCandidate, ContentRequest
 
 _DISABLED_FEATURES = (
@@ -74,16 +74,6 @@ class CodexSpec:
                         diagnostic_markers=self.diagnostic_markers)
 
 
-@dataclass(frozen=True)
-class ServedEvidence:
-    execution_id: str
-    thread_id: str
-    adapter_id: str
-    qualification_ref: str
-    served_model: str
-    receipt_id: str
-
-
 def _not_cancelled() -> bool:
     return False
 
@@ -127,41 +117,15 @@ class CodexAdapter:
     def __call__(self, request: ContentRequest, candidate: ContentCandidate,
                  content: str) -> ContentResult:
         deadline = time.monotonic() + request.timeout_seconds
-        if not request.execution_id:
-            raise ValueError("durably minted execution identity required")
-        if os.name != "posix":
-            raise ValueError("qualified POSIX worker required")
-        if (candidate.adapter_id != self.spec.adapter_id
-                or candidate.qualification_ref != self.spec.qualification_ref
-                or candidate.execution_class != "content" or candidate.billing != "subscription"):
-            raise ValueError("candidate does not match qualified native adapter")
-        if len(content.encode("utf-8")) != request.input_bytes:
-            raise ValueError("complete input size mismatch")
-        if self.cancelled():
-            raise InterruptedError("native execution cancelled")
+        admit(request, candidate, content, adapter_id=self.spec.adapter_id,
+              qualification_ref=self.spec.qualification_ref, deadline=deadline, cancelled=self.cancelled)
         with tempfile.TemporaryDirectory(dir=self.spec.workdir) as directory:
             environment = {"PATH": "/usr/bin:/bin", "HOME": str(self.spec.home),
                            "CODEX_HOME": str(self.spec.credential_home), "TMPDIR": directory}
             output = self._run(request, content, Path(directory), environment, deadline)
         text, thread_id = _parse(output, request.output_bytes)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("native execution deadline exceeded before receipt")
-        if self.cancelled():
-            raise InterruptedError("native execution cancelled before receipt")
-        # The injected receipt reader is trusted local transport infrastructure,
-        # and MUST return within the supplied remaining-seconds budget. It must
-        # never make an unbounded network call. Late replies are refused below.
-        evidence = self.served_evidence(request.execution_id, thread_id, remaining)
-        if time.monotonic() >= deadline:
-            raise TimeoutError("served-route evidence deadline exceeded")
-        if self.cancelled():
-            raise InterruptedError("native execution cancelled during receipt")
-        if (evidence is None or evidence.execution_id != request.execution_id
-                or evidence.thread_id != thread_id
-                or evidence.adapter_id != candidate.adapter_id
-                or evidence.qualification_ref != candidate.qualification_ref):
-            raise ValueError("matching served-route evidence required")
+        evidence = receipt(request, candidate, thread_id, deadline=deadline,
+                           cancelled=self.cancelled, served_evidence=self.served_evidence)
         return ContentResult(text, evidence.served_model, evidence.receipt_id)
 
     def _run(self, request: ContentRequest, content: str, directory: Path,

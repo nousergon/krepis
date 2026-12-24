@@ -21,16 +21,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import os
 from pathlib import Path
 import tempfile
 import time
 import uuid
 from typing import Callable, Optional, cast
 
-from .codex_adapter import ServedEvidence
 from .content_dispatch import ContentResult
-from .native_cli import run_supervised, validate_worker
+from .native_cli import ServedEvidence, admit, receipt, run_supervised, validate_worker
 from .workload_admission import ContentCandidate, ContentRequest
 
 #: Fixed texts the Claude CLI prints when the subscription's usage is exhausted.
@@ -97,18 +95,8 @@ class ClaudeAdapter:
     def __call__(self, request: ContentRequest, candidate: ContentCandidate,
                  content: str) -> ContentResult:
         deadline = time.monotonic() + request.timeout_seconds
-        if not request.execution_id:
-            raise ValueError("durably minted execution identity required")
-        if os.name != "posix":
-            raise ValueError("qualified POSIX worker required")
-        if (candidate.adapter_id != self.spec.adapter_id
-                or candidate.qualification_ref != self.spec.qualification_ref
-                or candidate.execution_class != "content" or candidate.billing != "subscription"):
-            raise ValueError("candidate does not match qualified native adapter")
-        if len(content.encode("utf-8")) != request.input_bytes:
-            raise ValueError("complete input size mismatch")
-        if self.cancelled():
-            raise InterruptedError("native execution cancelled")
+        admit(request, candidate, content, adapter_id=self.spec.adapter_id,
+              qualification_ref=self.spec.qualification_ref, deadline=deadline, cancelled=self.cancelled)
         session = self.session_id()
         with tempfile.TemporaryDirectory(dir=self.spec.workdir) as directory:
             environment = {"PATH": "/usr/bin:/bin", "HOME": str(self.spec.home),
@@ -121,21 +109,8 @@ class ClaudeAdapter:
                                         cancelled=self.cancelled,
                                         markers=(*self.spec.diagnostic_markers, *USAGE_LIMIT_MARKERS))
         text = _parse(output, request.output_bytes, session)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("native execution deadline exceeded before receipt")
-        if self.cancelled():
-            raise InterruptedError("native execution cancelled before receipt")
-        evidence = self.served_evidence(request.execution_id, session, remaining)
-        if time.monotonic() >= deadline:
-            raise TimeoutError("served-route evidence deadline exceeded")
-        if self.cancelled():
-            raise InterruptedError("native execution cancelled during receipt")
-        if (evidence is None or evidence.execution_id != request.execution_id
-                or evidence.thread_id != session
-                or evidence.adapter_id != candidate.adapter_id
-                or evidence.qualification_ref != candidate.qualification_ref):
-            raise ValueError("matching served-route evidence required")
+        evidence = receipt(request, candidate, session, deadline=deadline,
+                           cancelled=self.cancelled, served_evidence=self.served_evidence)
         return ContentResult(text, evidence.served_model, evidence.receipt_id)
 
 

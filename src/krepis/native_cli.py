@@ -10,6 +10,7 @@ output grammar, so a new CLI family is one runner, not a copy of this file.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,8 @@ import subprocess
 import time
 from typing import Callable, Optional, Sequence
 from urllib.parse import urlsplit
+
+from .workload_admission import ContentCandidate, ContentRequest
 
 MAX_CAPTURE_BYTES = 65_536
 
@@ -49,6 +52,65 @@ def validate_worker(*, binary: Path, home: Path, credential_home: Path, workdir:
         raise ValueError("invalid qualified egress URL")
     if not re.fullmatch(r"[a-zA-Z0-9.-]+", upstream_host):
         raise ValueError("invalid upstream host")
+
+
+@dataclass(frozen=True)
+class ServedEvidence:
+    """Independent transport evidence that one execution was served on its route."""
+
+    execution_id: str
+    thread_id: str
+    adapter_id: str
+    qualification_ref: str
+    served_model: str
+    receipt_id: str
+
+
+def admit(request: ContentRequest, candidate: ContentCandidate, content: str, *, adapter_id: str,
+          qualification_ref: str, deadline: float, cancelled: Callable[[], bool]) -> None:
+    """Refuse a request before any program runs, in the order every runner shares."""
+    if deadline - time.monotonic() <= 0:
+        raise TimeoutError("native execution deadline exceeded")
+    if not request.execution_id:
+        raise ValueError("durably minted execution identity required")
+    if os.name != "posix":
+        raise ValueError("qualified POSIX worker required")
+    if (candidate.adapter_id != adapter_id
+            or candidate.qualification_ref != qualification_ref
+            or candidate.execution_class != "content" or candidate.billing != "subscription"):
+        raise ValueError("candidate does not match qualified native adapter")
+    if len(content.encode("utf-8")) != request.input_bytes:
+        raise ValueError("complete input size mismatch")
+    if cancelled():
+        raise InterruptedError("native execution cancelled")
+
+
+def receipt(request: ContentRequest, candidate: ContentCandidate, thread_id: str, *, deadline: float,
+            cancelled: Callable[[], bool],
+            served_evidence: Callable[[str, str, float], Optional[ServedEvidence]],
+            ) -> ServedEvidence:
+    """The evidence that counts an answer, or the refusal every runner shares.
+
+    ``thread_id`` is the identity this run reported to the egress (the session or
+    thread the CLI chose). The reader is trusted local transport infrastructure that
+    must return within the supplied remaining-seconds budget; late replies are refused.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("native execution deadline exceeded before receipt")
+    if cancelled():
+        raise InterruptedError("native execution cancelled before receipt")
+    evidence = served_evidence(request.execution_id, thread_id, remaining)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("served-route evidence deadline exceeded")
+    if cancelled():
+        raise InterruptedError("native execution cancelled during receipt")
+    if (evidence is None or evidence.execution_id != request.execution_id
+            or evidence.thread_id != thread_id
+            or evidence.adapter_id != candidate.adapter_id
+            or evidence.qualification_ref != candidate.qualification_ref):
+        raise ValueError("matching served-route evidence required")
+    return evidence
 
 
 def first_marker(captured: bytes, markers: Sequence[str]) -> Optional[str]:
