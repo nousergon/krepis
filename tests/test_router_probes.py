@@ -711,7 +711,8 @@ def test_a_router_that_gives_no_answer_is_unmeasured_not_unable_to_serve(tmp_pat
     """Through the live adapter, against a closed port."""
     keys = set()
 
-    def ask(url, *, model, key, timeout):
+    def ask(url, *, model, key, timeout, work):
+        assert work is None
         keys.add(key)
         return _request(url, model=model, key=key, timeout=timeout)
     monkeypatch.setattr(fd, "ask", ask)

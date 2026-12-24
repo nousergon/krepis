@@ -283,7 +283,12 @@ class TestRouterEdgeAttribution:
         _client(EDGE_SPEC, fake).structured(
             system="s", user_content="u", schema={"type": "object"}, schema_name="x",
         )
-        assert "spend_logs_metadata" in fake.kwargs[0]["extra_body"]["metadata"]
+        assert "work" not in fake.kwargs[0]["extra_body"]["metadata"]["spend_logs_metadata"]
+
+    def test_public_work_is_stated_only_by_a_client_that_was_told_so(self):
+        fake = FakeOpenAI([_resp("hi")])
+        _client(EDGE_SPEC, fake, work="public").complete(system="s", user_content="u")
+        assert fake.kwargs[0]["extra_body"]["metadata"]["spend_logs_metadata"]["work"] == "public"
 
     def test_non_edge_requests_carry_no_metadata(self):
         fake = FakeOpenAI([_resp("hi")])

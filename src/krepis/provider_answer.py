@@ -83,18 +83,20 @@ def classify(status: int, body: str) -> str:
     return "error"
 
 
-def ask(url: str, *, model: str, key: str, timeout: float) -> tuple[int, str]:
+def ask(url: str, *, model: str, key: str, timeout: float, work: str | None = None) -> tuple[int, str]:
     """One chat completion's ``(status, body text)``; a connection failure is status 0.
 
     One attempt, never a retry: an answer this reads is a cost, and the probes
     that call it own their own cadence. A connection error is returned, never
     raised: its exception class name and text, under status 0, so a closed port
-    is a verdict (``unreachable``) and not a defect of the caller.
+    is a verdict (``unreachable``) and not a defect of the caller. *work* is the
+    kind that a router's rule wants stated for this model.
     """
     scheme = url.split(":", 1)[0].lower()
     if scheme not in ("http", "https"):
         raise ValueError(f"not an http or https URL: {url!r}")
-    payload = json.dumps({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]}).encode()
+    stated = {"metadata": {"spend_logs_metadata": {"work": work}}} if work else {}
+    payload = json.dumps({"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}], **stated}).encode()
     request = urllib.request.Request(
         f"{url}/chat/completions", data=payload, method="POST",
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})

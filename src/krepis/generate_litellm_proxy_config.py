@@ -312,6 +312,7 @@ def generate(
     group_aliases: dict[str, str] = {}
 
     live_models = registry.live_models_for("api")
+    ruled = registry.ruled_rows()
 
     def _params_for(entry: _mr.RegistryEntryArg) -> dict[str, object]:
         """This surface's rendering of one registry entry."""
@@ -355,7 +356,12 @@ def generate(
         params = _params_for(entry)
 
         if mid not in seen_names:
-            model_list.append({"model_name": mid, "litellm_params": params})
+            deployment: dict[str, object] = {"model_name": mid, "litellm_params": params}
+            if rule := ruled.get(mid):
+                # krepis.router_host.work_rules reads it there, before and after litellm has chosen a deployment.
+                asked = [name for name, row in rule.instead_of.items() if row == mid]
+                deployment["model_info"] = {"id": mid, "work_rule": {"work": rule.work, "apps": rule.apps, "instead_of": asked}}
+            model_list.append(deployment)
             seen_names.add(mid)
 
     for group_name, group_ids in groups.items():

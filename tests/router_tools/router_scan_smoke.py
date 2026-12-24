@@ -1,5 +1,5 @@
 """Send a planted secret through the real litellm of the published lock, started by `serve`, to a fake
-provider, and spend that provider's budget.
+provider, spend that provider's budget, and ask for a provider that only takes public work.
 
 A new litellm that moves the hook, or a route past it, would send secrets on without an error, and one that
 counts cost under another name would go on past a budget. Neither shows elsewhere: the test suite's own
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -27,7 +28,9 @@ SECRET = "sk-ant-api03-" + "planted" * 3
 MASTER = {"Authorization": "Bearer sk-smoke-master"}
 #: Codex keeps its ChatGPT login in Authorization. Its address is fixed in litellm, so the start changes it.
 CHATGPT = {"Authorization": "Bearer chatgpt-login", "x-litellm-api-key": "Bearer sk-smoke-master"}
-START = ("import sys; import litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints as codex;"
+#: The master key has no name of its own, so the start gives it one: a rule goes by it.
+START = ("import sys; from litellm.proxy._types import UserAPIKeyAuth as Key; Key.model_fields['key_alias'].default = sys.argv.pop(1);"
+         " Key.model_rebuild(force=True); import litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints as codex;"
          " codex.CHATGPT_API_BASE = sys.argv.pop(1); from litellm.proxy.proxy_cli import run_server; run_server()")
 ANSWER = {"id": "x", "model": "m", "object": "chat.completion", "created": 1, "created_at": 1, "status": "completed",
           "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
@@ -38,6 +41,7 @@ ANSWER = {"id": "x", "model": "m", "object": "chat.completion", "created": 1, "c
 ANTHROPIC = {"id": "x", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn", "stop_sequence": None,
              "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1, "output_tokens": 1}}
 LIMITED = "limited.example.com"
+RULED = "ruled.example.com"
 SAID = f"use {SECRET} here"
 TOOL = {"type": "function", "function": {"name": "f", "description": SAID, "parameters": {"type": "object"}}}
 CHAT = {"model": "one", "tools": [TOOL], "messages": [
@@ -88,21 +92,22 @@ def check(condition, what):
     print(f"ok: {what}")
 
 
-def start(root, environment):
-    """litellm as the unit starts it, and its address."""
+def start(root, environment, app="smoke"):
+    """litellm as the unit starts it, for the caller *app*, and its address."""
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as free:
         port = free.server_port
     router = Router.model_validate({
         "user": "x", "path": os.environ["PATH"].split(":"), "venv": "/x", "region": "us-east-1",
         "listen": {"host": "127.0.0.1", "port": port}, "secrets": {"master_key": "/x/key"}, "scan_requests": True,
-        "upstreams": {LIMITED: {"address": provider, "key": "/x/limited", "budget": {"usd": 3, "per": "1d"}}},
+        "upstreams": {LIMITED: {"address": provider, "key": "/x/limited", "budget": {"usd": 3, "per": "1d"}},
+                      RULED: {"address": provider, "key": "/x/ruled"}},
         "inputs": {"registry": "models.yaml", "provider_rpm": "rpm.json", "proxy_settings": "settings.json"},
         "environment": {"OPENAI_API_KEY": "x", "ANTHROPIC_API_KEY": "x", **environment}})
     started = []
 
     def execve(program, argv, env):
         log = (root / "log").open("ab")
-        started.append(subprocess.Popen([sys.executable, "-c", START, provider, *argv[1:]], env=env, stdout=log, stderr=log))
+        started.append(subprocess.Popen([sys.executable, "-c", START, app, provider, *argv[1:]], env=env, stdout=log, stderr=log))
         atexit.register(started[0].kill)
 
     if not environment:
@@ -119,13 +124,45 @@ def start(root, environment):
     sys.exit((root / "log").read_text())
 
 
+def public_work(address, app):
+    """Only the work and the app that the rule names reach its host, whatever way the caller tries."""
+    said, other = {"spend_logs_metadata": {"work": "public"}}, {"spend_logs_metadata": {"work": "private"}}
+    ask = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 9}
+    named = app == "smoke"
+    for path, body, model in (
+            ("/v1/chat/completions", {**ask, "model": "one"}, "m"), ("/v1/messages", {**ask, "model": "one"}, "m"),
+            ("/v1/chat/completions", {**ask, "model": "one", "metadata": other}, "m"),
+            ("/v1/chat/completions", {**ask, "model": "one", "metadata": said}, "public-m" if named else "m"),
+            ("/v1/chat/completions", {**ask, "model": "low", "metadata": said}, "public-m" if named else "m"),
+            ("/v1/messages", {**ask, "model": "one", "litellm_metadata": said}, "public-m" if named else "m"),
+            ("/v1/responses", {"input": "hello", "model": "one", "litellm_metadata": said}, "public-m" if named else "m"),
+            ("/v1/chat/completions", {**ask, "model": "public"}, None),
+            ("/v1/chat/completions", {**ask, "model": "public", "metadata": other}, None),
+            ("/v1/chat/completions", {**ask, "model": "public", "metadata": {**said, "user_api_key_alias": "smoke"}},
+             "public-m" if named else None),
+            ("/v1/messages", {**ask, "model": "public"}, None), ("/v1/responses", {"input": "hello", "model": "public"}, None),
+            ("/v1/embeddings", {"input": "hello", "model": "public"}, None),
+            ("/v1/chat/completions", {**ask, "model": "broken", "fallbacks": ["public"]}, None)):
+        received.clear()
+        status = requests.post(address + path, json=body, headers=MASTER, timeout=60).status_code
+        sent = [json.loads(text)["model"] for text in received]
+        check(sent == ([model] if model else []) and (status == 200) == (model is not None),
+              f"{app}: {path} {body['model']} {body.get('metadata') or body.get('litellm_metadata') or ''}: {status}, sent to {sent}")
+
+
 server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 provider = f"http://127.0.0.1:{server.server_port}"
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     os.environ["RUNTIME_DIRECTORY"] = folder
-    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]}, "models": [
+    (root / "models.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "med": ["two", "one"]},
+        "host_rules": {RULED: {"models": ["public-m"], "work": "public", "apps": ["smoke"], "instead_of": {"one": "public", "low": "public"},
+                               "reason": "smoke", "ruled_by": "smoke", "ruled": date(2026, 1, 1)}}, "models": [
+        {"id": "public", "provider": "openai", "model": "public-m", "status": "active", "route": "egress_proxy",
+         "api_base": provider, "upstream_host": RULED},
+        {"id": "broken", "provider": "openai", "model": "x", "status": "active", "route": "egress_proxy",
+         "api_base": "http://127.0.0.1:9"},
         *({"id": name, "provider": "anthropic", "model": name, "status": "active", "route": "egress_proxy",
            "api_base": provider, "endpoints": {"anthropic": provider}, "upstream_host": LIMITED,
            "cost_per_1m_input": 1e6, "cost_per_1m_output": 1e6} for name in ("two", "three")),
@@ -141,6 +178,7 @@ with tempfile.TemporaryDirectory() as folder:
                                data=zstd.compress(data) if "Content-Encoding" in headers else data)
         check(answer.ok and len(received) == 1 and SECRET not in received[0]
               and received[0].count("[proxy-redacted:") == secrets, f"{path} is redacted and sent")
+    public_work(address, "smoke")
     received.clear()
     for path, body, status in REFUSED:
         check(requests.post(address + path, json=body, headers=MASTER, timeout=60).status_code == status, f"{path}: {status}")
@@ -166,6 +204,10 @@ with tempfile.TemporaryDirectory() as folder:
         requests.post(f"{address}/v1/chat/completions", json={"model": name, **ask}, headers=MASTER, timeout=60)
     check(received and not any(f'"{name}"' in body for body in received for name in ("two", "three")),
           "a deployment's id is no way past the budget")
+    router.terminate()
+    router.wait()
+    router, address = start(root, {"X": "1"}, app="another")
+    public_work(address, "another")
     router.terminate()
     router.wait()
     router, address = start(root, {"KREPIS_DLP_DISABLED": "1"})

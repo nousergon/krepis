@@ -30,7 +30,7 @@ import time as _time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, List, Mapping, Optional, cast
+from typing import Any, Callable, Iterator, List, Literal, Mapping, Optional, cast
 
 from krepis.anthropic_payload import (
     build_messages_payload,
@@ -1348,6 +1348,10 @@ class LLMClient:
     ``stream_idle_timeout`` therefore bounds the silence between chunks, and
     ``stream_total_timeout`` the whole stream; the latter is ``None``
     (unbounded) by default.
+
+    ``work="public"`` states that everything in this client's calls is public,
+    such as code of a public repository. The router then may use a provider that
+    takes no other work. Leave it out for anything else.
     """
 
     def __init__(
@@ -1366,6 +1370,7 @@ class LLMClient:
         trace_sink: Optional[Callable[..., None]] = None,
         trace_capture: Optional[str] = None,
         thinking: Optional[str] = None,
+        work: Optional[Literal["public"]] = None,
     ) -> None:
         if not isinstance(callsite_id, str) or not callsite_id.strip():
             raise ValueError(
@@ -1375,6 +1380,7 @@ class LLMClient:
             )
         self.spec = spec
         self.callsite_id = callsite_id
+        self.work = work
         # Validated before any spend; an undeclared level raises
         # ThinkingLevelError.
         self.thinking_level, self._thinking_params = self._select_thinking(
@@ -1623,6 +1629,8 @@ class LLMClient:
         if self.spec.provider != ROUTER_EDGE_PROVIDER:
             return None
         fields: dict = {"callsite_id": self.callsite_id}
+        if self.work:
+            fields["work"] = self.work
         run_id = self._trace_run_id()
         if run_id:
             fields["run_id"] = run_id

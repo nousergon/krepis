@@ -299,6 +299,7 @@ def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
 
     from krepis.http_retry import request_with_retry
 
+    ruled = load_registry(settings).ruled_rows()
     session = requests.Session()
     session.headers["Authorization"] = f"Bearer {key}"
 
@@ -308,7 +309,8 @@ def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
         return json_document(resp.content.decode())
 
     def serve(model: str) -> tuple[str, int]:
-        status, body = ask(settings.router_url, model=model, key=key, timeout=settings.request_timeout_s)
+        status, body = ask(settings.router_url, model=model, key=key, timeout=settings.request_timeout_s,
+                           work=ruled[model].work if model in ruled else None)
         return classify(status, body), status
 
     return RouterIO(list_models=list_models, serve=serve)

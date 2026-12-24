@@ -67,6 +67,8 @@ FOLDER = "KREPIS_ROUTER_FOLDER"
 SCAN = "krepis.router_host.request_scan"
 #: litellm imports it by name too. Without it, a stop closes the key store before the spend it holds is written.
 SPEND_FLUSH = "krepis.router_host.spend_flush.flush"
+#: The same, for the registry's `host_rules`.
+WORK_RULES = "krepis.router_host.work_rules.rules"
 REPORT_TIMEOUT_S = 30
 #: Fails unless the generated client loads and its engine runs. An import alone passes with no engine.
 PRISMA_ENGINE = ("from prisma.client import BINARY_PATHS; from prisma.engine.utils import ensure;"
@@ -207,7 +209,7 @@ def _limit_spend(router: Router, config: dict[str, object]) -> None:
             if not (params.get("input_cost_per_token") and params.get("output_cost_per_token")):
                 raise Refused(f"{host} can't have a budget: a model of it has no input or output price")
             # litellm also takes a deployment's id as a model, and no budget holds for that. A model's name wins.
-            row["model_info"] = {"id": row["model_name"]}
+            row["model_info"] = {**row.get("model_info", {}), "id": row["model_name"]}
             budgets[wire] = {"budget_limit": upstream.budget.usd, "time_period": upstream.budget.per}
     if budgets:
         cast("dict[str, object]", config["router_settings"])["provider_budget_config"] = budgets
@@ -235,6 +237,8 @@ def proxy_config(router: Router, folder: Path, *, without: Collection[str] = ())
     _limit_spend(router, config)
     # litellm calls these in this order, so the scan comes first, as it did alone.
     callbacks = [f"{SCAN}.scan"] if router.scan_requests else []
+    if any("work_rule" in deployment.get("model_info", {}) for deployment in deployments):
+        callbacks.append(WORK_RULES)
     if router.secrets.database_url is not None:
         # Without a key store nothing waits to be written, and the config stays as it was.
         callbacks.append(SPEND_FLUSH)

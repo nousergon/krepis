@@ -32,12 +32,13 @@ models:
     excluded_from_group: high
     excluded_from_group_reason: |
       Superseded.
-  # The model for private work stands outside the group: a fallback must never reach it or leave it.
+  # The model for public work only stands outside the group: a fallback must never reach it.
   - {<<: *row, id: outside, provider: example-two, upstream_host: other.example.com, group: null, group_role: null}
 model_groups:
   high: [alpha, beta]
-group_visibility:
-  high: {public: alpha, private: outside}
+host_rules:
+  other.example.com: {models: [claude-opus-4-7], work: public, apps: [app-one], instead_of: {alpha: outside, high: outside},
+    reason: Synthetic rule., ruled_by: Owner, ruled: 2026-01-01}
 group_disjointness_exemptions:
   - groups: [high, high]
     provider: example-one

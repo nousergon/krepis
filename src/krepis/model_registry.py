@@ -52,7 +52,7 @@ so it is a parameter rather than a branch: an in-process router needs the key's
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime
 import hashlib
 import json
@@ -66,7 +66,7 @@ from typing import (
 from urllib.parse import urlsplit
 
 from pydantic import (
-    AfterValidator, BaseModel, ConfigDict, Field, JsonValue, model_validator,
+    AfterValidator, BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, model_validator,
 )
 from pydantic_core import PydanticCustomError
 
@@ -402,6 +402,16 @@ class Registry:
         }
         self.groups: Dict[str, List[str]] = dict(doc.get("model_groups") or {})
 
+    def ruled_rows(self) -> Dict[str, HostRule]:
+        """The live rows on a host that has a rule, by id. Refuses a registry that breaks one."""
+        try:
+            rules = _HOST_RULES.validate_python(self.doc.get("host_rules") or {})
+        except ValidationError as error:
+            raise ValueError("host_rules is not as its schema says") from error
+        if problems := _host_rule_problems(list(self.models.values()), self.groups, rules):
+            raise ValueError("; ".join(problems))
+        return {mid: rule for rule in rules.values() for mid in rule.instead_of.values()}
+
     def snapshot_revision(self) -> str:
         """Versioned digest of the loaded snapshot, including YAML timestamps.
 
@@ -719,9 +729,23 @@ class ModelRow(Strict):
         return self
 
 
-class GroupVisibility(Strict):
-    public: Name
-    private: Name
+class HostRule(Strict):
+    """What may be sent to one provider's host. Without a rule a host takes any row and any work."""
+
+    #: The provider's names of the only models that a row on this host may have.
+    models: List[Name] = Field(min_length=1)
+    #: The only kind of work, as the caller states it. A call that states none is private.
+    work: Literal["public"]
+    #: The apps, by their router key's name, whose statement counts.
+    apps: List[Name] = Field(min_length=1)
+    #: The row or group that a caller asks for -> the row on this host that answers when the work is this kind.
+    instead_of: Dict[Name, Name] = Field(min_length=1)
+    reason: Text
+    ruled_by: Name
+    ruled: date
+
+
+_HOST_RULES: TypeAdapter[Dict[str, HostRule]] = TypeAdapter(Dict[Host, HostRule])
 
 
 class DisjointnessExemption(Strict):
@@ -888,7 +912,7 @@ class ModelRegistryDocument(Strict):
     schema_version: SchemaVersion
     models: List[ModelRow] = Field(min_length=1)
     model_groups: Dict[Name, _Members] = Field(min_length=1)
-    group_visibility: Dict[Name, GroupVisibility] = Field(default_factory=dict)
+    host_rules: Dict[Host, HostRule] = Field(default_factory=dict)
     group_disjointness_exemptions: List[DisjointnessExemption] = Field(default_factory=list)
     provider_billing: Dict[Name, ProviderBilling] = Field(default_factory=dict)
     # Required: a private section that is missing may stand under another name.
@@ -899,16 +923,7 @@ class ModelRegistryDocument(Strict):
     def _references_resolve(self) -> "ModelRegistryDocument":
         problems = _membership_problems(self.models, self.model_groups)
         by_id = {row.id: row for row in self.models}
-        for index, (group, visibility) in enumerate(self.group_visibility.items()):
-            # Neither has to be in the group: a private caller that fell back along
-            # the group would reach a provider that was not chosen for private work.
-            public, private = by_id.get(visibility.public), by_id.get(visibility.private)
-            if (group not in self.model_groups or public is None or private is None
-                    or not public.status == private.status == "active" or public.provider == private.provider
-                    or None in (public.upstream_host, private.upstream_host)
-                    or public.upstream_host == private.upstream_host):
-                problems.append(f"group_visibility <{index}> needs a known group and two active models "
-                                + "with different providers and hosts")
+        problems += _host_rule_problems([row.model_dump() for row in self.models], self.model_groups, self.host_rules)
         for index, exemption in enumerate(self.group_disjointness_exemptions):
             if not set(exemption.groups) <= set(self.model_groups):
                 problems.append(f"group_disjointness_exemptions.{index} names an unknown group")
@@ -932,6 +947,29 @@ class ModelRegistryDocument(Strict):
         if problems:
             raise refused("; ".join(problems))
         return self
+
+
+def _hosts(row: RegistryEntryArg) -> set[str]:
+    """Every host that a client of *row* may be sent to."""
+    urls = [row.get("api_base"), *cast("Mapping[str, object]", row.get("endpoints") or {}).values()]
+    return {str(row.get("upstream_host") or "").lower(), *(urlsplit(str(url)).hostname or "" for url in urls if url)}
+
+
+def _host_rule_problems(rows: Sequence[RegistryEntryArg], groups: Mapping[str, Sequence[str]],
+                        rules: Mapping[str, HostRule]) -> List[str]:
+    live = {str(row["id"]): row for row in rows if row.get("status") not in EXCLUDED_STATUSES}
+    listed = {mid for members in groups.values() for mid in members}
+    problems: List[str] = []
+    for index, (host, rule) in enumerate(rules.items()):
+        ruled = {mid: row for mid, row in live.items() if host in _hosts(row)}
+        if not {row.get("model") for row in ruled.values()} <= set(rule.models):
+            problems.append(f"host_rules <{index}>: a row on the host has a model that the rule does not allow")
+        if listed & set(ruled):
+            # A group's members stand in for each other whatever the work is.
+            problems.append(f"host_rules <{index}>: a row on the host is in a model group")
+        if set(rule.instead_of.values()) != set(ruled) or not set(rule.instead_of) <= (set(live) - set(ruled)) | set(groups):
+            problems.append(f"host_rules <{index}>: instead_of must lead from groups or rows on other hosts to every row on the host")
+    return problems
 
 
 def _repeated(values: Iterable[str]) -> List[str]:

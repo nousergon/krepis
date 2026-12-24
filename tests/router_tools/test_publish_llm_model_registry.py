@@ -170,7 +170,7 @@ def with_extra(fields: str) -> str:
     return with_row(f"{{<<: *row, id: extra, group: null, group_role: null, {fields}}}")
 
 
-VISIBILITY = "group_visibility <0> needs a known group and two active models with different providers and hosts"
+HOST_RULES = PUBLIC[PUBLIC.index("host_rules:"):PUBLIC.index("group_disjointness_exemptions:")]
 REFUSED = {  # case: (the damaged source, why the record says it was refused)
     "empty": ("", "<root>: model_type"),
     "not a mapping": ("- LEAKED\n", "<root>: model_type"),
@@ -222,17 +222,16 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
                                       "models.2 needs both excluded_from_group and its reason"),
     "excluded row that is also a member": (
         edited("high: [alpha, beta]", "high: [alpha, beta, old]"), "models.2 is excluded from its group and also a member"),
-    "visibility of an unknown model": (
-        edited("public: alpha", "public: LEAKED"), VISIBILITY),
-    "visibility that sends private work to the public provider": (
-        edited("id: outside, provider: example-two", "id: outside, provider: example-one"), VISIBILITY),
-    "visibility that sends private work to the public host": (
-        edited("upstream_host: other.example.com", "upstream_host: example.com"), VISIBILITY),
-    "visibility that does not say which host private work reaches": (
-        edited("upstream_host: other.example.com", "upstream_host: null"), VISIBILITY),
-    "visibility of an unknown group": (
-        edited("group_visibility:\n  high:", "group_visibility:\n  LEAKED:"), VISIBILITY),
-    "visibility of a retired model": (edited("private: outside", "private: old"), VISIBILITY),
+    "another model on a host with a rule": (
+        with_extra("upstream_host: other.example.com, model: LEAKED"), "has a model that the rule does not allow"),
+    "row that reaches a host with a rule by its address alone": (
+        with_extra("endpoints: {openai: 'https://other.example.com/v1'}"), "to every row on the host"),
+    "group that falls back to a host with a rule": (
+        edited("high: [alpha, beta]", "high: [alpha, beta, outside]"), "a row on the host is in a model group"),
+    "rule for private work": (edited("work: public", "work: private"), "host_rules.<key>.work: literal_error"),
+    "rule without an app": (edited("apps: [app-one]", "apps: []"), "host_rules.<key>.apps: too_short"),
+    "rule from an unknown row": (edited("{alpha: outside", "{LEAKED: outside"), "instead_of must lead from groups or rows"),
+    "rule to a retired row": (edited("high: outside}", "high: old}"), "to every row on the host"),
     "exemption for an unknown group": (
         edited("groups: [high, high]", "groups: [high, LEAKED]"), "group_disjointness_exemptions.0 names an unknown group"),
     "billing for an unknown provider": (
@@ -258,7 +257,7 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         edited("served_models: [native-model]", "served_model: [native-model]"), "native.served_models: missing"),
     "no live model": (
         edited("claude-opus-4-7\n    status: active", "claude-opus-4-7\n    status: unavailable")
-        .replace("group_visibility:\n  high: {public: alpha, private: outside}\n", ""), "ValueError"),
+        .replace(HOST_RULES, ""), "ValueError"),
     "two native rows with one id": (
         edited("native_registry:  # LEAKED\n", "native_registry:\n").replace("    - id: native-one", "    - &n\n      id: native-one")
         .replace("  model_groups: {native", "    - {<<: *n}\n  model_groups: {native"), "native_registry declares an id twice"),
@@ -283,7 +282,7 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         REGISTRY + "  plans: {native-one: agent-one}\n", "an agent and a native name are the same"),
     "flow style, which cannot be cut": (
         json.dumps({name: value for name, value in yaml.safe_load(REGISTRY).items()
-                    if name != "group_disjointness_exemptions"}), "ParserError"),
+                    if name not in ("group_disjointness_exemptions", "host_rules")}), "ParserError"),
     "explicit key, which cannot be cut": (edited("native_registry:  # LEAKED\n", "? native_registry\n:\n"), "ValueError"),
     "a private anchor used by a public section": (
         NATIVE.replace("status: active", "status: &s active") + PUBLIC.replace("Owner", "*s") + AGENT, "ComposerError"),
