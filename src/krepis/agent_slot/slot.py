@@ -90,7 +90,7 @@ def manifest_prompts(raw: object) -> tuple[Prompt, ...]:
         row = ctx.mapping(item, "slot.prompts entry")
         text = ctx.text
         case, message, kind = (text(row, key, "slot.prompts entry") for key in ("case", "text", "kind"))
-        if not re.fullmatch(r"[a-z0-9_-]+", case) or kind not in {"talk", "self", "data", "command", "other"}:
+        if not re.fullmatch(r"[a-z0-9_-]+", case) or kind not in {"talk", "self", "data", "lookup", "command", "other"}:
             raise ValueError("invalid slot prompt case or kind")
         prompts.append(Prompt(case, message, kind))
     if len({p.case for p in prompts}) != len(prompts) or len({p.text for p in prompts}) != len(prompts):
@@ -227,8 +227,10 @@ def grade(events: Sequence[dict[str, str]], results: Sequence[dict[str, object]]
         delivered = result.get("status") == "delivered"
         reply = result.get("reply") if delivered else None
         seconds = result.get("seconds") if delivered else None
+        steps = result.get("steps")
         scored = score(event["text"], reply if isinstance(reply, str) else None,
-                       float(seconds) if isinstance(seconds, (int, float)) else None, brief=brief)
+                       float(seconds) if isinstance(seconds, (int, float)) else None, brief=brief,
+                       steps=steps if isinstance(steps, int) and not isinstance(steps, bool) else None)
         cases.append({"event_id": event["event_id"], "audience": event["kind"],
                       "case": scored["case"], "passed": scored["passed"], "failed": scored["failed"],
                       "reasons": scored.get("reasons") or [],
