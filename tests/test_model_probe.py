@@ -141,6 +141,13 @@ def test_agent_answer_text(argv, stdout, want):
     assert mp.agent_answer_text(argv, stdout) == want
 
 
+def test_the_probe_command_reads_its_prompt_and_returns_its_output():
+    import sys
+
+    assert mp.run_cli([sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read())"],
+                      b"hello") == b"hello"
+
+
 def test_agent_prompt_travels_on_the_declared_channel(monkeypatch):
     answers = {"a-stdin": {"argv": ["cli", "-p"], "prompt": "stdin"},
                "a-arg": {"argv": ["cli", "--output-format", "json"], "prompt": "arg"}}

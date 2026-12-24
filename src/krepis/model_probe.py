@@ -334,7 +334,7 @@ def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, floa
         stdin = prompt
     started = time.monotonic()
     try:
-        stdout = (run or _run_cli)(argv, stdin, deadline_s)
+        stdout = (run or run_cli)(argv, stdin, deadline_s)
     except FileNotFoundError:
         out.status, out.reason, out.detail = "unavailable", "cli_not_installed", "cli not installed on this host"
         return out
@@ -352,7 +352,8 @@ def probe_agent(agent_id: str, *, run: Optional[Callable[[List[str], bytes, floa
     return out
 
 
-def _run_cli(argv: List[str], stdin: bytes, deadline_s: float) -> bytes:
+def run_cli(argv: List[str], stdin: bytes, deadline_s: float = AGENT_DEADLINE_S) -> bytes:
+    """Run *argv* with *stdin* under the supervised bound and return its stdout."""
     from .native_cli import run_supervised
 
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile() as handle:
