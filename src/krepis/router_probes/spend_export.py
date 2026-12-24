@@ -221,10 +221,8 @@ class ServedModels:
 def known_names(r: Record, routes: Mapping[str, Route], models: ServedModels) -> None:
     """Keep on a call that was not served only names we know. LiteLLM 1.114.2 builds such a row from
     the request body and headers, so a caller can write any of these five fields; a served one gets
-    them from the route that answered.
-
-    It also leaves ``model_group`` blank on a call it refused before routing (a spent budget, a
-    malformed request) and puts the requested name in ``model``; an offered one goes to our field for it."""
+    them from the route that answered. The name such a call asked for is also in ``model``, so when the
+    group is a name that the caller made up, an offered one there counts."""
     if r["status"] == "success":
         return
     group, served = str(r["model_group_requested"] or ""), str(r["model_served"] or "")

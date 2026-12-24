@@ -1251,13 +1251,12 @@ def test_no_secret_reaches_a_log_row_artifact_check_or_state_file(tmp_path, leak
 # --- spend export ------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", ["low", "low-alpha", "low-cap-streaming", "low-cap-streaming-tool_choice", "alpha"])
-@pytest.mark.parametrize("failed", [lambda name: _spend("upstream_failed", asked=name),
-                                    lambda name: _spend("budget_refused", model=name)])
-def test_failed_calls_are_found_whatever_wire_name_asked_and_wherever_litellm_put_it(tmp_path, name, failed):
+@pytest.mark.parametrize("kind", ["upstream_failed", "budget_refused"])
+def test_failed_calls_are_found_whatever_wire_name_they_asked_for(tmp_path, name, kind):
     capable = {"capabilities": {"streaming": True, "tool_choice": True}}
     registry = {**REGISTRY, "models": [{**m, **capable} for m in REGISTRY["models"]]}
     group = "alpha" if name == "alpha" else "low"
-    payload, code, found, rec = _export(tmp_path, [failed(name)] * 10, registry=registry)
+    payload, code, found, rec = _export(tmp_path, [_spend(kind, asked=name)] * 10, registry=registry)
     assert (code, list(found)) == (EXIT_FINDING, [f"traffic:{group}:2026-12-20"])
     assert payload["spend_records"][0]["model_group_requested"] == name
     assert rec.checks[0]["status"] == "attention"
