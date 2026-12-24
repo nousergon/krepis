@@ -39,7 +39,7 @@ pip install krepis
 | `ssm_log_capture` | SSM run-command log capture |
 | `usage_pacing` | Linear-pace short-circuit against a rolling reset-window quota |
 | `host_jobs` | Renders the systemd units and timers of `llm_usage`, `router_probes` and `edge_secrets` for `nousergon_lib.host_deploy` |
-| `llm_usage` | Daily LLM usage table from the LiteLLM spend log and `llm_trace.v1` rows (`agent-slot-host` extra) |
+| `llm_usage` | Daily LLM usage table, by app and model, from the LiteLLM spend log and `llm_trace.v1` rows, and its view in schema `console` (`agent-slot-host` extra) |
 
 ## Development
 
