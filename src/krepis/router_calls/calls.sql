@@ -4,8 +4,10 @@
 SELECT json_agg(call)::text FROM (
     SELECT request_id, "startTime" AT TIME ZONE 'UTC' AS started_at, "endTime" AT TIME ZONE 'UTC' AS ended_at, status,
            call_type, custom_llm_provider AS provider, model,
-           -- LiteLLM overwrites model_group with the group that answered.
-           CASE WHEN asked IS NOT NULL OR fallbacks > 0 THEN asked ELSE model_group END AS group_asked,
+           -- LiteLLM overwrites model_group with the group that answered. A call refused before routing has the group in model.
+           CASE WHEN asked IS NOT NULL OR fallbacks > 0 THEN asked
+                ELSE coalesce(nullif(model_group, ''), CASE status WHEN 'failure' THEN nullif(model, 'unknown-model') END)
+           END AS group_asked,
            nullif(metadata ->> 'user_api_key_alias', '') AS app,
            coalesce(nullif(caller ->> 'callsite_id', ''), (
                SELECT nullif(substr(tag, 10), '') FROM jsonb_array_elements_text(

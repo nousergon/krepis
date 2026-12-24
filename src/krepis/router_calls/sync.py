@@ -51,8 +51,9 @@ def _sql(name: str) -> str:
 def sync(router: Connection, ours: Connection, table: str, run_id: str) -> Result:
     source, target = router.cursor(), ours.cursor()
 
-    def absent(ids: list[str]) -> list[str]:
-        target.execute(f"SELECT id FROM unnest(%s) id WHERE NOT EXISTS (SELECT FROM {table} WHERE request_id = id)", (ids,))
+    def absent(calls: dict[str, datetime]) -> list[str]:
+        target.execute("SELECT id FROM unnest(%s::text[], %s::timestamp[]) call(id, at) WHERE NOT EXISTS (SELECT FROM "
+                       f"{table} WHERE request_id = id AND started_at = at AT TIME ZONE 'UTC')", ([*calls], [*calls.values()]))
         return [cast(str, row[0]) for row in target.fetchall()]
 
     schema, name = table.split(".")
@@ -60,13 +61,13 @@ def sync(router: Connection, ours: Connection, table: str, run_id: str) -> Resul
     calls, seen, missing, sent = _sql("calls.sql"), Counter[date](), Counter[date](), 0
     source.execute(IDS.format(after=""), (BATCH,))
     while page := {cast(str, call): cast(datetime, at) for call, at in source.fetchall()}:
-        lost = absent(list(page))
+        lost = absent(page)
         if lost:
             source.execute(calls, {"ids": lost})
             target.execute(f"INSERT INTO {table} SELECT * FROM json_populate_recordset(NULL::{table}, %s) "
                            "ON CONFLICT DO NOTHING", (source.fetchall()[0][0],))
             sent += len(lost)
-            lost = absent(lost)
+            lost = absent({call: page[call] for call in lost})
             sent -= len(lost)
         seen.update(at.date() for at in page.values())
         missing.update(page[call].date() for call in lost)

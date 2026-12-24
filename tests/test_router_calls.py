@@ -6,6 +6,7 @@ import os
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 
@@ -102,6 +103,15 @@ def test_the_routers_purge_removes_our_calls_or_fails_the_check(router, run):
     assert ours(router) == [("new",), ("old",)]
 
 
+def test_a_call_that_reuses_the_id_of_a_cleared_one_is_never_sent(router, run):
+    serve(router, "a", at=DAY - timedelta(days=8))
+    run()
+    router.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"')
+    serve(router, "a")
+    assert run()[2].startswith("sent 1; ")
+    assert len(ours(router)) == 2
+
+
 def test_a_call_that_the_insert_lost_leaves_the_check_healthy(router, run):
     serve(router, "a")
     run()
@@ -135,9 +145,10 @@ CALLER = {"callsite_id": "review.pr", "trace_id": "t", "span_id": "s", "run_id":
      ("success", "openai", "openai/m-beta", "low", "probe", "review.pr", None, None, None, 1, 7)),
     ("fallback_served", {"original_model_group": None}, [],  # The group on the row is the fallback's own.
      ("success", "openai", "openai/m-beta", None, "probe", None, None, None, None, 1, None)),
-    ("budget_refused", {}, [], ("failure", "", "low", "", None, None, None, None, None, None, None)),
+    ("budget_refused", {}, [], ("failure", "", "low", "low", None, None, None, None, None, None, None)),
     ("chatgpt_served", {}, [], ("success", "chatgpt", "gpt-6-astra", "gpt-6-astra", "praxis", None, None, None, None, None, None)),
-], ids=["success", "fallback", "fallback without its group", "refused", "chatgpt"])
+    ("name_not_offered", {}, [], ("failure", "", "unknown-model", None, ANY, None, None, None, None, None, None)),
+], ids=["success", "fallback", "fallback without its group", "refused", "chatgpt", "no such group"])
 def test_a_call_is_filed_under_the_wrong_group_app_or_call_site(router, run, kind, metadata, tags, expected):
     serve(router, "a", row={**CAPTURED[kind], "request_tags": json.dumps(tags)}, **metadata)
     assert run()[0] == 0
