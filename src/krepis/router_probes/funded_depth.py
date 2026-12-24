@@ -71,10 +71,9 @@ LABEL = "Router funded depth (can each model actually serve?)"
 TABLE = "praxis.router_funded_depth"
 COLUMNS = ("run_id", "model", "ran_at", "exec_context", "population", "offered",
            "verdict", "http_status", "duration_s", "detail")
-#: The table's schema, unchanged from the store it continues. Keys (run_id,
-#: model); run_id is '<exec_context>/<stamp>' and names the run's record
-#: object. ran_at UTC; duration_s seconds; http_status the router's status
-#: (0 = no response, NULL = not probed).
+#: The table's schema. Keys (run_id, model); run_id is '<exec_context>/<stamp>' and
+#: names the run's record object. ran_at UTC; duration_s seconds; http_status the
+#: router's status (0 = no response, NULL = not probed).
 DDL = (
     "CREATE SCHEMA IF NOT EXISTS praxis",
     """CREATE TABLE IF NOT EXISTS praxis.router_funded_depth (

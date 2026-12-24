@@ -50,8 +50,8 @@ class NativeLane(_Strict):
 
 class RouterProbeSettings(_Strict):
     region: Annotated[str, StringConstraints(pattern=r"^[a-z]{2}(-[a-z]+)+-\d$")]
-    #: Declared, never inferred (model-router-policy R29): which reachability
-    #: facts of the registry this host is accountable for.
+    #: Declared, never inferred: which reachability facts of the registry this host
+    #: is accountable for.
     exec_context: str
     registry_path: Path
     router_url: Origin

@@ -86,7 +86,7 @@ class ObjectStore(Protocol):
 
 
 def _publisher() -> EnvelopePublisher:
-    """The fleet's shared check publisher, which only this command needs."""
+    """The shared check publisher, which only this command needs."""
     return cast(EnvelopePublisher, import_module("nousergon_lib.fleet_check_result"))
 
 
