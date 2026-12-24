@@ -129,15 +129,29 @@ jobs:
           echo "$dlp_preflight"
           grep -qx 'ruleset_matches_packaged: True' <<<"$dlp_preflight"
 
+      # A pull request runs the tests that its change can reach. The merge queue runs everything before it reaches main.
+      # The three smoke steps below are slow, so a pull request that cannot reach their test file leaves them to the queue.
+      - name: Which tests does the change reach
+        id: reach
+        if: github.event_name == 'pull_request'
+        run: |
+          impacted-tests --base-branch=HEAD^1 > "$RUNNER_TEMP/impacted"
+          grep '^/' "$RUNNER_TEMP/impacted" || true
+          for smoke in router_scan_smoke router_probes_smoke; do
+            grep -q "^/.*/$smoke.py$" "$RUNNER_TEMP/impacted" || echo "skip_$smoke=true" >> "$GITHUB_OUTPUT"
+          done
+
       # publish.yml attaches these locks to every release. A requirement that cannot resolve, or
       # install by hash, fails here instead of after the version is out.
       - name: Build the wheel that the locks install
         id: wheel
+        if: steps.reach.outputs.skip_router_scan_smoke != 'true'
         run: |
           set -euo pipefail
           pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
           echo "path=$(echo "$RUNNER_TEMP"/wheel/*.whl)" >> "$GITHUB_OUTPUT"
       - uses: nousergon/nousergon-lib/.github/actions/host-locks@6440177d6292554e044552c01d6bdd06c0567075
+        if: steps.reach.outputs.skip_router_scan_smoke != 'true'
         with:
           package: krepis
           wheel: ${{ steps.wheel.outputs.path }}
@@ -145,6 +159,7 @@ jobs:
 
       # The suite's own litellm is older and has no proxy, so only this sees a new one lose the scan or a budget.
       - name: The locked router lets no planted secret through and no call past a budget
+        if: steps.reach.outputs.skip_router_scan_smoke != 'true'
         run: |
           "$RUNNER_TEMP/host-environments/router/bin/python" -I tests/router_tools/router_scan_smoke.py
 
@@ -194,6 +209,7 @@ jobs:
           fi
 
       - name: Smoke-test the installed router tools
+        if: steps.reach.outputs.skip_router_probes_smoke != 'true'
         env:
           AWS_EC2_METADATA_DISABLED: "true"
         run: |
@@ -215,7 +231,7 @@ jobs:
           FLEET_DIR: ${{ github.workspace }}/.fleet
           KREPIS_TEST_DSN: postgresql://postgres:test@localhost:5432/postgres
           COVERAGE_CORE: sysmon  # Python 3.12's own line events: the same lines for a third less time
-        run: python -m pytest -q -n auto --cov=krepis --cov-report=term-missing --cov-fail-under=90
+        run: python -m pytest -q -n auto ${{ github.event_name == 'pull_request' && '--impacted --impacted-base-branch=HEAD^1' || '--cov=krepis --cov-report=term-missing --cov-fail-under=90' }}
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
   # branch. PR-branch reds stay silent. Reusable workflow + transport
