@@ -7,7 +7,7 @@
 # source, so there is no second hand-kept list to drift.
 #
 # Why this exists: a krepis release reaches a floor-pinned consumer within
-# minutes of the merge (merge-time autobump publishes to PyPI), with no
+# minutes of the merge (publish.yml releases every merge that changes the package), with no
 # consumer opt-in. Twice that shipped a break nobody had run a consumer
 # against:
 #   - nous-ergon-ops-I710: krepis-PR158 tightened MetricRecord validation;
