@@ -213,9 +213,6 @@ def litellm_prices(entry: Mapping[str, object]) -> Dict[str, float]:
     }
 
 
-_MAX_WALK_DEPTH = 8
-
-
 class RegistryNotFoundError(FileNotFoundError):
     """Raised when no registry file can be located.
 
@@ -252,18 +249,14 @@ class CapabilityUnavailableError(RuntimeError):
         )
 
 
-def find_registry(
-    explicit: Optional[Path] = None, *, configured_only: bool = False
-) -> Path:
+def find_registry(explicit: Optional[Path] = None) -> Path:
     """Locate ``LLM_MODEL_REGISTRY.yaml``. Fails closed.
 
-    Order: *explicit* argument, then ``$LLM_MODEL_REGISTRY_PATH``, then a
-    bounded walk up from the working directory looking for
-    ``private-docs/LLM_MODEL_REGISTRY.yaml`` (also probing an
-    ``alpha-engine-config/`` child at each level, which is what makes this work
-    from a sibling repo or a worktree).
-
-    Set configured_only to require an explicit path or environment setting.
+    Order: *explicit* argument, then ``$LLM_MODEL_REGISTRY_PATH``, and nothing
+    else. There is deliberately no search of the working directory or of any
+    folder above it: such a walk took whichever model list it met first, which
+    could be one in a leftover checkout of a repository about to be frozen, and
+    the program then ran on an old list of models and said nothing.
 
     There is exactly ONE source of truth (R1), so a miss raises rather than
     falling back to any built-in list. A hardcoded model list reachable when
@@ -285,25 +278,11 @@ def find_registry(
             "LLM_MODEL_REGISTRY_PATH=%s but that file does not exist" % env_path
         )
 
-    if configured_only:
-        raise RegistryNotFoundError("set LLM_MODEL_REGISTRY_PATH to a registry file")
-
-    cwd = Path.cwd().resolve()
-    for _ in range(_MAX_WALK_DEPTH):
-        for candidate in (
-            cwd / "private-docs" / "LLM_MODEL_REGISTRY.yaml",
-            cwd / "alpha-engine-config" / "private-docs" / "LLM_MODEL_REGISTRY.yaml",
-        ):
-            if candidate.is_file():
-                return candidate
-        if cwd.parent == cwd:
-            break
-        cwd = cwd.parent
-
     raise RegistryNotFoundError(
-        "LLM_MODEL_REGISTRY.yaml not found — set LLM_MODEL_REGISTRY_PATH or run "
-        "from within a tree containing private-docs/LLM_MODEL_REGISTRY.yaml. "
-        "Canonical copy: alpha-engine-config/private-docs/LLM_MODEL_REGISTRY.yaml"
+        "no registry configured — set LLM_MODEL_REGISTRY_PATH to the registry "
+        "file to use. Nothing is searched for: a file found by walking up from "
+        "the working directory may belong to a leftover checkout, and running "
+        "on an old model list is worse than failing here."
     )
 
 

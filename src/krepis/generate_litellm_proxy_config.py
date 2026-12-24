@@ -556,7 +556,7 @@ def _resolve_cli_registry(
     working_tree: bool,
 ) -> tuple[contextlib.AbstractContextManager[tuple[Path, str | None]], Path, str]:
     """Return ``(path to consume, canonical path, git SHA or None, source)``."""
-    canonical = _mr.find_registry(configured_only=True)
+    canonical = _mr.find_registry()
     if working_tree:
         return contextlib.nullcontext((canonical, None)), canonical, "working-tree"
     return materialised_committed_registry(canonical), canonical, "committed-head"
