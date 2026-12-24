@@ -1,21 +1,9 @@
 """
 Unified failure-surveillance fan-out for Alpha Engine modules.
 
-Consolidation substrate for the **"fire an operator alert from a failure
-site"** pattern that has appeared inline across the fleet:
-
-* :file:`alpha-engine/infrastructure/health_checker.sh` — raw ``curl`` to
-  Telegram bot API
-* :file:`alpha-engine-data/infrastructure/lambdas/changelog-incident-mirror/deploy.sh`
-  — raw ``aws sns publish`` to ``alpha-engine-alerts``
-* ROADMAP L116/L117 — names 5 more Lambda-deploying repos that need the
-  same canary-rollback alert primitive ("Mirror in all 5 Lambda-deploying
-  repos … same recurrence class as ``feedback_env_regression_recurs_per_repo_spot_script``
-  — fix forward across all repos in one pass, not per-repo at incident time")
-
-Per the ``~/Development/CLAUDE.md`` SOTA / institutional-approach rule
-(sub-sub-rule: lift to lib when ≥2 consumers exist), this module is the
-canonical Python primitive backing all consumers. Bash callers reach it
+Canonical Python primitive for firing an operator alert from a failure
+site. Shared delivery logic keeps failure handling consistent across
+consumers instead of duplicating transport calls. Bash callers reach it
 via the CLI entry (``python -m krepis.alerts publish ...``) —
 mirrors the the transparency CLI ``--cadence daily/weekly``
 CLI convention.
@@ -27,7 +15,7 @@ CLI convention.
   Each channel is independently best-effort — failure in one does not
   block the other. Returns a :class:`PublishResult` dataclass with the
   per-channel outcome for caller observability.
-- :func:`publish_clear` — the OTHER half of the pair (I8105). A publisher
+- :func:`publish_clear` — the OTHER half of the pair. A publisher
   that tracks a set of currently-true conditions calls this for each
   condition that has left the set, passing the same ``identity_key`` its
   page carried. Delivered at ``info`` severity, silent (no phone push),
@@ -49,7 +37,7 @@ CLI convention.
   branches). Exit code is ``0`` if *either* channel succeeded, ``1`` if
   *both* failed.
 
-**Dry-run** (``--dry-run`` CLI flag / ``dry_run=True`` kwarg, config-I6759).
+**Dry-run** (``--dry-run`` CLI flag / ``dry_run=True`` kwarg).
 Runs argument parsing + ``_format_message`` and reports a synthetic
 ``ok=True, detail="dry-run: would send"`` :class:`ChannelResult` per
 channel — no SNS publish, no Telegram call, no dedup marker write, no
@@ -57,16 +45,14 @@ Overseer intake event, and no boto3 client construction. The
 short-circuit fires before the dedup check and before the
 ``PYTEST_CURRENT_TEST`` guard, so it is deterministic in every caller
 environment. Use it to verify a delivery call site's argument shape
-without paging the operator (PR165 paged Brian with a synthetic ERROR
-because ``publish()`` previously only suppressed fan-out under
-``PYTEST_CURRENT_TEST``).
+without paging the operator. Test-environment suppression alone does not
+protect callers outside pytest.
 
 **Reaching the dry-run without touching the call site**
-(:data:`DRY_RUN_ENV_VAR` = ``KREPIS_ALERT_DRY_RUN``, metron-ops-I340). The
+(:data:`DRY_RUN_ENV_VAR` = ``KREPIS_ALERT_DRY_RUN``). The
 ``dry_run=`` kwarg only helps a caller who can EDIT the caller. A CLI, a
 systemd unit, a hand-run of a detector module or a one-off shell loop has
-no such edit, and 216 files across 17 repos reach this function — plumbing
-a parameter through each of them is not a fix. Setting
+no such edit; the dry-run must be reachable without changing each caller. Setting
 ``KREPIS_ALERT_DRY_RUN`` to ``1``/``true``/``yes`` (case-insensitive,
 surrounding whitespace ignored; every other value, including ``0`` and
 ``false``, is OFF) turns the dry-run on for every ``publish`` in that
@@ -79,27 +65,14 @@ mistaken afterwards for a delivered alert.
 **Demonstrating that a detector fires** — the rule this module asks call
 sites to follow. Use ``dry_run`` / ``KREPIS_ALERT_DRY_RUN`` to exercise a
 detector's fire path. NEVER force the detector's input condition true
-against the live transport. Two measured instances of the second thing:
-
-* **metron-ops-I340, 2026-09-17.** A just-corrected compliance detector was
-  re-run against the live box with its input forced true
-  (``ENV=EXTERNAL_DEMO_RELEASED=true ... -m
-  api.services.external_demo_release_gate``). Brian was paged CRITICAL for a
-  compliance state that did not exist and has never existed on any of that
-  detector's 168 recorded runs — a run one second earlier, without the
-  override, reported compliant. Nothing in the delivered page distinguished
-  it from a real detection.
-* **2026-08-21.** A deploy canary invoked a probe purely to test wiring; the
-  probe's ``log.error`` reached flow-doctor and paged as a production alert.
-  Different repo, different mechanism, identical outcome.
+against the live transport: synthetic conditions and wiring probes can
+otherwise page the operator as if they were real production failures.
 
 **Provenance on an alert that no scheduled unit produced**
-(:data:`PROVENANCE_PREFIX`, metron-ops-I340). The dry-run above only helps
-somebody who remembers to use it, and neither instance did. So the second
-half is passive: when an alert is published from a context that is not a
-scheduled one, a short factual line naming the host and the pid is appended
-to the DELIVERED MESSAGE, and a page like the 09-17 one identifies itself on
-sight. "Scheduled" is decided by the presence of any variable in
+(:data:`PROVENANCE_PREFIX`). Dry-run requires callers to opt in, so an alert
+published outside a scheduled context also gets a factual line naming the
+host and pid in the DELIVERED MESSAGE, making hand-run provenance visible.
+"Scheduled" is decided by the presence of any variable in
 :data:`SCHEDULED_CONTEXT_ENV_VARS` — systemd sets ``JOURNAL_STREAM`` and
 ``INVOCATION_ID`` for every unit it runs, GitHub Actions sets
 ``GITHUB_ACTIONS``, the Lambda runtime sets ``AWS_LAMBDA_FUNCTION_NAME``,
@@ -153,17 +126,13 @@ Telegram destination — and ``silent`` is the **push** key, so the two are
 decided separately and neither has to be distorted to get the other.
 
 That symmetry is the point. ``True`` exists so :func:`publish_clear` never
-depends on ``info`` staying outside :data:`SEVERITY_PHONE_PUSH` (I8105).
+depends on ``info`` staying outside :data:`SEVERITY_PHONE_PUSH`.
 ``False`` exists because **a daily digest that must be seen is a legitimate
 ``info``-severity push**: a report is not an incident, so publishing it at
 ``error`` to buy a buzz corrupts the severity taxonomy and the operator
 channel routing along with it, while leaving it silent means the operator
-does not know it arrived. Until 2026-09-03 this override ran one way only
-(``if silent:``), which made ``False`` indistinguishable from ``None``: a
-caller asking for a push at ``info`` got silence, with no error and no log
-line. Measured consequence (alpha-engine-config-I9916): ``crucible``'s daily
-accountability report passed ``silent=False`` and was delivered silently,
-and the operator reported never receiving it.
+does not know it arrived. Treat ``False`` separately from ``None`` so an
+explicit request for a push cannot silently use the severity default.
 
 **SNS delivery is byte-identical at every severity.** Routing is a
 Telegram-only concept; the durable record on ``alpha-engine-alerts``
@@ -181,14 +150,8 @@ do not pass ``console_artifact`` for a surface you have not actually
 published to — that argument is the EVIDENCE that makes skipping the
 operator chat safe, and it is the only thing that does.
 
-This is alpha-engine-config-I7857 expressed in code rather than prose.
-That issue was filed after a fleet of publishers assumed a non-``error``
-severity would be unseen, when the message was landing in the operator's
-chat the whole time. The pre-2026-08-28 module said, correctly for its
-behaviour, that severity was not a delivery gate at all: every severity
-reached SNS and the one Telegram chat, and the only tier was the buzz.
-Severity now moves a message to a different destination — it still never
-removes it from one.
+Severity moves a message to a different destination — it never removes
+it from delivery.
 
 **SNS topic resolution.** Defaults to
 ``arn:aws:sns:{region}:{account_id}:alpha-engine-alerts``, with
@@ -205,13 +168,12 @@ failure path and secondary surveillance failure must not mask the primary
 error.
 
 **TOTAL non-delivery does raise** (:class:`AlertDeliveryError`, default
-``raise_on_total_failure=True``, alpha-engine-config-I9209). When every
+``raise_on_total_failure=True``). When every
 requested human channel failed AND the Overseer intake event failed on both
-of its transports, the alert reached nothing at all, and returning quietly is
-what let both laptop identities emit into an IAM-denied channel and report
-success for months while a real regression worsened underneath
-(alpha-engine-config-I9314). Callers with a genuine reason to survive that
-pass ``raise_on_total_failure=False`` with a written rationale.
+of its transports, the alert reached nothing at all. Raise rather than
+report success so a transport failure cannot hide an ongoing regression.
+Callers with a genuine reason to survive that pass
+``raise_on_total_failure=False`` with a written rationale.
 """
 
 from __future__ import annotations
@@ -258,10 +220,8 @@ DEFAULT_REGION: Final[str] = "us-east-1"
 SEVERITY_PHONE_PUSH: Final[frozenset[str]] = frozenset({"error", "critical"})
 
 # Deprecated alias — kept additive-only per CONTRIBUTING.md ("renaming or
-# removing an exported name breaks consumers at import time"). No known
-# fleet call site imports this name directly (alpha-engine-config-I7857
-# audit, 2026-08-20 — every fleet reference was a comment, not an import);
-# it is kept anyway in case an external consumer does. The OLD name is
+# removing an exported name breaks consumers at import time"). Keep the
+# alias in case an external consumer imports it. The OLD name is
 # exactly the naming defect this rename fixes: a reader can misparse
 # "SEVERITY_PUSH" as "severities that get pushed [and everything else is
 # not]" rather than its true meaning, "severities that get a phone buzz on
@@ -270,19 +230,15 @@ SEVERITY_PHONE_PUSH: Final[frozenset[str]] = frozenset({"error", "critical"})
 # has passed with no external usage confirmed.
 SEVERITY_PUSH: Final[frozenset[str]] = SEVERITY_PHONE_PUSH
 
-# ── Delivery DESTINATION (alpha-engine-config-I7857, 2026-08-28) ────────────
-# Severity tiering was "fixed" twice (2026-07-29 tier split, 2026-08-20
-# cadence 60→1440) without either change touching the thing that actually
-# reaches the operator: WHICH CHAT the message lands in. Both changes altered
-# whether a message buzzed or how often it repeated; neither could keep a
-# non-incident out of the incident channel, because there was exactly one
-# Telegram destination and every severity was posted into it.
+# ── Delivery DESTINATION ────────────
+# Routing must choose WHICH CHAT receives a message: changing its buzz or
+# repeat interval alone cannot keep non-incidents out of the incident channel.
 #
 # A destination is therefore a first-class, named concept — not an implicit
 # consequence of a boolean. Three of them, and every publish resolves to
 # exactly one:
 #
-#   operator_chat  the incident channel Brian reads (TELEGRAM_CHAT_ID). Where
+#   operator_chat  the incident channel the operator reads (TELEGRAM_CHAT_ID). Where
 #                  error/critical go, and where EVERYTHING goes when nothing
 #                  else is configured.
 #   log_chat       a second Telegram destination (TELEGRAM_LOG_CHAT_ID, plus
@@ -326,8 +282,7 @@ ALERT_DESTINATIONS: Final[tuple[str, ...]] = (
 #     post to. Nothing in this module may log a resolved chat or thread id,
 #     put one in :attr:`PublishResult.destination_reason`, or return one in a
 #     :class:`ChannelResult` detail — those surfaces are shipped to journald,
-#     CloudWatch and S3 run logs (``~/Development/CLAUDE.md``, "CLI output
-#     safety"). Routing facts are reported as a DESTINATION name plus a
+#     CloudWatch and S3 run logs. Routing facts are reported as a DESTINATION name plus a
 #     configured/not-configured boolean, which is everything an operator
 #     needs to diagnose routing and nothing an attacker needs to reach the
 #     chat. `TestDestinationReasonLeaksNoChatId` pins that.
@@ -351,7 +306,7 @@ TELEGRAM_LOG_THREAD_PARAM: Final[str] = "TELEGRAM_LOG_MESSAGE_THREAD_ID"
 # ``dedup_key`` within ``dedup_window_min`` minutes find the marker and
 # skip the publish. See the :func:`publish` docstring. The underlying
 # S3-marker check/write mechanism now lives in :mod:`krepis._dedup`
-# (shared with :mod:`krepis.email_sender` — config#2291); this module keeps
+# (shared with :mod:`krepis.email_sender`); this module keeps
 # its own ``DEDUP_MARKER_PREFIX`` namespace so the two dedup domains never
 # collide.
 DEFAULT_DEDUP_BUCKET: Final[str] = _dedup.DEFAULT_DEDUP_BUCKET
@@ -504,18 +459,17 @@ def chat_cooldown_key(source: str | None, message: str) -> str:
     return f"chat24h:{source or ''}:{folded[:2000]}"
 
 
-# ── No operator action → no chat message (Brian, 2026-12-03 and 12-07) ──
-# "why am i still getting all this crap?" — every message he quoted ended
-# "You: nothing." The chat is for what he must do, the order book, pipeline
-# status, market open/close; everything else is the evening sweep's queue,
-# which reads the alert log (alpha-engine-config-I14944). So a warning/error/
-# critical whose sender declared NO operator action is recorded tracked-only:
-# muted SNS topic, alert log, overseer bus, console, sweep — no Telegram.
+# ── No operator action → no chat message ──
+# The chat is for operator actions, the order book, pipeline status and
+# market open/close; everything else belongs in the evening sweep's alert-log
+# queue to avoid unactionable noise. A warning/error/critical whose sender
+# declares NO operator action is recorded tracked-only: muted SNS topic,
+# alert log, overseer bus, console, sweep — no Telegram.
 #
 # Only QUIETENS, and only on positive evidence: a declared `action=` (or a
 # body "You:" line) that is not "nothing" keeps the chat, as does an explicit
 # `destination`, `silent=False`, a cleared state, and the sources below whose
-# messages ARE his classes (trading, order book, pipeline status, market).
+# messages ARE the exempt classes (trading, order book, pipeline status, market).
 NO_ACTION_CHAT_EXEMPT_PREFIXES: Final[tuple[str, ...]] = (
     "crucible", "executor", "trading", "order", "pipeline", "market",
     "data-collection", "flow-doctor:sf-telegram-notifier",
@@ -546,16 +500,10 @@ def _no_action_held(
     return not declares_operator_action(message, action)
 
 
-# ── Environment-reachable dry-run + ad-hoc provenance (metron-ops-I340) ────
-# THE DEFECT, twice measured. To prove a detector fires, someone forced its
-# input condition true against the LIVE transport, and the operator was paged
-# for a condition that did not exist (metron-ops-I340 on 2026-09-17; a deploy
-# canary's wiring probe on 2026-08-21). `publish(dry_run=True)` already existed
-# and would have prevented both — but only for a caller able to EDIT the call
-# site, and 216 non-test files across 17 repos call this function. A per-repo
-# `--dry-run` passthrough fixes the instance; the parameter has to be REACHABLE
-# without a code change for the class to close, and an alert that slips through
-# anyway has to SAY so.
+# ── Environment-reachable dry-run + ad-hoc provenance ────
+# Dry-run must be reachable without editing callers so detector checks do
+# not page for synthetic conditions. Mark ad-hoc provenance on any alert
+# that still reaches live transport so its origin is visible.
 #
 #: Environment variable that turns the dry-run on for every ``publish`` in the
 #: process. ONE-WAY by construction (see :func:`_env_dry_run`).
@@ -676,14 +624,13 @@ def _provenance_suffix() -> str | None:
     )
 
 
-# ── Condition lifecycle: the open/clear pair (alpha-engine-config-I8105) ────
+# ── Condition lifecycle: the open/clear pair ────
 # Every alert this module publishes used to be WRITE-ONCE: a publisher emitted
 # on detection and emitted nothing when the condition ended, so a page and a
 # live outage were indistinguishable to every downstream consumer — a human
 # reading a digest, the Overseer alert-drain (which ingests events as evidence
 # of a CURRENT condition), and the console (whose last known state stayed the
-# failure forever). `principles.md` §2.7 asks what the ABSENCE of a signal
-# looks like on the surface; the absence of a terminator rendered as an
+# failure forever). The absence of a terminator must not render as an
 # ongoing outage, indefinitely.
 #
 # The fix is a first-class LIFECYCLE on the record rather than a second prose
@@ -698,8 +645,8 @@ def _provenance_suffix() -> str | None:
 # `alert_drain_ingest.py` and the console adapter can pair a page to its clear
 # WITHOUT string-matching prose. `identity_key` is what they pair ON: the
 # publisher's own stable identity for the condition (for box-health's timer
-# findings, unit name + the failing run's InactiveExitTimestamp — see
-# alpha-engine-config-I7677), deliberately NOT a computed relative age and not
+# findings, unit name + the failing run's InactiveExitTimestamp), deliberately
+# NOT a computed relative age and not
 # the message text.
 #
 # WHY identity_key IS SEPARATE FROM dedup_key EVEN WHEN THEY CARRY THE SAME
@@ -720,9 +667,10 @@ ALERT_STATES: Final[tuple[str, ...]] = (
 )
 
 # Severity a recovery is published at. `info`, never `error`/`critical`:
-# alpha-engine-config-I7857 established that severity does NOT gate delivery
+# Severity does NOT gate delivery
 # here (every severity reaches SNS, and reaches a Telegram destination) — it
-# gates the phone push and, since 2026-08-28, WHICH destination. A clear that buzzes Brian's phone at 8pm is a second alert, not
+# gates the phone push and WHICH destination. A clear that buzzes the
+# operator's phone is a second alert, not
 # a resolution, so the recovery is delivered and silent. `publish_clear` also
 # forces `silent=True` explicitly rather than leaning on `info` being outside
 # SEVERITY_PHONE_PUSH, so a future widening of that set cannot turn every
@@ -735,9 +683,9 @@ CLEAR_SEVERITY: Final[str] = "info"
 CLEAR_MESSAGE_PREFIX: Final[str] = "RESOLVED"
 
 
-# ── Environment alert routing (S-20, alpha-engine-config-I12508) ──────────
+# ── Environment alert routing ──────────
 # The environment decides where an alert goes BEFORE the tier registry, the
-# log-chat fallback or the I9209 total-failure raise run, because each of
+# log-chat fallback or the total-failure raise run, because each of
 # those fails toward the operator's phone, which is right for prod and wrong
 # for staging. `nousergon_lib.env` (the environment registry) declares
 # `alert_routing` per environment: `page` (prod, and by schema the default)
@@ -757,7 +705,7 @@ DIGEST_RECORD_SCHEMA: Final[str] = "krepis.alert_digest_record.v1"
 #: The registry bucket role a digest record is written to (staging's own store).
 DIGEST_BUCKET_ROLE: Final[str] = "crucible"
 
-#: Declared S3 surface (``krepis.s3_surface``, alpha-engine-config-I8156). The
+#: Declared S3 surface (``krepis.s3_surface``). The
 #: only S3 write here is the digest record, and it happens only in an
 #: environment whose registry says ``alert_routing: digest`` (staging), into
 #: THAT environment's own ``crucible`` bucket under ``alerts/``. The bucket is
@@ -856,20 +804,11 @@ def _write_digest_record(
 class AlertDeliveryError(RuntimeError):
     """Every requested delivery surface failed. Raised by :func:`publish`.
 
-    WHY THIS EXISTS (alpha-engine-config-I9209)
+    WHY THIS EXISTS
     -------------------------------------------
-    On 2026-08-29 both laptop identities were IAM-denied on `sns:Publish`,
-    on `events:PutEvents` and on the S3 drop-zone fallback simultaneously.
-    `publish` returned a `PublishResult` whose `.any_ok` was False, every
-    caller ignored it, and the `router-canary` went on paging hourly about
-    the `ultra` capability class sitting under its prompt-cache floor for
-    119 runs (alpha-engine-config-I9314) into a channel that could not
-    deliver. Nothing anywhere said so.
-
-    `~/Development/CLAUDE.md`, *Fail loud and fast*: the default is RAISE,
-    and a producer whose ENTIRE PURPOSE is delivery is the strongest case
-    for it — a silent non-delivery is indistinguishable from a delivered
-    page on every surface an operator can read.
+    Raise by default when nothing was delivered so callers cannot silently
+    continue as if they had paged. A returned failure result can be ignored,
+    hiding an ongoing regression from the operator.
 
     WHAT IT DOES NOT COVER
     ----------------------
@@ -880,14 +819,10 @@ class AlertDeliveryError(RuntimeError):
     *nothing*: no requested human channel, and not the machine-readable
     Overseer intake either.
 
-    A raise is also NOT the mechanism that makes this failure class
-    visible. The launchd detectors were already exiting non-zero and
-    nobody was told, because a launchd exit code is read by nothing. The
-    detection is
-    `claude-code-config/laptop-checks/alert_transport_liveness.py`, whose
-    verdict lands on the console and whose ABSENCE renders `MISSED`. This
-    exception is what stops a caller from *continuing as if it had
-    paged* — a different and equally necessary job.
+    Raising prevents callers from continuing as if they had paged, but an
+    unread exit code alone cannot make transport failure visible. An
+    independent transport-liveness check must report on the console and
+    render a missing verdict as `MISSED`.
     """
 
 
@@ -925,10 +860,8 @@ class PublishResult:
     #: Did the machine-readable Overseer intake event reach EITHER of its two
     #: transports (EventBridge, then the S3 drop zone)? ``None`` when emission
     #: was not attempted at all (dry-run, dedup skip, test guard). This
-    #: is the third delivery surface, and it is recorded here because on
-    #: 2026-08-29 it was the only one anybody looked at afterwards — its
-    #: failure was a WARNING in a log file and its success was indistinguishable
-    #: from it (alpha-engine-config-I9209).
+    #: is the third delivery surface; record its outcome explicitly so
+    #: successful delivery can be distinguished from a logged failure.
     event_emitted: bool | None = None
     dedup_skipped: bool = False
     #: True when the 24h chat cooldown demoted this emission to tracked-only.
@@ -947,7 +880,7 @@ class PublishResult:
     #: list (:data:`TAKEDOWN_KEY`, :attr:`taken_down`) is the only way to
     #: quiet an alert. Kept one release for readers that still test it.
     muted: bool = False
-    #: Condition lifecycle this publish carried (I8105). Echoed back so a
+    #: Condition lifecycle this publish carried. Echoed back so a
     #: caller that computed it from a set difference can assert on it without
     #: re-deriving, and so a test can tell an ``opened`` from a ``cleared``.
     state: str = "opened"
@@ -963,14 +896,14 @@ class PublishResult:
     telegram_destination: str | None = None
     #: Why the destination resolved the way it did — in particular, whether a
     #: non-pushing severity reached the operator chat because it was ROUTED
-    #: there or because nothing else was configured (the I7857 fallback).
+    #: there or because nothing else was configured (the routing fallback).
     destination_reason: str = ""
 
-    # ── Delivery TIER (alpha-engine-config-I6751 Phase 1) ────────────────
+    # ── Delivery TIER ────────────────
     #: The delivery tier this emission resolved to, from the alert-class
     #: registry keyed on ``source`` — one of :data:`krepis.alert_tiers.TIERS`,
-    #: or ``None`` when the tier gate was not reached (dry-run, test guard). This, not ``severity``, is what decided whether Brian's phone
-    #: buzzed and whether his inbox received anything.
+    #: or ``None`` when the tier gate was not reached (dry-run, test guard). This, not ``severity``, is what decided whether the operator's phone
+    #: buzzed and whether the operator's inbox received anything.
     tier: str | None = None
     #: How the tier was derived: the matched registry class, a dynamic-row
     #: resolution, a collision resolved to the strictest claim, or a
@@ -980,7 +913,7 @@ class PublishResult:
     alert_class: str | None = None
     #: True when the source had no registry row or the registry was
     #: unreadable. The emission PAGED either way; this is what makes the gap
-    #: countable rather than merely survivable (observability-policy.md §2.2).
+    #: countable rather than merely survivable.
     registry_drift: bool = False
     #: True only when the registry could not be read at all (as opposed to a
     #: readable registry lacking a row for the source). Implies
@@ -991,7 +924,7 @@ class PublishResult:
     #: consecutive detections — a self-healing blip on a job whose own next
     #: run precedes any human action.
     streak_held: bool = False
-    #: The environment's routing (S-20, I12508): ``page`` (the normal path) or
+    #: The environment's routing: ``page`` (the normal path) or
     #: ``digest`` (one record for the environment's daily digest, never a page).
     alert_routing: str = ALERT_ROUTING_PAGE
     #: Why :attr:`alert_routing` resolved the way it did (incl. a fail-upward).
@@ -1039,23 +972,19 @@ def _muted_topic_arn(page_arn: str | None) -> str | None:
     """The declared zero-subscriber sibling of a resolved topic ARN, or
     ``None``.
 
-    alpha-engine-config-I10382 — reads :func:`krepis.alert_tiers.
-    muted_sibling_topic_name`, which resolves the topic's sibling from the
-    ``muted_topics`` block of the same published registry document
-    :func:`~krepis.alert_tiers.resolve_tier` reads, rather than the name
-    convention this function used before (only `alpha-engine-alerts` ->
-    `alpha-engine-alerts-muted` was ever covered that way). A hand-kept
-    `<topic>-muted` guess is the recorded fleet bug class
-    `alpha-engine-config-I10121`.
+    Reads :func:`krepis.alert_tiers.muted_sibling_topic_name`, which resolves
+    the topic's sibling from the ``muted_topics`` block of the same published
+    registry document :func:`~krepis.alert_tiers.resolve_tier` reads. Use the
+    declared sibling rather than guessing `<topic>-muted`, because a naming
+    convention does not establish that a topic exists or is authorized.
 
     ``None`` means "this topic has no declared muted sibling — publish to it
     unchanged": the email leg stays, the Telegram leg is still suppressed by
     the tier, and the caller sees a WARNING naming the gap. Losing the durable
     SNS record to a topic the caller's role may not be granted to publish to
-    would be worse than one extra email. As of I10382 this is true for
-    `alpha-engine-alarm-backstop` — published to directly by CloudWatch
-    alarms, not through this chokepoint, so a registry row here cannot
-    suppress its email leg (see that issue for the alarm-layer finding).
+    would be worse than one extra email. CloudWatch alarms publishing
+    directly bypass this function, so their email leg must be controlled
+    at the alarm layer.
     """
     if not page_arn:
         return None
@@ -1064,9 +993,8 @@ def _muted_topic_arn(page_arn: str | None) -> str | None:
     if not sibling:
         logger.warning(
             "alerts: no muted sibling is declared in the published registry "
-            "for SNS topic %r, so this non-page emission keeps the email leg "
-            "(alpha-engine-config-I10382). Add a `muted_topics` row for it in "
-            "nousergon-data infrastructure/overseer/playbooks.yaml.", name,
+            "for SNS topic %r, so this non-page emission keeps the email leg. "
+            "Add a `muted_topics` row for it in the published registry.", name,
         )
         return None
     return f"{head}:{sibling}"
@@ -1108,7 +1036,7 @@ def _publish_sns(arn: str, message: str, subject: str | None = None) -> ChannelR
         region = arn.split(":")[3] if ":" in arn else DEFAULT_REGION
         client = boto3.client("sns", region_name=region)
         # The SNS leg fans out to email, so it gets the same redaction pass as
-        # the Telegram leg (alpha-engine-config-I13042, nous-ergon-ops-I2002).
+        # the Telegram leg.
         kwargs: dict = {"TopicArn": arn, "Message": redact_secrets(message)}
         if subject:
             # SNS subject is limited to 100 chars + ASCII + no newlines.
@@ -1199,7 +1127,7 @@ def resolve_destination(
     3. Otherwise: the log chat if one is configured, else console-only if the
        caller supplied evidence of a durable surface.
     4. Otherwise: the operator chat, logged at WARNING. This is the
-       alpha-engine-config-I7857 invariant — there is no fourth branch, and
+       delivery invariant — there is no fourth branch, and
        no branch that returns "delivered nowhere".
 
     :returns: ``(destination, reason)`` — ``reason`` is recorded on
@@ -1229,7 +1157,7 @@ def resolve_destination(
         logger.warning(
             "alerts: destination=log_chat requested but %s is not configured — "
             "delivering to the OPERATOR chat instead. A finding is never "
-            "dropped for want of routing config (alpha-engine-config-I7857).",
+            "dropped for want of routing config.",
             TELEGRAM_LOG_CHAT_PARAM,
         )
         return (
@@ -1248,8 +1176,7 @@ def resolve_destination(
             "alerts: destination=console_only requested with no "
             "console_artifact naming where the finding IS published — "
             "delivering to the OPERATOR chat instead. console_artifact is the "
-            "evidence that makes skipping the chat safe "
-            "(alpha-engine-config-I7857).",
+            "evidence that makes skipping the chat safe.",
         )
         return (
             DESTINATION_OPERATOR_CHAT,
@@ -1282,8 +1209,7 @@ def resolve_destination(
         "console_artifact is configured for this call — delivering to the "
         "OPERATOR chat. This is the fallback, not the intent: configure the "
         "log chat, or pass console_artifact naming the durable surface this "
-        "finding is also published to. A finding is never dropped "
-        "(alpha-engine-config-I7857).",
+        "finding is also published to. A finding is never dropped.",
         severity, TELEGRAM_LOG_CHAT_PARAM,
     )
     return (
@@ -1312,7 +1238,7 @@ def _publish_telegram(
     ``destination`` is carried through only to name itself in the returned
     :attr:`ChannelResult.detail` — the routing decision was already made by
     :func:`resolve_destination`. ``parse_mode`` is passed straight through to
-    :func:`krepis.telegram.send_message` (alpha-engine-config-I9925); the
+    :func:`krepis.telegram.send_message`; the
     default is that function's own default, so no existing caller changes.
     """
     # OUTSIDE the try below, on purpose: a caller's typo (`"markdown"`) is a
@@ -1335,20 +1261,15 @@ def _publish_telegram(
         #   False → force the phone push, whatever the severity
         #
         # True exists so `publish_clear` does not depend on `info` staying
-        # outside SEVERITY_PHONE_PUSH forever (I8105) — a recovery must never
+        # outside SEVERITY_PHONE_PUSH forever — a recovery must never
         # push, whatever that set becomes.
         #
         # False exists because a daily digest that MUST be seen is a
         # legitimate `info`-severity push. Severity is the ROUTING key, not
         # the push key: a report is not an incident and must not be published
         # at `error` merely to buzz a phone, nor must it be silent merely
-        # because it is not an incident. Until 2026-09-03 `False` was
-        # indistinguishable from `None` (`if silent:`), so a caller that
-        # asked for a push at `info` got silence and had no way to tell —
-        # `crucible`'s daily accountability report (`crucible/morning.py::
-        # deliver`, Brian ruling alpha-engine-config-I9916 "notify") passed
-        # `silent=False` and arrived silently, which is why the operator
-        # reported never receiving it.
+        # because it is not an incident. Distinguish `False` from `None` so
+        # an explicit push request cannot silently use the severity default.
         disable_push = severity.lower() not in SEVERITY_PHONE_PUSH
         if silent is not None:
             disable_push = bool(silent)
@@ -1514,8 +1435,7 @@ def publish(
         AND the Overseer intake event failed on both of its transports —
         i.e. the alert reached nothing at all. A partial failure never
         raises. Pass ``False`` only with a written rationale naming the
-        failure mode being swallowed and the surface that records it
-        (``~/Development/CLAUDE.md``, *Fail loud and fast*).
+        failure mode being swallowed and the surface that records it.
     :param sns: When ``False``, skip the SNS publish entirely.
     :param telegram: When ``False``, skip the Telegram fan-out entirely.
     :param sns_topic_arn: Explicit topic ARN. Defaults to
@@ -1541,7 +1461,7 @@ def publish(
     :param dry_run: Also turned on, for every ``publish`` in the process,
         by the ``KREPIS_ALERT_DRY_RUN`` environment variable
         (``1``/``true``/``yes``, case-insensitive) — the reachable form for
-        a caller that cannot be edited (metron-ops-I340). The variable is
+        a caller that cannot be edited. The variable is
         one-way: an explicit ``True`` here always wins, and no value of it
         can turn a caller's dry-run into a real send.
         When ``True``, short-circuits before the dedup
@@ -1552,15 +1472,15 @@ def publish(
         Overseer intake event fire. Returns a :class:`PublishResult`
         with ``ok=True, detail="dry-run: would send"`` per attempted
         channel so callers verifying a delivery call site's shape exit
-        ``0`` without paging the operator (config-I6759).
+        ``0`` without paging the operator.
     :param state: Condition lifecycle for this emission — one of
         :data:`ALERT_STATES` (``opened`` / ``still_open`` / ``cleared``).
-        Defaults to ``opened``, which is what every pre-I8105 call site
+        Defaults to ``opened``, which is what every legacy call site
         means. Rides on the ``nousergon.alert.v1`` event so a consumer can
         pair a page to its terminator without string-matching prose. An
         unrecognised value raises :class:`ValueError` — a lifecycle field
         nobody validates is a field consumers cannot trust, and the
-        fail-loud default applies (``~/Development/CLAUDE.md``).
+        fail-loud default applies.
     :param identity_key: The publisher's own stable identity for the
         CONDITION (not for this emission): a page and its later clear carry
         the same one. Correlation only — unlike ``dedup_key`` it never
@@ -1576,11 +1496,10 @@ def publish(
         severity, for the caller whose message must be SEEN at a non-incident
         severity (a daily digest is a legitimate ``info``-severity push).
         Neither value changes the destination: severity remains the routing
-        key, and this argument is only the push key. Before 2026-09-03
-        ``False`` was indistinguishable from ``None`` and silently produced
-        silence (alpha-engine-config-I9916).
+        key, and this argument is only the push key. Distinguishing ``False``
+        from ``None`` prevents explicit push requests from becoming silent.
     :param parse_mode: Telegram parse mode for the body, passed through to
-        :func:`krepis.telegram.send_message` (alpha-engine-config-I9925).
+        :func:`krepis.telegram.send_message`.
         ``"Markdown"`` (default) is today's behaviour, byte for byte. ``"HTML"``
         sends the body unescaped — the caller owns the markup and has run every
         interpolated string through :func:`krepis.telegram.escape_html`,
@@ -1588,28 +1507,25 @@ def publish(
         verbatim. ``None`` sends plain text with no ``parse_mode`` key.
     :param auto_fix: Plain text saying what is being fixed automatically, who
         owns it and when — for example ``"retrying at 06:10 UTC; filed as
-        alpha-engine-config#123 for tonight's sweep"``. Rendered as the
-        ``Auto-fix:`` line on every channel (observability-policy
-        § Notification — auto-fix line). ``None`` falls back to
+        example-repo#123 for tonight's sweep"``. Rendered as the
+        ``Auto-fix:`` line on every channel. ``None`` falls back to
         :data:`krepis.telegram.AUTO_FIX_NOT_NEEDED` for a recovery or an
         info/debug message, and to :data:`krepis.telegram.DEFAULT_AUTO_FIX`
         otherwise. A body that already carries an ``Auto-fix:`` line keeps it.
     :param resolution: Plain text naming the tracked issue or in-flight PR
         that will end the problem, with a one-line plan — for example
-        ``"alpha-engine-config#123 — widen the retry window"`` — or, when none
+        ``"example-repo#123 — widen the retry window"`` — or, when none
         exists, the options and a recommendation. Rendered as the
-        ``Resolution:`` line directly under ``Auto-fix:`` on every channel
-        (observability-policy § Notification — auto-fix line; Brian,
-        2026-10-24). ``None`` falls back to
+        ``Resolution:`` line directly under ``Auto-fix:`` on every channel.
+        ``None`` falls back to
         :data:`krepis.telegram.RESOLUTION_NOT_NEEDED` for a recovery or an
         info/debug message, and to :data:`krepis.telegram.DEFAULT_RESOLUTION`
         otherwise. A body that already carries a ``Resolution:`` line keeps it.
     :param impact: Why the operator should care — what breaks, for whom, by
         when. Rendered as ``Impact:``. Every non-informational alert should
-        pass it (observability-policy § Notification — auto-fix line; Brian,
-        2026-11-04); one that does not is logged ``ALERT_FOOTER_UNDECLARED``.
-    :param details_url: Console page holding the persistent detail (Brian,
-        2026-11-04). When set, the Telegram leg sends only the brief form
+        pass it; one that does not is logged ``ALERT_FOOTER_UNDECLARED``.
+    :param details_url: Console page holding the persistent detail. When set,
+        the Telegram leg sends only the brief form
         (:func:`krepis.telegram.brief_alert`): the message's first paragraph cut
         to three sentences, the Impact/Auto-fix/You lines and a link to this
         page. SNS email keeps the full body. A long body sent without one logs
@@ -1662,24 +1578,24 @@ def publish(
     result.identity_key = effective_identity
     # A bad `parse_mode` is the caller's defect and raises HERE, before the
     # dry-run short-circuit, the test-env guard and the channel fan-out —
-    # none of which may turn it into a quiet `ok=False` (I9925 review A2).
+    # none of which may turn it into a quiet `ok=False`.
     _validate_parse_mode(parse_mode)
     formatted = _format_message(message, severity, source, state)
 
-    # ── Ad-hoc provenance (metron-ops-I340) ──────────────────────────────
+    # ── Ad-hoc provenance ──────────────────────────────
     # Appended to the DELIVERED TEXT only, and only when no scheduled context
     # is detectable. It cannot reach the dedup identity, which is
     # `sha1(dedup_key)` over the caller's own opaque string and never over the
     # message (see `_dedup_marker_key`), and it cannot reach the bus event,
     # which carries `body=message` — the caller's raw text — below. Marks,
     # never suppresses: the alert is delivered exactly as it would have been.
-    # ── Auto-fix line (Brian, 2026-10-23) ────────────────────────────────
+    # ── Auto-fix line ────────────────────────────────
     # Every alert says what is being fixed automatically. Added to the
     # delivered text on every channel (SNS email included), never to the bus
     # event's raw `body` or the dedup identity. Before the provenance suffix,
     # which stays the last line.
     # Informational (a report, a recovery, a digest) carries NO footer
-    # (Brian, 2026-11-04: boilerplate under a report is noise). Everything
+    # (boilerplate under a report is noise). Everything
     # else carries Impact (when declared) / Auto-fix / Resolution (when
     # declared) / You — see `krepis.telegram.with_footer`.
     informational = is_informational(auto_fix) or (
@@ -1725,7 +1641,7 @@ def publish(
     if telegram_text is None:
         telegram_text = formatted
 
-    # ── Environment-reachable dry-run (metron-ops-I340) ──────────────────
+    # ── Environment-reachable dry-run ──────────────────
     # ONE-WAY, and the direction is the whole design: the variable can only
     # turn a real publish INTO a dry-run. An explicit `dry_run=True` is never
     # read back out of the environment, so nothing outside a call site can make
@@ -1742,7 +1658,7 @@ def publish(
             DRY_RUN_ENV_VAR, severity, source, DRY_RUN_ENV_VAR,
         )
 
-    # ── Dry-run short-circuit (config-I6759) ─────────────────────────────
+    # ── Dry-run short-circuit ─────────────────────────────
     # Fires before the dedup check and before any boto3 client construction
     # (SNS ARN resolution's ``sts.get_caller_identity`` call included) so a
     # caller verifying a delivery call site's argument shape never pages
@@ -1769,11 +1685,8 @@ def publish(
     # pytest sets ``PYTEST_CURRENT_TEST`` for the duration of each test; when
     # it is present we short-circuit to a no-op result so any consumer test
     # that exercises a ``publish`` call site without stubbing it cannot page
-    # the operator for real. This is the cross-repo chokepoint — one guard
-    # protects all 8 suites; consumer repos SHOULD also stub ``publish`` in
-    # their own conftest, but this catches the case where they forget (which
-    # is exactly how the optimizer turnover-governor large-move WARN leaked
-    # from alpha-engine's suite on 2026-06-07). Escape hatch:
+    # the operator for real. Consumer repos SHOULD also stub ``publish`` in
+    # their own conftest; this shared guard catches forgotten stubs. Escape hatch:
     # ``ALPHA_ENGINE_ALLOW_TEST_ALERTS=1`` re-enables the real path — used
     # ONLY by this lib's own ``test_alerts`` suite, which deliberately
     # exercises the fan-out logic against mocked boto3 / Telegram transports.
@@ -1785,7 +1698,7 @@ def publish(
         result.telegram = ChannelResult(ok=False, detail=detail)
         return result
 
-    # ── Environment alert routing (S-20, alpha-engine-config-I12508) ─────
+    # ── Environment alert routing ─────
     # After dry-run and the test guard (both still win), before the
     # tier gate, dedup and every channel. See resolve_alert_routing: only an
     # explicit registry `digest` leaves the normal path; everything else pages.
@@ -1798,8 +1711,7 @@ def publish(
         result.telegram = ChannelResult(ok=False, detail=not_attempted)
         result.destination_reason = routing_reason
         # The record leaves the process like an SNS body does, so it gets the
-        # same redaction pass (the SNS leg below; nous-ergon-ops-I2002). Codex
-        # finding d311c4c6bdebaa0f: these strings were written to S3 raw.
+        # same redaction pass (the SNS leg below) to avoid writing secrets to S3.
         def _clean(value: object) -> object:
             return redact_secrets(value) if isinstance(value, str) else value
 
@@ -1817,7 +1729,7 @@ def publish(
         result.digest, result.digest_record = _write_digest_record(routing_env, record)
         if not result.digest.ok:
             # The digest is the only channel, so its failure is total
-            # non-delivery (I9209): loud, and raised unless the caller opted out.
+            # non-delivery: loud, and raised unless the caller opted out.
             detail = (
                 f"NOUSERGON_ALERT_TOTAL_DELIVERY_FAILURE: alert_routing=digest and "
                 f"{result.digest.detail}. severity={severity!r} source={source!r}."
@@ -1829,14 +1741,14 @@ def publish(
 
     bucket = dedup_bucket or DEFAULT_DEDUP_BUCKET
 
-    # ── Delivery TIER gate (alpha-engine-config-I6751 Phase 1) ───────────
+    # ── Delivery TIER gate ───────────
     # Runs BEFORE dedup, so a tracked-only emission still writes its dedup marker
     # and still lands on the bus — the tier changes WHERE it is delivered,
-    # never WHETHER it is recorded (observability-policy.md §7.2a).
+    # never WHETHER it is recorded.
     #
     # This is the line that stops severity from deciding delivery. Severity
     # remains diagnostic metadata and still picks the Telegram phone push
-    # within the `page` tier; it no longer decides whether Brian is reached.
+    # within the `page` tier; it no longer decides whether the operator is reached.
     decision = alert_tiers.resolve_tier(source, severity, episode_attributes)
     result.tier = decision.tier
     result.tier_reason = decision.reason
@@ -1911,7 +1823,7 @@ def publish(
                 f"is open (kind {down.get('kind_key')})"
             )
 
-    # ── No operator action → tracked-only (Brian 2026-12-07) ─────────────
+    # ── No operator action → tracked-only ─────────────
     if (
         telegram
         and result.tier != alert_tiers.TIER_TRACKED_ONLY
@@ -1934,7 +1846,7 @@ def publish(
     log_chat_id, log_thread_id = (None, None)
     settle_chat: Callable[[bool], None] | None = None
     if telegram and tier != alert_tiers.TIER_TRACKED_ONLY:
-        # ── Destination resolution (alpha-engine-config-I7857) ───────────
+        # ── Destination resolution ───────────
         # Runs here rather than at the top of `publish` so the dry-run
         # short-circuit and the test-env guard keep their promise of
         # constructing no client and reading no secret. Every path out of
@@ -1956,7 +1868,7 @@ def publish(
         # configured: delivered and readable, out of the incident channel.
         # `resolve_destination`'s own fallback still applies — an unconfigured
         # log chat delivers to the operator chat rather than dropping the
-        # finding (alpha-engine-config-I7857).
+        # finding.
         effective_destination = destination
         if effective_destination is None and row_decides and tier == alert_tiers.TIER_PAGE:
             # A row's page is for the operator, whatever severity was typed.
@@ -2031,11 +1943,9 @@ def publish(
         if arn is not None and tier != alert_tiers.TIER_PAGE:
             # `None` back from the rewrite means "no muted sibling declared" —
             # keep the caller's topic rather than dropping the record.
-            # Measured 2026-09-09: all three topics that email
-            # cipher813@gmail.com carry `FilterPolicy: null`, so the ONLY way
-            # to keep a non-page emission out of the inbox is to publish it to
-            # a topic with no email subscriber. The record is kept, not
-            # dropped.
+            # Topics without subscription filters email every emission, so
+            # non-page emissions need a topic with no email subscriber.
+            # The record is kept, not dropped.
             arn = _muted_topic_arn(arn) or arn
         if arn is None:
             result.sns = ChannelResult(ok=False, detail="topic ARN resolution failed")
@@ -2065,7 +1975,7 @@ def publish(
                     )
 
     if telegram and tier == alert_tiers.TIER_TRACKED_ONLY:
-        # TRACKED-ONLY: zero notification. The SNS leg above and the §7.3 bus
+        # TRACKED-ONLY: zero notification. The SNS leg above and the bus
         # event below carry the record; the detail says which of them did.
         # Intentional tracked-only routing counts as reaching its declared
         # surface. A cooldown hold records that the chat send was suppressed.
@@ -2097,8 +2007,8 @@ def publish(
                         telegram_text,
                         severity=severity,
                         # The tier decides the buzz. `silent=False` is still an
-                        # explicit caller demand for a push and is honoured
-                        # (alpha-engine-config-I9916); `None` at a non-page tier
+                        # explicit caller demand for a push and is honoured;
+                        # `None` at a non-page tier
                         # now means silent rather than severity-derived.
                         silent=(
                             silent if silent is not None
@@ -2160,7 +2070,7 @@ def publish(
             f" — {result.tier_reason}"
         )
 
-    # ── Total non-delivery is LOUD (alpha-engine-config-I9209) ───────────
+    # ── Total non-delivery is LOUD ───────────
     # Reached only when channels were actually attempted: dry-run, the test
     # guard and a dedup skip all return earlier, so none of
     # them can trip this.
@@ -2172,8 +2082,7 @@ def publish(
     # reached one channel has been heard.
     #
     # A caller with a genuine reason to survive total non-delivery passes
-    # `raise_on_total_failure=False`, which per `~/Development/CLAUDE.md`
-    # requires a written rationale naming the failure mode swallowed and the
+    # `raise_on_total_failure=False`, which requires a written rationale naming the failure mode swallowed and the
     # surface that records it. There is no environment variable for this: a
     # tolerance that can be switched on from outside the call site is not
     # reviewable at the call site.
@@ -2214,7 +2123,7 @@ def publish_clear(
 ) -> PublishResult:
     """Publish the terminator for a condition previously alerted on.
 
-    The other half of the open/clear pair (alpha-engine-config-I8105). A
+    The other half of the open/clear pair. A
     publisher that keeps a set of currently-true conditions calls this for
     each condition that has left the set, passing the SAME ``identity_key``
     the page carried.
@@ -2224,7 +2133,7 @@ def publish_clear(
 
     - **``severity="info"``.** A recovery is not an incident. It is still
       delivered on both channels — severity has never been a delivery gate
-      here (alpha-engine-config-I7857).
+      here.
     - **``silent=True``.** Explicitly, not by relying on ``info`` sitting
       outside :data:`SEVERITY_PHONE_PUSH`. A clear that buzzes a phone is a
       second alert.
@@ -2252,7 +2161,7 @@ def publish_clear(
     if not identity_key:
         raise ValueError(
             "alerts.publish_clear: identity_key is required — an unpairable "
-            "clear is prose, not a terminator (alpha-engine-config-I8105)"
+            "clear is prose, not a terminator"
         )
     # Reset the consecutive-detection streak: the condition ended, so the
     # NEXT occurrence is a fresh first detection and must not inherit credit
@@ -2399,10 +2308,10 @@ def main(argv: list[str] | None = None) -> int:
             "attempts no SNS publish, no Telegram call, writes no dedup "
             "marker, and never constructs a boto3 client. Exits 0. "
             "Use this to smoke-test a call site's flags instead of "
-            "issuing a real (or synthetic-ERROR) alert (config-I6759). "
+            "issuing a real (or synthetic-ERROR) alert. "
             "The environment variable KREPIS_ALERT_DRY_RUN=1 does the same "
             "for every publish in the process, including from callers that "
-            "expose no flag (metron-ops-I340). Demonstrate that a detector "
+            "expose no flag. Demonstrate that a detector "
             "FIRES this way; never by forcing its input condition true "
             "against the live transport."
         ),
