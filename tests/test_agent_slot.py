@@ -1270,3 +1270,29 @@ def test_the_style_trend_counts_only_graded_benches_and_a_reused_verdict_leaves_
     monkeypatch.setattr(slot, "reusable", lambda *a, **k: True)
     reused = slot.slot_run(now=datetime(2026, 1, 1, 0, 9, tzinfo=timezone.utc), **args)
     assert reused["style_trend"] == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize(("dm", "mention", "agrees"), [
+    ("88 PRs merged this week.¹", "201 PRs merged this week.¹", False),
+    ("88 merged and 5 open.¹", "201 merged and 5 open.¹", False),
+    ("1,204 PRs merged.¹", "1204 PRs merged, 3 of them yours.¹", True),
+    ("88 PRs merged this week.¹", "88 PRs merged.²", True),
+    ("88 merged since 12-21.¹", "88 merged in the last 7 days, to Dec 24 at 14:05.¹", True),
+    ("88 merged in 2026.¹", "201 merged, per https://github.com/o/r/pulls?q=1.¹", False),
+])
+def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, mention, agrees, capsys):
+    """Asked the same count by DM and by mention, Gen once answered 88 and 201: one was a wrong fact
+    that each reply's own checks passed. A pair whose numbers disagree fails both cases."""
+    prompts = (reply_check.Prompt("merged", "How many PRs merged this week?", "data"),)
+    events = [{"event_id": "slot-abc-dm-merged", "kind": "dm", "text": prompts[0].text},
+              {"event_id": "slot-abc-ch-merged", "kind": "mention", "text": prompts[0].text}]
+    results = [{"event_id": e["event_id"], "status": "delivered", "reply": r, "seconds": 3}
+               for e, r in zip(events, (dm, mention))]
+    cases = slot.grade(events, results, brief="", score=partial(reply_check.score, prompts=prompts),
+                       compared=frozenset({"merged"}))
+    assert [reply_check.CONSISTENT in c["failed"] for c in cases] == [not agrees] * 2
+    assert all(c["passed"] for c in cases) == agrees
+    if not agrees:
+        lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert {line["excerpt"] for line in lines} == {dm, mention}
+        assert slot.verdict_of(cases)[0] == "fail"
