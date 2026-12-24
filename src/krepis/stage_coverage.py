@@ -269,8 +269,7 @@ def _require_run_date(run_date: object) -> str:
             "grouping one execution's verdicts. Pass the SF's $.run_date "
             "explicitly (CLI: --run-date; Lambda: run_date=). It is NOT the "
             "cycle date: cycle_date is derived here from "
-            "last_closed_trading_day() and legitimately differs on a weekend "
-            "(alpha-engine-config-I8155)."
+            "last_closed_trading_day() and legitimately differs on a weekend."
         )
     return text
 
@@ -974,7 +973,7 @@ def assert_stage_coverage(
                 "stage_coverage: REGION_RESOLVER_BUG — resolve_region() "
                 "returned no usable region and boto3 raised NoRegionError; "
                 "this is a defect in krepis.aws_region, not an environment "
-                "gap (alpha-engine-config-I7428)",
+                "gap",
                 exc_info=True,
             )
         else:

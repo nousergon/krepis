@@ -466,7 +466,7 @@ def run(
                         "ssm_log_capture: the inner command exited but left a "
                         "process holding its output pipe; capture ended after "
                         "{:.0f}s of silence rather than waiting for an EOF that "
-                        "cannot arrive (alpha-engine-config-I6948). A leaked "
+                        "cannot arrive. A leaked "
                         "background process in the launcher is a DEFECT — "
                         "unfixed it converts any early failure into a full-"
                         "budget timeout with no log shipped."
@@ -587,8 +587,7 @@ def main(argv: list[str] | None = None) -> int:
             "Run/execution correlation id embedded in the log file header "
             "and S3 key for traceability. Falls back to $RUN_TOKEN env var, "
             "then to an auto-generated id ($SSM_COMMAND_ID or uuid4) with a "
-            "WARNING — the fleet §116 rule 6 chokepoint (config#4223): "
-            "absence degrades gracefully, never hard-fails."
+            "WARNING — absence degrades gracefully, never hard-fails."
         ),
     )
     run_p.add_argument(
