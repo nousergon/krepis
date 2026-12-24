@@ -23,14 +23,203 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Sequence
+from typing import TYPE_CHECKING, Final, Protocol, Sequence, cast
 
 from botocore.exceptions import ClientError
 
 if TYPE_CHECKING:
     import boto3
 
+try:  # Python 3.11's typing has no TypedDict in the stdlib module.
+    from typing import NotRequired, TypedDict
+except ImportError:  # pragma: no cover - 3.11 floor, 3.12 in CI
+    from typing_extensions import NotRequired, TypedDict
+
 logger = logging.getLogger(__name__)
+
+
+# ── Typed EC2 boundary ───────────────────────────────────────────────────────
+#
+# boto3 ships no types, so this module states the part of the EC2 API it uses:
+# the three calls below, the request dictionaries it passes them, and the
+# response fields it reads. The shapes mirror botocore's EC2 service model and
+# nothing more: a field is optional (``NotRequired``) or nullable (``| None``)
+# exactly where boto3 may omit or null it, and required only where the code
+# already indexes into it unconditionally. Only the three EC2 calls this module
+# makes belong here — a method an execution path never calls would be a claim
+# the tests cannot hold.
+
+
+class _RunInstancesEbs(TypedDict):
+    VolumeSize: int
+    VolumeType: str
+
+
+class _RunInstancesBlockDeviceMapping(TypedDict):
+    DeviceName: str
+    Ebs: _RunInstancesEbs
+
+
+class _RunInstancesSpotOptions(TypedDict):
+    SpotInstanceType: str
+    InstanceInterruptionBehavior: str
+
+
+class _RunInstancesMarketOptions(TypedDict):
+    MarketType: str
+    SpotOptions: _RunInstancesSpotOptions
+
+
+class _IamInstanceProfileSpecification(TypedDict):
+    Name: str
+
+
+class _LaunchTag(TypedDict):
+    Key: str
+    Value: str
+
+
+class _LaunchTagSpecification(TypedDict):
+    ResourceType: str
+    Tags: list[_LaunchTag]
+
+
+class RunInstancesRequest(TypedDict):
+    """The RunInstances request :func:`launch` builds.
+
+    ``TagSpecifications``, ``InstanceMarketOptions``, ``UserData`` and
+    ``ClientToken`` are optional because they are only present when given:
+    an absent key is what the tests assert for the on-demand, untagged and
+    plain-launch paths.
+    """
+
+    ImageId: str
+    InstanceType: str
+    KeyName: str
+    SecurityGroupIds: list[str]
+    SubnetId: str
+    IamInstanceProfile: _IamInstanceProfileSpecification
+    MinCount: int
+    MaxCount: int
+    InstanceInitiatedShutdownBehavior: str
+    BlockDeviceMappings: list[_RunInstancesBlockDeviceMapping]
+    InstanceMarketOptions: NotRequired[_RunInstancesMarketOptions]
+    TagSpecifications: NotRequired[list[_LaunchTagSpecification]]
+    UserData: NotRequired[str]
+    ClientToken: NotRequired[str]
+
+
+class _DescribeInstancesFilter(TypedDict):
+    Name: str
+    Values: list[str]
+
+
+class DescribeInstancesRequest(TypedDict, total=False):
+    """The DescribeInstances request: a token filter, or explicit instance ids."""
+
+    Filters: list[_DescribeInstancesFilter]
+    InstanceIds: list[str]
+    NextToken: str
+
+
+class DescribeSpotInstanceRequestsRequest(TypedDict):
+    Filters: list[_DescribeInstancesFilter]
+
+
+class _InstanceState(TypedDict):
+    Name: str
+
+
+class _InstanceStateReason(TypedDict):
+    Code: str
+
+
+class _Ec2Tag(TypedDict, total=False):
+    Key: str
+    Value: str
+
+
+class _Ec2Instance(TypedDict, total=False):
+    """The instance fields :mod:`krepis.ec2_spot` reads."""
+
+    InstanceId: str
+    ClientToken: str
+    State: _InstanceState
+    StateReason: _InstanceStateReason
+    StateTransitionReason: str
+    Tags: list[_Ec2Tag]
+
+
+class _Reservation(TypedDict, total=False):
+    Instances: list[_Ec2Instance]
+
+
+class _LaunchInstance(TypedDict):
+    """A launched instance: RunInstances always returns instances here, and
+    :func:`launch` reads ``resp["Instances"][0]["InstanceId"]`` directly."""
+
+    InstanceId: str
+
+
+class _LaunchedInstancesResponse(TypedDict):
+    """The part of the RunInstances response :func:`launch` returns from."""
+
+    Instances: list[_LaunchInstance]
+
+
+class DescribeInstancesResponse(TypedDict, total=False):
+    """The part of the DescribeInstances response the module reads."""
+
+    Reservations: list[_Reservation]
+    NextToken: str
+
+
+class _SpotInstanceState(TypedDict, total=False):
+    Code: str
+
+
+class _SpotInstanceRequest(TypedDict, total=False):
+    Status: _SpotInstanceState
+
+
+class DescribeSpotInstanceRequestsResponse(TypedDict, total=False):
+    """The part of the DescribeSpotInstanceRequests response the module reads."""
+
+    SpotInstanceRequests: list[_SpotInstanceRequest]
+
+
+class Ec2Client(Protocol):
+    """The three EC2 API calls this module makes.
+
+    Structural only: boto3 clients are untyped, so nothing validates this at
+    runtime and the tests' fakes (``_FakeEc2`` implements two of the three,
+    MagicMocks the rest) satisfy it only where the path reaches the call.
+    """
+
+    def run_instances(self, **kwargs: object) -> _LaunchedInstancesResponse: ...
+
+    def describe_instances(self, **kwargs: object) -> DescribeInstancesResponse: ...
+
+    def describe_spot_instance_requests(
+        self, **kwargs: object
+    ) -> DescribeSpotInstanceRequestsResponse: ...
+
+
+def _ec2_client(session: boto3.Session | None, region: str) -> Ec2Client:
+    """The EC2 client for ``region``: the caller's session, else boto3's default.
+
+    The one place the untyped SDK boundary is crossed, so the client type is
+    asserted once here instead of at every call site.
+    """
+    import boto3
+
+    # boto3 has no type information, so its client factory is untyped here:
+    # that is the SDK boundary this module's Protocol describes.
+    client = (session or boto3).client(  # pyright: ignore[reportUnknownMemberType] - untyped boto3 SDK factory; Ec2Client states the shape
+        "ec2", region_name=region
+    )
+    return cast(Ec2Client, client)
+
 
 # RunInstances error codes that mean "this combination is out of capacity, try
 # another". Anything else is a hard error.
@@ -204,7 +393,7 @@ def find_by_idempotency_key(
     *,
     region: str = "us-east-1",
     session: boto3.Session | None = None,
-) -> tuple[str, str] | None:
+) -> tuple[str, str | None] | None:
     """``(instance_id, market)`` of the instance launched with this key, or ``None``.
 
     Needed on top of the per-attempt ``ClientToken``: capacity may have come
@@ -212,19 +401,23 @@ def find_by_idempotency_key(
     attempt with a different token. A terminated instance counts, because the
     key already had its launch.
 
+    ``market`` is ``None`` only when the instance carries a
+    :data:`LAUNCH_MARKET_TAG` tag with no value — the comprehension keeps a
+    missing ``Value`` as ``None`` exactly as it always has.
+
     Raises whatever DescribeInstances raises: a failed probe is not "no
     instance".
     """
-    import boto3
-
     tokens = _all_tokens(idempotency_key, instance_types, subnets)
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    ec2 = _ec2_client(session, region)
     ordered = sorted(tokens)
     for start in range(0, len(ordered), _PROBE_CHUNK):
         chunk = ordered[start : start + _PROBE_CHUNK]
         next_token: str | None = None
         while True:
-            call: dict = {"Filters": [{"Name": "client-token", "Values": chunk}]}
+            call: DescribeInstancesRequest = {
+                "Filters": [{"Name": "client-token", "Values": chunk}]
+            }
             if next_token:
                 call["NextToken"] = next_token
             resp = ec2.describe_instances(**call)
@@ -254,10 +447,15 @@ class SelfStartingLaunch:
     ``replayed`` is True when the key had already launched this instance.
     ``probe_degraded`` is True when the lookup by key failed and only the
     per-attempt ClientTokens protect against a second launch.
+
+    ``market`` is ``"spot"`` or ``"on-demand"`` for a launch this call made,
+    and whatever the instance's :data:`LAUNCH_MARKET_TAG` tag held for a
+    replay: ``"unknown"`` when the tag is absent, and ``None`` when it carries
+    no value.
     """
 
     instance_id: str
-    market: str
+    market: str | None
     replayed: bool
     probe_degraded: bool
 
@@ -434,8 +632,8 @@ def _build_run_instances_kwargs(
     extra_tags: dict[str, str] | None = None,
     user_data: str | None = None,
     client_token: str | None = None,
-) -> dict:
-    kwargs: dict = {
+) -> RunInstancesRequest:
+    kwargs: RunInstancesRequest = {
         "ImageId": image_id,
         "InstanceType": instance_type,
         "KeyName": key_name,
@@ -463,7 +661,7 @@ def _build_run_instances_kwargs(
     # Tags go in the RunInstances call, not in a later create_tags, so the box
     # is never visible untagged to deduplication or cleanup. AWS applies the
     # last of two equal keys, so extra_tags wins over Name.
-    tags = []
+    tags: list[_LaunchTag] = []
     if tag_name:
         tags.append({"Key": "Name", "Value": tag_name})
     if extra_tags:
@@ -542,9 +740,7 @@ def launch(
         raise ValueError("subnets must be non-empty")
     _check_user_data(user_data)
 
-    import boto3
-
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    ec2 = _ec2_client(session, region)
     sg_ids = list(security_group_ids)
 
     capacity_attempts: list[str] = []
@@ -667,9 +863,7 @@ def classify_termination(
     3. the instance is shutting-down/terminated with a "Service initiated"
        ``StateTransitionReason``.
     """
-    import boto3
-
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    ec2 = _ec2_client(session, region)
     result = {
         "classification": "unknown",
         "state": "",
