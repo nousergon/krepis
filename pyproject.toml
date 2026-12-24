@@ -114,6 +114,7 @@ dev = [
     "nousergon-lib[github_app]>=0.124.286",
     "pytest-cov>=4.0",
     "pytest-xdist>=3.6",
+    "pytest-impacted>=0.47.3",
     "moto>=5.0",
     "psutil>=6",
     # tests/test_llm_usage.py runs the packaged SQL on a real PostgreSQL server.
@@ -190,6 +191,24 @@ constraint-dependencies = ["filelock>=4.2.1", "litellm>=1.88.6"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["real_stream_transport: exercises the probe's incremental HTTP response handling"]
+# For `pytest --impacted`, which runs the test files that import what changed, directly or through other modules. A pull
+# request runs those; the merge queue and main run every test. Locally: `pytest -n auto --impacted --impacted-git-mode=unstaged`.
+impacted_module = "src/krepis"
+impacted_tests_dir = "tests"
+impacted_git_mode = "branch"
+impacted_base_branch = "origin/main"
+# The two smoke files start these as programs of their own, which no import shows.
+impacted_map = [
+    "src/krepis/router_host/*=tests/router_tools/router_scan_smoke.py",
+    "src/krepis/session_dlp.py=tests/router_tools/router_scan_smoke.py",
+    "src/krepis/router_probes/*=tests/router_tools/router_probes_smoke.py",
+    "src/krepis/publish_llm_model_registry*.py=tests/router_tools/router_probes_smoke.py",
+]
+# Read by tests, but by path, so no import shows which tests: a change to one runs them all.
+impacted_invalidate_all = [
+    ".github/**", "scripts/**", "locks/**", "tests/golden/**", "tests/**/fixtures/**", ".git_archival.txt",
+    "src/**/*.json", "src/**/*.yaml", "src/**/*.sql", "src/**/*.toml", "src/**/*.txt", "src/**/*.md",
+]
 
 [tool.basedpyright]
 # Strict typing gate (fleet strict-typing rollout, alpha-engine-config-I12607).
