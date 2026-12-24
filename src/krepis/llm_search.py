@@ -1,27 +1,7 @@
-"""Normalized search-grounding events for provider-agnostic LLM calls.
+"""Search events and citations of a grounded LLM response, in one format.
 
-Two providers can ground a generation in live web search, with different
-response shapes:
-
-- **Anthropic** server-side ``web_search`` tool: the response ``content``
-  interleaves ``server_tool_use`` blocks (carrying the QUERY the model
-  issued) with ``web_search_tool_result`` blocks (carrying the returned
-  URLs), paired by ``tool_use_id``.
-- **OpenRouter** ``openrouter:web_search`` server tool: the response
-  message carries ``url_citation`` annotations (URL + title + excerpt) —
-  citations only; the queries the model issued are NOT exposed.
-
-This module normalizes both into two event shapes:
-
-- :class:`SearchEvent` — one issued search (query + returned URLs).
-  Anthropic-only today; the schema is exactly what morning-signal's
-  ``search_telemetry`` JSONL sink has always written, so existing
-  telemetry consumers keep working unchanged.
-- :class:`Citation` — one cited source (url/title/snippet). Available on
-  both providers.
-
-Extraction errors are never swallowed — telemetry that silently degrades
-has no value (``feedback_no_silent_fails``).
+Anthropic's ``web_search`` tool returns the queries of the model and the URLs found.
+OpenRouter's returns only citations, so it has no :class:`SearchEvent`.
 """
 
 from __future__ import annotations
@@ -30,7 +10,7 @@ from typing import Any, Callable, List, Optional, TypedDict, cast
 
 
 class SearchEvent(TypedDict):
-    """One issued web search: what the model asked and what came back."""
+    """One web search: the query of the model and the URLs it returned."""
 
     query: str
     urls: List[str]
@@ -39,7 +19,7 @@ class SearchEvent(TypedDict):
 
 
 class Citation(TypedDict, total=False):
-    """One cited source in a grounded response."""
+    """One source of a grounded response."""
 
     url: str
     title: Optional[str]
@@ -49,17 +29,12 @@ class Citation(TypedDict, total=False):
 # ── Anthropic (server-side web_search tool) ──────────────────────────────
 
 
-# The public entry points take ``Any``: callers pass SDK response objects (or
-# duck-typed stand-ins and dicts) that this module reads by attribute only.
+# ``Any``: callers pass SDK objects, stand-ins or dicts, read by attribute only.
 def extract_anthropic_search_events(msg: Any) -> List[SearchEvent]:  # pyright: ignore[reportExplicitAny]
-    """Pair ``server_tool_use`` blocks with their ``web_search_tool_result``
-    blocks and return one :class:`SearchEvent` per search, in issue order.
+    """Return one :class:`SearchEvent` per search of an Anthropic message, in order.
 
-    Lifted verbatim (logic-wise) from morning-signal
-    ``search_telemetry.extract_searches`` — the schema is that JSONL sink's
-    long-standing on-disk contract. A ``server_tool_use`` with no matching
-    result block (or an error result) yields ``urls=[]`` with ``error``
-    populated.
+    ``error`` is set when the search failed. ``urls`` is empty then, and also when
+    the message has no result for the search.
     """
     tool_uses: dict[str, dict[str, str]] = {}
     results_by_id: dict[str, List[object]] = {}
@@ -113,12 +88,7 @@ def extract_anthropic_search_events(msg: Any) -> List[SearchEvent]:  # pyright: 
 
 
 def extract_anthropic_citations(msg: Any) -> List[Citation]:  # pyright: ignore[reportExplicitAny]
-    """Flatten every returned search result into a :class:`Citation` list.
-
-    The Anthropic ``web_search_tool_result`` content items carry ``url`` +
-    ``title``; this is the cross-provider citation view of the same data
-    :func:`extract_anthropic_search_events` reports per-search.
-    """
+    """Return every search result of an Anthropic message as a :class:`Citation`."""
     citations: List[Citation] = []
     blocks: List[object] = getattr(msg, "content", None) or []
     for block in blocks:
@@ -138,19 +108,10 @@ def extract_anthropic_citations(msg: Any) -> List[Citation]:  # pyright: ignore[
 
 
 def final_text_after_last_tool(content: Any) -> str:  # pyright: ignore[reportExplicitAny]
-    """Return only the text the model wrote AFTER its last tool use.
+    """Return only the text that the model wrote after its last tool use.
 
-    With a server-side search tool the response interleaves ``text`` /
-    tool-use / tool-result blocks; the model narrates its plan in the text
-    emitted before and between searches and writes the real answer in the
-    text run after the final search. Joining every text block drags that
-    narration into the output (morning-signal 2026-05-30 incident); keeping
-    only the post-final-tool text removes it positionally.
-
-    If the model never used a tool, all text is kept. If there is no text
-    after the final tool block, falls back to all text blocks so the whole
-    answer is never silently dropped — the caller's empty-output check
-    still fires.
+    The text before and between searches is narration. Without any text after the
+    last tool use, all text is returned, so that an answer is never lost.
     """
     blocks = list(content or [])
     last_tool_idx = -1
@@ -175,18 +136,7 @@ def final_text_after_last_tool(content: Any) -> str:  # pyright: ignore[reportEx
 
 
 def extract_openrouter_citations(completion: Any) -> List[Citation]:  # pyright: ignore[reportExplicitAny]
-    """Extract ``url_citation`` annotations from an OpenRouter chat
-    completion into a :class:`Citation` list.
-
-    OpenRouter's web-search server tool attaches annotations to the
-    assistant message: each ``{"type": "url_citation", "url_citation":
-    {"url", "title", "content", ...}}``. Both attribute-style (SDK
-    objects) and dict-style annotations are accepted.
-
-    Note the asymmetry vs Anthropic: OpenRouter exposes citations only —
-    the queries the model issued are not in the response, so there is no
-    OpenRouter counterpart to :func:`extract_anthropic_search_events`.
-    """
+    """Return the ``url_citation`` annotations of an OpenRouter completion."""
     choices: List[object] = getattr(completion, "choices", None) or []
     if not choices:
         return []

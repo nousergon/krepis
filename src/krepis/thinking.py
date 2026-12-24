@@ -1,38 +1,23 @@
-"""Thinking levels: the one translation from a named level to provider parameters.
+"""Translate a named thinking level into provider parameters.
 
-Every model reasons differently, and each provider spells the control
-differently: Gemini takes a ``thinking_level``, Anthropic an adaptive
-``thinking`` block plus an ``output_config.effort``, DeepSeek and xAI a
-``reasoning_effort``, Zhipu a ``thinking.type``. The model registry declares,
-per entry, the ordered levels the model accepts and the request-body fields
-each level sends::
+Each provider spells the control of reasoning differently. The model registry declares,
+per entry, the levels of the model and the request-body fields of each::
 
     thinking:
       wire: openai                # the wire the fields below are written for
-      default: medium             # what the model does when no level is sent
+      default: medium             # what the provider does when no level is sent
       levels: [minimal, low, medium, high]
       params:                     # top-level request-body fields per level
         low: {reasoning_effort: low}
         ...
       source: https://...         # the provider page the mapping was read from
 
-or ``thinking: unknown`` when nobody has confirmed the mapping from the
-provider's own documentation. A caller names a level; :func:`select` checks it
-against the declaration and returns the fields to merge into the request body.
-Nothing else in krepis maps a level to a parameter.
+or ``thinking: unknown`` when the mapping is not confirmed. :func:`select` checks a level
+against the declaration and returns the fields to merge into the request body. Nothing
+else in krepis maps a level to a parameter.
 
-A caller that names no level gets the router's default, :data:`ROUTER_DEFAULT`
-(``medium``, Brian 2026-12-09), on every model that declares levels:
-:func:`router_level` chooses it in this one place, and a model that declares
-no ``medium`` gets its nearest declared level (see :func:`router_level`). A
-model declared ``unknown`` has no mapping to send, so it gets nothing.
-
-The registry's ``default`` field documents what the PROVIDER does when no
-level is sent; the router never chooses it for a caller. A caller asks for
-it by passing :data:`DEFAULT`, which is accepted for every model, declared or
-not: it sends nothing, so the request is exactly what it was before levels
-existed, and it records the declared default level's name (or ``default``
-when the model is ``unknown``).
+A caller that names no level gets :func:`router_level`. A caller that passes
+:data:`DEFAULT` sends nothing and gets the provider's own behaviour.
 """
 
 from __future__ import annotations
@@ -53,13 +38,12 @@ __all__ = [
     "select",
 ]
 
-#: The level every caller may pass: send nothing, use the provider's own default.
+#: Send nothing and use the provider's own default. Accepted for every model.
 DEFAULT = "default"
-#: The level a caller that names none gets, on every model that declares levels.
+#: The level of a caller that names none.
 ROUTER_DEFAULT = "medium"
-#: Common level names from least to most reasoning, for choosing the declared
-#: level nearest :data:`ROUTER_DEFAULT` on a model that lacks it. ``off`` is
-#: not a depth of thinking, so it is never chosen in its place.
+#: Common names from least to most reasoning. ``off`` is not one of them, so it is never
+#: chosen as the nearest level.
 _SCALE = ("minimal", "low", "medium", "high", "xhigh", "max")
 #: The registry value for a model whose mapping is not confirmed.
 UNKNOWN = "unknown"
@@ -114,12 +98,10 @@ def _invalid(owner: str, why: str) -> ThinkingLevelError:
 
 
 def parse(raw: object, *, owner: str = "registry entry") -> Optional[Declared]:
-    """Parse a registry ``thinking`` value. ``None`` for ``unknown`` or absent.
+    """Parse a registry ``thinking`` value; ``None`` for ``unknown`` or absent.
 
-    Absent and ``unknown`` mean the same thing to a caller (only ``default``
-    may be passed); the registry validator is what requires every active
-    entry to say one or the other. A malformed block raises: a mapping that
-    cannot be read is never treated as "send nothing".
+    Raises :class:`ThinkingLevelError` for a malformed block, so that it is never
+    treated as "send nothing".
     """
     if raw is None or raw == UNKNOWN:
         return None
@@ -160,13 +142,11 @@ def parse(raw: object, *, owner: str = "registry entry") -> Optional[Declared]:
 
 
 def router_level(declared: Declared) -> str:
-    """The level a caller that names none gets on *declared*.
+    """Return the level for a caller that names none.
 
-    :data:`ROUTER_DEFAULT` when the model declares it. Otherwise the declared
-    level nearest it on the common scale, the deeper one on a tie (DeepSeek's
-    ``[off, low, high, max]`` gets ``high``), so a model never reasons less
-    than asked for by default. A model whose only thinking levels are off the
-    scale (Zhipu's ``[off, on]``) gets its first level other than ``off``.
+    :data:`ROUTER_DEFAULT` if the model declares it, else the nearest declared
+    level and on a tie the deeper one: ``[off, low, high, max]`` gives ``high``.
+    If no level has a common name, the first one other than ``off``.
     """
     levels = declared.levels
     if ROUTER_DEFAULT in levels:
@@ -186,15 +166,14 @@ def select(
     wire: str,
     model: str = "model",
 ) -> Tuple[str, Dict[str, object]]:
-    """Return ``(recorded level, request-body fields)`` for *level* on a model.
+    """Return ``(recorded level, request-body fields)`` for ``level`` on a model.
 
-    *level* ``None`` is the router's default, :func:`router_level`, on a
-    declared model, and nothing on an ``unknown`` one; a declaration written
-    for another wire than *wire* also sends nothing for ``None``, because the
-    caller chose no level to refuse. :data:`DEFAULT` sends nothing. Any other
-    level must be declared, and the declaration must be written for *wire*:
-    fields written for the OpenAI chat wire mean nothing in an Anthropic
-    Messages body.
+    ``None`` means :func:`router_level`. It sends nothing when the model declares
+    no levels or declares them for another wire. :data:`DEFAULT` always sends
+    nothing.
+
+    Raises :class:`ThinkingLevelError` for any other level that the model does not
+    declare, or that it declares for another wire than ``wire``.
     """
     if level is None:
         if declared is None or wire != declared.wire:
