@@ -3,7 +3,7 @@ name: Consumer suite
 # Runs each DECLARED consumer's own test suite against this krepis candidate,
 # before it can publish (alpha-engine-config-I7487).
 #
-# Merge-time autobump publishes krepis to PyPI within a minute of a merge, and a
+# publish.yml releases krepis to PyPI within a minute of a merge, and a
 # floor-pinned consumer installs it on its next build with no opt-in. Nothing on
 # this side ever ran a consumer first, so twice a release broke one:
 # nous-ergon-ops-I710 (stricter MetricRecord validation, 338 evaluator tests
@@ -89,6 +89,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           path: krepis
+          fetch-depth: 0  # the tags: the package reads its version from them
+          filter: blob:none
 
       - name: Check out ${{ matrix.consumer.repo }} (main)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7

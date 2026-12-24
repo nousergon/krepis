@@ -28,6 +28,9 @@ jobs:
         options: --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 0  # the tags: the package reads its version from them
+          filter: blob:none
 
       # Shrink-only guard against hard-coded account / bucket literals (plan
       # S-04, alpha-engine-config-I12492; clause ENV-NO-LITERALS). The shared
