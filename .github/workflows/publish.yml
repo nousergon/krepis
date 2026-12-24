@@ -1,170 +1,85 @@
 name: Publish to PyPI
 
-# Publishes the current pyproject.toml version to PyPI via OIDC trusted
-# publishing on every push to main. Idempotent — `skip-existing: true`
-# makes re-runs against an already-uploaded version a no-op, so
-# docs-only / no-version-bump PRs harmlessly trigger this workflow.
+# The one release step. A push to main that changed the package since the last release builds it as the next
+# patch version, tags that commit, publishes it and attaches the host locks. The Git tag is the version's only home
+# (setuptools-scm in pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
-# REQUIRES a one-time PyPI trusted-publisher registration for the `krepis`
-# project (repo: nousergon/krepis, workflow: publish.yml, environment:
-# pypi). Until that exists the publish job fails by design — see the repo
-# README / handoff notes. workflow_dispatch is kept for manual recovery.
-
-permissions:
-  contents: read
+# For a minor or major release, push an annotated tag (git tag -a v1.2.0) on the newest main commit and start this
+# workflow by hand. After a failed run, the next run on main (or one started by hand) publishes what is missing.
+# PyPI's trusted publisher names this file and the environment "pypi": renaming either stops publishing.
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
+# One release at a time. A waiting run may be replaced by a newer one, whose commit holds its changes too.
+concurrency:
+  group: publish
+
+permissions: {}
+
 jobs:
   build:
     name: Build sdist + wheel
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      sha: ${{ steps.next.outputs.sha }}
+      tag: ${{ steps.next.outputs.tag }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          python-version: "3.11"
+          ref: main  # the tip: runs can start out of order
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: nousergon/nousergon-lib/.github/actions/next-release@190bce9912d9c627743e876c7075549a73a0e8c2
+        id: next
+        with:
+          package: krepis
+          paths: src pyproject.toml locks
 
-      - name: Install build deps
+  tag:
+    name: Tag the release
+    needs: build
+    if: needs.build.outputs.tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.build.outputs.sha }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
-          python -m pip install --upgrade pip
-          pip install build twine
-
-      - name: Build sdist + wheel
-        run: python -m build
-
-      - name: Verify artifacts with twine check
-        run: twine check dist/*
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-        with:
-          name: dist
-          path: dist/
+          set -euo pipefail
+          # A second attempt, or a tag pushed by hand, finds the tag on the same commit.
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null)" != "$SHA" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" --silent
+          fi
 
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: tag
     runs-on: ubuntu-latest
-    # OIDC trusted-publishing requires id-token: write at the job level.
-    # No PYPI_API_TOKEN secret is used — PyPI verifies the workflow
-    # identity (project + repo + workflow filename + environment).
+    timeout-minutes: 15
     permissions:
-      id-token: write
-    outputs:
-      version: ${{ steps.precheck.outputs.version }}
+      id-token: write  # PyPI trusted publishing: no token is stored
     environment:
       name: pypi
       url: https://pypi.org/project/krepis/
     steps:
-      # checkout MUST run before the artifact download below: actions/checkout
-      # defaults to `clean: true` (`git clean -ffdx`), which deletes any
-      # untracked files already in the workspace — including a dist/ directory
-      # populated by an earlier download-artifact step. Live-reproduced
-      # 2026-07-14 (krepis 0.12.2 release): the publish itself succeeded
-      # (PyPI confirmed byte-identical by hand), but this job's own verify
-      # step always failed with "dist/*.tar.gz: No such file or directory"
-      # because checkout ran AFTER download-artifact and silently wiped it —
-      # a false-negative on every single publish since this guard was added.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
-        with:
-          python-version: "3.11"
-
-      # Read BEFORE the publish step below, so the result reflects
-      # pre-publish PyPI state — used to gate the verify step further down.
-      # Without this gate the verify step always compares a fresh rebuild
-      # of CURRENT main against a historical, version-pinned PyPI artifact
-      # and is GUARANTEED to "diverge" on every push that changes any file
-      # without also bumping pyproject.toml's version (docs, CI, unrelated
-      # refactors) — main's tree keeps moving, the published bytes for an
-      # already-released version never do (PyPI is immutable per version).
-      # That's not a real divergence, just two different points in time —
-      # live-reproduced 2026-07-14 immediately after fixing the OTHER bug
-      # in this file (checkout/download-artifact ordering) let this step
-      # finally run its actual logic for the first time, which then
-      # false-positive-failed on the very next unrelated push (krepis#23's
-      # own merge, no version bump) for exactly this reason.
-      - name: Check whether this version is already on PyPI
-        id: precheck
-        run: |
-          set -euo pipefail
-          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          if curl -sf "https://pypi.org/pypi/krepis/${version}/json" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "krepis ${version} is already on PyPI — this run's publish step will no-op (skip-existing); nothing new to verify."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "krepis ${version} is not yet on PyPI — this run will publish it fresh."
-          fi
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: dist
           path: dist/
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1 @ v1.14.3
         with:
-          skip-existing: true
-
-      - name: Verify published sdist is byte-identical to this build
-        # Defense-in-depth: version-bump-check.yml blocks PR merges that
-        # would create a byte-divergent PyPI release, but it can't catch a
-        # direct push to main (bypassing PR review) or an out-of-band manual
-        # upload racing this workflow. `skip-existing: true` above silently
-        # no-ops if PyPI already has this version — verify after the fact
-        # that what's live on PyPI actually matches what we just built,
-        # rather than trusting the no-op was a true no-op.
-        # See alpha-engine-config#1424.
-        #
-        # Only meaningful when THIS run actually published a NEW version
-        # (precheck.outputs.exists == 'false') — see the precheck step's
-        # comment above for why running this unconditionally always
-        # false-positive-fails on any no-version-bump push.
-        if: steps.precheck.outputs.exists != 'true'
-        run: |
-          set -euo pipefail
-          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          local_sha=$(sha256sum dist/*.tar.gz | awk '{print $1}')
-
-          # PyPI's JSON API lags the upload. The budget here was 6 x 10s =
-          # 60s and it was NOT enough: on 2026-09-07 the v0.59.53 publish
-          # failed this step, paged through notify-main-failure, and a rerun
-          # minutes later passed against the same artifact — a red main and a
-          # page for an eventual-consistency window, not a divergence. The
-          # budget is now ~5.5 minutes with escalating waits, and the error
-          # names the elapsed time so a future timeout is judged against a
-          # number rather than re-derived.
-          pypi_json=""
-          waited=0
-          for delay in 5 10 10 15 15 20 20 30 30 45 45 60 60 60; do
-            if pypi_json=$(curl -sf "https://pypi.org/pypi/krepis/${version}/json"); then
-              break
-            fi
-            sleep "${delay}"
-            waited=$((waited + delay))
-          done
-          if [ -z "${pypi_json}" ]; then
-            echo "::error::Could not reach PyPI JSON API for krepis ${version} after ${waited}s of retries — cannot verify byte-identity. The upload itself may still have succeeded; check https://pypi.org/project/krepis/${version}/ before assuming divergence."
-            exit 1
-          fi
-
-          published_sha=$(echo "${pypi_json}" | python -c "import sys, json; data = json.load(sys.stdin); sdists = [u for u in data.get('urls', []) if u.get('packagetype') == 'sdist']; print(sdists[0]['digests']['sha256'] if sdists else '')")
-          if [ "${local_sha}" != "${published_sha}" ]; then
-            echo "::error::Published PyPI sdist for krepis ${version} does NOT match this build's bytes (local=${local_sha} pypi=${published_sha}). skip-existing silently kept an OLDER artifact live — main and PyPI have diverged for v${version}. See alpha-engine-config#1424."
-            exit 1
-          fi
-          echo "OK: PyPI v${version} sdist sha256 matches this build (${local_sha})."
+          skip-existing: true  # a second attempt after an upload that did succeed
 
   # Attaches the hash locks that hosts install from (`nousergon_lib.host_deploy`, lock_asset) to the
   # version's GitHub release. A lock that is published is never replaced: a host pins its digest.
@@ -172,15 +87,16 @@ jobs:
   # version is still the newest.
   locks:
     name: Attach host locks to the release
-    needs: publish
+    needs: [build, tag, publish]
+    # Also when this run had nothing to publish: an earlier run may have stopped before the locks.
+    if: ${{ !cancelled() && !failure() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    concurrency: host-locks-${{ needs.publish.outputs.version }}
     permissions:
       contents: write
     env:
       GH_REPO: ${{ github.repository }}
-      VERSION: ${{ needs.publish.outputs.version }}
+      VERSION: ${{ needs.build.outputs.version }}
     steps:
       - name: Check whether this release already has its locks
         id: release
@@ -190,21 +106,10 @@ jobs:
           set -euo pipefail
           tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select((.draft | not) and any(.assets[]; .name | endswith("-host.lock"))) | .tag_name')
           if grep -qxF "v$VERSION" <<< "$tags"; then echo "exists=true"; else echo "exists=false"; fi | tee -a "$GITHUB_OUTPUT"
-      - name: Wait for the version's tag
-        if: steps.release.outputs.exists == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for _ in $(seq 40); do  # auto-tag.yml makes the tag on its own time
-            if gh api "repos/$GH_REPO/git/ref/tags/v$VERSION" >/dev/null 2>&1; then break; fi
-            sleep 15
-          done
-      # The tag and not the commit that was pushed: a push that has not bumped the version yet can
-      # hold newer lock inputs than the version they would be released under.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         if: steps.release.outputs.exists == 'false'
         with:
-          ref: refs/tags/v${{ needs.publish.outputs.version }}
+          ref: refs/tags/v${{ needs.build.outputs.version }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         if: steps.release.outputs.exists == 'false'
@@ -228,20 +133,8 @@ jobs:
           # With its assets, a release is created as a draft and shown only once they are all uploaded.
           gh release create "v$VERSION" dist/*-host.lock --verify-tag --title "v$VERSION" --generate-notes
 
-  # A failed publish leaves main and PyPI DIVERGED, and says so only in a red
-  # workflow run — a surface nobody watches. Measured 2026-08-13
-  # (alpha-engine-config-I7197): #141 and #142 merged five seconds apart both
-  # declaring 0.58.0. #142 published; #141's publish failed on the byte-identity
-  # check, exactly as designed — and the telegram escape fix it carried sat on
-  # main, installable by nothing, until a human happened to install 0.58.0 in a
-  # scratch venv and notice the old behaviour.
-  #
-  # This is the same class as alpha-engine-config-I7169: publishing is
-  # deploy-class work, and a red deploy on main blocks nothing and is green to
-  # the next author. TELEGRAM_* are org secrets at ALL visibility, so
-  # `secrets: inherit` needs nothing new.
   notify-main-failure:
-    needs: [build, publish, locks]
+    needs: [build, tag, publish, locks]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
     secrets: inherit
