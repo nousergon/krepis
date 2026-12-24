@@ -84,9 +84,13 @@ LITELLM_PREFIXES = {
     "deepseek": ("deepseek/", ""),
     "xai": ("xai/", ""),
     "moonshot": ("moonshot/", ""),
-    "zhipu": ("zhipu/", ""),
+    # The catalogue files Zhipu AI's models under ``zai/`` today; ``zhipu/``
+    # is kept as the older spelling, tried second.
+    "zhipu": ("zai/", "zhipu/", ""),
     "anthropic": ("anthropic/", ""),
     "gemini": ("gemini/", ""),
+    # DeepInfra is served under its own ``deepinfra/`` prefix.
+    "deepinfra": ("deepinfra/", ""),
 }
 
 
