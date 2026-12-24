@@ -609,6 +609,12 @@ def _funded(tmp_path, offered, verdicts, **over):
     return record, code, rec
 
 
+@pytest.mark.parametrize(("needed", "found"), [(1, {"beta"}), (2, {"beta", "group:low"})])
+def test_a_group_with_fewer_providers_than_the_operator_asked_for_goes_unseen(tmp_path, needed, found):
+    _, _, rec = _funded(tmp_path, ["alpha", "beta", "chaos"], {"beta": "not_served"}, group_providers=needed)
+    assert {f["key"] for f in rec.checks[0]["findings"]} == found
+
+
 def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta", "low", "low-alpha", "chaos", "chaos_probe"],
                                 {"beta": "unfunded", "chaos": "not_served"})
@@ -1946,7 +1952,7 @@ def test_an_account_out_of_credit_is_told_from_a_broken_route() -> None:
     ]
     account = _common.Account(logging.getLogger("test"), "run-2", owed=["m-ok", "m-unfunded", "m-broken", "group:short-unfunded", "group:short-broken"])
     fd.account_entries(account, results, pop)
-    fd.account_groups(account, results, pop)
+    fd.account_groups(account, results, pop, 2)
     by_key = {f["key"]: f for f in account.findings()}
     assert by_key["m-unfunded"]["condition"] == "unfunded"
     assert by_key["m-broken"]["condition"] == "upstream_error"

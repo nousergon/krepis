@@ -62,6 +62,8 @@ class RouterProbeSettings(_Strict):
     router_calls_table: Relation
     results_bucket: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")]
     funded_depth_prefix: Prefix
+    #: How many providers must serve each group. An operator with one provider by choice says so with 1.
+    group_providers: int = Field(default=2, ge=1)
     spend_export_prefix: Prefix
     #: State kept between runs. The host provides, mode 0755, each owned by the
     #: user that writes it: ``requests`` (prepare and publish), ``results`` (root

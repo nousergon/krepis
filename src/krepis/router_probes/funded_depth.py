@@ -21,9 +21,9 @@ unservable by design.
 
 A status of 0 means our own router gave no answer, so the entry is
 unmeasured, not failing. Per group the run reports which members serve and how
-many providers they span: none is ``error``, one is ``attention``, and an
-unmeasured member leaves the group unmeasured unless two providers serve
-anyway. A group that serves nothing is asked a second time before that is
+many providers they span: none is ``error``, fewer than ``group_providers``
+is ``attention``, and an unmeasured member leaves the group unmeasured unless
+enough providers serve anyway. A group that serves nothing is asked a second time before that is
 said (:func:`confirm_empty_groups`). Each run writes one row per entry to ``praxis.router_funded_depth``,
 one record to the object store, the check envelope, and an alert only when a
 human must act today (money ran out, or a group can serve nothing).
@@ -208,7 +208,7 @@ def account_entries(account: Account, results: Sequence[Entry], pop: Population)
             account.ok(model)
 
 
-def account_groups(account: Account, results: Sequence[Entry], pop: Population) -> list[dict[str, object]]:
+def account_groups(account: Account, results: Sequence[Entry], pop: Population, needed: int) -> list[dict[str, object]]:
     verdicts = {str(r["model"]): str(r["verdict"]) for r in results}
     out: list[dict[str, object]] = []
     for group, members in pop.production_groups.items():
@@ -219,13 +219,14 @@ def account_groups(account: Account, results: Sequence[Entry], pop: Population) 
                     "servable_providers": providers,
                     "non_serving": [{"model": m, "verdict": v} for m, v in by_member.items() if v != "servable"]})
         item, depth = f"group:{group}", f"{len(servable)}/{len(members)} members serve, providers: {', '.join(providers) or 'NONE'}"
-        if len(providers) >= 2:
+        if len(providers) >= needed:
             account.ok(item)
         elif "not_probed" in by_member.values():
             account.unmeasured(item, depth)
         else:
             non_serving = {v for v in by_member.values() if v != "servable"}
-            account.find(item, f"{depth} (R3 requires two)", failing=not servable, condition="" if servable else group, cause="unfunded" if non_serving == {"unfunded"} else "group_depth")
+            account.find(item, f"{depth} ({needed} required)", failing=not servable, condition="" if servable else group,
+                         cause="unfunded" if non_serving == {"unfunded"} else "group_depth")
     return out
 
 
@@ -266,7 +267,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
              skipped=len(pop.skipped))
     results = confirm_empty_groups(probe_entries(pop.probe, router.serve), pop, router.serve, run_id)
     account_entries(account, results, pop)
-    groups = account_groups(account, results, pop)
+    groups = account_groups(account, results, pop, settings.group_providers)
     prefix = f"{settings.funded_depth_prefix}/hosts/{context}"
     key = f"{prefix}/runs/{run_stamp(ran_at)}.json"
     location = f"s3://{settings.results_bucket}/{key}"
