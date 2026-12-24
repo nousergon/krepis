@@ -194,6 +194,8 @@ class LiveSettings(StrictModel):
     health_fresh_seconds: PositiveInt
     state_tables: tuple[str, ...] = ()
     health_path: str | None = None
+    #: Where activation installs the release's job timers (agent.yaml `live.jobs`).
+    job_timer_dir: str = "/etc/systemd/system"
 
     health_publish: HealthPublishSettings | None = None
     state_backup: StateBackupSettings | None = None

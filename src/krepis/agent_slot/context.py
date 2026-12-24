@@ -17,6 +17,11 @@ from krepis.strict_config import yaml_document
 AGENT = re.compile(r"[a-z][a-z0-9-]{0,30}")
 COMMIT = re.compile(r"[a-f0-9]{40}")
 MAX_SOURCE = 4 * 1024 * 1024
+#: A scheduled job's name: also its systemd instance name and its agens job name.
+JOB = AGENT
+#: systemd `OnCalendar=` text: letters, digits and the calendar syntax's punctuation, so it cannot
+#: end the unit line or add a directive (systemd.time(7)).
+CALENDAR = re.compile(r"[A-Za-z0-9 *:,./~+-]{1,80}")
 
 
 @validated_dataclass(frozen=True, config=ConfigDict(extra="forbid", hide_input_in_errors=True))
@@ -112,10 +117,25 @@ def policies_path(doc: dict[str, object]) -> str | None:
     return text(image, "policies", "image") if "policies" in image else None
 
 
+def live_jobs(doc: dict[str, object]) -> dict[str, tuple[str, str]]:
+    """agent.yaml `live.jobs`: each job's prompt, a path in the same commit, and its systemd calendar."""
+    live = mapping(doc.get("live") or {}, "live")
+    jobs: dict[str, tuple[str, str]] = {}
+    for name, raw in mapping(live.get("jobs") or {}, "live.jobs").items():
+        row = mapping(raw, "live.jobs entry")
+        if not JOB.fullmatch(name) or set(row) != {"prompt", "calendar"}:
+            raise ValueError("live.jobs entries need a job name and exactly prompt and calendar")
+        calendar = text(row, "calendar", "live.jobs entry")
+        if not CALENDAR.fullmatch(calendar):
+            raise ValueError("live.jobs calendar refused")
+        jobs[name] = (text(row, "prompt", "live.jobs entry"), calendar)
+    return jobs
+
+
 def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes) -> dict[str, bytes]:
     """The bench and live inputs besides the image: the manifest, the committed runtime config and
-    the role files. `role` is the brief from the deployed configuration release; the policies
-    come from `commit`, like every other input."""
+    the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
+    configuration release; the policies and prompts come from `commit`, like every other input."""
     resolve(repo, commit)
     raw, doc = manifest_document(repo, commit, agent, layout)
     slot = mapping(doc.get("slot"), "slot")
@@ -126,6 +146,8 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     policies = policies_path(doc)
     if policies:
         own["role/pinned-policies.md"] = show(repo, commit, policies)
+    for name, (prompt, _) in live_jobs(doc).items():
+        own[f"role/jobs/{name}.md"] = show(repo, commit, prompt)
     return own
 
 

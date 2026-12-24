@@ -9,8 +9,32 @@ Telegram transports — so they must opt back in via the
 lib suite here; the one test that verifies the guard itself unsets it.
 """
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
+from botocore.exceptions import EndpointConnectionError
+from botocore.httpsession import URLLib3Session
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_real_aws(monkeypatch):
+    """Block SDK transport and report attempts even when callers catch errors."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    requests = []
+
+    def blocked_send(self, request):
+        requests.append(f"{request.method} {urlsplit(request.url).hostname}")
+        raise EndpointConnectionError(endpoint_url=request.url)
+
+    monkeypatch.setattr(URLLib3Session, "send", blocked_send)
+    yield
+    if requests:
+        pytest.fail("Real AWS requests attempted: " + ", ".join(requests))
 
 
 @pytest.fixture(autouse=True)

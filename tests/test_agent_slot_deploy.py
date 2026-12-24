@@ -74,7 +74,7 @@ def test_every_agent_slot_service_declares_memory_high_and_max(
     output = tmp_path / "units"
     render(Deployment.model_validate(document), output)
     services = {path.name: path.read_text().splitlines() for path in output.glob("*.service")}
-    assert len(services) == 5
+    assert len(services) == 6
     for name, lines in services.items():
         for setting in ("MemoryHigh", "MemoryMax"):
             assert sum(line.startswith(f"{setting}=") for line in lines) == 1, (name, setting)

@@ -1,0 +1,17 @@
+[Unit]
+Description=Agent assistant: scheduled job %i in the live container
+After=assistant.service
+
+[Service]
+Type=oneshot
+ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.job --config /srv/example/current/config/agent.yaml --agent assistant --job %i
+Environment=UNIT_FAILURE_ALERT_REGISTRY=/srv/example/registry
+Environment=PATH=/usr/bin:/bin
+ExecStopPost=-/srv/example/current/venv/bin/python -I -m krepis.agent_slot.failure_page job --config /srv/example/current/config/agent.yaml --agent assistant --job %i
+TimeoutStartSec=420
+MemoryHigh=96M
+MemoryMax=128M
+Environment=TMPDIR=/var/tmp
+ExecStopPost=-/bin/sh -c 'g=$$(cut -d: -f3 /proc/self/cgroup); echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$${g%%/.control}/memory.peak")"'
+StandardOutput=journal
+StandardError=journal
