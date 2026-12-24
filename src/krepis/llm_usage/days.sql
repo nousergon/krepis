@@ -19,6 +19,7 @@ WITH closed AS (
 ), seen AS (
     SELECT source, width_bucket(at, (SELECT array_agg(day_start ORDER BY day) FROM closed)) AS nth, count(*) AS seen
     FROM (SELECT 'router' AS source, "startTime" AT TIME ZONE 'UTC' AS at FROM "LiteLLM_SpendLogs"
+          WHERE custom_llm_provider IS DISTINCT FROM 'chatgpt'
           UNION ALL SELECT 'trace', started_at FROM {trace_table}) starts
     GROUP BY 1, 2
 ), grown AS MATERIALIZED (
@@ -41,7 +42,8 @@ WHERE due OR (held AND EXISTS (SELECT 1 FROM grown WHERE abs(grown.day - closed.
 -- with fewer router rows than answers is `unrecorded`: each of its attempts that was answered has a row of its own, and
 -- one that did not fail was answered at least once. LiteLLM stores UTC in columns without a zone. Both sources store 0
 -- for a figure they lack, so tokens count as reported only when some are not zero, and a zero price only on a cache hit
--- or beside reported tokens in a trace.
+-- or beside reported tokens in a trace. A call with a ChatGPT sign-in, such as Codex makes, is left out of the router's:
+-- LiteLLM gives it no tokens and no price, and the program that ran the session traces the session.
 CREATE TEMP TABLE usage_calls ON COMMIT DROP AS
 WITH router AS MATERIALIZED (
     SELECT *, "startTime" AT TIME ZONE 'UTC' AS started_at,
@@ -49,6 +51,7 @@ WITH router AS MATERIALIZED (
     FROM "LiteLLM_SpendLogs"
     WHERE "startTime" >= (SELECT min(read_from) FROM usage_days) AT TIME ZONE 'UTC'
       AND "startTime" < (SELECT max(read_to) FROM usage_days) AT TIME ZONE 'UTC'
+      AND custom_llm_provider IS DISTINCT FROM 'chatgpt'
 ), calls AS (
     SELECT 'router' AS source, started_at, true AS counted, false AS unrecorded,
            coalesce(nullif(caller ->> 'callsite_id', ''), (

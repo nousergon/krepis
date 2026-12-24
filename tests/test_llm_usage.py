@@ -72,7 +72,7 @@ def connection():
             SET timezone = 'Asia/Tokyo';
             CREATE TABLE "LiteLLM_SpendLogs" (request_id text, model text, "startTime" timestamp, "endTime" timestamp,
                 status text, prompt_tokens int, completion_tokens int, spend double precision, metadata jsonb,
-                request_tags jsonb, cache_hit text);
+                request_tags jsonb, cache_hit text, custom_llm_provider text);
             CREATE TABLE usage.traces (call_id text, trace_id text, span_id text, started_at timestamptz,
                 duration_ms double precision, callsite text, request_model text, response_model text, status text,
                 tokens_in bigint, tokens_out bigint, tokens_cached bigint, cost_usd_estimate double precision,
@@ -85,11 +85,11 @@ MIDDAY = START + timedelta(hours=5)
 
 
 def router(conn, request_id, *, at=MIDDAY, status="success", tokens=100, out=10, spend=0.5, caller=None, tags=(),
-           cache_hit="", model="model-a", **metadata):
+           cache_hit="", model="model-a", provider="openai", **metadata):
     at = at.replace(tzinfo=None)
-    conn.cursor().execute('INSERT INTO "LiteLLM_SpendLogs" VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', (
+    conn.cursor().execute('INSERT INTO "LiteLLM_SpendLogs" VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', (
         request_id, model, at, at + timedelta(seconds=2), status, tokens, out, spend,
-        json.dumps({"spend_logs_metadata": caller, **metadata}), json.dumps(list(tags)), cache_hit))
+        json.dumps({"spend_logs_metadata": caller, **metadata}), json.dumps(list(tags)), cache_hit, provider))
 
 
 def trace(conn, span, *, status="success", cost=0.25, edge=None, at=MIDDAY, usage=None, tokens=40, provider="example"):
@@ -659,6 +659,15 @@ def test_empty_and_literal_unknown_models_share_a_row(connection, settings):
     for name, model in {"a": "", "b": "unknown"}.items():
         router(connection, name, model=model)
     assert run(connection, settings)[0][str(DAY), "router", "unattributed", "unknown"]["calls"] == 2
+
+
+def test_a_codex_session_is_not_counted_again_for_each_call_it_makes_through_the_router(connection, settings):
+    history(connection)
+    trace(connection, "session")
+    for number in range(3):
+        router(connection, f"turn-{number}", model="gpt-6-astra", tokens=0, out=0, spend=0, provider="chatgpt")
+    rows, error = run(connection, settings)
+    assert (calls(rows), total(rows)["calls_unpriced"], error) == (1, 0, None)
 
 
 def test_incomplete_trace_usage_is_unknown_not_zero(connection, settings):
