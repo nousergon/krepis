@@ -1913,3 +1913,52 @@ def test_a_direct_route_at_the_providers_default_endpoint_is_asked(declared, mon
     declared.json.update(provider="openai", route="direct", endpoints={"openai": ""})
     assert declared.run()[:2] == (0, {})
     assert sorted(b["model"] for b in declared.proxy.asked) == ["m-json", "m-tool", "m-tool"]
+
+
+def test_findings_with_different_causes_are_not_one_alert() -> None:
+    account = _common.Account(logging.getLogger("test"), "run-1")
+    host.account_result(
+        account,
+        mp.ProbeResult("lane-a", "agent", "subscription", "unavailable", reason="agent_failed", detail="exit 1", thinking="not_observed", calls=[]),
+    )
+    host.account_result(
+        account,
+        mp.ProbeResult("model-b", "api", "p1", "fail", reason="payment_required", detail="402", thinking="not_observed", calls=[{"measured": True}]),
+    )
+    host.account_result(
+        account,
+        mp.ProbeResult("model-c", "api", "p1", "ok", reason=None, detail="", thinking="not_observed", calls=[{"measured": True}]),
+    )
+    account.owe("plain")
+    account.find("plain", "no cause attached")
+    by_key = {f["key"]: f for f in account.findings()}
+    assert by_key["lane-a"]["condition"] == "agent_failed"
+    assert by_key["model-b"]["condition"] == "payment_required"
+    assert by_key["model-c"]["condition"] == "thinking_not_observed"
+    assert "condition" not in by_key["plain"]
+
+
+def test_an_account_out_of_credit_is_told_from_a_broken_route() -> None:
+    models = ["m-ok", "m-unfunded", "m-broken"]
+    pop = fd.Population(
+        probe=models,
+        owed=models,
+        offered=frozenset(models),
+        skipped=[],
+        chaos=frozenset(),
+        groups={"short-unfunded": ["m-ok", "m-unfunded"], "short-broken": ["m-ok", "m-broken"]},
+        providers={"m-ok": "p1", "m-unfunded": "p2", "m-broken": "p3"},
+    )
+    results: list[fd.Entry] = [
+        {"model": "m-ok", "verdict": "servable", "http_status": 200, "detail": "", "duration_s": 0.1},
+        {"model": "m-unfunded", "verdict": "unfunded", "http_status": 402, "detail": "", "duration_s": 0.1},
+        {"model": "m-broken", "verdict": "upstream_error", "http_status": 500, "detail": "", "duration_s": 0.1},
+    ]
+    account = _common.Account(logging.getLogger("test"), "run-2", owed=["m-ok", "m-unfunded", "m-broken", "group:short-unfunded", "group:short-broken"])
+    fd.account_entries(account, results, pop)
+    fd.account_groups(account, results, pop)
+    by_key = {f["key"]: f for f in account.findings()}
+    assert by_key["m-unfunded"]["condition"] == "unfunded"
+    assert by_key["m-broken"]["condition"] == "upstream_error"
+    assert by_key["group:short-unfunded"]["condition"] == "unfunded"
+    assert by_key["group:short-broken"]["condition"] == "group_depth"

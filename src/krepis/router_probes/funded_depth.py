@@ -178,7 +178,7 @@ def account_entries(account: Account, results: Sequence[Entry], pop: Population)
         elif model in pop.chaos:
             account.ok(model)  # unservable by design
         elif verdict != "servable":
-            account.find(model, f"{verdict} (HTTP {r['http_status']})", condition=model if verdict == "unfunded" else "")
+            account.find(model, f"{verdict} (HTTP {r['http_status']})", condition=model if verdict == "unfunded" else "", cause=str(verdict))
         elif model not in pop.owed:
             account.find(model, "offered by the router but not declared active here")
         else:
@@ -201,7 +201,8 @@ def account_groups(account: Account, results: Sequence[Entry], pop: Population) 
         elif "not_probed" in by_member.values():
             account.unmeasured(item, depth)
         else:
-            account.find(item, f"{depth} (R3 requires two)", failing=not servable, condition="" if servable else group)
+            non_serving = {v for v in by_member.values() if v != "servable"}
+            account.find(item, f"{depth} (R3 requires two)", failing=not servable, condition="" if servable else group, cause="unfunded" if non_serving == {"unfunded"} else "group_depth")
     return out
 
 

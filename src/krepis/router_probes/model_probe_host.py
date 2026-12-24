@@ -381,11 +381,11 @@ def account_result(account: Account, r: mp.ProbeResult) -> None:
         return
     account.owe(r.id)
     if not r.measured:
-        account.unmeasured(r.id, f"{r.reason} {r.detail}".strip())
+        account.unmeasured(r.id, f"{r.reason} {r.detail}".strip(), cause=r.reason or "")
     elif r.status != "ok":
-        account.find(r.id, f"{r.reason} {r.detail}".strip(), failing=r.status == "fail")
+        account.find(r.id, f"{r.reason} {r.detail}".strip(), failing=r.status == "fail", cause=r.reason or "")
     elif r.thinking == "not_observed":
-        account.find(r.id, "thinking not observed")
+        account.find(r.id, "thinking not observed", cause="thinking_not_observed")
     else:
         account.ok(r.id)
 
