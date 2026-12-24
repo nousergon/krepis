@@ -344,10 +344,7 @@ class SourceBlock:
         unknown = sorted(set(value) - known)
         if unknown:
             raise ValueError(f"SourceBlock.from_mapping: unknown keys {unknown}")
-        # ``__post_init__`` checks the values; ``type.__call__`` is
-        # ``cls(**value)`` with unchecked keywords.
-        block: SourceBlock = type.__call__(cls, **value)
-        return block
+        return cls(**value)  # pyright: ignore[reportArgumentType]  # __post_init__ checks the values
 
 
 @dataclass(frozen=True)

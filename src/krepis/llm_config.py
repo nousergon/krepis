@@ -351,10 +351,7 @@ def parse_model_spec(value: str, *, source: str = "") -> ModelSpec:
                     f"model spec JSON field {name!r} must be {expected}{where}; "
                     f"got {type(given).__name__}"
                 )
-        # The table proved the value types, which a type checker cannot see;
-        # ``type.__call__`` is ``ModelSpec(**raw)`` with unchecked keywords.
-        spec: ModelSpec = type.__call__(ModelSpec, **raw)
-        return spec
+        return ModelSpec(**raw)  # pyright: ignore[reportArgumentType]  # the loop above proved each type
 
     # Only the first colon separates: OpenRouter slugs have their own suffix
     # (':floor', ':online').
