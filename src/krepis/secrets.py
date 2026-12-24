@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from typing import Final
+from typing import Final, Mapping, Protocol, cast
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,14 @@ SOURCE_TOGGLE_ENV: Final[str] = "ALPHA_ENGINE_SECRETS_SOURCE"
 _cache: dict[str, str] = {}
 _cache_lock = threading.Lock()
 _ssm_unavailable = False
+
+
+class _SSMClient(Protocol):
+    """The one method this module calls on the untyped SSM client."""
+
+    def get_parameter(
+        self, *, Name: str, WithDecryption: bool
+    ) -> Mapping[str, Mapping[str, str]]: ...
 
 
 class SecretNotFoundError(LookupError):
@@ -113,8 +121,8 @@ def _fetch_from_ssm(name: str) -> str | None:
         return None
 
     try:
-        import boto3
-        from botocore.exceptions import BotoCoreError, ClientError
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        from botocore.exceptions import BotoCoreError, ClientError  # pyright: ignore[reportMissingTypeStubs]  # ditto
     except ImportError:
         logger.debug("boto3 not installed — skipping SSM for %s", name)
         _ssm_unavailable = True
@@ -124,14 +132,15 @@ def _fetch_from_ssm(name: str) -> str | None:
 
     region = resolve_region()
     try:
-        client = boto3.client("ssm", region_name=region)
+        client = cast("_SSMClient", boto3.client("ssm", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # untyped SDK
         resp = client.get_parameter(
             Name=f"{SSM_PREFIX}{name}",
             WithDecryption=True,
         )
         return resp["Parameter"]["Value"]
     except ClientError as e:
-        code = e.response.get("Error", {}).get("Code", "")
+        response = cast("Mapping[str, Mapping[str, str]]", e.response)
+        code = response.get("Error", {}).get("Code", "")
         if code in _PER_PARAMETER_MISS_CODES:
             # Do not stop asking SSM: the other secrets can still resolve.
             logger.debug("SSM miss for %s (%s)", name, code)

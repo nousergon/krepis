@@ -41,6 +41,28 @@ class _FlowDoctorLike(Protocol):
     def report(self, error: BaseException, /) -> object: ...
 
 
+class _FlowDoctorFactory(Protocol):
+    def from_config(
+        self, *, config_path: str, strict: bool, flow_name: str | None
+    ) -> _FlowDoctorLike: ...
+
+
+class _FlowDoctorModule(Protocol):
+    """The two ``flow_doctor`` names this module uses."""
+
+    @property
+    def FlowDoctor(self) -> _FlowDoctorFactory: ...
+
+    def FlowDoctorHandler(
+        self,
+        fd: object,
+        /,
+        *,
+        level: int = ...,
+        exclude_patterns: list[str] = ...,
+    ) -> logging.Handler: ...
+
+
 class _HandlerKwargs(TypedDict, total=False):
     """Keyword arguments setup_logging forwards to ``FlowDoctorHandler``."""
 
@@ -307,9 +329,10 @@ def _attach_flow_doctor(
         _log.warning("flow-doctor inactive (dev): %s", msg)
         return
 
+    module = cast("_FlowDoctorModule", flow_doctor)
     _seed_flow_doctor_secrets(yaml_path)
     try:
-        _fd_instance = flow_doctor.FlowDoctor.from_config(
+        _fd_instance = module.FlowDoctor.from_config(
             config_path=yaml_path, strict=strict, flow_name=flow_name
         )
     except Exception as exc:  # noqa: BLE001 - strict re-raise below
@@ -321,7 +344,7 @@ def _attach_flow_doctor(
     handler_kwargs: _HandlerKwargs = {"level": logging.ERROR}
     if exclude_patterns:
         handler_kwargs["exclude_patterns"] = exclude_patterns
-    handler = flow_doctor.FlowDoctorHandler(_fd_instance, **handler_kwargs)
+    handler = module.FlowDoctorHandler(_fd_instance, **handler_kwargs)
     logging.getLogger().addHandler(handler)
 
 
