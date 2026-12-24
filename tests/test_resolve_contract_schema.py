@@ -1,15 +1,7 @@
 """``resolve_schema.json`` is generated, and this is what says so.
 
-model-router-policy R17 wants the contract schema'd and stored next to the
-producer. R6/R6a's argument — two hand-synchronised descriptions of one fact
-drift, invisibly — applies to the schema exactly as it applies to the
-derivation. Until this module existed the schema was hand-written, and it had
-already drifted: the committed ``exec_context`` enum omitted ``ci``, a context
-:data:`krepis.router.EXEC_CONTEXTS` has declared since
-alpha-engine-config-I7853, so a resolution from a GitHub Actions runner did not
-validate against the contract it satisfies.
-
-The byte-identity test below is the whole control: the committed file must be
+A hand-written schema drifts from the contract without any error. The
+byte-identity test below is the whole control: the committed file must be
 exactly what :func:`krepis.resolve_contract.render_resolve_schema` produces, so
 a contract change that skips the regeneration is a red check rather than a
 schema that silently describes the previous release.
@@ -79,8 +71,8 @@ class TestVocabularyComesFromTheRouter:
         assert enum == list(_router.EXEC_CONTEXTS)
 
     def test_ci_is_in_the_exec_context_enum(self):
-        """The instance of the drift. ``ci`` was declared by the router and
-        absent from the hand-written schema (alpha-engine-config-I7853)."""
+        """``ci`` is an execution context of the router, so a resolution from a
+        CI runner has to validate."""
         schema = json.loads(SCHEMA_PATH.read_text())
         assert "ci" in _enum_of(schema["properties"]["exec_context"])
 

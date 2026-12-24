@@ -64,11 +64,9 @@ class TestEscapeMarkdown:
         assert result == "a\\_b \\`c\\` \\[d\\]"
 
     def test_the_identifier_survives_escaping(self):
-        """alpha-engine-config-I7168: this SUBSTITUTED until 2026-08-13, so a
-        box-health alert named `/home/ec2-user/flow-doctor/flow-doctor.db` — a
-        path that does not exist, while two OTHER files on that box really are
-        named `flow-doctor.db`. An identifier the reader is expected to copy
-        into a command must arrive intact."""
+        """An identifier that the reader is expected to copy into a command,
+        such as a file path, must arrive intact, so its underscores are not
+        substituted."""
         escaped = tg._escape_markdown("/home/ec2-user/flow-doctor/flow_doctor.db")
         assert escaped.replace("\\", "") == "/home/ec2-user/flow-doctor/flow_doctor.db"
         assert "flow-doctor.db" not in escaped.replace("\\", "").rsplit("/", 1)[-1]
@@ -85,7 +83,7 @@ class TestEscapeMarkdown:
         assert tg._escape_markdown("") == ""
 
 
-# ── _truncate_for_telegram (config-I3301) ───────────────────────────────────
+# ── _truncate_for_telegram ──────────────────────────────────────────────────
 
 
 class TestTruncateForTelegram:
@@ -153,10 +151,9 @@ class TestSendMessageHappyPath:
         assert _body(payload["text"]) == "*BUY AAPL*"
 
     def test_oversized_text_is_truncated_before_send(self, configured_env, mock_post):
-        # config-I3301: alert_on_failure.sh dumped 30 raw journal lines with
-        # no length guard — Telegram rejected it (400) while a parallel SNS
-        # publish succeeded, masking the failure. send_message must never
-        # hand the API a payload over the hard limit.
+        # Telegram rejects a text over the hard limit with a 400, and another
+        # channel's success can mask that. send_message must never hand the API
+        # a payload over the limit.
         oversized = "🚨 substrate-health-daily.service failed. Last 30 journal lines:\n" + (
             "line of journal output\n" * 400
         )
@@ -306,7 +303,7 @@ class TestSendRollup:
 class TestErrorBodyLogging:
     """Non-200 bodies must never be logged raw: an HTML/proxy error page can
     echo the request URL, which embeds the bot token (CodeQL
-    py/clear-text-logging-sensitive-data, krepis-PR32)."""
+    py/clear-text-logging-sensitive-data)."""
 
     def test_telegram_json_description_is_logged(self, configured_env, mock_post, caplog):
         mock_post.return_value.status_code = 400
@@ -358,12 +355,11 @@ def _responses(*specs):
     return [MagicMock(status_code=code, text=body) for code, body in specs]
 
 
-# ── parse_mode (alpha-engine-config-I9925) ──────────────────────────────────
+# ── parse_mode ──────────────────────────────────────────────────────────────
 #
 # Every assertion here is about the WIRE PAYLOAD (`requests.post(..., json=)`),
 # never about which Python function was called: a mocked transport proves the
-# call, the payload proves the behaviour (krepis-PR199's `silent=False` was a
-# no-op for a week because its tests asserted the call).
+# call, the payload proves the behaviour.
 
 
 class TestParseModeHtml:
@@ -387,7 +383,7 @@ class TestParseModeHtml:
 
     def test_html_entity_error_is_retried_as_plain_text(self, configured_env, mock_post):
         # Telegram's HTML-mode parse failure carries the same marker as v1's,
-        # so the plain-text redelivery covers both (gotcha 2 of I9925).
+        # so the plain-text redelivery covers both.
         mock_post.side_effect = _responses(
             (400, '{"ok":false,"error_code":400,"description":"Bad Request: '
                   'can\'t parse entities: Unsupported start tag \\"x\\" at byte offset 3"}'),
@@ -431,12 +427,10 @@ class TestParseModeNone:
 
 
 class TestParseModeMarkdownIsUnchanged:
-    """The default is byte-identical to the pre-I9925 behaviour.
+    """Passing the default EXPLICITLY produces the same bytes as omitting it.
 
-    `TestSendMessageHappyPath.test_payload_shape` already pins the exact
-    payload for a default call; this class pins that passing the default
-    EXPLICITLY produces the same bytes, so the new parameter is provably a
-    no-op for every existing call site.
+    `TestSendMessageHappyPath.test_payload_shape` pins the exact payload for a
+    default call.
     """
 
     def test_explicit_markdown_equals_the_default_payload(self, configured_env, mock_post):
@@ -625,7 +619,7 @@ class TestIsEntityParseError:
             assert not tg._is_entity_parse_error(other)
 
 
-# ── Destination overrides (alpha-engine-config-I7857) ───────────────────────
+# ── Destination overrides ───────────────────────────────────────────────────
 # `krepis.alerts` routes a non-incident finding to a SECOND chat by handing
 # this transport a `chat_id` (and optionally a forum-topic
 # `message_thread_id`). These pin the payload the transport actually builds,
@@ -683,10 +677,8 @@ class TestDestinationOverrides:
 
 
 class TestResolutionLine:
-    """``Resolution:`` renders only when declared (Brian, 2026-11-04: a default
-    Resolution line under a default Auto-fix line said the same thing twice).
-
-    observability-policy § Notification — auto-fix line.
+    """``Resolution:`` renders only when declared: a default Resolution line under
+    a default Auto-fix line would say the same thing twice.
     """
 
     def _sent(self, mock_post) -> str:
@@ -726,7 +718,7 @@ class TestResolutionLine:
 
     def test_callers_own_footer_gets_no_defaults(self, configured_env, mock_post):
         """A hand-written Auto-fix line owns the footer: no default You line
-        that could contradict it ("changing a budget is Brian's call")."""
+        that could contradict it."""
         tg.send_message("boom\nAuto-fix: none; Brian's call", parse_mode=None)
         text = self._sent(mock_post)
         assert "You:" not in text
@@ -758,8 +750,8 @@ class TestResolutionLine:
 
 
 class TestImpactAndActionLines:
-    """Brian, 2026-11-04: every alert says why he should care and whether he
-    must do anything."""
+    """Every alert says why the reader should care and whether they must do
+    anything."""
 
     def _sent(self, mock_post) -> str:
         return mock_post.call_args.kwargs["json"]["text"]
@@ -809,12 +801,12 @@ class TestImpactAndActionLines:
         assert text.endswith(f"Impact: why\nAuto-fix: {tg.DEFAULT_AUTO_FIX}\nYou: do this")
 
 
-# ── outbound redaction (nous-ergon-ops-I2002) ───────────────────────────────
+# ── outbound redaction ──────────────────────────────────────────────────────
 
 
 class TestSendMessageRedactsSecrets:
-    """An exception string naming a URL with ?apiKey= went to Telegram
-    verbatim on 2026-10-02. The alert body now gets the log filter's rule."""
+    """An exception string can name a URL with ?apiKey=, so the alert body gets
+    the log filter's rule."""
 
     FAKE = "FAKEpolygonKEY0123456789abcdefXY"
 

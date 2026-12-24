@@ -1,31 +1,16 @@
-"""The packaged DLP ruleset is the reconciled one, and it is the CANONICAL copy.
+"""The packaged DLP ruleset is the CANONICAL copy.
 
-alpha-engine-config-I9712
--------------------------
-``gitleaks-custom.toml`` -- the fleet's own secret-shape rules, chain-extended
-by every DLP consumer -- existed in four copies (this package, alpha-engine-
-config's groom routing dir, claude-code-config's laptop egress proxy,
-nousergon-lib's egress package) that diverged in BOTH directions. Neither side
-was a superset; each lacked a real fix the other had:
+Other repositories compare their copy of ``gitleaks-custom.toml`` with this one
+in CI and fail on any rule-level difference. A rule dropped or loosened here
+would propagate as "the canonical ruleset", so these tests pin the properties
+that are easy to lose:
 
-* laptop only: Telegram trailing ``\\b`` removed (a token whose 35th char is
-  ``-`` was unmatched, ~1 in 64 real tokens), and ``nousergon-aws-access-key-id``
-  (the stock rule fired on 5/20 and 1/20 randomised key ids -- its own entropy
-  gate).
-* fleet only (and so here): Anthropic rule requires ``{8,}`` body chars, and the
-  IBKR rule excludes ``<...>`` placeholders -- both were false positives that
-  blocked agents reading a diff of the rule file itself (I4946).
-
-The reconciled file is the UNION of those fixes. It now lives here as the
-canonical copy: each other repo's CI parses its copy and the one on krepis
-``main`` and fails on any rule-level difference. That makes THIS file's content
-load-bearing for three other repos, so these tests pin it -- a rule dropped or
-loosened here would otherwise propagate as "the canonical ruleset".
-
-Brian's condition on krepis-PR247 (full prompt text in LLM traces) was a CI
-check that fails if krepis's and the proxy's configs diverge; the comparing
-half lives in each copy's repo, and this is the half that keeps the canonical
-side honest.
+* the Telegram rule has no trailing ``\\b``, because a token can end in ``-``;
+* ``nousergon-aws-access-key-id`` exists, because the entropy gate of the stock
+  rule misses most key ids;
+* the Anthropic rule requires ``{8,}`` body chars, and the IBKR rule excludes
+  ``<...>`` placeholders. Without them a diff of the rule file itself is
+  blocked.
 """
 
 from __future__ import annotations
@@ -86,17 +71,14 @@ class TestReconciledRuleset:
         assert tuple(r["id"] for r in custom["rules"]) == RECONCILED_RULE_IDS
 
     def test_telegram_has_no_trailing_word_boundary(self, rules):
-        """claude-code-config-I112: ``-`` is a non-word char, so a trailing
-        ``\\b`` can never follow a token ending in it. RE2 has no lookahead;
-        dropping the anchor is the fix."""
+        """``-`` is a non-word char, so a trailing ``\\b`` can never follow a
+        token ending in it. RE2 has no lookahead; the rule has no anchor."""
         regex = rules["nousergon-telegram-bot-token"]["regex"]
         assert not regex.endswith(r"\b"), regex
         assert re.fullmatch(regex, "123456789:" + "a" * 34 + "-")
 
     def test_anthropic_requires_a_short_open_ended_body(self, rules):
-        """I4946 + the I3012 engine defect, together.
-
-        ``{8,}`` keeps a bare prefix in prose from firing (I4946). It must stay
+        """``{8,}`` keeps a bare prefix in prose from firing. It must stay
         OPEN-ENDED and SHORT: a long bounded quantifier (the 93-char form) is
         measured to silently not fire under ``useDefault = true`` on gitleaks
         8.30.1. A "cleanup" that tightens it disables the rule.
@@ -115,7 +97,7 @@ class TestReconciledRuleset:
     def test_aws_key_id_rule_is_ungated_with_a_match_target_allowlist(self, rules):
         """No entropy floor -- that floor is exactly what makes the stock rule
         fire on 5-25% of key ids. And ``regexTarget = "match"`` is the only
-        allowlist form gitleaks 8.30.1 honours here (measured 2026-07-29)."""
+        allowlist form gitleaks 8.30.1 honours here."""
         rule = rules["nousergon-aws-access-key-id"]
         assert "entropy" not in rule and "keywords" not in rule
         (allow,) = rule["allowlists"]
@@ -198,9 +180,8 @@ class TestReconciledRulesOnTheRealEngine:
             assert verdict == session_dlp.DLP_OK, f"{label}: {verdict} {reason}"
 
     def test_the_rule_file_does_not_match_itself(self, packaged_scan):
-        """I4946's sharpest form: an agent reading a diff of this file must not
-        be blocked by it. Both of the fleet copy's false positives were
-        self-matches."""
+        """An agent reading a diff of this file must not be blocked by it: the
+        rules must not match themselves."""
         with open(_packaged("gitleaks-custom.toml"), encoding="utf-8") as fh:
             verdict, reason = packaged_scan(fh.read())
         assert verdict == session_dlp.DLP_OK, reason

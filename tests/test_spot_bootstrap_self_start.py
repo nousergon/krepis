@@ -1,4 +1,4 @@
-"""``render_self_starting_user_data`` (alpha-engine-config-I11597).
+"""``render_self_starting_user_data``.
 
 The rendered user-data is the whole dispatch for a self-starting box — there is
 no SSM command after it — so its properties are asserted here on the string:
@@ -144,7 +144,7 @@ def test_typical_job_leaves_most_of_the_budget():
     assert len(_render().encode()) < USER_DATA_MAX_BYTES // 4
 
 
-# ── Launch record (alpha-engine-config-I5752 / I11597) ─────────────────────
+# ── Launch record ──────────────────────────────────────────────────────────
 
 _URI = "s3://alpha-engine-research/thinktank/_control/launched/2026-09-25-abc.json"
 _RECORD = {

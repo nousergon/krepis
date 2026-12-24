@@ -170,10 +170,8 @@ def test_flow_doctor_enabled_happy_path(monkeypatch, tmp_path):
 
 
 def test_flow_doctor_exclude_patterns_forwarded(monkeypatch, tmp_path):
-    """exclude_patterns reaches FlowDoctorHandler when provided.
-
-    Context (2026-04-14): executor suppresses benign IB Error 10197
-    alerts via this path. The kwarg must pass through unchanged.
+    """exclude_patterns reaches FlowDoctorHandler unchanged. Consumers use it
+    to suppress alerts that are known to be benign.
     """
     monkeypatch.setenv("FLOW_DOCTOR_ENABLED", "1")
     yaml_path = tmp_path / "flow-doctor.yaml"
@@ -258,8 +256,7 @@ def _patch_get_secret(monkeypatch):
     can resolve a *different* module object than the one in
     ``sys.modules`` (installed copy vs. ``PYTHONPATH=src`` worktree),
     so the patch silently misses and the real SSM-backed get_secret
-    runs. Patching the already-imported module object is identity-safe
-    — see ``feedback_monkeypatch_over_unittest_mock_patch_in_research``.
+    runs. Patching the already-imported module object is identity-safe.
     """
     import krepis.secrets as _secrets
 
@@ -315,9 +312,8 @@ def test_seed_preset_env_var_wins(_patch_get_secret, tmp_path, _clean_fd_env, mo
 def test_seed_deployed_ssm_overwrites_stale_env(
     _patch_get_secret, tmp_path, _clean_fd_env, monkeypatch
 ):
-    """Deployed: SSM is authoritative — a stale sourced value (e.g. a
-    rotated PAT from a legacy ~/.alpha-engine.env) is overwritten with
-    the live SSM value."""
+    """Deployed: SSM is authoritative. A stale value from the environment
+    (e.g. a rotated token) is overwritten with the live SSM value."""
     monkeypatch.setenv("ALPHA_ENGINE_DEPLOYED", "1")
     yaml_path = tmp_path / "flow-doctor.yaml"
     yaml_path.write_text(_FD_YAML)
@@ -350,7 +346,7 @@ def test_seed_deployed_ssm_miss_keeps_existing(
 
 def test_seed_unresolvable_secret_left_unset(_patch_get_secret, tmp_path, _clean_fd_env):
     """get_secret → None leaves the var unset so flow-doctor's own
-    ConfigError fires loudly (feedback_no_silent_fails)."""
+    ConfigError fires loudly."""
     yaml_path = tmp_path / "flow-doctor.yaml"
     yaml_path.write_text(_FD_YAML)
 
@@ -394,7 +390,7 @@ def test_seed_runs_before_flow_doctor_init(
     monkeypatch, _patch_get_secret, tmp_path, _clean_fd_env
 ):
     """Integration: the seed populates os.environ *before*
-    FlowDoctor.from_config() reads it — the whole point of the fix."""
+    FlowDoctor.from_config() reads it."""
     monkeypatch.setenv("FLOW_DOCTOR_ENABLED", "1")
     yaml_path = tmp_path / "flow-doctor.yaml"
     yaml_path.write_text(_FD_YAML)
@@ -432,12 +428,10 @@ def _fake_flow_doctor_module():
 def test_flow_name_overrides_the_yaml(monkeypatch, tmp_path):
     """A `flow-doctor.yaml` is owned per REPO; an alert is about a COMPONENT.
 
-    Live cost of conflating them: `crucible-research`'s yaml declares
-    `flow_name: research-lambda`, so every Think Tank alert arrived labelled
-    as a Lambda for the twelve days after the Think Tank moved to an EC2 spot
-    box — and the operator went looking at Lambda logs for a failure that had
-    none. `load_config` merges inline kwargs over the file, so the override
-    is a pass-through, not a re-implementation.
+    Without an override every component's alert carries the repo-wide
+    `flow_name`, and the reader looks in the wrong logs. `load_config` merges
+    inline kwargs over the file, so the override is a pass-through, not a
+    re-implementation.
     """
     monkeypatch.setenv("FLOW_DOCTOR_ENABLED", "1")
     yaml_path = tmp_path / "flow-doctor.yaml"
@@ -541,9 +535,8 @@ def test_redacts_apikey_in_args_substitution():
 
 
 def test_redacts_camelcase_apikey_in_url():
-    """Polygon spells the parameter ``apiKey``; a page URL that carried it
-    twice put the live key in box logs and a Telegram alert
-    (nous-ergon-ops-I2002). Both occurrences must go."""
+    """A provider can spell the parameter ``apiKey``, and a page URL can carry
+    the key twice. Both occurrences must go."""
     fake = "FAKEpolygonKEY0123456789abcdefXY"
     msg = (
         "429 Client Error: Too Many Requests for url: "

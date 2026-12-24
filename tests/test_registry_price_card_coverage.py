@@ -1,15 +1,14 @@
-"""Class fix for alpha-engine-config-I11100: a served model with no price
-card silently drops its whole cost record (``cost.py``'s ``record_llm_call``
-now degrades that to ``cost_source: "unpriced"`` instead — see
+"""A live group's primary model must have a :class:`~krepis.cost.PriceCard`.
+
+Without one its cost records are only ``cost_source: "unpriced"`` (see
 ``TestRecordLlmCall.test_unknown_model_no_price_card_degrades_to_unpriced``
-in ``test_cost_llm.py`` for that half). This file is the OTHER half: the rule
-that catches the promotion itself, i.e. a model becoming a live registry
-group's primary with no matching :class:`~krepis.cost.PriceCard`.
+in ``test_cost_llm.py``). This file pins the rule that catches the promotion
+itself.
 
 The publisher (``krepis.publish_llm_model_registry``) is the caller that
 enforces it in production: it refuses a registry whose first model of a live
-group has no card. This file pins the rule the publisher reads, on made-up
-registries only, so it runs without any checkout outside this repository.
+group has no card. The tests use made-up registries only, so they run without
+any checkout outside this repository.
 """
 
 from __future__ import annotations
@@ -24,13 +23,10 @@ from krepis.cost import (
 )
 
 
-# ── Tests of the RULE itself (alpha-engine-config-I11112) ─────────────────────
+# ── Tests of the RULE itself ─────────────────────────────────────────────────
 #
-# They run everywhere: they pin `unpriced_live_primaries`' behaviour against a
-# made-up registry, so a regression in the shared rule reddens krepis CI without
-# any private checkout. A rule enforced only where it happens to be runnable is
-# the exact defect I11112 was filed over — preflight assertions rendering as a
-# green `OK` because their environment could not reach them.
+# They pin `unpriced_live_primaries`' behaviour against a made-up registry, so
+# they run everywhere.
 
 
 class _FakeRegistry:
@@ -47,8 +43,7 @@ class _FakeRegistry:
 
 def test_unpriced_live_primary_is_reported():
     """NEGATIVE CONTROL for the whole mechanism: a group whose primary has no
-    price card must come back in the list. This is I11100's shape reproduced
-    without any private registry.
+    price card must come back in the list.
     """
     registry = _FakeRegistry(
         groups={"ultra": ["deliberately-unpriced-model-xyz"]},
@@ -72,7 +67,7 @@ def test_priced_live_primary_is_not_reported():
 
 def test_chaos_probe_primary_is_excluded():
     """A deliberately-unservable fault-injection entry never bills, so it can
-    never generate a record to price (alpha-engine-config-I10126)."""
+    never generate a record to price."""
     registry = _FakeRegistry(
         groups={"chaos": ["broken-on-purpose"]},
         models={"broken-on-purpose": {"model": "broken-on-purpose", "chaos_probe": True}},

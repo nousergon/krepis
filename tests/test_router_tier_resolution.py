@@ -1,16 +1,8 @@
 """Complexity tier → registry model group is ONE mapping, in krepis.
 
-alpha-engine-config-I9297 / spine I9294. Brian's 2026-08-29 ruling: "the
-entire nous ergon system should now be running through the krepis router...
-we should have no other parallel setups, it should all funnel through the
-krepis router."
-
-Before this module existed, five hand-maintained tables turned a complexity
-tier into a MODEL ID, two of them behind a silent `except Exception` degrade
-onto a hardcoded provider ladder. These tests pin the replacement's three
-load-bearing properties: the map names GROUPS and never models, an unknown
-tier REFUSES instead of defaulting, and reasoning settings come from the
-registry rather than from a second per-tier table.
+Three properties: the map names GROUPS and never models, an unknown tier
+REFUSES instead of defaulting, and reasoning settings come from the registry
+rather than from a second per-tier table.
 """
 
 from __future__ import annotations

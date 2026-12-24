@@ -1,16 +1,8 @@
 """A group is a tier, not a call shape — resolution must honour the difference.
 
-alpha-engine-config-I7904. ``LLM_MODEL_REGISTRY.yaml`` has carried a per-model
-``capabilities.tool_choice`` flag since the schema was written, and
-``LLM_CALLSITE_REGISTRY.yaml`` has carried ``requires_forced_tool_call`` on the
-eval judge's two rows. Neither reached ROUTING. So the judge addressed group
-``low``, was handed the member the registry itself says refuses a forced tool
-call, and took an identical permanent 400 on all three attempts.
-
-These tests pin the resolution contract: a caller states what its REQUEST SHAPE
-needs, the derivation excludes members that do not declare it BEFORE a primary
-is chosen, and a group with no such member raises at resolve time rather than
-returning a route that cannot work.
+A caller states what its REQUEST SHAPE needs, the derivation excludes members
+that do not declare it BEFORE a primary is chosen, and a group with no such
+member raises at resolve time rather than returning a route that cannot work.
 """
 
 from __future__ import annotations
@@ -178,9 +170,8 @@ class TestResolution:
         info = self._resolve(monkeypatch, mixed_registry, wire="openai")
         assert info["primary_registry_id"] == "refuses-tools"
         # The wire name is the GROUP: a fallback chain is declared on a group,
-        # and addressing the primary deployment opts out of it
-        # (alpha-engine-config-I10399). Which entry the derivation picked is
-        # still reported, in `primary_registry_id` above.
+        # and addressing the primary deployment opts out of it. Which entry the
+        # derivation picked is still reported, in `primary_registry_id` above.
         assert info["deployment_id"] == "low"
         assert info["wire_addressing"] == "group"
 
@@ -193,7 +184,7 @@ class TestResolution:
         assert info["primary_registry_id"] == "accepts-tools"
         # Capability-scoped resolutions address a name derived from the
         # CAPABILITY the consumer declared, not from the member the
-        # derivation picked — one name, one meaning, one chain (I10399).
+        # derivation picked — one name, one meaning, one chain.
         assert info["deployment_id"] == "low-cap-tool_choice"
         assert info["wire_addressing"] == "capability_group"
 
@@ -260,8 +251,8 @@ class TestFallbackChainsAreCapabilityHomogeneous:
         _model_list, fallbacks, _aliases = _router._parse_registry(mixed_registry)
         chains = {k: v for f in fallbacks for k, v in f.items()}
         # The capability-scoped chain lives under a name derived from the
-        # CAPABILITY (I10399), so it can never overwrite — or be overwritten
-        # by — the chain of any other meaning of the same primary.
+        # CAPABILITY, so it can never overwrite — or be overwritten by — the
+        # chain of any other meaning of the same primary.
         assert chains["low-cap-tool_choice"] == ["low-also-accepts-tools"]
         assert "low-refuses-tools" not in chains["low-cap-tool_choice"]
 
@@ -269,11 +260,9 @@ class TestFallbackChainsAreCapabilityHomogeneous:
 class TestThinkingPassthrough:
     """`thinking` and `reasoning` are two different upstream controls.
 
-    Measured against api.deepseek.com through the egress proxy, 2026-08-21,
-    `deepseek-v4-flash` with a forced `tool_choice`: no thinking field -> 400,
-    `reasoning: {exclude: true}` -> the identical 400, `thinking:
-    {type: disabled}` -> 200 with tool_calls. Until the registry could emit the
-    third, the only answer a tool-calling consumer had was a different vendor.
+    `deepseek-v4-flash` answers a forced `tool_choice` with 400 unless the request
+    carries `thinking: {type: disabled}`; `reasoning: {exclude: true}` does not
+    help.
     """
 
     def test_thinking_reaches_extra_body(self):
@@ -298,13 +287,11 @@ class TestThinkingPassthrough:
 
 
 class TestStreamingIsARoutableCapability:
-    """``streaming`` joined :data:`ROUTABLE_CAPABILITIES` for the same reason
-    ``tool_choice`` is there (alpha-engine-config-I8164): a route that cannot
-    stream does not serve a streamed request more slowly, it does not serve it
-    at all. It is also the one call shape whose absence a successful response
-    cannot reveal — a client that fell back to a non-streaming request would
-    get a valid completion carrying the request-deadline failure envelope
-    streaming was adopted to remove."""
+    """``streaming`` is in :data:`ROUTABLE_CAPABILITIES` for the same reason
+    as ``tool_choice``: a route that cannot stream does not serve a streamed
+    request more slowly, it does not serve it at all. A successful response
+    cannot reveal the absence: a client that fell back to a non-streaming
+    request would get a valid completion."""
 
     def test_it_is_declared_routable(self):
         assert "streaming" in _mr.ROUTABLE_CAPABILITIES
@@ -342,16 +329,10 @@ class TestStreamingIsARoutableCapability:
 
 
 class TestBatchesIsARoutableCapability:
-    """``batches`` joined :data:`ROUTABLE_CAPABILITIES` 2026-08-29
-    (alpha-engine-config-I9308), reversing an earlier call that it "names a
-    different API surface entirely" and so did not belong beside
-    ``tool_choice``/``streaming``. It passes the same acceptance test they do:
-    a route either serves an async batch submission or it does not, and a
-    route that cannot does not serve one more slowly — it does not serve it
-    at all. The earlier exclusion is also what let six
-    ``LLM_MODEL_REGISTRY.yaml`` rows declare ``capabilities.batches: true`` on
-    OpenRouter routes that expose no Message Batches endpoint go unnoticed:
-    nothing at resolve time ever consulted the flag."""
+    """``batches`` is in :data:`ROUTABLE_CAPABILITIES` for the same reason as
+    ``tool_choice`` and ``streaming``: a route either serves an async batch
+    submission or it does not serve it at all. A resolution that never consults
+    the flag would let a registry row declare it wrongly without any error."""
 
     def test_it_is_declared_routable(self):
         assert "batches" in _mr.ROUTABLE_CAPABILITIES
@@ -369,10 +350,8 @@ class TestBatchesIsARoutableCapability:
     def test_a_group_with_no_batches_member_raises_at_resolve_time(
         self, monkeypatch, mixed_registry
     ):
-        """The fleet-real case (alpha-engine-config-I9308): every registry
-        row that used to declare ``batches: true`` did so on a route that
-        cannot serve it, so a group required to serve the capability
-        resolves to zero live members. Fail CLOSED at resolution — a
+        """A group whose members don't serve the capability resolves to zero
+        live members. Fail CLOSED at resolution: a
         :class:`CapabilityUnavailableError` naming the registry gap, never a
         ``ValueError`` saying the flag itself is unrouteable, and never a
         silent fall-through to a route that would take a 400."""
@@ -419,7 +398,7 @@ class TestTheDeclarationReachesTheClient:
     ):
         """The PRIMARY's fact, never an any() over the members: a group-level
         capability derived from its membership declares support the served
-        model may not have (model-portability-policy §5)."""
+        model may not have."""
         unqualified = self._resolve(monkeypatch, mixed_registry, "low")
         assert unqualified["primary_registry_id"] == "refuses-tools"
         assert unqualified["capabilities"]["streaming"] is False
@@ -481,19 +460,9 @@ class TestTheDeclarationReachesTheClient:
 
 class TestTheGroupRouteDescribesItsPrimaryTruthfully:
     """A capability-scoped resolution must not contradict the filter that
-    selected its own primary (alpha-engine-config-I8330).
-
-    `_resolve_group_json` carried three literal `False` capability values that
-    read identically, so nothing distinguished the oversight from the two
-    decisions. `tool_choice` was the oversight: the derivation filters the
-    chain to members that DECLARE it, picks one as the primary, and the route
-    then described that primary as refusing forced tool calls. Same class as
-    I7904 — a capability fact present in the registry that did not reach the
-    surface describing the route.
-
-    Nothing in krepis gated on the field, so this was a reporting defect
-    rather than a routing one; that is why it was P3 and not P2, and it is
-    also why it could sit there unnoticed.
+    selected its own primary: the derivation keeps only members that DECLARE
+    `tool_choice`, so the route must not describe that primary as refusing
+    forced tool calls.
     """
 
     def _resolve(self, monkeypatch, registry_path, group, **kw):

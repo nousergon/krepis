@@ -1,5 +1,5 @@
 """Guard: no test file resolves a path outside this repo's root without a
-documented, CI-provisioned fallback (alpha-engine-config-I7605 / I7619).
+documented, CI-provisioned fallback.
 """
 
 from __future__ import annotations

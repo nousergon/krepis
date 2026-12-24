@@ -34,7 +34,7 @@ def _reset_cache():
 
 @pytest.fixture
 def ssm_seeded():
-    """moto-mocked SSM with a small seeded keyset under /alpha-engine/."""
+    """moto-mocked SSM with a small seeded keyset under the default prefix."""
     with mock_aws():
         client = boto3.client("ssm", region_name="us-east-1")
         client.put_parameter(
@@ -219,18 +219,13 @@ class TestSsmUnavailable:
 
     def test_access_denied_does_not_latch(self, monkeypatch):
         """AccessDenied is a per-PARAMETER authorization answer, not a
-        statement that SSM is unusable — it must not disable SSM for every
+        statement that SSM is unusable, so it must not disable SSM for every
         later read in the process.
 
-        Measured 2026-08-16 (alpha-engine-config-I7448): on the canary-replay
-        box, whose instance role is least-privilege by design, an OPTIONAL
-        `FMP_API_KEY` read was denied at import and latched. The router
-        consumer credential requested seconds later then resolved to nothing,
-        the client sent an empty bearer token, and the router edge answered
-        401 — which reads as a broken credential rather than as a credential
-        that was never read. On a least-privilege role, denied is the normal
-        answer for anything outside the grant, so this is the common case, not
-        the exotic one.
+        On a least-privilege role, denied is the normal answer for anything
+        outside the grant. If one optional read latched it, a credential
+        requested later would resolve to nothing, and the caller would send an
+        empty token and see a 401.
         """
         monkeypatch.delenv(SOURCE_TOGGLE_ENV, raising=False)
         monkeypatch.setenv("DENIED_KEY", "from-env-after-denial")

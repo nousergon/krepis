@@ -1,10 +1,7 @@
-"""Contract tests for the fleet's single resource-kill classifier.
+"""Contract tests for the single resource-kill classifier.
 
-Referenced by `nous-ergon-ops/governance/policy-clauses.d/sf-pipeline-policy.yaml`
-clause `SFP-3-resource-kill-halts-and-is-named` as the `kind: external` check
-that makes the clause assertable. The clause requires a resource kill be named
-as OOM or TIMEOUT, with the stage, the limit and the observed value, in the
-failure cause the operator reads.
+A resource kill must be named as OOM or TIMEOUT, with the stage, the limit and
+the observed value, in the failure cause the operator reads.
 """
 
 from __future__ import annotations
@@ -34,7 +31,7 @@ class TestClassifyFromReturnCode:
 
 class TestClassifyFromText:
     def test_bash_job_control_kill_line_is_oom(self):
-        """The 2026-08-13 and 2026-08-15 shape, verbatim."""
+        """The usual shape of an OOM kill."""
         text = (
             "2026-08-15 12:42:50,552 INFO [backtest] feature_maps: loaded\n"
             "bash: line 16: 26748 Killed                  python -u backtest.py\n"
@@ -42,11 +39,11 @@ class TestClassifyFromText:
         assert resource_kill.classify(text=text) == resource_kill.OOM
 
     def test_kill_line_wins_over_a_laundered_exit_code(self):
-        """The exact I7442 failure: rc laundered to 1, kill line survives.
+        """The exit code is laundered to 1, but the kill line survives.
 
         A launcher's `if ! cmd; then echo "ERROR: X failed"; exit 1; fi`
         destroys the 137. Without the text signal the run classifies as an
-        ordinary failure — which is what happened on 2026-08-15.
+        ordinary failure.
         """
         text = "ERROR: backtest.py failed\nbash: line 16: 26748 Killed  python\n"
         assert resource_kill.classify(returncode=1, text=text) == resource_kill.OOM
@@ -64,7 +61,7 @@ class TestClassifyFromText:
         )
 
     def test_a_retried_http_timeout_is_not_a_resource_kill(self):
-        """A false resource kill suppresses a legitimate relaunch (§3)."""
+        """A false resource kill suppresses a legitimate relaunch."""
         text = (
             "WARNING [http_retry] GET https://example/x timed out; retrying (1/3)\n"
             "INFO [http_retry] GET https://example/x ok\n"
@@ -83,16 +80,15 @@ class TestClassifyFromText:
 
 
 class TestStructuredLogLineIsNotAKillLine:
-    """alpha-engine-config-I10057: a killer never writes through the
-    victim's own logging handler, so a structured INFO/DEBUG record
-    containing a kill token is never selected as the kill line — even when
-    it is the only line matching a kill pattern at all."""
+    """A killer never writes through the victim's own logging handler, so a
+    structured INFO/DEBUG record containing a kill token is never selected as
+    the kill line, even when it is the only line matching a kill pattern at
+    all."""
 
     def test_the_9_5_shape_is_not_a_resource_kill(self):
-        """The exact measured 2026-09-05 shape: rc=1, the workload's own
-        INFO diagnostic contains the bare token 'OOM', and a Python
-        traceback follows. This is an ordinary exception exit, not a
-        resource kill."""
+        """rc=1, the workload's own INFO diagnostic contains the bare token
+        'OOM', and a Python traceback follows. This is an ordinary exception
+        exit, not a resource kill."""
         text = (
             "2026-09-05 16:01:48,855 INFO [predictor-training] RSS after "
             "Step 4b macro-array build (OOM hotspot): 2588 MB\n"
@@ -124,13 +120,9 @@ class TestStructuredLogLineIsNotAKillLine:
 
 
 class TestOomCorroborationGate:
-    """alpha-engine-config-I11101: a text-only OOM match is vetoed when a
-    measured RSS reading contradicts it. The 2026-09-19 false positive —
-    ``ModelZooSelect`` classified as ``RESOURCE KILL (OOM)`` on ``rc=1``
-    with a genuine ``ArenaSlotUnservable`` exception, because the
-    launcher's own unconditional exit-time banner (``crucible-predictor/
-    infrastructure/_spot_common.sh:297``: "...primary diagnostic on
-    RC=-1/OOM") matched ``\\bOOM\\b`` in prose, not a kill.
+    """A text-only OOM match is vetoed when a measured RSS reading contradicts
+    it: a launcher's own exit banner can contain the word ``OOM`` in prose on
+    an ordinary ``rc=1``.
     """
 
     def test_the_launchers_own_oom_diagnostic_banner_with_rc_1_is_not_a_kill(self):
@@ -147,9 +139,9 @@ class TestOomCorroborationGate:
 
     def test_rc_1_with_a_killed_line_but_high_measured_headroom_is_not_oom(self):
         """A genuine ``Killed`` line, but the harness's own RSS sentinel
-        measured 277MB peak on a 16GB box (98.3% headroom) — the live
-        2026-09-19 numbers. Text alone would say OOM; the measurement says
-        there was no memory pressure to kill over."""
+        measured 277MB peak on a 16GB box (98.3% headroom). Text alone would
+        say OOM; the measurement says there was no memory pressure to kill
+        over."""
         text = "bash: line 16: 26748 Killed                  python -u backtest.py\n"
         assert (
             resource_kill.classify(
@@ -195,7 +187,7 @@ class TestClassifyFromSsmStatus:
 
 
 class TestFormatCause:
-    """sf-pipeline-policy §3 obligation 3 — the operator-readable form."""
+    """The operator-readable form."""
 
     def test_names_classification_stage_limit_and_observed(self):
         cause = resource_kill.format_cause(
@@ -282,7 +274,7 @@ class TestCli:
 
 
 class TestNoSecondDefinition:
-    """policy-shared-code: one definition, and the old call sites delegate."""
+    """One definition, and the call sites delegate."""
 
     def test_ssm_log_capture_delegates(self):
         from krepis import ssm_log_capture

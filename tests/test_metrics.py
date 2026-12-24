@@ -51,8 +51,8 @@ class TestMetricRecord:
             _record(metric_type="vibes")
 
     def test_value_with_no_unit_rejected(self):
-        # alpha-engine-config-I7477 / console-policy.md §5.8: a numeric field
-        # with no declared unit is forbidden, not merely discouraged.
+        # A numeric field with no declared unit is forbidden, not merely
+        # discouraged.
         with pytest.raises(ValidationError, match="no `unit`"):
             _record(value=0.48, n_samples=626)
 
@@ -61,9 +61,8 @@ class TestMetricRecord:
         assert r.unit == "ratio"
 
     def test_contribution_lift_is_a_valid_metric_type(self):
-        # RC v3 T2 §3 emission contract: contribution_lift records carry a
-        # return-space unit and a zero red_line; the literal must be accepted
-        # by the schema or every T5 replay producer fails validation.
+        # contribution_lift records carry a return-space unit and a zero
+        # red_line; the schema must accept both.
         r = _record(
             metric_type="contribution_lift", value=0.012, unit="log_alpha_21d",
             n_samples=64, red_line=0.0,

@@ -116,12 +116,10 @@ def _openai_usage(
     if searches is not None:
         u.web_search_requests = searches
     if nested_searches is not None:
-        # The REAL OpenRouter shape (confirmed live 2026-07-06, corrected
-        # after an initial getattr-based fix silently kept reading 0):
-        # server_tool_use_details is an unmodeled Pydantic "extra" field,
-        # so the SDK stores it as a plain dict — NOT an attribute-bearing
-        # object — even though the equivalent Anthropic field IS a proper
-        # nested object. Use a dict here to match reality.
+        # The REAL OpenRouter shape: server_tool_use_details is an unmodeled
+        # Pydantic "extra" field, so the SDK stores it as a plain dict, NOT an
+        # attribute-bearing object, although the equivalent Anthropic field IS a
+        # proper nested object.
         u.server_tool_use_details = {"web_search_requests": nested_searches}
     if nested_searches_obj is not None:
         # Belt-and-suspenders: some other OpenAI-compatible provider might
@@ -152,9 +150,9 @@ def _openai_resp(
         test_headers=headers or {},
     )
     if served_provider is not None:
-        # Mirrors OpenRouter's non-standard top-level `provider` field
-        # (confirmed live 2026-07-22) naming the routed upstream backend
-        # (e.g. "DeepInfra") — distinct from the static transport name.
+        # Mirrors OpenRouter's non-standard top-level `provider` field, which
+        # names the routed upstream backend (e.g. "DeepInfra"), distinct from
+        # the static transport name.
         resp.provider = served_provider
     return resp
 
@@ -254,8 +252,8 @@ class TestComplete:
         assert result.served_provider is None
 
     def test_openrouter_served_provider_captured(self):
-        # config#3006 — jurisdiction/compliance checks read this field
-        # instead of parsing raw_response themselves.
+        # Jurisdiction and compliance checks read this field instead of
+        # parsing raw_response themselves.
         fake = FakeOpenAI([_openai_resp("hey", served_provider="DeepInfra")])
         result = _client(OPENROUTER_SPEC, fake).complete(
             system="sys", user_content="hi"
@@ -423,9 +421,8 @@ class TestStructuredOpenAI:
         assert "JSON Schema" in kwargs["messages"][1]["content"]
 
     def test_rung_is_recorded_on_an_undegraded_call(self):
-        """A healthy call publishes its rung too. `principles.md` §2.7: a
-        component emitting nothing is not healthy, it is unobserved — so the
-        field must never be the empty string on a successful call."""
+        """A healthy call publishes its rung too: the field must never be the
+        empty string on a successful call."""
         fake = FakeOpenAI([_openai_resp('{"name": "a", "score": 5}')])
         result = _client(OPENROUTER_SPEC, fake).structured(
             system="s", user_content="u", schema=Spec, schema_name="emit_spec"
@@ -440,12 +437,10 @@ class TestStructuredOpenAI:
         assert loose.structured_output_rung == "prompt_only"
 
     def test_response_format_refusal_descends_one_rung_and_records_it(self):
-        """alpha-engine-config-I7232 — DeepSeek answered
-        ``400 This response_format type is unavailable now`` to the Think
-        Tank's sweep tier. That exception was neither a decode failure nor a
-        validation failure, so it escaped the retry loop entirely and aborted
-        every run from 2026-08-11. `model-portability-policy` §7 declares the
-        ladder for exactly this; the descent must happen, and be recorded."""
+        """A provider can answer ``400 This response_format type is unavailable
+        now``. That is neither a decode failure nor a validation failure, so the
+        retry loop has to know it: the call must descend the ladder, and the
+        descent must be recorded."""
         fake = FakeOpenAI([
             RuntimeError(
                 "Error code: 400 - {'error': {'message': 'This "
@@ -615,9 +610,7 @@ class TestStructuredOpenAI:
             )
 
     def test_non_json_transport_response_retries_then_succeeds(self):
-        # Live incident 2026-07-20 (krepis#38): same transport-level
-        # non-JSON-body failure as complete_grounded's guard — this call
-        # site shares the identical unguarded ``.create()`` pattern.
+        # The same transport-level non-JSON body as in complete_grounded's guard.
         import json as _json
 
         calls = {"n": 0}
@@ -739,13 +732,10 @@ class TestGrounded:
         ]
 
     def test_openrouter_reads_nested_server_tool_use_details(self):
-        # The REAL response shape (confirmed live 2026-07-06, config#1659):
-        # the search count lives under
-        # usage.server_tool_use_details.web_search_requests, not a flat
-        # usage.web_search_requests field. Before this fix, real grounded
-        # OpenRouter calls always read web_search_requests as 0 regardless
-        # of how much searching actually happened — silently breaking any
-        # consumer's min-searches floor on this transport.
+        # The REAL response shape: the search count lives under
+        # usage.server_tool_use_details.web_search_requests, not in a flat
+        # usage.web_search_requests field. Reading the flat field gives 0,
+        # which breaks a consumer's floor on the number of searches.
         fake = FakeOpenAI([
             _openai_resp(
                 "grounded answer",
@@ -801,11 +791,9 @@ class TestGrounded:
             )
 
     def test_reasoning_forwarded_on_openrouter(self):
-        # config#1659, 2026-07-06: without this, a reasoning-capable model
-        # can spend its whole budget on chain-of-thought and return an
-        # empty ``text`` even at a generous max_tokens (reproduced live
-        # with Kimi K2.6). Verifies the override actually reaches the
-        # wire.
+        # Without the override a reasoning-capable model can spend its whole
+        # budget on reasoning and return an empty ``text`` even at a generous
+        # max_tokens. Verifies that it reaches the wire.
         fake = FakeOpenAI([_openai_resp("grounded answer")])
         spec = ModelSpec(
             "openrouter", "moonshotai/kimi-k2.6", max_tokens=1024,
@@ -824,15 +812,12 @@ class TestGrounded:
     )
 
     def test_openrouter_leaked_control_tokens_raises_after_exhausting_retries(self):
-        # Live incident 2026-07-14: moonshotai/kimi-k2.6 via OpenRouter
-        # emitted its own native tool-call token dialect straight into
-        # ``message.content`` instead of the declared server-side
-        # ``openrouter:web_search`` tool being resolved before the response
-        # reached us. The 283-char result shipped as a live podcast episode
-        # before this guard existed. Queues the leaked response for BOTH
-        # attempts of the default ``attempts=2`` retry budget (see
-        # test_openrouter_leak_recovers_on_retry for the same-provider
-        # retry succeeding — the empirically-confirmed common case).
+        # Some models emit their own tool-call token dialect straight into
+        # ``message.content`` instead of having the declared server-side
+        # ``openrouter:web_search`` tool resolved. Queues the leaked response
+        # for BOTH attempts of the default ``attempts=2`` retry budget (see
+        # test_openrouter_leak_recovers_on_retry for a retry that succeeds,
+        # the common case).
         fake = FakeOpenAI([self._LEAKED_RESP, self._LEAKED_RESP])
         with pytest.raises(LLMError, match="control-token"):
             _client(OPENROUTER_SPEC, fake).complete_grounded(
@@ -864,11 +849,9 @@ class TestGrounded:
         assert len(fake.kwargs) == 2
 
     def test_openrouter_leak_recovers_on_retry(self):
-        # Live incidents 2026-07-14/-16/-20 each confirmed a bare retry of
-        # the SAME call (same provider/model) resolves the leak — this is
-        # the empirically-common case the bounded retry exists for, so a
-        # single transient leak must NOT escalate to the caller's
-        # cross-provider fallback.
+        # A bare retry of the SAME call usually resolves the leak, so a single
+        # transient leak must NOT escalate to the caller's cross-provider
+        # fallback.
         fake = FakeOpenAI([self._LEAKED_RESP, _openai_resp("grounded answer")])
         result = _client(OPENROUTER_SPEC, fake).complete_grounded(
             system="s", user_content="u", search=SearchOptions()
@@ -895,12 +878,11 @@ class TestGrounded:
         assert len(fake.kwargs) == 3
 
     def test_openrouter_non_json_transport_response_retries_then_succeeds(self):
-        # Live incident 2026-07-20 (krepis#38): OpenRouter returned a
-        # malformed/non-JSON body on what the SDK treated as a successful
-        # transaction. Invisible to the SDK's own max_retries (parsing
-        # only fails after the response is already considered final) —
-        # this must be retried as an ordinary attempt failure, not crash
-        # the caller with a raw JSONDecodeError.
+        # A malformed/non-JSON body on what the SDK treats as a successful
+        # transaction is invisible to the SDK's own max_retries: parsing only
+        # fails after the response is already considered final. It must be
+        # retried as an ordinary attempt failure, not crash the caller with a
+        # raw JSONDecodeError.
         import json as _json
 
         calls = {"n": 0}
@@ -975,13 +957,8 @@ class TestExtractJson:
 
 
 class TestCallsiteIdAndCostEmission:
-    """Cost attribution at the LLMClient chokepoint (alpha-engine-config-I5206).
-
-    The fleet ran 17 days with zero per-call cost telemetry because emission
-    lived in a research-specific tracker that was retired with its graph, and
-    nothing required attribution. These lock the properties that make that
-    unrepeatable: attribution cannot be omitted, and emission cannot take
-    down a call it observes.
+    """Cost attribution in LLMClient: attribution cannot be omitted, and
+    emission cannot take down a call it observes.
     """
 
     def test_callsite_id_is_required(self):
@@ -1089,14 +1066,8 @@ def _null_choices_resp(choices=None, model="moonshotai/kimi-k2.6"):
 
 
 class TestNullChoices:
-    """A null/empty ``choices`` body is a retryable transport failure.
-
-    Regression guard: this was fixed locally in
-    ``crucible-research/thinktank/client.py::_NullChoicesError`` because this
-    chokepoint lacked it. Measured 2026-07-30 on
-    crucible-research#530 (the migration onto this library): the migrated
-    client raised ``TypeError: 'NoneType' object is not subscriptable`` —
-    the fork's protection was being dropped by adopting the shared code.
+    """A null/empty ``choices`` body is a retryable transport failure, not a
+    ``TypeError: 'NoneType' object is not subscriptable``.
     """
 
     @pytest.mark.parametrize("choices", [None, []])
@@ -1162,8 +1133,8 @@ class TestNullChoices:
 
 
 class TestRetryBackoff:
-    """Body-level retries back off. They used to run in a tight loop, which is
-    the worst possible cadence against a briefly-unhealthy gateway."""
+    """Body-level retries back off: a tight loop is the worst possible cadence
+    against a briefly-unhealthy gateway."""
 
     def test_structured_sleeps_between_attempts_with_growing_bound(self, monkeypatch):
         slept: list[int] = []
@@ -1203,7 +1174,7 @@ class TestRetryBackoff:
         assert all(0.0 <= d <= _RETRY_DELAY_CAP_S for d in seen), seen
 
 
-# ── budget ownership + empty-content visibility (alpha-engine-config#6396) ──
+# ── budget ownership + empty-content visibility ─────────────────────────────
 
 
 class TestEffectiveMaxTokens:
@@ -1212,22 +1183,17 @@ class TestEffectiveMaxTokens:
     `structured`/`complete`/`structured_with_search` all resolve the budget as
     "the caller's if given, else the row's". Raising it is ordinary. LOWERING
     it silently reverses the registry, and on a reasoning model that is not a
-    smaller answer — `max_tokens` bounds reasoning + content together, so the
-    trace consumes the budget and `content` comes back `''`.
-
-    Live 2026-08-04: the Director passed a literal 8000 against a row carrying
-    65536. Two ~100s completions, both fully billed, both empty. Raising the
-    ROW 16384 -> 65536 as the remediation changed nothing, because the literal
-    was what the request carried, and nothing logged the wire value.
+    smaller answer: `max_tokens` bounds reasoning + content together, so the
+    trace consumes the budget and `content` comes back `''`. Raising the ROW then
+    changes nothing, because the literal is what the request carries, so the
+    wire value has to be logged.
     """
 
     def test_the_ADDRESSED_registry_entry_survives_onto_the_result(self):
         """`model` is the upstream name the provider reports; `registry_id` is
-        the entry we addressed. They are NOT interchangeable: three registry
-        entries (`deepseek-v4-flash`, `-low`, `-max`) share one upstream model
-        string while declaring `{exclude: true}`, `{effort: low}` and
-        `{effort: max}`. Without this, three configurations collapse into one
-        row and cost cannot be attributed. alpha-engine-config-I6908.
+        the entry we addressed. They are NOT interchangeable: several registry
+        entries can share one upstream model string with different reasoning
+        settings, and cost has to be attributed to one of them.
         """
         spec = ModelSpec(
             "openrouter", "deepseek-v4-flash", max_tokens=1024,
@@ -1264,8 +1230,8 @@ class TestEffectiveMaxTokens:
         )
 
     def test_the_reasoning_share_reads_from_a_raw_dict_too(self):
-        """`getattr` on a dict silently returns the default — how
-        `server_tool_use_details` read 0 for weeks (config#1659)."""
+        """`getattr` on a dict silently returns the default, so it would read
+        0."""
         fake = FakeOpenAI([_openai_resp("OK", usage=_openai_usage(
             prompt=17, completion=111, reasoning={"reasoning_tokens": 108}))])
         result = _client(OPENROUTER_SPEC, fake).complete(system="s", user_content="u")
@@ -1368,9 +1334,8 @@ class TestEmptyContentIsVisible:
     def test_provider_extra_fields_are_named(self, caplog):
         """The most diagnostic field lives in pydantic's extras, not `vars()`.
 
-        Measured 2026-08-04 against the live edge: `vars(message)` reported
-        `['role']` on a message carrying 29,877 chars of `reasoning_content`,
-        naming none of what an operator needs.
+        `vars(message)` can report only `['role']` on a message that carries a
+        long `reasoning_content`.
         """
         from krepis.llm import _empty_content_diagnostics
 
@@ -1412,9 +1377,7 @@ class TestEmptyContentIsVisible:
 
         Alert handlers attach at ERROR (`krepis.logging.setup_logging`), so an
         ERROR here plus the caller's own report of the raised exception is two
-        dispatches for one event. A single Think Tank abort on 2026-08-11
-        produced three separate ERROR dispatches this way
-        (alpha-engine-config-I6921 D3).
+        dispatches for one event.
         """
         fake = FakeOpenAI([self._empty_reasoning_resp()] * 2)
         with caplog.at_level(logging.DEBUG, logger="krepis.llm"):
@@ -1434,8 +1397,7 @@ class TestEmptyContentIsVisible:
     def test_plain_completion_still_logs_at_ERROR(self, caplog):
         """The default stays ERROR and this is why: `complete()` RETURNS the
         empty string and nothing raises, so this line is the only signal that
-        anything happened. Demoting it fleet-wide to buy quiet on the
-        structured path would trade a duplicate alert for a missing one."""
+        anything happened."""
         fake = FakeOpenAI([_openai_resp("")])
         with caplog.at_level(logging.DEBUG, logger="krepis.llm"):
             result = _client(OPENROUTER_SPEC, fake).complete(
@@ -1457,8 +1419,7 @@ class TestEmptyContentIsVisible:
     @pytest.mark.parametrize("content", [None, ""])
     def test_tool_call_response_is_not_logged_at_ERROR(self, caplog, content):
         """Empty content beside populated tool_calls is the normal tool-use
-        shape; the payload is in tool_calls. 37 false ERRORs in one EvalJudge
-        run of the weekly rehearsal (alpha-engine-config-I11487)."""
+        shape; the payload is in tool_calls, so no ERROR."""
         fake = FakeOpenAI([_openai_resp(
             content, finish_reason="tool_calls", tool_calls=[self._tool_call()],
         )])
@@ -1526,14 +1487,10 @@ class TestBudgetExhaustedIsNotRetried:
     """An exhausted budget is a certainty about every attempt at the SAME ceiling.
 
     `no JSON object found in response: ''` says *the model returned something
-    unparseable* — a prompt or model problem. The actual fault is *max_tokens
-    was too small for this ask*, a one-line registry change. Three wrong
-    hypotheses were chased against a live paid endpoint before anyone looked
-    at `finish_reason` (alpha-engine-config#6391).
-
-    Retrying does not merely fail to inform. Measured on the Director's weekly
-    call: two attempts, ~100s of generation each, both fully billed, and the
-    second was guaranteed to fail before the first returned.
+    unparseable*, a prompt or model problem. The actual fault is *max_tokens
+    was too small for this ask*, a one-line registry change, so the error has to
+    name it. Retrying at the same ceiling bills a second full generation that is
+    guaranteed to fail.
     """
 
     def _length_capped_empty(self):
@@ -1632,17 +1589,10 @@ class TestBudgetExhaustedIsNotRetried:
 class TestExhaustedBudgetEscalatesOnce:
     """A ceiling that proves too small is raised and re-issued — once.
 
-    Six instances of this class reached production between 2026-08-04 and
-    2026-08-25 (alpha-engine-config-I6917), every one remediated by raising a
-    per-caller literal that the next outlier then cleared. The distribution
-    cannot be measured out of the problem either: ``reasoning_tokens`` on a
-    SUCCESSFUL call is censored at the ceiling, so the draws that would set the
-    tail are exactly the ones truncation removes from the sample. Measured
-    2026-08-25 over 72 successful `thinktank-thesis` calls: p50 2213, p95 6033,
-    max 7514 — and that same day the tier drew >=16000 and aborted the run.
-
-    So the ceiling stops being a cliff. These tests pin that behaviour, its
-    bound, and its visibility.
+    A perfect ceiling cannot be measured: ``reasoning_tokens`` on a SUCCESSFUL
+    call is censored at the ceiling, so the draws that would set the tail are
+    exactly the ones truncation removes from the sample. These tests pin the
+    escalation, its bound, and its visibility.
     """
 
     def _exhausted(self):
@@ -1780,11 +1730,8 @@ class TestAttemptsAndPerAttemptReasoningAreRecorded:
 
     Every counter on `LLMUsage` is a sum over attempts, and one cost record is
     emitted per LOGICAL call. Without an attempt count, a 4-attempt row and a
-    1-attempt row are indistinguishable — and on 2026-08-25 a summed
-    `reasoning_tokens` was read as a per-attempt draw and used to size a
-    ceiling, a claim that had to be corrected the same day
-    (alpha-engine-config-I8334). `max_tokens` bounds ONE attempt, so the MAX
-    is the figure a ceiling must clear; the SUM is what was billed.
+    1-attempt row are indistinguishable. `max_tokens` bounds ONE attempt, so the
+    MAX is the figure a ceiling must clear; the SUM is what was billed.
     """
 
     def _resp(self, content, reasoning):
@@ -1854,27 +1801,18 @@ class TestAttemptsAndPerAttemptReasoningAreRecorded:
         assert result.usage.attempts == 1
 
 
-# ── Router-edge credential resolution at CALL time (config-I6373) ─────────
+# ── Router-edge credential resolution at CALL time ──────────────────────────
 
 
 class TestRouterEdgeCredentialAtCallTime:
     """The edge credential resolves on the full chain, not the environment.
 
     ``resolve_group_spec`` names a per-consumer credential and the supported
-    home for its value is SSM — precisely so the secret never enters an
+    home for its value is SSM, precisely so the secret never enters an
     environment, a Lambda config, a CloudWatch log, or an SSM command string.
-    Route admission resolved it that way; this leg read ``os.environ`` alone.
-    A consumer configured exactly as alpha-engine-config-I6373 intends was
-    therefore ADMITTED to the route and then failed the call it had just been
-    admitted for.
-
-    Measured 2026-08-04: the Think Tank spot box aborted 5s into its daily run
-    with 0 theses written and ``challenger_selection`` unwritten, and
-    ``alpha-engine-research-runner`` failed identically — both with all six
-    ``KREPIS_*`` variables set and ``/alpha-engine/ROUTER_CONSUMER_*`` present
-    and readable. Both halves had tests; neither test could see the other half,
-    which is why the class-level test below exercises the SEAM rather than
-    either side of it.
+    Route admission and the call itself must both use that chain; otherwise a
+    consumer is ADMITTED to the route and then fails the call. The class-level
+    test below exercises that SEAM rather than either side of it.
     """
 
     ROUTER_SPEC = ModelSpec(
@@ -1926,9 +1864,8 @@ class TestRouterEdgeCredentialAtCallTime:
             LLMClient(spec=self.ROUTER_SPEC, callsite_id="t")._resolve_api_key()
         message = str(exc.value)
         # All three sources, so the message matches the chain that was walked.
-        # The pre-I6373 message named the environment variable ALONE, which is
-        # the one source a correctly-configured consumer deliberately does not
-        # use — it read as "you forgot to set it" to an operator who had not.
+        # Naming the environment variable ALONE would point at the one source
+        # a correctly-configured consumer deliberately does not use.
         assert "/alpha-engine/ROUTER_CONSUMER_THINKTANK" in message
         assert "environment variable" in message
         assert "api_key=" in message
@@ -1958,11 +1895,9 @@ class TestRouterEdgeCredentialAtCallTime:
     def test_the_two_halves_agree_on_the_credential_name(self, monkeypatch):
         """THE SEAM. Route admission and the call must look up the same name.
 
-        Both halves passed their own tests while disagreeing about which
-        credential the consumer had — first about the NAME (I6414), then about
-        where its VALUE may live (this change). Asserting them separately is
-        what let that happen twice, so this walks the whole path: the name the
-        admission check resolves is the name the client authenticates with.
+        Each half can pass its own tests while they disagree about the
+        credential, so this walks the whole path: the name the admission check
+        resolves is the name the client authenticates with.
         """
         import krepis.router as _router
 
@@ -1992,13 +1927,12 @@ class TestRouterEdgeCredentialAtCallTime:
 class TestEgressPlaceholderCredentialFallback:
     """A direct egress_proxy spec (``resolve_group_spec`` falling through past
     the router edge onto e.g. a ``deepseek``/``xai`` entry) authenticates with
-    a literal placeholder — the local proxy holds the real upstream key and
+    a literal placeholder: the local proxy holds the real upstream key and
     ignores whatever this client sends.
 
     ``EGRESS_PROXY_PLACEHOLDER`` is exported into the PROXY process's own
-    environment (nous-ergon-ops litellm-proxy-shim.sh), not into every
-    consumer's. A consumer with no reason to export the proxy's own variable
-    must not be blocked by its absence — alpha-engine-config-I7031.
+    environment, not into every consumer's, so a consumer must not be blocked by
+    its absence.
     """
 
     def test_unset_placeholder_env_falls_back_to_the_literal_default(self, monkeypatch):
@@ -2037,7 +1971,7 @@ class TestEgressPlaceholderCredentialFallback:
             LLMClient(spec=spec, callsite_id="t")._resolve_api_key()
 
 
-# ── Group alias must never masquerade as a served model (config-I6543) ────
+# ── Group alias must never masquerade as a served model ─────────────────────
 
 
 class TestGroupServedModelNeverAliasesToTheGroupName:
@@ -2045,10 +1979,7 @@ class TestGroupServedModelNeverAliasesToTheGroupName:
     / "high" / "ultra") that is never itself a billable model and carries no
     price card. When the router response's ``model`` field comes back empty
     or equal to the alias, the client must raise rather than report the
-    alias as the served model — the prior behavior let "low" flow all the
-    way into ``thinktank/client.py::_cost_for``, which correctly found no
-    price card for it and aborted the run with 0 theses written (live
-    2026-08-04, alpha-engine-config-I6543).
+    alias as the served model.
     """
 
     ROUTER_SPEC = ModelSpec(
@@ -2060,9 +1991,9 @@ class TestGroupServedModelNeverAliasesToTheGroupName:
 
     @staticmethod
     def _router_client(fake):
-        # The router edge resolves its credential on the full SSM chain
-        # (I6373); an explicit api_key short-circuits that so these tests
-        # exercise served-model resolution, not credential resolution.
+        # The router edge resolves its credential on the full SSM chain; an
+        # explicit api_key short-circuits that so these tests exercise
+        # served-model resolution, not credential resolution.
         return LLMClient(
             TestGroupServedModelNeverAliasesToTheGroupName.ROUTER_SPEC,
             callsite_id="krepis-test",
@@ -2156,11 +2087,9 @@ models:
         self, strip_registry
     ):
         """A wire response whose ``model`` is the qualified primary
-        deployment name ``{group}-{mid}`` — what the 0.39.0 derivation
-        names every deployment, primary included — must pass the guard and
+        deployment name ``{group}-{mid}`` must pass the guard and
         come back as the registry entry's upstream model, the identifier
-        the price cards are keyed on (alpha-engine-config-I6543,
-        2026-08-09 comment)."""
+        the price cards are keyed on."""
         fake = FakeOpenAI([_openai_resp("hello", model="low-deepseek-v4-flash")])
         result = self._router_client(fake).complete(system="s", user_content="u")
         assert result.model == "deepseek-v4-flash"
@@ -2200,10 +2129,7 @@ models:
     ):
         """The consumer addressed a concrete deployment; LiteLLM stamps the
         model AS ADDRESSED back, so served == spec.model on every HEALTHY
-        call. Rejecting that rejected every successful call: the Think Tank
-        challenger arm aborted with 0 theses written and wrote no challenger
-        selection between 2026-08-01 and 2026-08-10 (run b150c317eeef,
-        `group='med-deepseek-v4-flash-max'`)."""
+        call and must not be rejected."""
         fake = FakeOpenAI([_openai_resp("hello", model="low-deepseek-v4-flash")])
         result = self._deployment_client(fake).complete(system="s", user_content="u")
         assert result.model == "deepseek-v4-flash"
@@ -2277,20 +2203,14 @@ models:
 
 
 class TestGroupAddressedCallsAreStillPriceable:
-    """alpha-engine-config-I10399 — the accounting half of group addressing.
+    """The accounting half of group addressing.
 
-    The wire now carries a model GROUP, because that is the only name LiteLLM
+    The wire carries a model GROUP, because that is the only name LiteLLM
     applies a fallback chain to. LiteLLM restamps the requested model onto
     every response that did NOT fall back, so a healthy group-addressed call
-    reports the GROUP as its served model — which carries no price card. The
+    reports the GROUP as its served model, which carries no price card. The
     resolution already named the primary; the spec carries it, and that is
     what gets billed.
-
-    Without this, honesty about what served and engagement of the chain are
-    traded against each other, which is the trade config-I6727 made the wrong
-    way round: it bought an honest `resp.model` at the price of every group
-    fallback, and the Director's weekly plan call took a 429 with
-    `Available Model Group Fallbacks=[]`.
     """
 
     _REGISTRY = """
@@ -2420,9 +2340,8 @@ models:
     # ── deliverable 1: the fallback deployment resolves ──────────────────
 
     def test_fallback_deployment_resolves_to_its_upstream_model(self):
-        """The exact pair from the issue's measurement: addressed
-        `med-deepseek-v4-flash-max`, served `med-qwen3-max`, and the registry
-        resolves it perfectly — the function simply never asked."""
+        """Addressed `med-deepseek-v4-flash-max`, served `med-qwen3-max`: the
+        registry resolves the name of the fallback deployment."""
         fake = FakeOpenAI([_openai_resp("hello", model="med-qwen3-max", headers=_FALLBACK_HEADERS)])
         result = self._client(fake).complete(system="s", user_content="u")
         assert result.model == "qwen/qwen3-max"
@@ -2565,7 +2484,7 @@ models:
 
 
 class TestFallbackEntryAlert:
-    """Entering a fallback episode publishes ONE alert (alpha-engine-config-I13940)."""
+    """Entering a fallback episode publishes ONE alert."""
 
     SPEC = TestServerSideFallbackIsVisibleAndPriceable.SPEC
 
@@ -2666,16 +2585,12 @@ class TestFallbackEntryAlert:
 
 
 class TestDLPVerdictReachesTheArtifact:
-    """The DLP scan's OUTCOME must be observable (alpha-engine-config-I10001).
+    """The DLP scan's OUTCOME must be observable.
 
-    `krepis.session_dlp` is the in-process DLP tier — the only control on
-    paths that cannot reach the localhost egress proxy (Lambda, spot boxes).
-    Its scan mechanics were sound; its outcome reached nothing. A process with
-    `KREPIS_DLP_DISABLED=1` returned from `_dlp_scan_request` with no log, no
-    counter and no field, indistinguishable on every surface from one scanning
-    cleanly; the OK verdict logged at DEBUG, which `setup_logging`'s INFO pin
-    makes unreachable in every deployed environment. Principle 7: a component
-    emitting nothing is not healthy, it is unobserved.
+    `krepis.session_dlp` is the in-process DLP tier, the only control on
+    paths that cannot reach the localhost egress proxy (Lambda, spot boxes). A
+    process with `KREPIS_DLP_DISABLED=1` must be distinguishable from one that
+    scans cleanly, at a log level that `setup_logging` lets through.
     """
 
     @pytest.fixture(autouse=True)
@@ -2712,9 +2627,8 @@ class TestDLPVerdictReachesTheArtifact:
     # ── a clean scan is observable ───────────────────────────────────────
 
     def test_clean_scan_is_recorded_on_the_result(self, monkeypatch):
-        """The laptop cannot run a real gitleaks scan (`/opt/llm-routing`
-        does not exist — alpha-engine-config-I7913), so the scanner is
-        injected rather than invoked. `check_request` is patched on
+        """A machine without the gitleaks ruleset cannot run a real scan, so the
+        scanner is injected rather than invoked. `check_request` is patched on
         `krepis.llm`, which is where the name is bound."""
         monkeypatch.delenv("KREPIS_DLP_DISABLED", raising=False)
         monkeypatch.setattr(
@@ -2846,12 +2760,9 @@ class TestDLPVerdictReachesTheArtifact:
         """What the snapshot-and-clear in `_finalize_result` is actually for.
 
         Every public method scans today, so a stale verdict cannot survive the
-        current call's scan overwriting it — the reset is invisible while that
-        holds. A future return path that does NOT scan is precisely the
-        `dropped_params` defect (alpha-engine-config-I7232): a field that reads
-        as a fact about THIS call while describing an earlier one. Simulated
-        here by neutralising the scan on the second call, which is the only way
-        to hold the property under test rather than under coincidence.
+        current call's scan overwriting it. A future return path that does NOT
+        scan would report an earlier call's verdict as this one's. Simulated
+        here by neutralising the scan on the second call.
         """
         monkeypatch.delenv("KREPIS_DLP_DISABLED", raising=False)
         monkeypatch.setattr(

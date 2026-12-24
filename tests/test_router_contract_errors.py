@@ -1,18 +1,14 @@
 """A 4xx refusal must fail fast; only availability may consume a fallback.
 
-alpha-engine-config-I7904. Two things are asserted here that nothing asserted
-before:
-
-* the **classification** — which failures are permanent contract errors and
+* the **classification**: which failures are permanent contract errors and
   which stay in the availability class, including the 4xx codes that are
   availability after all;
-* the **negative control** — a champion that returns a real ``400`` fails with
+* the **negative control**: a champion that returns a real ``400`` fails with
   ITS OWN message and the fallback chain is never entered, while a champion
-  that returns a ``503`` still fails over exactly as it always did.
+  that returns a ``503`` still fails over.
 
-A classification that has never been observed classifying is unproven, so the
-negative control drives the real ``litellm.Router`` object krepis builds, at
-the real seam, and spies on litellm's own fallback entry point.
+The negative control drives the real ``litellm.Router`` object krepis builds,
+and spies on litellm's own fallback entry point.
 """
 
 from __future__ import annotations
@@ -30,10 +26,8 @@ from krepis.llm_errors import (
     split_fallback_noise,
 )
 
-#: The message litellm actually surfaced, verbatim, on the run that produced
-#: alpha-engine-config-I7904. Kept as a literal: the whole defect is that the
-#: LAST clause is the one a reader takes away, and a paraphrase would lose the
-#: shape that makes it misleading.
+#: A message as litellm surfaces it, verbatim. Kept as a literal: the LAST
+#: clause is the one a reader takes away, and it is misleading.
 I7904_SURFACED = (
     "litellm.BadRequestError: OpenAIException - Thinking mode does not support "
     "this tool_choice.\n"
@@ -182,9 +176,9 @@ class TestTheNegativeControl:
         assert "Thinking mode does not support this tool_choice" in str(outcome)
 
     def test_a_503_from_the_champion_still_consumes_the_fallback(self, monkeypatch):
-        """The positive control. The fix must narrow the fallback layer, not
-        disable it — a change that made every failure fail fast would pass the
-        test above and delete the fleet's whole degradation story."""
+        """The positive control: only contract errors fail fast. A change that
+        made every failure fail fast would pass the test above and delete the
+        whole degradation path."""
         router = _router_with_a_chain()
         outcome, entered = _drive(router, _StatusError(503, "upstream overloaded"), monkeypatch)
         assert outcome == "FELL-BACK", outcome

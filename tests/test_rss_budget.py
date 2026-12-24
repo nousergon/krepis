@@ -1,10 +1,9 @@
-"""Tests for the per-stage peak-RSS budget (alpha-engine-config-I7260).
+"""Tests for the per-stage peak-RSS budget.
 
-Contract, not values, wherever a value is a declared knob: the thresholds are
-initial values expected to move once surviving-run readings exist, so the tests
-assert the BAND STRUCTURE (hard floor below warn floor, trend fires
-independently of the latest reading, absence is never green) rather than
-pinning 0.15/0.30 in a way that would make the re-derivation a test rewrite.
+Contract, not values, wherever a value is a declared knob: the tests assert the
+BAND STRUCTURE (hard floor below warn floor, trend fires independently of the
+latest reading, absence is never green) rather than pinning 0.15/0.30, so that
+changing a threshold is not a test rewrite.
 """
 
 from __future__ import annotations
@@ -49,10 +48,9 @@ def test_infrastructure_steps_do_not_publish(step):
 
 
 def test_preflight_only_is_excluded_so_the_daily_sweep_cannot_manufacture_headroom():
-    """The daily all-stage sweep (I7249) drives every launcher with
-    --preflight-only against a smoke workload. Publishing those readings would
-    flood every row with rosy headroom from a workload that never touches the
-    ~900-ticker universe."""
+    """A run with --preflight-only drives every launcher against a smoke
+    workload. Publishing those readings would flood every row with headroom
+    from a workload that never does the real work."""
     assert rb.is_publishable_step("preflight-only") is False
 
 
@@ -160,8 +158,7 @@ def test_comfortable_headroom_is_ok():
 
 
 def test_the_warn_band_fires_before_the_hard_floor():
-    """The induction the issue asks for: walking a stage down toward the wall
-    must produce attention BEFORE error."""
+    """Walking a stage down toward the wall must produce attention BEFORE error."""
     warn, _ = rb.classify(
         _reading(headroom=(rb.HARD_HEADROOM_FLOOR + rb.WARN_HEADROOM_FLOOR) / 2), []
     )
@@ -171,7 +168,7 @@ def test_the_warn_band_fires_before_the_hard_floor():
 
 
 def test_a_declining_trend_warns_even_when_this_run_cleared_the_floor():
-    """Alarm on the trend, not on the kill (sf-pipeline-policy §1.2)."""
+    """Alarm on the trend, not on the kill."""
     history = [{"headroom": h} for h in (0.28, 0.26, 0.24)]
     status, summary = rb.classify(_reading(headroom=0.45), history)
     assert status == rb.ENVELOPE_ATTENTION
@@ -189,8 +186,7 @@ def test_a_trend_is_never_fabricated_from_too_few_points():
 
 
 def test_no_reading_is_attention_not_ok():
-    """principles.md §2.7 — a stage with no reading is unobserved, not
-    healthy."""
+    """A stage with no reading is unobserved, not healthy."""
     status, summary = rb.classify(None, [])
     assert status == rb.ENVELOPE_ATTENTION
     assert "UNOBSERVED" in summary
@@ -315,14 +311,13 @@ def test_an_unmeasured_run_does_not_erase_a_measured_reading_from_the_same_box()
     assert after["peak_rss_kb"] == measured["peak_rss_kb"]
 
 
-# ── A kept peak beside an unobserved step is a lower bound (I11486) ──────────
+# ── A kept peak beside an unobserved step is a lower bound ───────────────────
 
 
 def test_an_unobserved_workload_never_renders_an_earlier_steps_peak_as_ok():
-    """The 2026-09-23 rehearsal: `phase1`'s sentinel was lost and the row
-    showed the 0.06 GiB `gitleaks-dlp` scan that ran before it as an `ok`
-    stage peak. The earlier reading is kept (it is a fact) but only as a
-    lower bound, and the row is not a pass."""
+    """When one step's sentinel is lost, the peak of an earlier, smaller step on
+    the same box is kept (it is a fact) but only as a lower bound, and the row
+    is not a pass."""
     earlier = rb.build_envelope(
         stage="data-phase1",
         step="some-earlier-step",
