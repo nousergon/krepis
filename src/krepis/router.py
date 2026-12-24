@@ -2616,29 +2616,6 @@ def group_for_tier(tier: str) -> str:
         ) from None
 
 
-def resolve_tier_structured(
-    tier: str,
-    *,
-    exec_context: str | None = None,
-    wire: str = DEFAULT_WIRE,
-    requires: tuple[str, ...] = (),
-) -> dict:
-    """Resolve a complexity *tier* to a full routing decision.
-
-    Exactly :func:`resolve_group_structured` on :func:`group_for_tier`'s
-    answer, and it is the supported entry point for any consumer that thinks
-    in complexity tiers. It FAILS CLOSED (model-router-policy R20): an
-    unresolvable tier raises, and there is deliberately no hardcoded model
-    ladder behind it to fall through to.
-    """
-    return resolve_group_structured(
-        group_for_tier(tier),
-        exec_context=exec_context,
-        wire=wire,
-        requires=requires,
-    )
-
-
 def resolve_tier_spec(
     tier: str,
     *,
@@ -2660,38 +2637,6 @@ def resolve_tier_spec(
         structured_outputs=structured_outputs,
         requires=requires,
     )
-
-
-def reasoning_params(route: dict) -> dict | None:
-    """The registry's declared reasoning params for a resolved *route*.
-
-    Returns the registry's own ``params.reasoning`` mapping (e.g.
-    ``{"effort": "max"}``) or ``None`` when the served entry declares no
-    reasoning configuration — which is how the registry says "thinking off".
-
-    This exists so a consumer that must render reasoning settings into a
-    subprocess environment or a request body reads them from the registry
-    instead of keeping a per-tier thinking/effort table beside its model
-    table. Both of the tables this replaces carried one.
-
-    Raises
-    ------
-    RuntimeError
-        *route* carries a ``schema_version`` this function was not written
-        against. Consumers MUST branch on schema_version rather than probing
-        for fields, so reading an unknown one refuses rather than guessing.
-    """
-    version = route.get("schema_version")
-    if version != RESOLVE_SCHEMA_VERSION:
-        raise RuntimeError(
-            f"reasoning_params() understands resolve schema_version "
-            f"{RESOLVE_SCHEMA_VERSION}, got {version!r}. Refusing to guess "
-            f"field meanings on an unknown contract version."
-        )
-    params = route.get("params") or {}
-    reasoning = params.get("reasoning")
-    return dict(reasoning) if reasoning else None
-
 
 
 # ── Thinking levels (krepis.thinking) ────────────────────────────────────

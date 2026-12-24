@@ -1,8 +1,7 @@
 """Complexity tier → registry model group is ONE mapping, in krepis.
 
-Three properties: the map names GROUPS and never models, an unknown tier
-REFUSES instead of defaulting, and reasoning settings come from the registry
-rather than from a second per-tier table.
+Two properties: the map names GROUPS and never models, and an unknown tier
+REFUSES instead of defaulting.
 """
 
 from __future__ import annotations
@@ -53,54 +52,7 @@ class TestTierGroupMap:
             router.group_for_tier(bad)
 
 
-class TestReasoningParams:
-    def test_reads_the_registrys_own_reasoning_block(self):
-        route = {"schema_version": router.RESOLVE_SCHEMA_VERSION,
-                 "params": {"reasoning": {"effort": "max"}}}
-        assert router.reasoning_params(route) == {"effort": "max"}
-
-    def test_absent_reasoning_is_how_the_registry_says_thinking_off(self):
-        route = {"schema_version": router.RESOLVE_SCHEMA_VERSION,
-                 "params": {"reasoning": None}}
-        assert router.reasoning_params(route) is None
-        assert router.reasoning_params(
-            {"schema_version": router.RESOLVE_SCHEMA_VERSION, "params": {}}
-        ) is None
-
-    def test_returns_a_copy_so_a_consumer_cannot_mutate_the_route(self):
-        route = {"schema_version": router.RESOLVE_SCHEMA_VERSION,
-                 "params": {"reasoning": {"effort": "max"}}}
-        router.reasoning_params(route)["effort"] = "low"
-        assert route["params"]["reasoning"] == {"effort": "max"}
-
-    def test_unknown_schema_version_refuses_rather_than_probing(self):
-        with pytest.raises(RuntimeError) as exc:
-            router.reasoning_params({"schema_version": 99, "params": {}})
-        assert "schema_version" in str(exc.value)
-
-
 class TestTierResolutionDelegates:
-    def test_resolve_tier_structured_resolves_the_mapped_group(self, monkeypatch):
-        seen = {}
-
-        def fake(group, *, exec_context=None, wire=None, requires=()):
-            seen.update(group=group, exec_context=exec_context, requires=requires)
-            return {"schema_version": router.RESOLVE_SCHEMA_VERSION}
-
-        monkeypatch.setattr(router, "resolve_group_structured", fake)
-        router.resolve_tier_structured("mid", exec_context="ec2")
-        assert seen["group"] == "med"
-        assert seen["exec_context"] == "ec2"
-
-    def test_resolve_tier_structured_fails_closed_on_a_bad_tier(self, monkeypatch):
-        """No hardcoded model ladder behind it to fall through to."""
-        def fake(*a, **k):  # pragma: no cover - must never be reached
-            raise AssertionError("resolution attempted for an unknown tier")
-
-        monkeypatch.setattr(router, "resolve_group_structured", fake)
-        with pytest.raises(ValueError):
-            router.resolve_tier_structured("nope")
-
     def test_resolve_tier_spec_delegates_to_resolve_group_spec(self, monkeypatch):
         seen = {}
 

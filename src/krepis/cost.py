@@ -633,61 +633,6 @@ class _OpenAICompletionLike(Protocol):
     usage: _OpenAIUsageLike | None
 
 
-def metadata_from_claude_code_result(
-    result: dict[str, Any],
-    *,
-    model_name: str,
-    provider: str,
-    trust_reported_cost: bool = False,
-) -> ModelMetadata:
-    """Map a ``claude -p --output-format json`` result onto a :class:`ModelMetadata`.
-
-    ``model_name`` and ``provider`` are what the CLI was routed to. The CLI is a
-    harness that can talk to any provider, and its result does not say which one
-    served the run.
-
-    ``modelUsage`` is summed when it is present, because one run can use several
-    models and the top-level ``usage`` can then cover only the main one.
-
-    The CLI computes ``total_cost_usd`` from Anthropic's list prices, so the
-    figure is wrong for another provider's model and notional on a subscription.
-    Set ``trust_reported_cost=True`` only for Anthropic on a pay-per-token key.
-    """
-    usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
-
-    per_model = result.get("modelUsage")
-    if isinstance(per_model, dict) and per_model:
-        totals: dict[str, int] = {}
-        for entry in per_model.values():
-            if not isinstance(entry, dict):
-                continue
-            for field in (
-                "input_tokens",
-                "output_tokens",
-                "cache_creation_input_tokens",
-                "cache_read_input_tokens",
-            ):
-                totals[field] = totals.get(field, 0) + int(entry.get(field) or 0)
-        if totals:
-            usage = totals
-
-    reported_cost = result.get("total_cost_usd") if trust_reported_cost else None
-
-    return ModelMetadata(
-        model_name=model_name,
-        provider=provider,
-        input_tokens=int(usage.get("input_tokens") or 0),
-        output_tokens=int(usage.get("output_tokens") or 0),
-        cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0),
-        cache_create_tokens=int(usage.get("cache_creation_input_tokens") or 0),
-        # prompt_cache_miss_tokens stays 0 ("not reported"): the CLI does not
-        # give a miss count.
-        provider_reported_cost_usd=(
-            float(reported_cost) if reported_cost is not None else None
-        ),
-    )
-
-
 def metadata_from_openai_completion(
     resp: _OpenAICompletionLike,
     *,
