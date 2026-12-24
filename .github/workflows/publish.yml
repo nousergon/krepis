@@ -81,12 +81,8 @@ jobs:
         with:
           skip-existing: true  # a second attempt after an upload that did succeed
 
-  # Attaches the hash locks that hosts install from (`nousergon_lib.host_deploy`, lock_asset) to the
-  # version's GitHub release. A lock that is published is never replaced: a host pins its digest.
-  # A run that fails or is killed publishes nothing, and the next push to main tries again while the
-  # version is still the newest.
   locks:
-    name: Attach host locks to the release
+    name: Attach the host locks to the release
     needs: [build, tag, publish]
     # Also when this run had nothing to publish: an earlier run may have stopped before the locks.
     if: ${{ !cancelled() && !failure() && needs.build.result == 'success' }}
@@ -94,44 +90,12 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
-    env:
-      GH_REPO: ${{ github.repository }}
-      VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - name: Check whether this release already has its locks
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select((.draft | not) and any(.assets[]; .name | endswith("-host.lock"))) | .tag_name')
-          if grep -qxF "v$VERSION" <<< "$tags"; then echo "exists=true"; else echo "exists=false"; fi | tee -a "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-        if: steps.release.outputs.exists == 'false'
+      - uses: nousergon/nousergon-lib/.github/actions/host-locks@6440177d6292554e044552c01d6bdd06c0567075
         with:
-          ref: refs/tags/v${{ needs.build.outputs.version }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
-        if: steps.release.outputs.exists == 'false'
-        with:
-          python-version: "3.12"
-      # This step runs what the locks install, so it gets no token.
-      - name: Compile and install the locks
-        if: steps.release.outputs.exists == 'false'
-        run: |
-          set -euo pipefail
-          if [ ! -d locks ]; then echo "::notice::v$VERSION is older than the host locks and gets none"; exit 0; fi
-          python -m pip install --quiet uv==0.11.32
-          scripts/host_locks.sh "==$VERSION" dist
-          (cd dist && sha256sum -- *-host.lock) | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Release the locks
-        if: steps.release.outputs.exists == 'false' && hashFiles('dist/*-host.lock') != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # With its assets, a release is created as a draft and shown only once they are all uploaded.
-          gh release create "v$VERSION" dist/*-host.lock --verify-tag --title "v$VERSION" --generate-notes
+          package: krepis
+          version: ${{ needs.build.outputs.version }}
+          verify: router/bin/litellm --version
 
   notify-main-failure:
     needs: [build, tag, publish, locks]
