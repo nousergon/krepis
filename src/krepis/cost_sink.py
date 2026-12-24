@@ -50,7 +50,6 @@ default is ``None`` and a public consumer pays nothing.
 from __future__ import annotations
 
 import atexit
-import functools
 import json
 import logging
 import os
@@ -58,6 +57,7 @@ import threading
 import uuid
 from collections import defaultdict
 from typing import Any, Callable, Optional, cast
+from krepis._process_default import ProcessDefault
 from krepis._sink_identity import new_writer_id
 from krepis import s3_surface
 
@@ -89,9 +89,7 @@ S3_SURFACE = (
     s3_surface.from_env_var(PREFIX_ENV_VAR, s3_surface.MODE_READWRITE),
 )
 
-_DEFAULT_SINK: "Optional[S3JsonlCostSink]" = None
-_DEFAULT_SINK_KEY: "Optional[tuple[str, str, str]]" = None
-_DEFAULT_SINK_LOCK = threading.Lock()
+_DEFAULT = ProcessDefault["S3JsonlCostSink"](lambda sink: sink.flush())
 
 
 class CostSinkConfigError(ValueError):
@@ -414,44 +412,25 @@ def default_sink_from_env(
     exports ``KREPIS_RUN_ID`` gets its own join key and one that does not
     still gets a stable per-process id.
     """
-    bucket = os.environ.get(BUCKET_ENV_VAR, "").strip()
-    prefix = os.environ.get(PREFIX_ENV_VAR, "").strip()
-    if not bucket and not prefix:
+    configured = _DEFAULT.environment(
+        BUCKET_ENV_VAR, PREFIX_ENV_VAR, CostSinkConfigError,
+        kind="cost", verb="emit", disable="cost emission",
+    )
+    if configured is None:
         return None
-    if not bucket or not prefix:
-        missing = BUCKET_ENV_VAR if not bucket else PREFIX_ENV_VAR
-        present = PREFIX_ENV_VAR if not bucket else BUCKET_ENV_VAR
-        raise CostSinkConfigError(
-            f"{present} is set but {missing} is not. The default cost sink "
-            f"needs both; a half-configured environment would emit nothing "
-            f"while looking exactly like one that was never configured. Set "
-            f"{missing}, or unset {present} to disable cost emission "
-            f"deliberately."
-        )
-
-    # The declared run id, NOT the resolved one: resolve_run_id() mints a
-    # fresh random value on every call when KREPIS_RUN_ID is unset, so
-    # keying on it would rebuild the sink — and therefore the buffer — per
-    # client, which is exactly the one-PUT-per-call shape this class exists
-    # to avoid.
+    bucket, prefix = configured
+    # Cache the declared run id: resolving an unset id mints a fresh value.
     key = (bucket, prefix, os.environ.get("KREPIS_RUN_ID", "").strip())
-    global _DEFAULT_SINK, _DEFAULT_SINK_KEY
-    with _DEFAULT_SINK_LOCK:
-        if _DEFAULT_SINK is None or _DEFAULT_SINK_KEY != key:
-            run_id = resolve_run_id()
-            _DEFAULT_SINK = S3JsonlCostSink(
-                bucket=bucket,
-                prefix=prefix,
-                run_id=run_id,
-                s3_client=s3_client,
-                register_atexit=True,
-            )
-            _DEFAULT_SINK_KEY = key
-            logger.info(
-                "cost sink: process default active -> s3://%s/%s (run_id=%s)",
-                bucket, prefix, run_id,
-            )
-        return _DEFAULT_SINK
+    return _DEFAULT.get(
+        key, lambda: S3JsonlCostSink(
+            bucket=bucket, prefix=prefix, run_id=resolve_run_id(),
+            s3_client=s3_client, register_atexit=True,
+        ),
+        lambda sink: logger.info(
+            "cost sink: process default active -> s3://%s/%s (run_id=%s)",
+            bucket, prefix, sink.run_id,
+        ),
+    )
 
 
 def flush_default_sink() -> int:
@@ -479,11 +458,7 @@ def flush_default_sink() -> int:
     swallows and counts its own failures, on the principle that a telemetry
     fault must not take down the work it was measuring.
     """
-    with _DEFAULT_SINK_LOCK:
-        sink = _DEFAULT_SINK
-    if sink is None:
-        return 0
-    return sink.flush()
+    return _DEFAULT.flush()
 
 
 def flush_cost_on_exit(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -520,35 +495,18 @@ def flush_cost_on_exit(func: Callable[..., Any]) -> Callable[..., Any]:
         def handler(event, context):
             ...
     """
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return func(*args, **kwargs)
-        finally:
-            try:
-                with _DEFAULT_SINK_LOCK:
-                    sink = _DEFAULT_SINK
-                if sink is None:
-                    logger.debug(
-                        "cost sink: no process-default sink configured — "
-                        "nothing to flush on handler exit"
-                    )
-                else:
-                    n = sink.flush()
-                    logger.info(
-                        "cost sink: flushed %d object(s) on handler exit "
-                        "(flush_errors=%d, records_dropped=%d)",
-                        n, sink.flush_errors, sink.records_dropped,
-                    )
-            except Exception:  # noqa: BLE001 — telemetry never fails the work
-                logger.exception("cost sink: flush on handler exit failed")
-
-    return wrapper
+    return _DEFAULT.flush_on_exit(
+        func, logger=logger,
+        absent='cost sink: no process-default sink configured — nothing to flush on handler exit',
+        failed='cost sink: flush on handler exit failed',
+        log_flushed=lambda sink, n: logger.info(
+            "cost sink: flushed %d object(s) on handler exit "
+            "(flush_errors=%d, records_dropped=%d)",
+            n, sink.flush_errors, sink.records_dropped,
+        ),
+    )
 
 
 def reset_default_sink_for_tests() -> None:
     """Drop the memoized process default. Tests only."""
-    global _DEFAULT_SINK, _DEFAULT_SINK_KEY
-    with _DEFAULT_SINK_LOCK:
-        _DEFAULT_SINK = None
-        _DEFAULT_SINK_KEY = None
+    _DEFAULT.reset()
