@@ -28,8 +28,9 @@ Grading is fixed logic (:func:`grade_text`), never a model: the prompt has one
 correct answer, and the reply must contain it. Thinking is recorded as
 ``observed`` (reasoning tokens reported), ``not_observed`` or ``not_declared``;
 a declared model whose thinking is never observed is reported, not failed,
-because an adaptive model may answer a small arithmetic question without
-reasoning, and a missing count means unknown, never healthy.
+and a missing count means unknown, never healthy. A second question is put to a
+declared model only when every graded call passed without showing thinking: it
+exercises thinking while not counting for the grade.
 
 Outcomes: ``ok``, ``fail`` (a named reason), ``unavailable`` (the route or CLI
 could not be reached from here, or the provider refused every call for want of
@@ -65,6 +66,8 @@ __all__ = [
     "CHECK_ID",
     "PROMPT_SYSTEM",
     "PROMPT_USER",
+    "STEPS_SYSTEM",
+    "STEPS_USER",
     "EXPECTED",
     "REASONS",
     "ProbeResult",
@@ -81,6 +84,10 @@ __all__ = [
 CHECK_ID = "router-model-probe"
 PROMPT_SYSTEM = "You are a calculator. Reply with only the final number."
 PROMPT_USER = "What is 17 multiplied by 23?"
+#: The follow-up question, asked only where thinking was declared and never seen.
+#: Its answer is 401, but the probe does not grade it: it is asked for the thinking.
+STEPS_SYSTEM = "Reply with only the final number."
+STEPS_USER = "How many integers from 1 to 2000 are divisible by 6 or 10 but not by 15?"
 EXPECTED = "391"
 #: Agent CLI wall-clock bound per probe, seconds.
 AGENT_DEADLINE_S = 300.0
@@ -206,14 +213,21 @@ def error_reason(exc: BaseException) -> Tuple[str, str]:
     return "call_failed", type(exc).__name__
 
 
-def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, object]:
-    """One completion; a dict describing it, with ``status``/``reason``."""
+def _one_call(client: Completer, *, stream: bool, max_tokens: int,
+              system: str = PROMPT_SYSTEM, question: str = PROMPT_USER,
+              grade: bool = True) -> Dict[str, object]:
+    """One completion; a dict describing it, with ``status``/``reason``.
+
+    The defaults are the graded question every caller asks. The follow-up passes
+    its own *system* and *question*, ``grade=False`` and ``question='steps'`` so
+    its record is told apart from the graded ones.
+    """
     from .llm import BudgetExhaustedError, NullChoicesError, StreamIdleTimeoutError, StreamTotalTimeoutError
 
     started = time.monotonic()
     try:
         result = client.complete(
-            system=PROMPT_SYSTEM, user_content=PROMPT_USER, max_tokens=max_tokens,
+            system=system, user_content=question, max_tokens=max_tokens,
             cache_system=False, stream=stream)
     except Exception as exc:  # noqa: BLE001 - every failure is a graded outcome
         reason, name = error_reason(exc)
@@ -224,16 +238,33 @@ def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, 
         # A status or a judged stream is an answer; an import, configuration or connection error is not.
         measured = isinstance(status, int) or isinstance(
             exc, (BudgetExhaustedError, NullChoicesError, StreamIdleTimeoutError, StreamTotalTimeoutError))
-        return {**diagnostic, "measured": measured, "stream": stream, "status": "fail", "reason": reason,
-                "error": name, "elapsed_ms": int((time.monotonic() - started) * 1000)}
+        record: Dict[str, object] = {**diagnostic, "measured": measured, "stream": stream, "status": "fail",
+                                     "reason": reason, "error": name,
+                                     "elapsed_ms": int((time.monotonic() - started) * 1000)}
+        if not grade:
+            # A follow-up that raised is not scored: its only extra text is the fixed reason.
+            record.update(status="ok", detail="steps: " + reason, question="steps")
+        return record
     usage = result.usage
-    status, reason = grade_text(result.text)
-    return {"measured": True, "stream": stream, "status": status, "reason": reason,
-            "thinking_level": result.thinking_level,
-            "output_tokens": int(usage.output_tokens or 0),
-            "reasoning_tokens": int(usage.reasoning_tokens or 0),
-            "usage_unknown": usage_unreported(usage),
-            "elapsed_ms": int((time.monotonic() - started) * 1000)}
+    text = result.text or ""
+    output_tokens = int(usage.output_tokens or 0)
+    reasoning_tokens = int(usage.reasoning_tokens or 0)
+    if grade:
+        status, reason = grade_text(text)
+    else:
+        # The follow-up is never graded, whatever it answered; only its thinking is read.
+        status, reason = "ok", None
+    record = {"measured": True, "stream": stream, "status": status, "reason": reason,
+              "thinking_level": result.thinking_level,
+              "output_tokens": output_tokens,
+              "reasoning_tokens": reasoning_tokens,
+              "usage_unknown": usage_unreported(usage),
+              # Reasoning tokens, or output well beyond the text, is thinking.
+              "thinking_evidence": reasoning_tokens > 0 or output_tokens > len(text.encode("utf-8")) + 16,
+              "elapsed_ms": int((time.monotonic() - started) * 1000)}
+    if not grade:
+        record["question"] = "steps"
+    return record
 
 
 def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context: str,
@@ -274,16 +305,38 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
     modes = [False, True] if declared is not None and spec.supports_streaming else [False]
     out.calls = [_one_call(client, stream=mode, max_tokens=max_tokens) for mode in modes]
     out.thinking_level = next((str(c["thinking_level"]) for c in out.calls if c.get("thinking_level")), None)
-    if declared is not None:
-        observed = any(cast(int, c.get("reasoning_tokens", 0) or 0) > 0 for c in out.calls)
-        out.thinking = "observed" if observed else "not_observed"
-    failed = [c for c in out.calls if c["status"] != "ok"]
+    graded = list(out.calls)
+    failed = [c for c in graded if c["status"] != "ok"]
     if failed:
         # An account out of credit is a known external state, not a defect of the route.
         out.status = "unavailable" if all(c["reason"] == "payment_required" for c in failed) else "fail"
         out.reason = str(failed[0]["reason"])
         out.detail = ", ".join(_call_detail(c) for c in failed)
+    if declared is not None:
+        observed = any(_shows_thinking(c) for c in graded)
+        if not failed and not observed:
+            # Status and reason are settled above; this call may only change the thinking.
+            out.calls.append(_follow_up(client, stream=False, max_tokens=max_tokens))
+            observed = any(_shows_thinking(c) for c in out.calls)
+        out.thinking = "observed" if observed else "not_observed"
     return out
+
+
+def _shows_thinking(call: Mapping[str, object]) -> bool:
+    """Whether one recorded call carries thinking evidence, by tokens or by raw output."""
+    return call.get("thinking_evidence") is True
+
+
+def _follow_up(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, object]:
+    """The one extra buffered call that asks whether a quiet model can think at all.
+
+    It never changes the model's status or reason: a wrong answer, an empty one
+    and an exception are all recorded as ``ok``, and an exception's detail is the
+    fixed reason from :func:`error_reason`, never provider text. Unknown usage
+    stays unknown rather than becoming an invented zero.
+    """
+    return _one_call(client, stream=stream, max_tokens=max_tokens, system=STEPS_SYSTEM,
+                     question=STEPS_USER, grade=False)
 
 
 def _call_detail(call: Mapping[str, object]) -> str:
