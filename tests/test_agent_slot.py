@@ -985,8 +985,8 @@ def test_prose_failure_names_which_rule_tripped(reply, code):
     assert scored["style"] == ["prose"] and scored["reasons"] == [code]
 
 
-def test_failed_case_log_line_names_the_rule_and_shows_the_reply_excerpt(capsys):
-    """A failed bench case must be traceable from its log line without rerunning the bench."""
+def test_a_wording_miss_logs_its_rule_but_never_the_reply(capsys):
+    """A passing case with a wording miss is traced by its rule code; its reply stays out of the journal."""
     prompts = (reply_check.Prompt("rules", "Hello", "talk"),)
     events = [{"event_id": "slot-abc-dm-rules", "kind": "dm", "text": "Hello"}]
     reply = "Status: " + "x" * 400
@@ -1270,6 +1270,10 @@ def test_the_style_trend_counts_only_graded_benches_and_a_reused_verdict_leaves_
     monkeypatch.setattr(slot, "reusable", lambda *a, **k: True)
     reused = slot.slot_run(now=datetime(2026, 1, 1, 0, 9, tzinfo=timezone.utc), **args)
     assert reused["style_trend"] == [1, 2, 3, 4]
+    # A reuse that writes a new record (here a new runner version) still leaves the trend as it was.
+    monkeypatch.setattr(slot, "runner_version", lambda: "next")
+    rewritten = slot.slot_run(now=datetime(2026, 1, 1, 0, 10, tzinfo=timezone.utc), **args)
+    assert not rewritten.get("unchanged") and rewritten["style_trend"] == [1, 2, 3, 4]
 
 
 @pytest.mark.parametrize(("dm", "mention", "agrees"), [
