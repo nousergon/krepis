@@ -11,7 +11,8 @@ This module makes the call there, so no caller re-implements the wire rules:
   line: the only ceiling is the credit tranche the proxy reserves against.
 - **Refusal at zero.** :func:`send` reads the proxy's health document first and
   sends nothing unless the credit route is ``api``, unexpired and above the
-  retained reserve.
+  retained reserve. A refused connection after that health read is also a
+  certain refusal: nothing was sent.
 - **One attempt.** No ambient forward proxy, redirect, retry or endpoint
   fallback: an uncertain charge is the proxy ledger's to reconcile, never
   something a caller re-sends.
@@ -40,6 +41,9 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 Json = Dict[str, object]
+
+#: Words a reason carries when no request left the host, which callers match.
+NOTHING_SENT = "nothing sent"
 
 #: Stop reasons that are a complete, billed answer. ``max_tokens`` is a complete answer cut at
 #: the output bound: the caller decides what it means for its task.
@@ -203,10 +207,10 @@ def check(route: Mapping[str, object], *, reserve_microusd: int, timeout: float 
         with opener(endpoint(route)["health_url"], timeout) as response:
             health = _read_json(response)
     except (OSError, CreditRefusal):
-        raise CreditRefusal("credit proxy health unreadable; nothing sent") from None
+        raise CreditRefusal(f"credit proxy health unreadable; {NOTHING_SENT}") from None
     if health.get("credit_upstream_retry_allowed") is not False or not credit_open(
             health.get("credit_budget"), reserve_microusd=reserve_microusd):
-        raise CreditRefusal("credit is closed or at its reserve; nothing sent")
+        raise CreditRefusal(f"credit is closed or at its reserve; {NOTHING_SENT}")
 
 
 def send(route: Mapping[str, object], body: Mapping[str, object], *, reserve_microusd: int,
@@ -228,6 +232,10 @@ def send(route: Mapping[str, object], body: Mapping[str, object], *, reserve_mic
             result = _read_json(response)
     except urllib.error.HTTPError as exc:
         raise proxy_refusal(exc) from None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, ConnectionRefusedError):
+            raise CreditRefusal(f"credit proxy refused the connection; {NOTHING_SENT}") from None
+        raise
     receipt = result.get("id")
     if result.get("model") != target["model"] or not isinstance(receipt, str) or not receipt:
         raise CreditRefusal("incomplete or unexpected provider receipt")
