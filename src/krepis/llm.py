@@ -1,31 +1,17 @@
-"""Provider-agnostic LLM client — the fleet's plug-and-play chokepoint.
+"""One LLM client over two transports.
 
-Generalization of the Think Tank's ratified pattern
-(``crucible-research/thinktank/client.py``) into a library-grade adapter:
-one call surface over two transports —
+- **anthropic**: the native Anthropic SDK, for its server-side ``web_search``
+  tool, ``cache_control`` prompt caching and forced-tool structured output.
+  Payloads are built by :mod:`krepis.anthropic_payload`.
+- **openai**: the OpenAI SDK pointed at any OpenAI-compatible ``base_url``.
+  Structured output uses strict ``response_format=json_schema`` where the model
+  supports it and falls back to instructions plus tolerant extraction.
 
-- **anthropic** — the native Anthropic SDK. Keeps every
-  Anthropic-specific capability the fleet relies on: the server-side
-  ``web_search`` tool, forced server-tool ``tool_choice``, ephemeral
-  ``cache_control`` prompt caching, and forced-tool structured outputs.
-  Payloads are built through :mod:`krepis.anthropic_payload`, so its
-  invariants (server-tool ⊥ assistant-prefill) are inherited.
-- **openai** — the OpenAI SDK pointed at any OpenAI-compatible
-  ``base_url``: OpenAI itself, OpenRouter (the fleet's open-source-model
-  aggregator), or a self-hosted vLLM endpoint. Structured outputs via
-  strict ``response_format=json_schema`` where supported, with a
-  JSON-instruction + tolerant-extraction fallback where not.
+The transport is configuration: a :class:`~krepis.llm_config.ModelSpec` from
+:func:`krepis.llm_config.resolve_model_spec`.
 
-Which transport runs is pure configuration — a :class:`~krepis.llm_config.ModelSpec`
-resolved from SSM/env via :func:`krepis.llm_config.resolve_model_spec` —
-so flipping a product between Anthropic, OpenAI, and open-source models
-is an ``aws ssm put-parameter``, never a code change.
-
-**No silent provider fallback.** A failed call on the configured
-provider raises (:exc:`LLMError`); a capability the configured transport
-cannot provide raises (:exc:`~krepis.llm_config.LLMConfigError`).
-Rollback is an operator flipping the config back — not the library
-guessing (``feedback_no_silent_fails``).
+There is no silent change of provider. A failed call raises :exc:`LLMError`, and a
+capability that the transport lacks raises :exc:`~krepis.llm_config.LLMConfigError`.
 """
 
 from __future__ import annotations
@@ -57,9 +43,7 @@ from krepis.llm_config import (
     ModelSpec,
 )
 from krepis.router import served_model_for_deployment
-# Only the prefix constant, so the router-edge failure message can name the
-# SSM parameter an operator has to look at. `krepis.secrets` imports boto3
-# lazily, so this costs nothing at import time.
+# Names the SSM parameter in the router-edge failure message.
 from krepis.secrets import SSM_PREFIX as _SSM_PREFIX
 from krepis.llm_search import (
     Citation,
@@ -95,13 +79,8 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-# One WARNING per process when DLP is administratively disabled, not one per
-# call: the condition is process-scoped (a single env var read by
-# `session_dlp.dlp_enabled`), so a per-call line would be pure volume and the
-# per-call record is the `dlp_verdict` field on each result instead.
-# Module-level rather than per-client because a consumer that rebuilds its
-# `LLMClient` per request — the documented pattern, so SSM flips are picked up
-# — would otherwise emit the "once" line on every call.
+# Module-level, not per client: a consumer may build a client per request, and
+# the condition belongs to the process. Each result records it in `dlp_verdict`.
 _DLP_DISABLED_WARNED = False
 
 
@@ -121,11 +100,8 @@ def _warn_dlp_disabled_once() -> None:
     )
 
 
-#: Alert-tier registry key for a fallback-engaged alert. The delivery tier is
-#: resolved from the registry by this source (``krepis.alert_tiers``), never
-#: from severity; a source with no row pages and is recorded as registry drift,
-#: so the row belongs in the registry's ``playbooks.yaml`` (a notify-silent or
-#: tracked-only class — serving from a fallback is degraded, not down).
+#: Alert source for a fallback-engaged alert. It needs a row in the alert-tier
+#: registry (``krepis.alert_tiers``); without one, the alert pages.
 FALLBACK_ALERT_SOURCE = "krepis.llm.fallback"
 
 def _fallback_cause(headers: Mapping[str, str], response_id: str) -> str:
@@ -199,113 +175,34 @@ def _check_fallback_transition(
 
 
 def _resolve_group_served_model(resp: Any, *, spec: Any) -> str:
-    """Return the real model that served a group-addressed call, or raise.
+    """Return the real model that served a call through a router, or raise.
 
-    ``spec.model`` on a group-addressed spec is a synthetic alias ("low" /
-    "med" / "high" / "ultra") that never appears in ``krepis.cost``'s price
-    cards and is never itself a billable model. When the router response's
-    ``model`` field comes back empty, or (for reasons not yet root-caused —
-    alpha-engine-config-I6543) equal to the alias itself, the previous code
-    silently substituted the alias as the served model. That value then
-    flowed into ``krepis.cost.load_default_pricing().get(served_model, ...)``
-    and, for THIS consumer, failed there — but the defect is here: an alias
-    is not a served model, in a Lambda whose cost lookup happens to succeed
-    to find a coincidentally-matching card, or logged to a manifest as the
-    served model, either would be silently wrong rather than loudly wrong.
+    ``spec.model`` can be a group alias ("low", "med") or a deployment name
+    (``{group}-{model}``). Neither has a price card, so neither may be returned
+    as the served model. A deployment name is resolved through the model
+    registry to its upstream model id.
 
-    Raising here surfaces the failure at its source with the diagnostic
-    payload (``_hidden_params``, when the transport is litellm's own Router
-    object) needed to root-cause why the field was unusable, instead of at
-    a downstream consumer with none of that context.
-
-    A served model of the qualified ``{group}-{mid}`` form — the deployment
-    naming the registry derivation produces as of 0.39.0 — is resolved
-    through the registry to the entry's upstream model identifier, so what
-    this returns is always a real, priceable model id, never a derived
-    deployment name. An unresolvable ``{group}-``-prefixed name raises:
-    it means the router served a deployment this consumer's registry does
-    not know (registry drift), and letting it flow would only move the
-    failure into the price-card lookup with less context.
-
-    **A response echoing a QUALIFIED DEPLOYMENT name is not masquerade.**
-    Since ``router.py``'s litellm_proxy route began emitting
-    ``deployment_id = _qualified_primary`` (config-I6543), a proxy-routed
-    consumer addresses ``med-deepseek-v4-flash-max`` on the wire, not the
-    bare group — and LiteLLM stamps the model AS ADDRESSED back onto the
-    response, so ``served_model == spec.model`` on every healthy call. The
-    addressing half of that fix shipped without the accounting half: this
-    function still assumed ``spec.model`` was always a bare group, so it
-    rejected every successful call. Measured cost: the Think Tank
-    challenger arm aborted with ``theses_written: 0`` and wrote no
-    challenger selection (2026-08-10 run ``b150c317eeef``; the arm's last
-    valid selection is 2026-07-31).
-
-    So when the echoed name resolves through the registry as a derived
-    deployment, this returns its upstream model — a real, priceable id, and
-    exactly what the caller asked to be served. Genuine masquerade still
-    raises: a bare group name ("med") is not a derived deployment name, so
-    it does not resolve and falls through to the error below.
+    Raises :exc:`~krepis.llm_config.LLMConfigError` when the response names no
+    model, echoes an alias whose primary is not known, or names a deployment
+    of this group that the local registry does not have.
     """
     served_model = getattr(resp, "model", "") or ""
     if served_model and served_model == spec.model and spec.group_primary_model:
-        # GROUP-ADDRESSED call, no fallback. The spec put a model GROUP on the
-        # wire (`ultra`, `ultra-cap-streaming`) because that is the only name
-        # litellm applies a fallback chain to, and litellm restamps the
-        # client-requested model onto every response THAT DID NOT FALL BACK —
-        # its own first documented exception is "if a fallback occurred,
-        # preserve the actual model used"
-        # (`litellm/proxy/common_request_processing.py::
-        # _override_openai_response_model`). So an echo of the group name is
-        # not an absence of information: it is the statement that the group's
-        # PRIMARY served the call, and the resolution already named which
-        # entry that is (alpha-engine-config-I10399).
-        #
-        # A fallback response does not reach here — its `model` differs from
-        # the group name and is returned verbatim below.
+        # LiteLLM echoes the requested group name exactly when no fallback
+        # occurred, so the group's primary served the call. A fallback response
+        # carries another name and is handled below.
         return spec.group_primary_model
     if served_model and served_model == spec.model and "-" in served_model:
-        # Deployment-addressed call: the caller named a concrete deployment
-        # and the router served it. Resolve to the billable upstream id.
-        # The REGISTRY licenses the pass — an echoed name that does not
-        # resolve is indistinguishable from the alias masquerade this
-        # function exists to reject, and still falls through to the raise.
-        # The ``"-" in`` precondition is what keeps a bare group name off
-        # the registry path entirely: groups are "low"/"med"/"high"/"ultra",
-        # and asking the registry about one turned the precise masquerade
-        # error into a FileNotFoundError wherever no registry is on disk
-        # (caught by this repo's own CI, which has none). An unreadable
-        # registry still propagates for a ``{group}-{mid}``-shaped name,
-        # exactly as the != branch below already lets it: a consumer
-        # holding such a name resolved it through a registry to begin with.
+        # The router served the deployment that was addressed. The "-" check
+        # keeps bare group names away from the registry, which may not exist
+        # on this host.
         upstream = served_model_for_deployment(served_model)
         if upstream:
             return upstream
     if served_model and served_model != spec.model:
-        # THE FALLBACK PATH. The predicate here is the GROUP prefix, not
-        # ``spec.model``'s own — `{group}-`, derived from the addressed
-        # deployment name, so it holds for both addressing forms:
-        #
-        #   spec.model = "med"                        -> group "med"  (pre-I6543)
-        #   spec.model = "med-deepseek-v4-flash-max"  -> group "med"  (post-I6543)
-        #
-        # It used to read ``served_model.startswith(f"{spec.model}-")``, which
-        # was written when ``spec.model`` was always a bare group and became
-        # UNSATISFIABLE the moment I6543 made it qualified: a fallback
-        # deployment ``med-qwen3-max`` does not start with
-        # ``med-deepseek-v4-flash-max-``, so every server-side fallback fell
-        # straight to the bare ``return`` and handed a DEPLOYMENT NAME back as
-        # the served model. Measured 2026-09-04 on v0.59.46: ``med-qwen3-max``
-        # carries no price card, ``recompute_cost`` raised, and
-        # ``_emit_cost_record`` swallowed it — so the call's cost row did not
-        # exist, precisely when a primary provider was failing and spend
-        # attribution mattered most (alpha-engine-config-I9995).
-        #
-        # Groups are single tokens ("low"/"med"/"high"/"ultra") and deployment
-        # names are ``{group}-{mid}``, so the group is the first ``-``-delimited
-        # segment. A real upstream model reported directly by the router
-        # ("qwen/qwen3-max", "deepseek-v4-flash") does not share that segment
-        # and still falls through to the bare return below, which is what that
-        # branch was always for.
+        # A server-side fallback. The group is the first "-"-delimited segment
+        # of either form of spec.model. An upstream model id reported directly
+        # does not share that prefix and is returned as it is.
         group = spec.model.split("-", 1)[0]
         if served_model.startswith(f"{group}-"):
             upstream = served_model_for_deployment(served_model)
@@ -339,18 +236,9 @@ def _resolve_group_served_model(resp: Any, *, spec: Any) -> str:
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
-# Special/control-token leakage: some open-weight models (confirmed live
-# 2026-07-14 with moonshotai/kimi-k2.6 via OpenRouter) emit their OWN
-# native function-calling token dialect (e.g. Kimi's
-# ``<|tool_calls_section_begin|>...<|tool_call_begin|>...<|tool_call_end|>``)
-# directly into ``message.content`` instead of a structured ``tool_calls``
-# field — even when the tool is declared as an OpenRouter SERVER-SIDE tool
-# that is supposed to be resolved before the response reaches us. The
-# gateway does not always intercept/execute it, so the raw protocol text
-# leaks through as if it were the final answer. This pattern is
-# model-agnostic on purpose (``<|...|>``) rather than matching Kimi's exact
-# tokens, since any vendor's internal control-token dialect leaking into
-# content is the same failure mode.
+# Some open-weight models write their own tool-call protocol tokens into
+# ``message.content``, and a gateway does not always intercept them. The pattern
+# is generic because each vendor has its own tokens.
 _CONTROL_TOKEN_RE = re.compile(r"<\|[a-zA-Z0-9_]{1,60}\|>")
 
 _JSON_INSTRUCTION = (
@@ -358,45 +246,21 @@ _JSON_INSTRUCTION = (
     "no prose, no markdown fences:\n{schema}"
 )
 
-# ── structured-output degradation ladder (model-portability-policy §7) ────
+# ── structured-output rungs ───────────────────────────────────────────────
 #
-# The policy declares one ladder for structured output:
+# native (strict ``response_format=json_schema``)
+#   → tool_emulation (a forced single-tool call whose input is the object)
+#   → prompt_only (instruction, tolerant extraction, bounded repair)
 #
-#   native (strict ``response_format=json_schema``)
-#     → tool_emulation (forced single-tool call whose input IS the object)
-#     → prompt_only (instruct + tolerant extraction + bounded repair)
-#
-# "The caller always receives a validated object or an exception. Which rung
-# ran is recorded on the result, because rung affects reliability and belongs
-# in the artifact." ``StructuredResult.structured_output_rung`` is that record,
-# and it is populated on EVERY structured call — including the undegraded ones,
-# so a healthy call publishes ``native``/``tool_emulation`` rather than nothing
-# (``principles.md`` §2.7: a component emitting nothing is not healthy, it is
-# unobserved).
+# The caller gets a validated object or an exception, and every result records
+# its rung in ``StructuredResult.structured_output_rung``.
 _STRUCTURED_RUNG_NATIVE = "native"
 _STRUCTURED_RUNG_TOOL_EMULATION = "tool_emulation"
 _STRUCTURED_RUNG_PROMPT_ONLY = "prompt_only"
 
-# A provider REFUSING ``response_format`` at request time — distinct from a
-# registry model that never declared support (I4 handles that declaratively,
-# via ``spec.structured_outputs``). This is the case the declaration cannot
-# cover: the registry says the deployment can serve it, or a caller overrode
-# ``params.structured_outputs``, and the endpoint answers 400.
-#
-# Live incident (alpha-engine-config-I7232): the Think Tank's ``sweep`` tier
-# overrides ``structured_outputs=True`` onto a DeepSeek deployment whose
-# registry params default it False; DeepSeek answered
-# ``400 This response_format type is unavailable now``. The exception escaped
-# ``_structured_openai`` entirely — it is neither a decode failure nor a
-# validation failure — and aborted every Think Tank run from 2026-08-11.
-# Descending one rung is the DECLARED path for exactly this, and it is what
-# turns a whole-run abort into a recorded degradation.
-#
-# Deliberately matched on the refusal WORDING and not on provider identity or
-# an HTTP status: I4 forbids branching request construction on provider name,
-# and the status alone (400) cannot distinguish "this parameter is unavailable"
-# from "your schema is malformed" — descending on the latter would hide a real
-# caller bug behind a weaker rung.
+# A provider can refuse ``response_format`` at request time although the registry
+# declares support. The call then goes down one rung. Matched on the wording,
+# because a 400 can also mean that the schema is malformed, which must raise.
 _RESPONSE_FORMAT_REFUSAL_RE = re.compile(
     r"response[_ ]?format",
     re.IGNORECASE,
@@ -410,10 +274,8 @@ _RESPONSE_FORMAT_REFUSAL_CAUSE_RE = re.compile(
 def _is_response_format_refusal(exc: BaseException) -> bool:
     """True when *exc* is a provider refusing ``response_format`` itself.
 
-    Both halves must match: the message has to name the parameter AND say it
-    cannot be served. A 400 naming ``response_format`` because the SCHEMA was
-    rejected is a caller defect and must keep raising — degrading it would
-    swap a loud, correct failure for a quietly weaker rung.
+    The message must name the parameter and say that it is unavailable. A
+    rejected schema is the caller's defect and must keep raising.
     """
     text = str(exc)
     return bool(
@@ -421,12 +283,8 @@ def _is_response_format_refusal(exc: BaseException) -> bool:
         and _RESPONSE_FORMAT_REFUSAL_CAUSE_RE.search(text)
     )
 
-# Bounded jittered backoff between attempts of the retry loops below. The
-# SDK's own ``max_retries`` backs off for status/connection failures, but it
-# never sees the BODY-level failures this module retries (a non-JSON body, a
-# null-choices body, an unresolved tool call) — those were retried in a tight
-# loop, which is the worst possible cadence against a gateway that is briefly
-# unhealthy. Full jitter, same shape as ``krepis.http_retry.backoff_delay``.
+# Backoff between attempts of the retry loops below. The SDK's ``max_retries``
+# covers status and connection failures only, not failures inside a 200 body.
 _RETRY_BASE_DELAY_S = 2.0
 _RETRY_DELAY_CAP_S = 30.0
 
@@ -440,28 +298,14 @@ def _retry_backoff_sleep(attempt: int) -> None:
 class NullChoicesError(Exception):
     """A 200 response whose ``choices`` is null or empty.
 
-    OpenRouter reports an upstream provider failure in the BODY of a 200 —
-    ``choices`` null (or empty) with an ``error`` object beside it — rather
-    than as an HTTP error. The SDK builds that object without complaint, so it
-    raises nothing, and the natural ``resp.choices[0]`` then raises
-    ``TypeError: 'NoneType' object is not subscriptable``: a bare exception
-    that escapes every bounded-retry loop and discards the provider's own
-    error message unread.
-
-    Modelling it as a typed exception lets it share the retry path with the
-    other body-level transport failures. Lifted from
-    ``crucible-research/thinktank/client.py::_NullChoicesError``, which had to
-    solve this locally because this chokepoint did not
-    (alpha-engine-config#5223 / crucible-research#530).
+    Some gateways report an upstream failure in the body of a 200, with an
+    ``error`` object beside null ``choices``, and the SDK raises nothing. A
+    typed exception lets the retry loops handle it.
     """
 
 
 def _first_choice(resp: Any) -> Any:
-    """Return ``resp.choices[0]`` or raise :class:`NullChoicesError`.
-
-    Every ``choices[0]`` read on an OpenAI-shaped response goes through here —
-    a guard applied at four of five sites is not a guard.
-    """
+    """Return ``resp.choices[0]`` or raise :class:`NullChoicesError`."""
     choices = getattr(resp, "choices", None)
     if not choices:
         raise NullChoicesError(
@@ -474,35 +318,15 @@ def _first_choice(resp: Any) -> Any:
 
 
 def _empty_content_diagnostics(resp: Any, choice: Any) -> str:
-    """Why ``message.content`` came back empty, in one line.
+    """One line on why ``message.content`` came back empty.
 
-    An empty content on an otherwise successful response has several causes
-    that look identical from the outside, and the SDK surfaces none of them:
-
-    - a **reasoning model that spent the whole output budget on its trace**.
-      ``max_tokens`` bounds reasoning + content together, so the response is
-      large, ``choices`` is present, and ``content`` is ``''``. This is what
-      the Director hit on 2026-08-04 (alpha-engine-config#6396): two ~100s
-      completions, both fully billed, nginx logging 30 KB responses, and the
-      only signal was ``no JSON object found in response: ''``;
-    - a refusal or a content filter, which lands in a sibling field;
-    - a genuinely truncated body (``finish_reason='length'``);
-    - a provider whose content sits somewhere other than ``message.content``.
-
-    ``finish_reason`` alone does not separate them — a budget consumed by
-    reasoning reports ``length`` on some routes and ``stop`` on others. The
-    reasoning-token count and the sibling field names do.
+    ``max_tokens`` bounds reasoning and content together, so a reasoning model
+    can spend it all on its trace; other causes are a refusal, a filter, or
+    content in another field. ``finish_reason`` alone does not separate them,
+    the reasoning-token count and the populated field names do.
     """
-    # The ONE swallow in this module's fail-loud contract, and it is bounded to
-    # instrumentation: (a) the failure mode swallowed is this function's own
-    # introspection raising — an SDK response object whose attribute access
-    # has side effects, which `getattr(x, y, None)` does NOT protect against,
-    # because a raising `__getattr__` propagates past the default; (b) the
-    # primary deliverable survives untouched — the caller still receives the
-    # content it read and classifies it exactly as before, since a diagnostic
-    # that can break the call it describes is worse than no diagnostic;
-    # (c) the recording surface is the same ERROR line, which still emits and
-    # names the introspection failure instead of the fields.
+    # Never raises: reading an SDK object's attributes can raise, and a
+    # diagnostic must not break the call it describes.
     try:
         msg = getattr(choice, "message", None)
         usage = getattr(resp, "usage", None)
@@ -510,12 +334,8 @@ def _empty_content_diagnostics(resp: Any, choice: Any) -> str:
         reasoning = getattr(msg, "reasoning_content", None) or getattr(
             msg, "reasoning", None
         )
-        # `vars()` alone is not enough: on a pydantic-modelled SDK response
-        # the provider's non-standard fields live in `__pydantic_extra__`, and
-        # `reasoning_content` — the single most diagnostic name here — is
-        # exactly one of those. Measured 2026-08-04 against the live edge:
-        # `vars()` reported `['role']` on a message carrying 29,877 chars of
-        # reasoning, i.e. it named none of what the operator needs.
+        # A provider's non-standard fields, such as `reasoning_content`, live
+        # in pydantic's extras and are missing from `vars()`.
         attrs = dict(vars(msg)) if msg is not None and hasattr(msg, "__dict__") else {}
         attrs.update(getattr(msg, "model_extra", None) or {})
         fields = sorted(k for k, v in attrs.items() if v not in (None, "", [], {}))
@@ -543,41 +363,12 @@ def _empty_content_diagnostics(resp: Any, choice: Any) -> str:
 def _choice_text(resp: Any, *, caller_raises_on_empty: bool = False) -> str:
     """First choice's message content, stripped. Raises on null choices.
 
-    Logs the diagnostics when the content is empty. The emptiness itself is not
-    an error here — callers classify it — but it is invisible without this
-    line, and the caller-facing symptom actively misdirects: a structured
-    caller reports ``no JSON object found in response: ''``, which reads as a
-    model that answered in prose. Instrumented at THIS chokepoint rather than
-    at the structured paths, for the same reason ``_first_choice`` is: a guard
-    applied at four of five call sites is not a guard.
-
-    ``caller_raises_on_empty`` sets the LEVEL, and only the level — the line is
-    emitted either way. This function's own docstring says the emptiness is not
-    an error and that callers classify it, so logging it at ERROR
-    unconditionally contradicts that: on the structured path the caller raises
-    with the SAME diagnostics microseconds later, so an ERROR here is a second
-    report of one event. Alert handlers attach at ERROR
-    (``krepis.logging.setup_logging``), so that duplication reached the on-call
-    human: one Think Tank abort on 2026-08-11 produced three separate ERROR
-    dispatches for a single failed call (alpha-engine-config-I6921 D3).
-
-    The default stays ERROR, deliberately. On the plain-completion path
-    (:meth:`LLMClient.complete`) an empty string is RETURNED to the caller and
-    nothing raises — there this line is the only signal that anything happened,
-    and demoting it fleet-wide to buy quiet on the structured path would trade
-    a duplicate alert for a missing one.
-
-    **A tool-call response is not an empty response**
-    (alpha-engine-config-I11487). When the message carries populated
-    ``tool_calls``, empty ``content`` is the normal shape of a tool-use turn:
-    the payload is in ``tool_calls`` and the caller reads it from the raw
-    response. Logging that at ERROR produced 37 false errors in one EvalJudge
-    run of the weekly rehearsal (``rehearsal-2026-09-23-2``) and polluted every
-    log-scan alert reading it. It is logged at DEBUG instead. The discriminator
-    is the populated ``tool_calls`` field, NOT ``finish_reason='tool_calls'``
-    alone: a ``tool_calls`` finish whose ``tool_calls`` is absent or empty
-    carries nothing at all, and keeps the ERROR — that is a genuinely empty
-    response wearing a tool-use label.
+    Empty content is logged with its diagnostics and returned as ``""``. The
+    level is ERROR by default, because the caller of a plain completion gets no
+    other signal. It is WARNING with ``caller_raises_on_empty``, where the
+    caller raises with the same diagnostics, and DEBUG when the message has
+    tool calls, because empty content is then normal. ``finish_reason`` alone
+    does not count as a tool call.
     """
     choice = _first_choice(resp)
     text = (getattr(choice.message, "content", None) or "").strip()
@@ -599,20 +390,17 @@ def _choice_text(resp: Any, *, caller_raises_on_empty: bool = False) -> str:
 def _has_tool_calls(message: Any) -> bool:
     """Whether ``message`` carries at least one structured tool call.
 
-    Only a non-empty list/tuple counts: ``None``, ``[]`` and any non-sequence
-    value (a mock, a provider's malformed field) do not, so the doubtful case
-    falls to the ERROR branch of :func:`_choice_text` rather than to silence.
+    Only a non-empty list or tuple counts.
     """
     tool_calls = getattr(message, "tool_calls", None)
     return isinstance(tool_calls, (list, tuple)) and len(tool_calls) > 0
 
 
 class LLMError(RuntimeError):
-    """A call failed after its bounded corrective retries — fail loud.
+    """A call failed after its bounded retries.
 
-    Carries ``usage`` (the :class:`LLMUsage` accumulated across the failed
-    attempts) so callers can still record the spend of a failed call —
-    tokens were consumed even though no valid output was produced.
+    ``usage`` holds the :class:`LLMUsage` of the failed attempts, which were
+    billed too.
     """
 
     def __init__(self, message: str, *, usage: "Optional[LLMUsage]" = None) -> None:
@@ -623,30 +411,10 @@ class LLMError(RuntimeError):
 class BudgetExhaustedError(LLMError):
     """The completion budget ran out before any content was produced.
 
-    A distinct type because it has a distinct fix. ``no JSON object found in
-    response: ''`` — what this used to surface as — says *the model returned
-    something unparseable*, which is a prompt or model problem. The actual
-    fault is *``max_tokens`` was too small for this ask*, a one-line change to
-    the registry row. Three wrong hypotheses were chased against a live paid
-    endpoint before anyone looked at ``finish_reason``
-    (alpha-engine-config#6391).
-
-    **Never retried under the SAME budget.** A second attempt on the identical
-    ceiling cannot succeed: it re-issues the identical ask against the
-    identical bound. Measured on the Director's weekly call — two attempts,
-    ~100s of generation each, both fully billed, both guaranteed to fail
-    before the first one returned. Retrying *there* does not merely fail to
-    inform, it doubles the cost of a certain failure.
-
-    A retry under an ESCALATED budget is a different request, and it is the
-    one thing that can succeed. :meth:`LLMClient.structured` performs exactly
-    one, doubling the ceiling — see
-    :meth:`LLMClient._escalated_budget` for why a larger constant cannot
-    replace it.
-
-    Empty content with ``finish_reason='stop'`` is a DIFFERENT fault and keeps
-    the ordinary corrective-retry path — that one really is a model returning
-    nothing useful, and a retry can fix it.
+    The fix is a larger ``max_tokens``, not another prompt. A retry under the
+    same budget cannot succeed, so :meth:`LLMClient.structured` retries once
+    under a doubled one (:meth:`LLMClient._escalated_budget`). Empty content
+    with ``finish_reason='stop'`` is another fault and is retried normally.
     """
 
 
@@ -658,7 +426,7 @@ def _budget_exhausted_error(
     reasoning_tokens: Any = None,
     usage: "Optional[LLMUsage]" = None,
 ) -> "BudgetExhaustedError":
-    """The one message, built the same way for every transport."""
+    """Build the error, with one message for every transport."""
     return BudgetExhaustedError(
         f"provider={spec.provider} model={spec.model}: the completion budget "
         f"was exhausted before any content was produced — max_tokens="
@@ -671,41 +439,19 @@ def _budget_exhausted_error(
     )
 
 
-#: Factor by which an exhausted ``max_tokens`` ceiling is raised for the ONE
-#: escalated retry :meth:`LLMClient.structured` performs. 2.0 — a doubling.
+#: Factor by which an exhausted ``max_tokens`` is raised for the one escalated
+#: retry of :meth:`LLMClient.structured`.
 #:
-#: WHY A FACTOR AND NOT A BIGGER CONSTANT. The reasoning draw of a
-#: reasoning-effort model is free-running: measured on `glm-5.2` against an
-#: identical trivial prompt it ranged 11..163 tokens across eight calls, a 15x
-#: spread (alpha-engine-config-I6858). No single ceiling is therefore "large
-#: enough" — it is only large enough *so far*, which is precisely how six
-#: instances of this class reached production between 2026-08-04 and
-#: 2026-08-25, each one remediated by raising a per-caller literal that the
-#: next outlier then cleared.
-#:
-#: Worse, the distribution cannot be measured out of the problem. The recorded
-#: ``reasoning_tokens`` on a SUCCESSFUL call is censored at the ceiling by
-#: construction: the draws that would set the tail are exactly the ones the
-#: ceiling truncates, and truncated calls return no usable sample. Measured
-#: 2026-08-25 over 72 successful `thinktank-thesis` calls: p50 2213, p95 6033,
-#: max 7514 — and that same day the tier drew >=16000 and aborted the run. A
-#: p95-derived floor would have sat at 6033 and prevented nothing.
-#:
-#: So the ceiling stops being a cliff instead of being guessed higher: when
-#: the budget is provably the binding constraint (empty content,
-#: ``finish_reason='length'``), re-issue once with twice the room. Bounded at
-#: ONE escalation — a second exhaustion at double the budget is a pathological
-#: ask, and paging on it is correct.
+#: A larger fixed ceiling would not do: the reasoning tokens of the same prompt
+#: vary widely, and calls cut off at the ceiling never show how many they needed.
 _BUDGET_ESCALATION_FACTOR = 2.0
 
 
 def _count_attempt(resp: object, into: "Optional[LLMUsage]") -> "LLMUsage":
     """Count one response into *into*, marking it if its usage is not reported.
 
-    One response processed is one ATTEMPT on the wire, and both transports'
-    accumulators start here, so an attempt that reported no usage marks the
-    call unknown on every path. The mark is only ever set: a later attempt
-    that did report must not hide it.
+    The mark is only ever set, so a later attempt that did report cannot hide
+    it.
     """
     usage = into or LLMUsage()
     usage.attempts += 1
@@ -725,10 +471,9 @@ def _add_provider_cost(
 ) -> None:
     """Add one more part's provider-reported *cost* to *usage*.
 
-    The total is kept only while every attempt reported one. A sum over some
-    of the attempts would be recorded as ``provider_reported`` and read as the
-    price of the whole call; ``None`` sends the call to the price card, which
-    prices every attempt's tokens.
+    The total is kept only while every attempt reported a cost, because a
+    partial sum would pass for the price of the whole call. ``None`` sends the
+    call to the price card.
     """
     if cost is None or (attempts_before and usage.provider_cost_usd is None):
         usage.provider_cost_usd = None
@@ -739,15 +484,12 @@ def _add_provider_cost(
 def _absorb_usage(into: "LLMUsage", other: "Optional[LLMUsage]") -> None:
     """Add *other*'s counters into *into*, in place.
 
-    The spend of an attempt that RAISED is real spend. ``_emit_cost_record``
-    runs off the returned result only, so without this the tokens burned by an
-    exhausted attempt are absent from the cost record entirely and every
-    budget guard reading it sits low by that much.
+    Used for attempts that raised: their tokens were billed too.
     """
     if other is None:
         return
     if other.attempts:
-        # Before the counters move: it asks how many attempts *into* had.
+        # Before the counters change: this needs the earlier attempt count.
         _add_provider_cost(
             into, other.provider_cost_usd, attempts_before=into.attempts
         )
@@ -765,20 +507,13 @@ def _absorb_usage(into: "LLMUsage", other: "Optional[LLMUsage]") -> None:
         "attempts",
     ):
         setattr(into, name, getattr(into, name) + getattr(other, name, 0))
-    # A MAX, never a sum — see LLMUsage.reasoning_tokens_max_attempt. Adding
-    # it here would make an escalated call report a per-attempt draw no single
-    # attempt made, which is precisely the confusion this field exists to end.
+    # A maximum, never a sum; see LLMUsage.reasoning_tokens_max_attempt.
     into.reasoning_tokens_max_attempt = max(
         into.reasoning_tokens_max_attempt,
         getattr(other, "reasoning_tokens_max_attempt", 0),
     )
-    # OR'd, not summed — it is a boolean and it is STICKY. An exhausted
-    # attempt whose usage never arrived (a streamed call on a route that
-    # dropped its usage chunk) is absorbed into the escalated attempt's
-    # counters; if the flag did not travel with them, the merged total would
-    # be priced as though every token in it had been reported, and the
-    # understatement would arrive wearing a complete-looking cost row
-    # (alpha-engine-config-I8164).
+    # Sticky: a merged total with an unreported part must not be priced as
+    # complete.
     if getattr(other, "usage_unknown", False):
         into.usage_unknown = True
 
@@ -793,11 +528,8 @@ def _reject_budget_exhausted(
 ) -> None:
     """Raise :exc:`BudgetExhaustedError` for an empty, length-capped response.
 
-    No-op unless the content is empty AND the provider says it stopped because
-    it hit the ceiling. Both conditions matter: a length-capped response WITH
-    content is ordinary truncation the caller may still parse, and an empty
-    response that stopped naturally is a different fault entirely
-    (a model that answered with nothing, which a retry can fix).
+    No-op unless the content is empty and the provider stopped at the ceiling.
+    With content, it is ordinary truncation that the caller may still parse.
     """
     if text:
         return
@@ -816,41 +548,23 @@ def _reject_budget_exhausted(
 
 # ── streaming ─────────────────────────────────────────────────────────────
 
-#: Default inter-chunk idle budget for a streamed call, in seconds.
-#:
-#: A streamed call replaces "how long may the whole generation take" with "how
-#: long may the model be SILENT". The first is a wall the generation runs into
-#: — every Director plan failure this month was one, and each discarded a
-#: partial generation that was probably still in progress
-#: (alpha-engine-config-I8164). The second bounds the only condition a client
-#: can actually diagnose from the outside: a route that has stopped producing.
-#: A genuinely hung call is therefore detected FASTER than a merely slow one is
-#: under a total-duration deadline, which is the inversion this exists for.
+#: Default inter-chunk idle budget for a streamed call, in seconds. It bounds how
+#: long the model may be silent, not how long the generation takes.
 DEFAULT_STREAM_IDLE_TIMEOUT_S = 90.0
 
 
 class StreamingUnsupportedError(LLMConfigError):
     """``stream=True`` on a route whose registry entry does not declare it.
 
-    A loud, named condition — never a quiet non-streaming call. Silently
-    honouring the request without the streaming semantics would hand back the
-    exact failure mode streaming was asked for to remove, wearing a result
-    shape that says it worked (``model-portability-policy`` §I9).
-
-    The fix is a registry declaration (``capabilities.streaming: true`` on the
-    entry, which is a MEASURED claim about the deployment), not a client flag.
+    Never a quiet non-streaming call. The fix is ``capabilities.streaming:
+    true`` on the registry entry, once streaming is known to work there.
     """
-
 
 class StreamIdleTimeoutError(LLMError):
     """A stream went silent for longer than its inter-chunk idle budget.
 
-    Carries the evidence the non-streaming deadline could never carry: the
-    partial generation, how many chunks arrived, the last ``finish_reason``
-    seen (usually ``None`` — that is the point), and the usage accumulated so
-    far. A failure that says "600 seconds elapsed" is indistinguishable from a
-    hundred other faults; one that says "1,842 characters arrived across 96
-    chunks and then nothing for 90 seconds" names its own cause.
+    ``partial_text``, ``chunks``, ``finish_reason`` and ``usage`` hold what had
+    arrived.
     """
 
     def __init__(
@@ -867,13 +581,9 @@ class StreamIdleTimeoutError(LLMError):
     ) -> None:
         super().__init__(message, usage=usage)
         self.partial_text = partial_text
-        #: Characters of REASONING delta (``reasoning_content`` /
-        #: ``reasoning``) received before the abort. Kept apart from
-        #: ``partial_text``, which is answer content only: a reasoning
-        #: model that spent the whole budget thinking otherwise reports
-        #: "N chunks and 0 characters", which reads as an empty stream
-        #: when the model was in fact still reasoning
-        #: (alpha-engine-config-I11936).
+        #: Characters of reasoning received. ``partial_text`` holds answer
+        #: content only, so this tells a model that is still reasoning from an
+        #: empty stream.
         self.reasoning_chars = reasoning_chars
         self.chunks = chunks
         self.idle_timeout = idle_timeout
@@ -882,21 +592,10 @@ class StreamIdleTimeoutError(LLMError):
 
 
 class StreamTotalTimeoutError(LLMError):
-    """A stream ran longer than its TOTAL wall-clock budget.
+    """A stream ran longer than its total wall-clock budget.
 
-    Sibling of :class:`StreamIdleTimeoutError`, not a variant of it — the two
-    name distinguishable failure modes and a consumer's retry classifier is
-    expected to type-match them differently. ``StreamIdleTimeoutError`` means
-    the route went silent; this means the route kept producing chunks the
-    entire time and simply took too long. Blurring them into one type would
-    make that distinction unrecoverable at the call site
-    (alpha-engine-config-I8348).
-
-    Carries the same evidence as :class:`StreamIdleTimeoutError` — the
-    partial generation, chunk count, and usage accumulated so far — so an
-    abort on this bound is exactly as diagnosable as an abort on the idle
-    one. ``elapsed`` on this exception is, by construction, at or just past
-    ``total_timeout``.
+    Unlike :class:`StreamIdleTimeoutError`, the route kept producing chunks and
+    took too long. Retry classifiers tell the two apart by type.
     """
 
     def __init__(
@@ -913,13 +612,7 @@ class StreamTotalTimeoutError(LLMError):
     ) -> None:
         super().__init__(message, usage=usage)
         self.partial_text = partial_text
-        #: Characters of REASONING delta (``reasoning_content`` /
-        #: ``reasoning``) received before the abort. Kept apart from
-        #: ``partial_text``, which is answer content only: a reasoning
-        #: model that spent the whole budget thinking otherwise reports
-        #: "N chunks and 0 characters", which reads as an empty stream
-        #: when the model was in fact still reasoning
-        #: (alpha-engine-config-I11936).
+        #: Characters of reasoning received; see :class:`StreamIdleTimeoutError`.
         self.reasoning_chars = reasoning_chars
         self.chunks = chunks
         self.total_timeout = total_timeout
@@ -941,15 +634,10 @@ class _StreamTotalExceeded(Exception):
 
 
 def _close_stream(stream: Any) -> None:
-    """Best-effort release of an abandoned stream's underlying connection.
+    """Release an abandoned stream's connection.
 
-    Bounded swallow, per the fail-loud rule: (a) the failure mode swallowed is
-    a transport ``close()`` raising while we are already unwinding a stream
-    abort; (b) the primary deliverable — the abort itself, with its partial
-    generation — is unaffected, and letting a close error replace the idle
-    timeout would hide the diagnosis behind the cleanup; (c) recorded on this
-    DEBUG line and, if the socket really leaked, in the pump thread's own
-    eventual read failure.
+    An error on closing is logged at DEBUG, so that it cannot replace the
+    timeout that is being raised.
     """
     closer = getattr(stream, "close", None)
     if closer is None:
@@ -963,30 +651,16 @@ def _close_stream(stream: Any) -> None:
 def _iter_with_idle_timeout(
     stream: Any, *, idle_timeout: float, total_timeout: Optional[float] = None
 ) -> Iterator[object]:
-    """Yield items from *stream*, bounding the SILENCE BETWEEN them and,
-    when *total_timeout* is given, the TOTAL wall-clock time spent iterating.
+    """Yield items from *stream*, bounding the silence between them.
 
-    A blocking ``next()`` on a synchronous provider stream cannot be
-    interrupted from the outside, so the iteration runs on a daemon worker and
-    the consumer waits on a queue with a deadline. That makes the idle budget a
-    property of THIS client rather than of whichever SDK, HTTP library or proxy
-    happens to sit underneath — the transport's own read timeout still applies
-    beneath it, and whichever is smaller binds first.
+    *total_timeout* also bounds the whole iteration. Raises
+    :class:`_StreamIdle` or :class:`_StreamTotalExceeded`.
 
-    The total bound is enforced HERE, on the consumer side of the queue, for
-    the identical reason the idle bound is: the pump thread runs a blocking
-    provider iterator that cannot be interrupted from outside. Each wait on
-    the queue is capped at ``min(idle_timeout, remaining_total)`` rather than
-    ``idle_timeout`` alone — a stream that keeps producing chunks right up to
-    (and past) the total budget must still be caught even though it never
-    goes idle (alpha-engine-config-I8348: "the transport timeout becomes
-    per-chunk" is exactly this — an idle-only bound never fires against
-    continuous, on-time chunks).
-
-    The worker is a daemon and is not joined: after an abort — idle or total —
-    the caller closes the stream (see :func:`_close_stream`), the pending read
-    fails, and the thread exits on its own. Joining it would reintroduce
-    exactly the unbounded wait this function exists to bound.
+    A blocking ``next()`` on a provider stream cannot be interrupted, so a
+    daemon thread iterates and the consumer waits on a queue. The thread is not
+    joined: the caller closes the stream after an abort, and the pending read
+    then fails. Each wait is capped by the remaining total, because a stream
+    that keeps producing chunks never goes idle.
     """
     q: "queue.Queue" = queue.Queue()
 
@@ -1037,20 +711,11 @@ class _StreamedChoice:
 
 
 class _StreamedChatCompletion:
-    """An OpenAI-wire stream, accumulated back into the non-streaming shape.
+    """An OpenAI stream, accumulated into the ``ChatCompletion`` shape.
 
-    The whole point: every helper downstream of the transport call —
-    :func:`_choice_text`, :func:`_reject_budget_exhausted`,
-    :func:`_resolve_group_served_model`, :meth:`LLMClient._usage_from_openai`
-    — reads a ``ChatCompletion``. Re-synthesizing that object means a streamed
-    call takes the identical path afterwards, so ``stream=True`` cannot quietly
-    return a different result shape, a different degradation ladder, or a
-    different set of guards. The alternative — a parallel post-processing path
-    for streamed responses — is two implementations of one contract, and the
-    second one is the one nobody re-reads.
-
-    ``krepis_*`` attributes are the streaming-only facts that have no place on
-    a ``ChatCompletion``; :func:`_finalize_result` stamps them onto the result.
+    Everything after the transport call reads a ``ChatCompletion``, so streamed
+    and plain calls share one path. The ``krepis_*`` attributes are the facts
+    that only a stream has; :func:`_finalize_result` puts them on the result.
     """
 
     def __init__(
@@ -1064,8 +729,7 @@ class _StreamedChatCompletion:
         chunks: int,
         response_id: Optional[str] = None,
     ) -> None:
-        # The provider's response id, as every chunk of one stream carries it.
-        # A ``ChatCompletion`` has it as ``id``; so does this.
+        # Every chunk of one stream carries the same response id.
         self.id = response_id
         self.choices = [
             _StreamedChoice(
@@ -1084,13 +748,10 @@ class _StreamedChatCompletion:
 class _StreamedAnthropicUsage:
     """``message_start`` usage with ``message_delta``'s final output count.
 
-    Anthropic reports the two halves in two events, and the second is
-    CUMULATIVE rather than incremental — summing them double-counts the
-    output. Merging by delegation rather than by copying fields keeps every
-    provider extension ``_usage_from_anthropic`` reads (DeepSeek's
-    Anthropic-compatible cache fields, ``server_tool_use``) reachable without
-    this class having to enumerate them. ``output_tokens`` is ``None`` when the
-    final event never arrived: not reported, which is not zero.
+    The two events are not additive: the output count of ``message_delta`` is
+    cumulative. Other fields are delegated to the first usage object, so
+    provider extensions stay readable. ``output_tokens`` is ``None`` when the
+    final event never arrived, which is not zero.
     """
 
     def __init__(self, base: Any, *, output_tokens: Optional[int]) -> None:
@@ -1105,12 +766,9 @@ class _StreamedAnthropicUsage:
 
 
 class _StreamedMessage:
-    """An Anthropic event stream accumulated back into ``Message`` shape.
+    """An Anthropic event stream accumulated into ``Message`` shape.
 
-    Same contract as :class:`_StreamedChatCompletion` on the other wire: the
-    text-block join in :meth:`LLMClient.complete` and
-    :meth:`LLMClient._extract_tool_input` on the structured path both read a
-    ``Message``, and a streamed call must not get its own copy of either.
+    The counterpart of :class:`_StreamedChatCompletion`.
     """
 
     def __init__(
@@ -1135,10 +793,8 @@ class _StreamedMessage:
 def _reasoning_delta_len(delta: Any) -> int:
     """Length of the reasoning text carried by one OpenAI-wire delta.
 
-    OpenAI-compatible reasoning routes stream the trace on a field beside
-    ``content``: ``reasoning_content`` (Zhipu, DeepSeek, LiteLLM's normalised
-    form) or ``reasoning`` (OpenRouter). Only strings count; a provider that
-    sends a structured object there is not guessed at.
+    Providers use ``reasoning_content`` or ``reasoning`` beside ``content``.
+    Only strings count.
     """
     if delta is None:
         return 0
@@ -1152,8 +808,8 @@ def _reasoning_delta_len(delta: Any) -> int:
 def _reasoning_clause(reasoning_chars: int) -> str:
     """``"(+ N reasoning character(s)) "`` when any reasoning arrived, else ``""``.
 
-    Appended after the content-character count so the existing message shape,
-    which consumers' retry classifiers substring-match, is unchanged.
+    Goes after the content-character count: consumers match substrings of the
+    existing message.
     """
     if not reasoning_chars:
         return ""
@@ -1175,10 +831,8 @@ def _accumulate_openai_stream(
     response_id: Optional[str] = None
     usage_obj: Any = None
     chunks = 0
-    # Reasoning deltas are COUNTED, never joined into the answer text: they
-    # are not the completion, and a structured parse must not see them. The
-    # count is what lets a timeout say "still reasoning" rather than "empty"
-    # (alpha-engine-config-I11936).
+    # Counted, never joined into the answer: a structured parse must not see
+    # reasoning text.
     reasoning_chars = 0
     started = _time.monotonic()
     try:
@@ -1189,9 +843,8 @@ def _accumulate_openai_stream(
             model = getattr(chunk, "model", None) or model
             served_provider = getattr(chunk, "provider", None) or served_provider
             response_id = getattr(chunk, "id", None) or response_id
-            # The usage-bearing final chunk carries an EMPTY ``choices`` on
-            # every OpenAI-compatible route, so this must precede any choice
-            # read rather than living inside one.
+            # The final chunk with the usage has empty ``choices``, so read the
+            # usage before any choice.
             chunk_usage = getattr(chunk, "usage", None)
             if chunk_usage is not None:
                 usage_obj = chunk_usage
@@ -1259,10 +912,8 @@ def _accumulate_anthropic_stream(
 ) -> _StreamedMessage:
     """Drain an Anthropic event stream into a ``Message``-shaped object.
 
-    Text arrives as ``text_delta``; a forced-tool structured call arrives as
-    ``input_json_delta`` fragments that only become a JSON object once the
-    stream ends — which is why the block is assembled here and parsed at the
-    end rather than incrementally.
+    A structured call arrives as ``input_json_delta`` fragments that form JSON
+    only once the stream has ended, so blocks are parsed at the end.
     """
     blocks: dict[int, dict] = {}
     order: List[int] = []
@@ -1365,9 +1016,8 @@ def _accumulate_anthropic_stream(
             try:
                 tool_input = json.loads(joined) if joined.strip() else {}
             except json.JSONDecodeError as exc:
-                # NOT swallowed into an empty result: the caller's structured
-                # path classifies a missing tool input and retries, and a
-                # silently-empty dict would read as "the model returned {}".
+                # ``None``, not ``{}``: the structured path treats a missing
+                # tool input as a failure and retries.
                 logger.error(
                     "llm stream: tool_use block %r did not assemble into JSON "
                     "(%s) — %d character(s) accumulated",
@@ -1401,13 +1051,7 @@ def _accumulate_anthropic_stream(
 
 
 def _finish_reason_of(resp: Any) -> Optional[str]:
-    """The provider's stop signal, on either wire, or ``None``.
-
-    Surfaced on every :class:`LLMResult` — streamed or not. It is the field
-    that separates "the model finished" from "the budget ran out" from "the
-    stream died", and until now it was read only inside the error paths, so a
-    call that succeeded left no record of how it ended.
-    """
+    """The provider's stop signal, on either wire, or ``None``."""
     stop_reason = getattr(resp, "stop_reason", None)
     if stop_reason:
         return str(stop_reason)
@@ -1429,84 +1073,27 @@ class LLMUsage:
     cache_read_tokens: int = 0
     cache_create_tokens: int = 0
     cache_create_1h_tokens: int = 0
-    # prompt_cache_miss_tokens — input tokens that missed the cache on
-    # providers that report it (DeepSeek's prompt_cache_miss_tokens).
-    # Together with cache_read_tokens this gives a cache-hit ratio:
-    #   hit_rate = cache_read / (cache_read + prompt_cache_miss)
-    # when both fields are populated (0 = provider didn't report it).
+    # Input tokens that missed the cache, where the provider reports it
+    # (0 = not reported). Hit rate = cache_read / (cache_read + miss).
     prompt_cache_miss_tokens: int = 0
-    # reasoning_tokens — the share of ``output_tokens`` the model spent on its
-    # chain of thought, where the provider reports it (0 = not reported, which
-    # on a non-reasoning model is also the true value).
-    #
-    # WHY THIS FIELD EXISTS. On a reasoning model ``max_tokens`` bounds
-    # reasoning AND content together, so a budget sized to the expected ANSWER
-    # yields no answer at all — a fully-billed response with
-    # ``finish_reason=length`` and ``content=''``. That failure has now
-    # occurred three times in eight days (alpha-engine-config#6396 the
-    # Director, I6893 Think Tank's ``pillar`` tier aborting a daily run with
-    # zero theses, I6858 ``router-canary`` paging intermittently), and every
-    # remediation so far has been a GUESS, because the quantity a budget must
-    # clear was recorded nowhere.
-    #
-    # It was visible only in the error path: ``_budget_exhausted_error`` reads
-    # ``reasoning_tokens`` off the response when a call comes back empty. So
-    # the draw was observable exactly once per outage and never on a healthy
-    # call — an unobserved quantity, not a healthy one (principles.md §2.7).
-    # Recording it on every call is what makes a measured floor possible at
-    # all; sizing rules are alpha-engine-config-I6901 and are deliberately NOT
-    # in this change, because the two candidate rules both fail against
-    # measurement today (see that issue).
+    # The part of ``output_tokens`` spent on reasoning, where the provider
+    # reports it (0 = not reported). ``max_tokens`` bounds both together.
     reasoning_tokens: int = 0
-    # budget_escalations — how many times this logical call had its
-    # ``max_tokens`` ceiling raised and re-issued after the budget was
-    # exhausted before any content was produced. 0 on every healthy call.
-    #
-    # WHY THIS FIELD EXISTS. The escalation is what stops the exhaustion class
-    # being an outage, and an escalation nobody can count is indistinguishable
-    # from a healthy call: the run succeeds, the spend is ordinary, and the
-    # only trace is a WARNING in a log that dies with the box. Counted here it
-    # reaches the persisted cost record, so a call site whose base ceiling is
-    # chronically undersized shows up as a NUMBER before it shows up as the
-    # next aborted run (alpha-engine-config-I6917 deliverable 3).
+    # How often this call was re-issued under a raised ``max_tokens``. A call
+    # site where this is often above 0 has too small a budget.
     budget_escalations: int = 0
-    # attempts — transport calls this logical call made (initial + corrective
-    # retries + a rung descent + an escalated re-issue). 1 on a clean call.
-    #
-    # WHY THIS FIELD EXISTS. Every other counter here is a SUM over attempts,
-    # and one number is emitted per logical call — so without an attempt count
-    # nothing downstream can tell a 1-attempt row from a 4-attempt one, and
-    # every per-call figure is uninterpretable. It was read as a per-attempt
-    # draw on 2026-08-25 and used to size a ceiling; the resulting claim had
-    # to be corrected the same day (alpha-engine-config-I8334).
+    # Transport calls made. Every other counter here is a sum over them.
     attempts: int = 0
-    # reasoning_tokens_max_attempt — the largest reasoning draw of any SINGLE
-    # attempt, as distinct from ``reasoning_tokens``, which is their sum.
-    #
-    # These answer different questions and both are wanted. ``max_tokens``
-    # bounds ONE attempt, so the MAX is the quantity a ceiling must clear; the
-    # SUM is the quantity that gets billed and is what the budget guard reads.
-    # Recording only the sum meant the record could not express the thing the
-    # ceiling was being sized against — a second and independent reason a
-    # measured floor cannot be the guard, on top of the sample being censored
-    # at the ceiling (see ``budget_escalations``).
+    # The largest reasoning draw of a single attempt. ``max_tokens`` bounds one
+    # attempt, so this is what it must cover; ``reasoning_tokens`` is billed.
     reasoning_tokens_max_attempt: int = 0
     web_search_requests: int = 0
     web_fetch_requests: int = 0
-    # Provider-reported USD cost when available (OpenRouter returns it in
-    # ``usage.cost`` when the request opts in). Preferred over card-priced
-    # recompute by :func:`krepis.cost.record_llm_call` — the aggregator
-    # knows the actually-routed backend's price; our cards are ceilings.
+    # USD cost reported by the provider, if any. ``krepis.cost`` prefers it to
+    # the price card, because an aggregator knows the backend it used.
     provider_cost_usd: Optional[float] = None
-    # True when the provider returned NO usage block for at least one attempt
-    # of this call — the token counts here are therefore incomplete and any
-    # cost derived from them would be an understatement dressed as a number.
-    #
-    # Set by ``_count_attempt`` from :func:`krepis.llm_trace.usage_unreported`,
-    # the one definition of "not reported". ``krepis.cost.record_llm_call`` reads
-    # this flag and refuses to price such a call: ``cost_usd`` is ``None`` and
-    # ``cost_source`` is ``"usage_unreported"``. UNKNOWN, never 0
-    # (alpha-engine-config-I8164).
+    # True when at least one attempt reported no usage. The counts are then
+    # incomplete and ``krepis.cost`` refuses to price the call: unknown, not 0.
     usage_unknown: bool = False
 
 
@@ -1518,50 +1105,30 @@ class LLMResult:
     model: str  # model the provider reports (may differ from spec.model)
     provider: str
     usage: LLMUsage
-    # The exact request kwargs and raw provider response — exposed so
-    # product-side capture (SFT traces, debugging) needs no adapter
-    # changes. Never mutated by the adapter after the call.
+    # The exact request kwargs and the raw response. Not changed by the client
+    # after the call.
     raw_request: dict
     raw_response: Any = None
-    # The upstream inference backend that actually served this request —
-    # DISTINCT from ``provider`` (the static transport name, e.g.
-    # "openrouter"). OpenRouter's OpenAI-compatible response carries a
-    # non-standard top-level ``provider`` field (e.g. "DeepInfra",
-    # "SiliconFlow") naming the routed backend; verified live 2026-07-22
-    # via ``resp.provider`` on a real ``ChatCompletion`` (pydantic
-    # extra="allow" exposes it as a real attribute). ``None`` on the
-    # anthropic transport (single-backend, no routing ambiguity) and on
-    # any openai-compatible provider that doesn't emit the field.
-    # Consumers needing jurisdiction/compliance checks (config#3006) read
-    # this instead of parsing ``raw_response`` themselves.
+    # The backend that served the request behind an aggregator, distinct from
+    # ``provider``. ``None`` where the response does not name one.
     served_provider: Optional[str] = None
-    # The registry entry this call ADDRESSED, carried through from
-    # :attr:`ModelSpec.registry_id`. Distinct from ``model``, which is the
-    # upstream name the provider reports: three registry entries can share one
-    # upstream model string while declaring three different reasoning configs,
-    # so ``model`` alone cannot say which was addressed
-    # (alpha-engine-config-I6908). ``None`` for a hand-built spec.
+    # The registry entry that was addressed. Several entries can share one
+    # upstream model, so ``model`` does not identify it. ``None`` for a
+    # hand-built spec.
     registry_id: Optional[str] = None
-    # The thinking level this call sent (aec#15760): a level the model
-    # declares, or ``default`` when the model declares none. Recorded on the
-    # llm_trace.v1 row so spend can be grouped by level. Stamped by
-    # :func:`_finalize_result`.
+    # The thinking level this call sent, or ``default`` when the model declares
+    # none.
     thinking_level: Optional[str] = None
     # True when LiteLLM reports a fallback, False for known primary service
     # or a direct transport, and None when the router evidence is unavailable.
     fallback_used: Optional[bool] = False
     # A marker or delivery failure for a known transition. The call still returns.
     fallback_alert_error: Optional[str] = None
-    # Model name reported by the router for display. Billing uses the resolved
-    # model field and fallback status uses the proxy headers.
+    # Model name as the router reported it, for display only.
     served_deployment: Optional[str] = None
-    # The DLP verdict for this call's outbound body: ``"ok"``, ``"dlp_block"``,
-    # ``"scan_error"``, ``"dlp_disabled"`` (KREPIS_DLP_DISABLED is set), or
-    # ``None`` where no scan was attempted on this path. Present on the RESULT
-    # for the reason `dropped_params` is: on the Lambda and spot paths
-    # `krepis.session_dlp` is the ONLY DLP control there is, and a run manifest
-    # that cannot say whether the bodies were scanned cannot answer Principle 1
-    # from durable artifacts alone (alpha-engine-config-I10001).
+    # The DLP verdict for this call's body: ``"ok"``, ``"dlp_block"``,
+    # ``"scan_error"``, ``"dlp_disabled"``, or ``None`` where no scan was
+    # attempted.
     dlp_verdict: Optional[str] = None
     # Wall-clock milliseconds the last DLP scan on this call took. ``None``
     # when no scan ran (disabled, or a path that does not scan).
@@ -1569,55 +1136,32 @@ class LLMResult:
     # Fraction of the last DLP scan served from the in-process result cache,
     # 0.0-1.0. ``None`` when no scan ran.
     dlp_cache_ratio: Optional[float] = None
-    # The group name (or model id) that was requested — preserved so
-    # callers can tell WHAT was asked for separately from WHAT served it.
+    # The group name or model id that was requested.
     model_requested: str = ""
-    # Optional parameters the route could not honor, which the caller
-    # explicitly allowed to be dropped (on_unsupported="drop"). Empty on a
-    # fully-honored call. Present on the RESULT so a degraded call is visible
-    # in the artifact, not only in a log line.
+    # Optional parameters that the route could not honor and that were dropped.
     dropped_params: list[str] = field(default_factory=list)
-    # Set when cost-record emission failed for this call (pricing lookup
-    # miss, sink write error). ``None`` on success and on clients with no
-    # ``cost_sink``. Emission never raises — see
-    # ``LLMClient._emit_cost_record`` — so this field is how a telemetry
-    # loss stays visible in the artifact rather than only in a log line.
+    # Set when the cost record could not be emitted. The call still returns.
     cost_emission_error: Optional[str] = None
-    # The provider's stop signal — ``stop``/``length``/``tool_calls`` on the
-    # OpenAI wire, ``end_turn``/``max_tokens``/``tool_use`` on the Anthropic
-    # one. Stamped on EVERY result, streamed or not: it separates "the model
-    # finished" from "the budget ran out", and it was previously read only
-    # inside the failure paths, so a successful call recorded nothing about
-    # how it ended. ``None`` when the route reported none.
+    # The provider's stop signal, for example ``stop`` or ``length`` (OpenAI),
+    # ``end_turn`` or ``max_tokens`` (Anthropic). ``None`` when not reported.
     finish_reason: Optional[str] = None
-    # True when this generation arrived as a stream. With it, the binding
-    # constraint on the call was inter-chunk silence rather than total
-    # duration — a materially different failure envelope, and one a reader of
-    # the artifact cannot infer from anything else on it.
+    # True when the response was streamed.
     streamed: bool = False
-    # Chunks (OpenAI wire) or events (Anthropic wire) received. Zero on a
-    # non-streamed call. Together with the duration this is the tokens-per-
-    # second signal that a non-streamed call can only ever reconstruct.
+    # Chunks (OpenAI) or events (Anthropic) received; 0 without streaming.
     stream_chunks: int = 0
-    # ── trace facts (llm_trace.v1, alpha-engine-config-I12312) ──
-    # Stamped by :func:`_finalize_result` on EVERY result, whether or not a
-    # trace sink is configured: they cost nothing and are the join keys from
-    # an artifact back to its trace row, its cost row and the router edge.
+    # ── trace facts (llm_trace.v1) ──
+    # Set on every result, with or without a trace sink.
     #
-    # W3C trace id (32 hex) — shared by every call in one run.
+    # W3C trace id (32 hex), shared by every call in one run.
     trace_id: Optional[str] = None
     # W3C span id (16 hex) — this logical call.
     span_id: Optional[str] = None
-    # Wall-clock milliseconds of the whole logical call, every attempt and
-    # retry included. No latency was recorded anywhere before this.
+    # Wall-clock milliseconds of the whole call, retries included.
     duration_ms: Optional[float] = None
-    # The provider's own id for the response that was returned (``id`` on a
-    # ChatCompletion or Message); on the router edge, the key LiteLLM files
-    # its spend row under. ``None`` when the route reported none.
+    # The provider's id of the returned response; a LiteLLM proxy files its
+    # spend row under it. ``None`` when not reported.
     response_id: Optional[str] = None
-    # Set when trace emission failed for this call. ``None`` on success and
-    # on clients with no trace sink. Emission never raises — see
-    # ``LLMClient._emit_trace_record``.
+    # Set when the trace record could not be emitted. The call still returns.
     trace_emission_error: Optional[str] = None
 
 
@@ -1628,12 +1172,8 @@ class StructuredResult(LLMResult):
     data: dict = field(default_factory=dict)
     # Pydantic instance when ``schema`` was a BaseModel subclass.
     parsed: Any = None
-    # Which rung of the model-portability-policy §7 structured-output ladder
-    # actually produced this payload: "native" (strict response_format=
-    # json_schema), "tool_emulation" (forced tool call — the anthropic
-    # transport's idiom), or "prompt_only" (JSON instruction + tolerant
-    # extraction). Always populated, including on undegraded calls, so the
-    # rung is a value in the artifact rather than an inference from silence.
+    # The structured-output rung that produced this payload: "native",
+    # "tool_emulation" or "prompt_only". Always set.
     structured_output_rung: str = ""
 
 
@@ -1641,12 +1181,9 @@ class StructuredResult(LLMResult):
 class SearchOptions:
     """Grounding options for :meth:`LLMClient.complete_grounded`.
 
-    ``force_first`` deterministically forces a web search before any text
-    (Anthropic forced server-tool ``tool_choice`` — verified live
-    2026-06-29). The OpenRouter server tool cannot be forced, so
-    ``force_first=True`` on the openai transport raises
-    :exc:`~krepis.llm_config.LLMConfigError` rather than silently degrading
-    to a prose request.
+    ``force_first`` forces a web search before any text (Anthropic only). The
+    openai transport raises :exc:`~krepis.llm_config.LLMConfigError` for it,
+    because the OpenRouter server tool cannot be forced.
     """
 
     max_uses: int = 20
@@ -1661,10 +1198,9 @@ class SearchOptions:
 class GroundedResult(LLMResult):
     """Outcome of :meth:`LLMClient.complete_grounded`.
 
-    ``text`` is the post-final-tool text (anthropic) or the message content
-    (openai) — the answer, without inter-search narration. ``searches``
-    carries per-query events (anthropic only — OpenRouter exposes citations,
-    not queries); ``citations`` is populated on both transports.
+    ``text`` is the answer without the narration between searches. ``searches``
+    holds the queries (Anthropic only, OpenRouter does not expose them);
+    ``citations`` is filled on both transports.
     """
 
     searches: List[SearchEvent] = field(default_factory=list)
@@ -1675,39 +1211,21 @@ class GroundedResult(LLMResult):
 
 
 def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyright: ignore[reportExplicitAny]
-    """Stamp the call's degradation record onto the result, then emit a priced
-    cost record for it.
+    """Wrap a public call: trace context, result facts, cost and trace records.
 
-    Applied at the PUBLIC method boundary rather than at each ``return``
-    site, deliberately. ``complete`` / ``structured`` / ``complete_grounded``
-    construct results at seven different points today; decorating the method
-    means a future return path cannot silently escape telemetry. A missed
-    return path would be invisible — no error, no log, just a call site that
-    quietly stops being accounted for — which is precisely the failure class
-    this arc exists to close (alpha-engine-config-I5206).
+    Applied to the method and not at each ``return``, so that no return path can
+    miss it. Facts kept on the client during a call (``dropped_params``, the DLP
+    facts) are cleared afterwards, so they cannot appear on a later result.
 
-    ``dropped_params`` is stamped for the same reason and was missing for the
-    same reason: the field existed on :class:`LLMResult` and documented itself
-    as the surface making a degraded call visible in the artifact, and NO
-    return site ever assigned it — so every degraded call read as fully
-    honored to every consumer of the artifact (alpha-engine-config-I7232).
-    Snapshot-and-clear, not just snapshot: ``self.dropped_params`` lives on the
-    client, so without the reset a drop on one call would ride along on every
-    later result from the same client and misreport it as degraded.
-
-    The ``llm_trace.v1`` record is emitted here too, right after the cost
-    record and for the same reason: a trace that each method had to remember
-    to write would cover exactly the methods somebody remembered
-    (alpha-engine-config-I12312). The trace context and span id are minted
-    BEFORE the call, because the router-edge request carries them; ``sources``
-    are bound here, so their offsets are into the user content actually sent.
+    The trace context is created before the call, because a router-edge request
+    carries its ids. ``sources`` are rendered here, so that their offsets are
+    into the user content that is sent. A call that raises is traced too.
     """
 
     @functools.wraps(method)
     def _wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:  # pyright: ignore[reportExplicitAny]
-        # A call's choice belongs to its payload and trace, never to the next
-        # call on this client. Keep transport creation lazy and shared with the
-        # root client, including when its very first call names an override.
+        # A per-call level must not affect the next call: use a copy that shares
+        # the root client's transport.
         requested_thinking = kwargs.get("thinking")
         if requested_thinking is not None:
             owner = self._transport_owner or self
@@ -1716,10 +1234,7 @@ def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyrig
             self.thinking_level = requested_thinking
         self.dropped_params = []
         self._dlp_facts = {}
-        # Trace context first: the router-edge request carries its ids, so
-        # they must exist before the method builds a payload. Sources are
-        # bound here, at the one boundary, so their offsets are into the
-        # exact user content the method sends.
+        # Before the method builds a payload, which carries these ids.
         self._trace_ctx = self._new_trace_context()
         rendered_sources: tuple = ()
         if kwargs.get("sources") is not None and "user_content" in kwargs:
@@ -1739,12 +1254,8 @@ def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyrig
             error = exc
             raise
         finally:
-            # Cleared even when the call RAISES: a drop recorded on a failed
-            # call must not attach itself to the next successful one. The DLP
-            # facts are snapshot-and-cleared on exactly the same rule and for
-            # exactly the same reason — a verdict from a blocked call riding
-            # along onto the next result would report the wrong body as
-            # scanned (alpha-engine-config-I10001).
+            # Cleared also when the call raises, so that its facts do not end up on
+            # the next result.
             dropped = self.dropped_params
             self.dropped_params = []
             dlp_facts = self._dlp_facts
@@ -1754,9 +1265,6 @@ def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyrig
             last_request = self._trace_last_request
             self._trace_last_request = None
             if error is not None:
-                # A call that RAISED is traced too — one record per call,
-                # every return path (llm-platform-policy § Call trace record).
-                # Never raises: the caller must see the original exception.
                 self._emit_failed_call_trace(
                     error,
                     trace_ctx=trace_ctx,
@@ -1797,15 +1305,7 @@ def _finalize_result(method: Callable[..., Any]) -> Callable[..., Any]:  # pyrig
 
 
 def _stamp_response_facts(result: Any) -> None:
-    """Copy the transport-level facts off the raw response onto the result.
-
-    Stamped in :func:`_finalize_result`, at the ONE public-method boundary,
-    for the reason that decorator already exists: ``complete`` /``structured``
-    / ``complete_grounded`` construct results at seven different points, and a
-    field assigned at six of them is the ``dropped_params`` defect again
-    (alpha-engine-config-I7232) — a result that reads as undegraded because no
-    return site said otherwise.
-    """
+    """Copy the transport-level facts off the raw response onto the result."""
     resp = getattr(result, "raw_response", None)
     if resp is None:
         return
@@ -1823,68 +1323,31 @@ def _stamp_response_facts(result: Any) -> None:
 class LLMClient:
     """One (provider, model) client with a normalized call surface.
 
-    Construct with a resolved :class:`~krepis.llm_config.ModelSpec`.
-    Cheap to construct per call — SDK clients are created lazily and this
-    object holds no other state — so consumers that re-resolve their spec
-    per request (picking up SSM flips) can build a fresh ``LLMClient``
-    each time.
+    Construct with a resolved :class:`~krepis.llm_config.ModelSpec`. The SDK
+    client is created on the first call, so building an ``LLMClient`` per
+    request is cheap.
 
-    ``client_factory`` is the test seam (Think Tank pattern): a callable
-    ``(spec, api_key) -> transport_client`` returning an object exposing
-    ``messages.create`` (anthropic transport) or ``chat.completions.create``
-    (openai transport).
+    ``callsite_id`` is required: spend is attributed to it. krepis only checks
+    that it is not empty.
 
-    **Cost attribution.** ``callsite_id`` is REQUIRED. Every call this
-    client makes is billed to it, and it is the join key between spend and
-    the call site that caused it. It is required rather than optional
-    because an optional attribution field is one nobody fills: the fleet
-    ran 17 days with no per-call cost telemetry at all, and the recovery
-    plan depends on attribution being impossible to omit rather than merely
-    encouraged (alpha-engine-config-I5206).
+    ``client_factory`` replaces the SDK client, for tests: a callable
+    ``(spec, api_key)`` returning an object with ``messages.create`` (anthropic
+    transport) or ``chat.completions.create`` (openai transport).
 
-    krepis validates only that it is a non-empty string — this is a public,
-    pip-installable library and cannot read anyone's private call-site
-    registry. Consumers that keep one (the Nous Ergon fleet keeps
-    ``LLM_CALLSITE_REGISTRY.yaml``) validate membership in their own CI.
+    ``cost_sink`` is called with a priced record
+    (:func:`krepis.cost.record_llm_call`) after each completed call, and
+    ``trace_sink`` with a trace row. Without the argument, each is resolved from
+    the environment (:func:`krepis.cost_sink.default_sink_from_env`,
+    :func:`krepis.trace_sink.default_trace_sink_from_env`); a half-configured
+    environment raises here, before any spend.
 
-    ``cost_sink`` is an optional ``callable(record: dict) -> None``. When
-    set, each completed call builds a priced record via
-    :func:`krepis.cost.record_llm_call` — carrying token counts, cache
-    read/write splits and USD — and hands it to the sink.
+    ``trace_capture`` is the call site's declared level. ``"off"`` disables
+    tracing; ``"full"`` or ``"hash_only"`` without a sink raises.
 
-    **When it is NOT set, the sink is resolved from the environment**
-    (:func:`krepis.cost_sink.default_sink_from_env`): if
-    ``KREPIS_COST_SINK_BUCKET`` and ``KREPIS_COST_SINK_PREFIX`` are both
-    exported, every client built in that process emits, whether or not
-    its author thought about cost telemetry. With neither set the default
-    is ``None`` and a public consumer pays nothing for a feature it has
-    not asked for.
-
-    That inversion is the point. While emission required a constructor
-    argument, coverage equalled *the set of authors who remembered*, and
-    on 2026-08-13 that set was one process: every per-call cost record in
-    the Alpha Engine research bucket came from the Think Tank, while the
-    weekly pipeline's own LLM stages — each holding a correct
-    ``callsite_id`` and passing no sink — were attributed to nothing
-    (``alpha-engine-config-I7179``). Emission is now a property of the
-    execution environment, which is where a fleet operator can actually
-    set it once, rather than a property of each call site.
-
-    **``timeout=`` is a per-read bound, not a total-duration bound, on a
-    streamed call.** The OpenAI SDK turns a bare float into
-    ``httpx.Timeout(all=<float>)``, whose ``read`` component bounds the gap
-    between reads. On a non-streamed call there is exactly one read, so
-    read-bound and total-bound coincide. On a **streamed** call there are
-    thousands of reads and every chunk resets the clock, so ``timeout=``
-    stops bounding total duration at all — a route that emits one token
-    every ``timeout - epsilon`` seconds runs forever
-    (alpha-engine-config-I8348). ``stream_idle_timeout`` (client-level) /
-    ``idle_timeout`` (per-call) bounds SILENCE between chunks and is on by
-    default (:data:`DEFAULT_STREAM_IDLE_TIMEOUT_S`); ``stream_total_timeout``
-    (client-level) / ``total_timeout`` (per-call) bounds the TOTAL wall-clock
-    life of a streamed call and is ``None`` (unbounded) by default — opt in
-    per call site, since a call site that never asked for a wall-clock
-    ceiling must not silently acquire one on upgrade.
+    ``timeout`` bounds one read, and on a streamed call each chunk is a read.
+    ``stream_idle_timeout`` therefore bounds the silence between chunks, and
+    ``stream_total_timeout`` the whole stream; the latter is ``None``
+    (unbounded) by default.
     """
 
     def __init__(
@@ -1912,11 +1375,8 @@ class LLMClient:
             )
         self.spec = spec
         self.callsite_id = callsite_id
-        # The thinking level every call on this client sends: *thinking* when
-        # given, else the level chosen when the spec was resolved. Validated
-        # and translated HERE, at construction and before any spend, by the
-        # one translation (`krepis.thinking.select`); an undeclared level
-        # raises ThinkingLevelError naming its reason.
+        # Validated before any spend; an undeclared level raises
+        # ThinkingLevelError.
         self.thinking_level, self._thinking_params = self._select_thinking(
             thinking if thinking is not None else spec.thinking
         )
@@ -1932,13 +1392,7 @@ class LLMClient:
                 "mode streaming exists to remove."
             )
         self._stream_idle_timeout = float(stream_idle_timeout)
-        # ``None`` = unbounded, deliberately. Unlike ``stream_idle_timeout``
-        # (which has no "unbounded" setting — see the ValueError above), a
-        # streamed call that never asked for a total-duration ceiling must
-        # not silently acquire one on upgrade: every existing caller of a
-        # streaming krepis consumer built before this parameter existed
-        # keeps its exact current behaviour (idle-bounded, total-unbounded)
-        # unless it opts in (alpha-engine-config-I8348 requirement 4).
+        # ``None`` = unbounded: a caller must opt in to a total limit.
         if stream_total_timeout is not None and stream_total_timeout <= 0:
             raise ValueError("stream_total_timeout must be > 0 when set")
         self._stream_total_timeout: Optional[float] = (
@@ -1952,25 +1406,17 @@ class LLMClient:
             )
         self._budget_escalation_factor = float(budget_escalation_factor)
         if cost_sink is None:
-            # Deliberately NOT wrapped in try/except. A half-configured
-            # sink environment raises CostSinkConfigError here, before the
-            # first billable call — see default_sink_from_env for why
-            # falling through to silence is the worse failure.
+            # Not wrapped: a half-configured environment must raise here, before
+            # the first billable call.
             from krepis.cost_sink import default_sink_from_env
 
             cost_sink = default_sink_from_env()
         self._cost_sink = cost_sink
         if trace_sink is None:
-            # Same rule as the cost sink: resolved from the environment, and a
-            # half-configured environment raises here, before any spend.
             from krepis.trace_sink import default_trace_sink_from_env
 
             trace_sink = default_trace_sink_from_env()
-        # The call site's DECLARED capture level (its call-site registry row),
-        # when the caller passes it. ``off`` disables tracing for this client;
-        # ``full`` / ``hash_only`` with no sink configured is a deploy defect
-        # and raises here, before any spend — a declared capture that writes
-        # nowhere is the silent gap the policy forbids.
+        # A declared capture that writes nowhere raises here, before any spend.
         if trace_capture is not None:
             if trace_capture not in ("full", "hash_only", "off"):
                 raise ValueError(
@@ -2003,13 +1449,10 @@ class LLMClient:
                 "(server-side, no client-side cache_control markers needed)",
                 spec.provider, spec.model,
             )
-        # Parameters the route could not honor and the caller allowed us to
-        # drop. Surfaced on LLMResult so a degraded call is visible in the
-        # artifact rather than only in a log line.
+        # Parameters that were dropped for the in-flight call.
         self.dropped_params: list[str] = []
-        # DLP facts for the in-flight public call, snapshot-and-cleared by
-        # ``_finalize_result`` onto the result. Same shape and same lifetime
-        # rule as ``dropped_params`` above (alpha-engine-config-I10001).
+        # DLP facts for the in-flight call. `_finalize_result` moves both onto
+        # the result.
         self._dlp_facts: dict[str, Any] = {}
 
     # ── cost emission ─────────────────────────────────────────────────
@@ -2017,42 +1460,14 @@ class LLMClient:
     def _dlp_scan_request(self, payload: dict, *, context: str = "") -> None:
         """Scan *payload* (the exact dict about to be sent) for secrets.
 
-        Raises :exc:`LLMError` on a block or scan failure (fail-closed).
-        No-op when DLP is administratively disabled
-        (``KREPIS_DLP_DISABLED=1``).
+        Raises :exc:`LLMError` when the scan blocks, fails, or cannot serialize
+        the payload. When DLP is disabled (``KREPIS_DLP_DISABLED=1``), nothing is
+        scanned.
 
-        Called by every public method before forwarding to the transport —
-        one chokepoint, called at each of the three methods rather than via
-        a reusable decorator, because the payload dict is constructed
-        differently per transport (Anthropic vs OpenAI-kwargs vs LiteLLM).
-        A future consolidation may unify the payload shape; until then this
-        explicit call at each site is the unambiguous single-point hook the
-        Lambda-path DLP gap requires (``alpha-engine-config-I4927``).
-
-        **Every outcome is recorded, including the no-op one.**  The verdict,
-        scan duration and cache ratio are stashed on ``self._dlp_facts`` and
-        stamped onto the result by :func:`_finalize_result`, on the same
-        snapshot-and-clear rule ``dropped_params`` uses.  Before
-        alpha-engine-config-I10001 a process running with
-        ``KREPIS_DLP_DISABLED=1`` — the fleet's only DLP control on the Lambda
-        and spot paths, which have no egress proxy behind them — was
-        indistinguishable on every surface from one scanning cleanly: the
-        disabled path returned with no log, no counter and no field, and the
-        OK path logged at DEBUG, which ``krepis.logging.setup_logging``'s INFO
-        pin makes unreachable in every deployed environment.  A control that
-        emits nothing is not healthy, it is unobserved.
-
-        When several scans run inside one public call (the ``structured``
-        retry loop scans each attempt's payload), the LAST scan's facts are
-        what reach the result — it is the body that actually produced the
-        returned answer.
+        The outcome is recorded on the result in every case, also when disabled.
+        When one public call scans several times, the last scan counts.
         """
         if not dlp_enabled():
-            # A no-op with a RECORD. Loud once per process because an
-            # administratively-disabled security control is an event, not a
-            # configuration detail, and per-call because the artifact is the
-            # only place an unattended run can answer "were these bodies
-            # scanned?" from durable evidence.
             _warn_dlp_disabled_once()
             self._dlp_facts = {
                 "dlp_verdict": DLP_DISABLED,
@@ -2101,11 +1516,7 @@ class LLMClient:
             raise LLMError(
                 f"DLP scan blocked outbound request: {verdict.reason}"
             )
-        # INFO, not DEBUG. `krepis.logging.setup_logging` pins the root logger
-        # at INFO with no env override, so the DEBUG line this replaced was
-        # unreachable in every deployed environment — the clean-scan path
-        # emitted nothing at all, and "were this run's bodies scanned?" had no
-        # answer on any surface (alpha-engine-config-I10001, I8329).
+        # INFO, because `krepis.logging.setup_logging` hides DEBUG lines.
         logger.info(
             "dlp: ok %s request (scan=%.0fms cache=%.0f%%)",
             context,
@@ -2153,13 +1564,8 @@ class LLMClient:
         try:
             from krepis.cost import record_llm_call
 
-            # Additive columns, carried through `extra_fields` so the cost
-            # contract in `krepis.cost` stays the one place record SHAPE is
-            # decided. Both are degradation facts about the call that the
-            # priced row is the only queryable surface for: coverage of the
-            # DLP control (I10001) and service by a non-primary deployment
-            # (I9995) are answerable from the cost partitions that already
-            # exist, rather than needing a new surface each.
+            # Extra columns are passed here; `krepis.cost` decides the shape of
+            # the record itself.
             record = record_llm_call(
                 result,
                 extra_fields={
@@ -2173,23 +1579,8 @@ class LLMClient:
             )
             self._cost_sink(record)
         except Exception as exc:  # noqa: BLE001
-            # DELIBERATE non-raising degradation. Written rationale per the
-            # fail-loud rule, which forbids silent swallows by default:
-            #
-            # (a) Failure mode swallowed: cost-record construction or sink
-            #     write failed — an unpriced model card, an S3 error, a full
-            #     disk.
-            # (b) Why the primary deliverable survives: this runs AFTER the
-            #     LLM call returned successfully. The caller already holds
-            #     its answer. Raising here would convert a telemetry problem
-            #     into a production outage, which is a strictly worse trade
-            #     than losing one cost row.
-            # (c) Recording surface, three layers so no single miss hides it:
-            #     this ERROR log; ``result.cost_emission_error`` on the
-            #     artifact itself; and the ARTIFACT_REGISTRY freshness row on
-            #     ``decision_artifacts/_cost/``, which catches SUSTAINED loss
-            #     even if every individual log goes unread. That third layer
-            #     is the one that was missing for 17 days (I5206).
+            # Not raised: the caller already has its answer. The failure is on
+            # this ERROR line and in ``result.cost_emission_error``.
             logger.error(
                 "cost emission failed for callsite_id=%s model=%s: %s",
                 self.callsite_id,
@@ -2210,27 +1601,24 @@ class LLMClient:
         return os.environ.get("KREPIS_RUN_ID", "").strip() or None
 
     def _new_trace_context(self) -> tuple:
-        """``(TraceContext, span_id)`` for one public call. Never raises: a
-        context that cannot be resolved is a random one, not a failed call."""
+        """``(TraceContext, span_id)`` for one public call. Never raises.
+
+        A context that cannot be resolved becomes a random one.
+        """
         try:
             return resolve_trace_context(self._trace_run_id()), new_span_id()
         except Exception as exc:  # noqa: BLE001 — telemetry never fails the call
-            # (a) swallowed: an exotic environment value broke resolution;
-            # (b) the call is unaffected — it gets a random trace id;
-            # (c) recorded on this ERROR line and the emission-failure count.
+            # Counted and logged; the call goes on with a random trace id.
             record_emission_failure()
             logger.error("llm trace: could not resolve trace context: %s", exc)
             return TraceContext(trace_id=os.urandom(16).hex()), new_span_id()
 
     def _edge_metadata(self) -> Optional[dict]:
-        """Attribution for a router-edge request: call site, run and trace.
+        """Call site, run and trace ids for a router-edge request, else ``None``.
 
-        Sent as the LiteLLM proxy's request ``metadata`` — ``tags`` and
-        ``spend_logs_metadata`` are the two keys its spend log persists — so
-        an edge spend row joins to the call site that caused it and to its
-        trace row. The proxy consumes ``metadata`` itself; it is not
-        forwarded upstream. Before this every edge row carried the shared
-        consumer key and no call site at all.
+        Sent as the LiteLLM proxy's request ``metadata``. ``tags`` and
+        ``spend_logs_metadata`` are the two keys that its spend log stores. The
+        proxy does not forward them upstream.
         """
         if self.spec.provider != ROUTER_EDGE_PROVIDER:
             return None
@@ -2295,9 +1683,7 @@ class LLMClient:
                 error=error,
             )
         except Exception as exc:  # noqa: BLE001 — never mask the call's own error
-            # (a) swallowed: building the stand-in for a failed call failed;
-            # (b) the caller still receives its original exception;
-            # (c) recorded on this ERROR line and the emission-failure count.
+            # The caller must get its original exception.
             record_emission_failure()
             logger.error(
                 "trace emission failed for a raised call callsite_id=%s: %s",
@@ -2320,8 +1706,8 @@ class LLMClient:
     ) -> None:
         """Build the ``llm_trace.v1`` row for *result* and hand it to the sink.
 
-        No-op when no trace sink is configured. **Never raises**, on the same
-        reasoning as :meth:`_emit_cost_record`.
+        No-op without a trace sink. **Never raises**, like
+        :meth:`_emit_cost_record`.
         """
         sink = getattr(self, "_trace_sink", None)
         if sink is None:
@@ -2354,13 +1740,8 @@ class LLMClient:
             )
             sink(row, blobs)
         except Exception as exc:  # noqa: BLE001
-            # DELIBERATE non-raising degradation, per the fail-loud rule:
-            # (a) swallowed: building the row or handing it to the sink failed;
-            # (b) the call already returned its answer — a telemetry fault
-            #     must not become an outage of the work it describes;
-            # (c) recorded on this ERROR line, the process-wide count
-            #     (`krepis.llm_trace.emission_failures()`), and
-            #     ``result.trace_emission_error`` on the artifact itself.
+            # Not raised: the call already has its answer. The failure is on this
+            # ERROR line, in the process-wide count, and on the result.
             count = record_emission_failure()
             logger.error(
                 "trace emission failed for callsite_id=%s model=%s "
@@ -2380,54 +1761,21 @@ class LLMClient:
         env_name = self.spec.resolved_api_key_env()
         key = os.environ.get(env_name)
         if not key and self.spec.provider == ROUTER_EDGE_PROVIDER:
-            # The ROUTER EDGE resolves on the full credential chain, not the
-            # environment alone (alpha-engine-config-I6373).
-            #
-            # Every other provider here authenticates from a key that is
-            # deliberately in the environment, and that stays true. The edge is
-            # different in kind: `resolve_group_spec` names a PER-CONSUMER
-            # credential (`$KREPIS_ROUTER_CREDENTIAL_SECRET`), the edge
-            # identifies the consumer BY that credential's value, and the
-            # supported home for it is SSM under `/alpha-engine/<name>` —
-            # precisely so the secret never enters an environment, a Lambda
-            # config, a CloudWatch log, or an SSM command string on the way to
-            # the box.
-            #
-            # Route admission already resolved it that way. This leg did not,
-            # so a consumer configured exactly as intended passed admission and
-            # then failed the call it had just been admitted for. Measured
-            # 2026-08-04: the Think Tank spot box aborted 5s into its daily run
-            # having written 0 theses, with all six KREPIS_* variables set and
-            # the SSM parameter present and readable; `alpha-engine-research-
-            # runner` failed identically. Both halves had tests; neither test
-            # could see the other half.
-            #
-            # Lazy import: `krepis.router` imports `krepis.llm_config` and is
-            # the heavier module, so it is reached the same way every other
-            # router call in this file is.
+            # The router edge identifies a consumer by the value of its
+            # credential. That one may live in SSM, so that it never has to enter
+            # an environment; other providers use the environment only.
             from krepis.router import resolve_router_credential
 
             key = resolve_router_credential(env_name)
         if not key:
-            # `EGRESS_PROXY_PLACEHOLDER` is exported into the LOCAL egress
-            # proxy process's own environment (nous-ergon-ops
-            # litellm-proxy-shim.sh), not into every consumer's — the proxy
-            # injects the real upstream key server-side and ignores whatever
-            # this client sends, so the client needs any non-empty string,
-            # not a shared secret. `krepis.model_registry.api_key_for()`
-            # already encodes that ("unset placeholder env -> literal
-            # default") for the config-generation path; this mirrors it for
-            # the runtime call path so a consumer with no reason to export
-            # the proxy's own placeholder variable is not blocked by its
-            # absence (alpha-engine-config-I7031).
+            # The local egress proxy adds the real key and ignores what the
+            # client sends, so any non-empty string will do.
             from krepis import model_registry as _mr
 
             if env_name == _mr.EGRESS_PLACEHOLDER_ENV:
                 key = _mr.EGRESS_PLACEHOLDER_DEFAULT
         if not key:
             if self.spec.provider == ROUTER_EDGE_PROVIDER:
-                # Naming only the environment variable sends an operator to the
-                # wrong place on the path whose supported source is SSM.
                 raise LLMConfigError(
                     f"no router-edge credential {env_name!r}: pass api_key=, "
                     f"set the {env_name} environment variable, or put the "
@@ -2450,7 +1798,7 @@ class LLMClient:
         if self._client_factory is not None:
             self._client = self._client_factory(self.spec, api_key)
         elif self.spec.transport == TRANSPORT_ANTHROPIC:
-            # Lazy import — anthropic is an optional extra (krepis[anthropic]).
+            # Lazy import: an optional extra (krepis[anthropic]).
             import anthropic
 
             self._client = anthropic.Anthropic(
@@ -2461,7 +1809,7 @@ class LLMClient:
                 default_headers=self._upstream_headers(),
             )
         else:
-            # Lazy import — openai is an optional extra (krepis[openai]).
+            # Lazy import: an optional extra (krepis[openai]).
             from openai import OpenAI
 
             self._client = OpenAI(
@@ -2480,23 +1828,15 @@ class LLMClient:
         return {"X-Upstream-Host": self.spec.upstream_host}
 
     def _call_transport(self, fn: Callable[..., Any], /, **kwargs: Any) -> Any:  # pyright: ignore[reportExplicitAny]
-        """Issue one provider call, classifying its failure before anyone retries.
+        """Issue one provider call and classify its failure.
 
-        A 4xx that refuses the REQUEST is permanent: no attempt count and no
-        fallback chain can satisfy it, and letting one travel as an ordinary
-        transport error is how the eval judge spent three attempts and a
-        fallback on a rejected `tool_choice`, then reported a rate limit on a
-        model that was never the problem (alpha-engine-config-I7904).
-
-        Availability failures pass through untouched — this may only ever
-        remove a retry, never add one. See :mod:`krepis.llm_errors` for the
-        calibration, including which 4xx codes stay in the availability class.
+        A 4xx that refuses the request is permanent and raises an exception that
+        retries and fallbacks recognize; see :mod:`krepis.llm_errors`. Any other
+        failure passes through unchanged.
         """
         from .llm_errors import raise_if_permanent_contract_error
 
-        # The exact payload handed to the transport — necessarily one the DLP
-        # scan already released — kept so a call that raises AFTER reaching
-        # the wire can still be traced with what it sent.
+        # Kept so that a call that raises can be traced with what it sent.
         self._trace_last_request = kwargs
         try:
             return fn(**kwargs)
@@ -2526,18 +1866,8 @@ class LLMClient:
 
         Returns True when the caller should still send it.
 
-        Three outcomes, chosen explicitly rather than by omission
-        (``model-portability-policy`` §7 / I9): honor, degrade-and-record, or
-        raise. Default is ``raise`` — a config knob that quietly does nothing
-        is exactly the failure ``feedback_no_silent_fails`` forbids, and it is
-        indistinguishable from working.
-
-        Exists because the same argument to the same method used to mean three
-        different things across three transports: ``cache_system`` was honored
-        on anthropic, deliberately (and correctly) ignored on openai, and
-        SILENTLY dropped on litellm with no comment or signal
-        (alpha-engine-config-I4469). Routing every optional parameter through
-        one gate makes the next one impossible to forget.
+        Raises :exc:`~krepis.llm_config.LLMConfigError` by default. With
+        ``on_unsupported="drop"``, the drop is recorded in ``dropped_params``.
         """
         if supported:
             return True
@@ -2555,42 +1885,21 @@ class LLMClient:
             f"record the drop on the result."
         )
 
-    # ── cache-breakpoint emission (krepis-I67) ────────────────────────
+    # ── cache breakpoints ─────────────────────────────────────────────
 
     def _emit_cache_breakpoints(self, cache_system: bool, *, record: bool = True) -> bool:
         """Whether this call may place explicit ``cache_control`` markers.
 
-        The ONE decision, read by every request-construction path, and it
-        reads the DECLARED capability of the model that will serve —
-        :attr:`krepis.llm_config.ModelSpec.explicit_cache_breakpoints` —
-        never the transport.
+        Reads the declared capability of the model
+        (:attr:`krepis.llm_config.ModelSpec.explicit_cache_breakpoints`), never
+        the transport: an Anthropic model behind an OpenAI-shaped route still
+        needs markers, and without them it runs uncached at the full input rate
+        with no error.
 
-        ``prompt-caching-policy.md`` §3.6: "Transport is a proxy for
-        mechanism that is wrong in exactly the case that costs the most: an
-        Anthropic (M1) model reached through an OpenAI-shaped route still
-        needs markers, and gets none if the check keys on transport."
-        ``model-portability-policy.md`` §2 calls that a Selection ->
-        Transport plane leak. krepis had it: markers were constructed if and
-        only if ``spec.transport == TRANSPORT_ANTHROPIC``, so an M1 model on
-        the router edge or OpenRouter got **zero caching, silently, at
-        roughly 10x the cached input rate**. Nothing errors and the output is
-        identical; the only signal is the invoice.
-
-        A caller asking for caching on a route that cannot honour it takes
-        the DECLARED degradation path (``model-portability-policy`` I9):
-        the marker is stripped and the strip is RECORDED on
-        :attr:`LLMResult.dropped_params`, so a degraded call is visible in
-        the artifact and not only in a log line. A caller that passed
-        ``cache_system=False`` declined caching itself and is not degraded,
-        so nothing is recorded.
-
-        ``record=False`` is for the paths where caching is this METHOD's
-        internal preference rather than something the caller asked for —
-        :meth:`structured` takes no ``cache_system`` argument and requests it
-        unconditionally. Recording there would mark every structured call
-        against an M2 model as degraded, which makes ``dropped_params``
-        useless as a signal: it would be non-empty on the healthy majority.
-        The log line still fires, so the strip is never invisible.
+        When the caller asked for caching and the model takes no markers, the
+        strip is recorded in ``dropped_params``. ``record=False`` is for methods
+        that ask for caching themselves; recording there would mark healthy calls
+        as degraded.
         """
         if not cache_system:
             return False
@@ -2613,15 +1922,10 @@ class LLMClient:
     def _openai_system_message(system: str, *, cache_breakpoint: bool) -> dict:
         """The system message, in the OpenAI-compatible wire shape.
 
-        With a breakpoint the content becomes a LIST of typed parts carrying
-        ``cache_control`` — the shape LiteLLM and OpenRouter translate into
-        the upstream provider's native marker. Without one it stays a plain
-        string, which is what every M2/M4 provider expects and what this
-        path has always sent.
-
-        The marker ends the STABLE segment and never the per-turn content
-        (``prompt-caching-policy.md`` §3.1/§3.7): a breakpoint on volatile
-        bytes caches nothing and burns one of four slots.
+        With a breakpoint, the content is a list of typed parts with
+        ``cache_control``, which LiteLLM and OpenRouter translate for the
+        upstream provider. The marker ends the stable part of the prompt; on
+        per-turn content it would cache nothing.
         """
         if not cache_breakpoint:
             return {"role": "system", "content": system}
@@ -2639,17 +1943,10 @@ class LLMClient:
     # ── streaming gates ───────────────────────────────────────────────
 
     def _require_streaming_route(self) -> None:
-        """Refuse ``stream=True`` on a route that does not declare streaming.
+        """Raise :exc:`StreamingUnsupportedError` unless the route declares streaming.
 
-        Deliberately NOT routed through :meth:`_capability_gate`: that gate
-        offers ``on_unsupported='drop'``, and dropping ``stream`` is precisely
-        the silent fall back to a non-streaming call this must never do. There
-        is one legal outcome here.
-
-        A route resolved from the registry carries the declaration; a
-        hand-built :class:`~krepis.llm_config.ModelSpec` defaults to ``True``,
-        which is the caller asserting it about their own endpoint — the same
-        split ``structured_outputs`` already has.
+        Does not use :meth:`_capability_gate`, which could drop ``stream`` and
+        make a non-streaming call. A hand-built spec counts as declared.
         """
         if not getattr(self.spec, "supports_streaming", True):
             raise StreamingUnsupportedError(
@@ -2667,13 +1964,10 @@ class LLMClient:
             )
 
     def _effective_idle_timeout(self, idle_timeout: Optional[float]) -> float:
-        """The inter-chunk budget actually enforced, warning when it is moot.
+        """The inter-chunk budget to enforce. Raises ``ValueError`` unless > 0.
 
-        The transport's own read timeout (``LLMClient(timeout=...)``, handed to
-        the SDK) also bounds a silent socket. Whichever is smaller binds first,
-        so an idle budget at or above it can never fire and the caller would be
-        reasoning about a number that does nothing — the config knob that
-        quietly has no effect (``feedback_no_silent_fails``).
+        Warns when the transport's own read timeout is smaller, because the idle
+        budget can then never fire.
         """
         value = self._stream_idle_timeout if idle_timeout is None else float(idle_timeout)
         if value <= 0:
@@ -2688,26 +1982,17 @@ class LLMClient:
             )
         return value
 
-    #: Sanity factor for :meth:`_effective_total_timeout`'s "this is probably
-    #: a units mistake" warning — e.g. seconds where milliseconds were meant.
-    #: Not a functional bound: unlike the idle-vs-transport-timeout check
-    #: (which names a value that literally cannot fire), nothing stops a
-    #: legitimately huge ``total_timeout`` from working exactly as configured.
+    #: Above this multiple of the transport timeout, a ``total_timeout`` is
+    #: probably a unit mistake and gets a warning.
     _TOTAL_TIMEOUT_SANITY_FACTOR = 100.0
 
     def _effective_total_timeout(
         self, total_timeout: Optional[float], *, idle_timeout: float
     ) -> Optional[float]:
-        """The total wall-clock budget actually enforced, or ``None``.
+        """The total wall-clock budget to enforce, or ``None`` for unbounded.
 
-        ``None`` (the default at both the client and per-call level) means
-        unbounded — the pre-existing, idle-only behaviour. When a value is
-        given (or the client was built with ``stream_total_timeout=``), it
-        must exceed *idle_timeout*: a total bound at or below the idle bound
-        would always fire first, making the idle budget dead code — exactly
-        the "this knob can never fire" condition :meth:`_effective_idle_timeout`
-        already guards against for ``idle_timeout`` vs the transport timeout,
-        so it is raised here rather than only warned about.
+        Raises ``ValueError`` unless it is greater than *idle_timeout*, which
+        could otherwise never fire.
         """
         value = (
             self._stream_total_timeout if total_timeout is None else float(total_timeout)
@@ -2736,13 +2021,10 @@ class LLMClient:
 
     @staticmethod
     def _openai_stream_kwargs(kwargs: dict[str, object]) -> dict[str, object]:
-        """Add ``stream`` plus the usage opt-in the OpenAI wire requires.
+        """Add ``stream`` and the usage opt-in.
 
-        ``stream_options.include_usage`` is not optional for us: without it a
-        streamed OpenAI-compatible response carries no usage at all and the
-        call becomes unattributable. Requesting it makes an absent usage block
-        a provider-contract violation we can name, rather than an expected
-        condition we would have to price at zero.
+        Without ``stream_options.include_usage``, a streamed response carries no
+        usage and cannot be priced.
         """
         kw = dict(kwargs)
         kw["stream"] = True
@@ -2751,10 +2033,8 @@ class LLMClient:
         kw["stream_options"] = options
         return kw
 
-    # The wire payload is passed as a DICT rather than **kwargs: it legitimately
-    # contains a key named ``stream``, and splatting it alongside a control
-    # parameter of the same name is a TypeError at the one call shape this
-    # method exists for.
+    # The payload is a dict and not **kwargs, because it has a key named
+    # ``stream`` itself.
     def _openai_completion(
         self,
         completions: Any,  # pyright: ignore[reportExplicitAny]  # SDK or injected transport
@@ -2766,8 +2046,7 @@ class LLMClient:
     ) -> tuple[Any, Mapping[str, str]]:  # pyright: ignore[reportExplicitAny]  # SDK or injected response
         """Return the parsed completion and its transport headers."""
         headers: Mapping[str, str] = {}
-        # SDK resources declare a cached property. Transports that synthesize
-        # arbitrary attributes (including mocks) have no raw API unless declared.
+        # getattr_static: a mock would synthesize the attribute.
         if (
             self.spec.provider == ROUTER_EDGE_PROVIDER
             and getattr_static(completions, "with_raw_response", None) is not None
@@ -2816,19 +2095,17 @@ class LLMClient:
     def _add_anthropic_thinking(self, payload: "dict[str, object]") -> None:
         """Add the thinking level's Messages fields to a built *payload*.
 
-        Sent through the SDK's ``extra_body`` so a field the installed
-        ``anthropic`` SDK predates (``output_config``) still reaches the wire.
+        Sent through ``extra_body``, so that fields unknown to the installed SDK
+        still reach the wire.
         """
         if self._thinking_params:
             prior = cast("Mapping[str, object]", payload.get("extra_body") or {})
             payload["extra_body"] = {**prior, **self._thinking_params}
 
     def _reject_reasoning_on_anthropic(self) -> None:
-        """``ModelSpec.reasoning`` has no anthropic-transport equivalent.
+        """Raise when ``ModelSpec.reasoning`` is set on the anthropic transport.
 
-        Fail loud rather than silently dropping it — a config-only knob
-        that quietly does nothing on the wrong transport is exactly the
-        failure mode ``feedback_no_silent_fails`` forbids.
+        It has no equivalent there and would be dropped silently.
         """
         if self.spec.transport == TRANSPORT_ANTHROPIC and self.spec.reasoning is not None:
             raise LLMConfigError(
@@ -2859,12 +2136,8 @@ class LLMClient:
         )
         usage.cache_create_1h_tokens += cache_1h
         usage.cache_create_tokens += max(cache_create_total - cache_1h, 0)
-        # DeepSeek's Anthropic-compatible endpoint returns
-        # prompt_cache_hit_tokens / prompt_cache_miss_tokens instead of
-        # Anthropic's cache_read_input_tokens / cache_creation_input_tokens.
-        # The Anthropic SDK stores unrecognized usage fields as extra
-        # attributes; read them via getattr so the standard Anthropic path
-        # (cache_read_input_tokens above) takes precedence when both exist.
+        # DeepSeek's Anthropic-compatible endpoint has its own names for the
+        # cache counters.
         ds_hit = int(getattr(u, "prompt_cache_hit_tokens", None) or 0)
         if ds_hit:
             usage.cache_read_tokens += ds_hit
@@ -2879,12 +2152,8 @@ class LLMClient:
             usage.web_fetch_requests += int(
                 getattr(stu, "web_fetch_requests", 0) or 0
             )
-        # Anthropic's own API does NOT break out a reasoning share — extended
-        # thinking is counted inside ``output_tokens``, so this stays 0 on the
-        # real Anthropic transport and that zero is truthful. Read anyway,
-        # because DeepSeek's Anthropic-compatible endpoint already returns
-        # OpenAI-shaped extras here (see the cache fields above) and a
-        # provider that does report it should not be silently dropped.
+        # Anthropic counts thinking inside ``output_tokens`` and reports no
+        # share; some compatible endpoints do.
         usage.reasoning_tokens += int(getattr(u, "reasoning_tokens", None) or 0)
         usage.reasoning_tokens_max_attempt = max(
             usage.reasoning_tokens_max_attempt,
@@ -2901,13 +2170,8 @@ class LLMClient:
             return usage
         usage.input_tokens += int(getattr(u, "prompt_tokens", 0) or 0)
         usage.output_tokens += int(getattr(u, "completion_tokens", 0) or 0)
-        # OpenAI-shape providers report the reasoning share under
-        # completion_tokens_details.reasoning_tokens. Absent on non-reasoning
-        # models and on providers that do not break it out.
-        # Handle both shapes deliberately: the openai SDK types this field, but
-        # a proxied or non-conforming provider can deliver it as a raw dict,
-        # and ``getattr`` on a dict silently returns the default — the exact
-        # way ``server_tool_use_details`` read 0 for weeks below (config#1659).
+        # Can be a raw dict behind a proxy, where ``getattr`` would silently
+        # return the default.
         completion_details = getattr(u, "completion_tokens_details", None)
         if isinstance(completion_details, dict):
             usage.reasoning_tokens += int(
@@ -2920,31 +2184,12 @@ class LLMClient:
         details = getattr(u, "prompt_tokens_details", None)
         if details is not None:
             usage.cache_read_tokens += int(getattr(details, "cached_tokens", 0) or 0)
-        # DeepSeek-native cache fields — may appear at the usage top level
-        # (prompt_cache_hit_tokens / prompt_cache_miss_tokens) rather than
-        # inside prompt_tokens_details.cached_tokens.  The standard OpenAI
-        # path above takes precedence; these are fallbacks for providers that
-        # use the DeepSeek field names on their OpenAI-compatible endpoint.
+        # DeepSeek reports its cache counters at the top level of the usage.
         usage.cache_read_tokens += int(getattr(u, "prompt_cache_hit_tokens", 0) or 0)
         usage.prompt_cache_miss_tokens += int(getattr(u, "prompt_cache_miss_tokens", 0) or 0)
-        # OpenRouter nests the server-tool search count under
-        # ``server_tool_use_details`` (mirroring Anthropic's
-        # ``server_tool_use`` shape) rather than a flat ``web_search_requests``
-        # field on ``usage``. Confirmed live 2026-07-06 (config#1659): the
-        # flat read below always silently returned 0 despite real grounding
-        # (55-75 citations per call) — which would have permanently broken
-        # the ``min_web_searches`` production incident-guard floor on this
-        # transport.
-        #
-        # ``server_tool_use_details`` is NOT a field the openai SDK's
-        # ``CompletionUsage`` model declares — it's an unrecognized/"extra"
-        # field, and Pydantic v2 stores those verbatim as the raw decoded
-        # JSON value (a plain ``dict``), not as a nested attribute-bearing
-        # object the way Anthropic's SDK properly types ``server_tool_use``.
-        # An initial fix here (krepis 0.11.1) used ``getattr(stu, ...)``,
-        # which silently returns the default on a ``dict`` (dicts have no
-        # attributes for their keys) — confirmed live 2026-07-06: it found
-        # the right field NAME but still always read 0. Handle both shapes.
+        # OpenRouter's count of server-side searches. The SDK does not declare
+        # this field and keeps it as a plain dict, so ``getattr`` alone would
+        # always read 0.
         stu = getattr(u, "server_tool_use_details", None)
         if isinstance(stu, dict):
             usage.web_search_requests += int(stu.get("web_search_requests", 0) or 0)
@@ -2964,11 +2209,9 @@ class LLMClient:
         return usage
 
     def _escalated_budget(self, exhausted: int) -> Optional[int]:
-        """The ceiling for the ONE escalated retry, or ``None`` to give up.
+        """The ceiling for the one escalated retry, or ``None`` to give up.
 
-        ``None`` when escalation is disabled (factor 1.0) or the arithmetic
-        would not actually raise the ceiling — re-issuing at the same bound is
-        the doubled-cost certain failure ``BudgetExhaustedError`` documents.
+        ``None`` when the factor would not raise the ceiling.
         """
         if self._budget_escalation_factor <= 1.0:
             return None
@@ -2976,25 +2219,11 @@ class LLMClient:
         return escalated if escalated > exhausted else None
 
     def _effective_max_tokens(self, max_tokens: Optional[int]) -> int:
-        """The budget actually sent, warning when a caller shrinks the row's.
+        """The budget to send. Warns when the caller lowers the registry's.
 
-        ``max_tokens`` is a registry-owned parameter, and a caller-supplied
-        value wins over :attr:`ModelSpec.max_tokens` outright. Raising it is
-        ordinary — a caller that knows its own ask is larger than the row's
-        default. LOWERING it silently reverses the registry, and on a
-        reasoning model that is not a smaller answer, it is NO answer:
-        ``max_tokens`` bounds reasoning + content together, so the trace
-        consumes the budget and ``content`` comes back ``''``.
-
-        Live 2026-08-04 (alpha-engine-config#6396): the Director passed a
-        literal 8000 against a row carrying 65536. Two ~100s completions, both
-        fully billed, both empty — and raising the ROW from 16384 to 65536 as
-        the remediation changed nothing, because the literal was what the
-        request carried. Nothing anywhere logged the number on the wire.
-
-        This is a warning rather than a refusal: shrinking the budget is a
-        legitimate cost control, and this library does not get to overrule a
-        caller. It only has to stop the override being invisible.
+        A lower value is allowed as a cost control. On a reasoning model it can
+        mean no answer at all, because ``max_tokens`` bounds reasoning and
+        content together.
         """
         if max_tokens is None:
             return self.spec.max_tokens
@@ -3013,23 +2242,12 @@ class LLMClient:
     def _openai_extra_body(self) -> Optional[dict[str, object]]:
         body: dict[str, object] = {}
         if self._is_openrouter():
-            # OpenRouter reports the actually-billed USD cost in usage when
-            # the request opts in — the canonical cost source for :floor
-            # routing, where the routed backend's price varies below our
-            # card ceilings.
+            # OpenRouter reports the billed USD cost only on request.
             body["usage"] = {"include": True}
         if self.spec.reasoning is not None:
-            # OpenRouter's unified reasoning-control object (e.g.
-            # {"effort": "low"}, {"exclude": True}). Without an explicit
-            # override, a reasoning-capable model can spend its entire
-            # output budget on chain-of-thought and return an empty
-            # message.content even at a generous max_tokens — reproduced
-            # live 2026-07-06 (config#1659) with Kimi K2.6 against a long
-            # production prompt: finish_reason="stop", ~15K reasoning
-            # chars, ~1 char of actual content. See ModelSpec.reasoning.
+            # OpenRouter's reasoning control. Without it, a reasoning model can
+            # spend its whole output budget on reasoning and return no content.
             body["reasoning"] = self.spec.reasoning
-        # The chosen thinking level's request-body fields (empty for an
-        # explicit `default`), already translated by `krepis.thinking.select`.
         for key, value in self._thinking_params.items():
             body[key] = value
         edge_metadata = self._edge_metadata()
@@ -3038,14 +2256,7 @@ class LLMClient:
         return body or None
 
     def _choice_text_or_llm_error(self, resp: Any) -> str:
-        """``_choice_text`` for the SINGLE-SHOT paths, as a documented error.
-
-        :meth:`complete` has no retry loop of its own, so there is nothing to
-        classify a null-choices body INTO. The module contract is that a failed
-        call on the configured provider raises :exc:`LLMError` — so convert,
-        rather than letting the caller catch a bare ``NullChoicesError`` (or,
-        before the guard existed, a ``TypeError`` naming nothing at all).
-        """
+        """``_choice_text``, with a null-choices body raised as :exc:`LLMError`."""
         try:
             return _choice_text(resp)
         except NullChoicesError as exc:
@@ -3075,63 +2286,38 @@ class LLMClient:
         prompt_version: Optional[str] = None,
         thinking: Optional[str] = None,
     ) -> LLMResult:
-        """One plain text generation. Returns normalized :class:`LLMResult`.
+        """One plain text generation. Returns a normalized :class:`LLMResult`.
 
-        ``thinking`` overrides the client/spec level for this call only, including
-        streaming and its trace. Omitted or ``None`` keeps the client selection
-        (medium or its nearest declared level by default); ``"default"`` sends
-        no thinking fields. An undeclared level raises ``ThinkingLevelError``
-        before transport. The same argument is supported by ``structured`` and
-        ``complete_grounded``.
+        Raises :exc:`LLMError` or the transport's own exception on a failed call.
 
-        ``cache_system`` attaches Anthropic ephemeral ``cache_control`` to
-        the system block. It is a cost-optimization *hint*, not a semantic
-        guarantee: on the openai transport it is a no-op because
-        OpenAI-compatible providers cache prompt prefixes implicitly (the
-        discount shows up in ``usage.prompt_tokens_details.cached_tokens``)
-        — there is nothing to forward and nothing is lost.
+        ``cache_system`` asks for a cache marker on the system prompt. It is
+        placed only when the model takes explicit markers; otherwise the drop is
+        recorded in ``dropped_params``.
 
-        ``stream=True`` accumulates the generation from the wire and returns
-        the SAME :class:`LLMResult` a non-streamed call returns. What changes
-        is which condition can fail the call: the bound becomes ``idle_timeout``
-        seconds of inter-chunk SILENCE (default
-        :data:`DEFAULT_STREAM_IDLE_TIMEOUT_S`, or the client's
-        ``stream_idle_timeout``) rather than the total duration of the request,
-        so a slow generation completes and a dead one raises
-        :exc:`StreamIdleTimeoutError` carrying the partial text. A route that
-        does not declare ``capabilities.streaming`` raises
-        :exc:`StreamingUnsupportedError`; it never quietly becomes a
-        non-streaming call.
+        ``stream=True`` returns the same result, but the call then fails after
+        ``idle_timeout`` seconds of silence (:exc:`StreamIdleTimeoutError`) or,
+        if set, after ``total_timeout`` seconds in all
+        (:exc:`StreamTotalTimeoutError`), not on the duration of one read. Both
+        default to the client's values, and both errors carry the partial text.
+        A route that does not declare streaming raises
+        :exc:`StreamingUnsupportedError`.
 
-        ``total_timeout`` adds a SECOND, independent bound: the total
-        wall-clock life of the streamed call, enforced in addition to
-        ``idle_timeout``. ``None`` (the default, or the client's
-        ``stream_total_timeout`` when also unset) is unbounded — the
-        pre-existing behaviour. A route that keeps producing chunks right up
-        to and past ``total_timeout`` raises :exc:`StreamTotalTimeoutError` —
-        a distinct type from :exc:`StreamIdleTimeoutError` so a caller's
-        retry classifier can treat "went silent" and "ran too long"
-        differently — carrying the same partial-generation evidence.
+        ``thinking`` overrides the client's level for this call. ``None`` keeps
+        it, and ``"default"`` sends no thinking fields. An undeclared level
+        raises ``ThinkingLevelError`` before anything is sent.
 
-        **Trace inputs** (``llm_trace.v1``; the same four on every public
-        method, consumed at the :func:`_finalize_result` boundary):
+        Trace inputs, which only matter with a trace sink (except that a sequence
+        of ``sources`` changes the prompt):
 
-        - ``sources`` — what the prompt cites. A sequence of
-          :class:`~krepis.llm_trace.SourceBlock` is rendered with stable
-          ``<source cid="…">`` delimiters and PREPENDED to ``user_content``;
-          a :class:`~krepis.llm_trace.RenderedSources` the caller already
-          embedded in its own template is located in ``user_content`` (it
-          must occur exactly once). Either way the trace records each
-          source's id, the sha256 of its exact text and its offsets, and
-          whether the answer cited it (``[c1]`` markers).
-        - ``subject`` — what the call is about, as a typed key
-          (``{"kind": "ticker", "id": "QLYS"}``); the attribution key evals
-          group by.
-        - ``prompt_id`` / ``prompt_version`` — the template this prompt was
-          rendered from.
-
-        None of them changes anything unless a trace sink is configured,
-        except ``sources``, which (as a sequence) changes the prompt.
+        - ``sources``: what the prompt cites. A sequence of
+          :class:`~krepis.llm_trace.SourceBlock` is rendered with
+          ``<source cid="…">`` delimiters and put before ``user_content``. A
+          :class:`~krepis.llm_trace.RenderedSources` must already occur in
+          ``user_content`` exactly once. The trace records which sources the
+          answer cites with ``[c1]`` markers.
+        - ``subject``: what the call is about, as a typed key
+          (``{"kind": "ticker", "id": "QLYS"}``).
+        - ``prompt_id`` / ``prompt_version``: the prompt's template.
         """
         del sources, subject, prompt_id, prompt_version, thinking  # bound in _finalize_result
         self._reject_reasoning_on_anthropic()
@@ -3199,8 +2385,7 @@ class LLMClient:
             kwargs.update(extra)
         if stream:
             kwargs = self._openai_stream_kwargs(kwargs)
-        # Scanned AFTER the streaming flags are applied so the DLP chokepoint
-        # sees the exact payload that goes on the wire, not a near-copy.
+        # Scanned last, so that the scan sees exactly what is sent.
         self._dlp_scan_request(kwargs, context=f"complete openai model={self.spec.model}")
         resp, headers = self._openai_completion(
             self._transport_client().chat.completions,
@@ -3252,65 +2437,30 @@ class LLMClient:
     ) -> StructuredResult:
         """One schema-constrained call. Validates or raises :exc:`LLMError`.
 
-        ``schema`` is either a Pydantic ``BaseModel`` subclass (its
-        ``model_json_schema()`` is used and the payload is validated back
-        into an instance on ``StructuredResult.parsed``) or a raw
-        JSON-schema dict (``parsed`` stays ``None``; ``data`` carries the
-        dict).
+        ``schema`` is a Pydantic ``BaseModel`` subclass (the instance is then on
+        ``StructuredResult.parsed``) or a JSON-schema dict (only ``data`` is
+        set).
 
-        ``validate`` is the domain-validation hook: called with the parsed
-        object (Pydantic instance when available, else the dict); raise
-        ``ValueError`` to reject and trigger a bounded corrective retry
-        with the error text fed back to the model — the same loop shape
-        as schema-validation failure. This is how consumer-side grounding
-        checks (e.g. vires' program-spec grounding) plug into the retry.
+        ``validate`` is called with the parsed object. Raise ``ValueError`` in it
+        to reject the answer; the error text goes back to the model in a retry,
+        as for a schema failure.
 
-        ``attempts`` bounds TOTAL model calls (initial + corrective
-        retries). Exhaustion raises :exc:`LLMError` carrying the
-        accumulated usage so the failed spend can still be recorded.
+        ``attempts`` bounds the model calls: the first plus the corrective
+        retries. Two things do not count against it, each at most once per call:
 
-        Transport mapping: anthropic = forced ``tool_choice`` on a tool
-        whose ``input_schema`` is the schema (the fleet's existing
-        structured-output idiom); openai = strict
-        ``response_format=json_schema`` when ``spec.structured_outputs``,
-        else a JSON-instruction suffix + fence/preamble-tolerant extraction
-        (Think Tank pattern).
+        - When the endpoint refuses ``response_format``, the call goes down to
+          ``prompt_only`` and records that in ``dropped_params``.
+        - When the budget ran out before any content, the call is re-issued with
+          a larger ``max_tokens``.
 
-        **Degradation ladder** (``model-portability-policy`` §7). Which rung
-        served is on the result as ``structured_output_rung``, always — the
-        undegraded calls publish theirs too. On the openai transport, an
-        endpoint that REFUSES ``response_format`` (as opposed to a registry
-        entry that never claimed it) drops one rung to ``prompt_only`` for that
-        call, records ``response_format`` in ``dropped_params``, and logs at
-        ERROR. It is a recorded degradation, never a silent one, and it is
-        bounded: one descent per call, and the descent does not spend an
-        ``attempts`` retry. A refusal naming the SCHEMA rather than the
-        parameter's availability still raises — see
-        :func:`_is_response_format_refusal`.
+        The rung that served is always on ``structured_output_rung``: a forced
+        tool call on the anthropic transport; on the openai transport a strict
+        ``response_format`` when ``spec.structured_outputs`` is set, else
+        instructions plus tolerant extraction.
 
-        **Streaming** (``stream=True``). The schema constraint and the stream
-        are not in tension: chunks are accumulated and the assembled body is
-        parsed against the schema at stream END, exactly as the non-streaming
-        path parses the assembled body it was handed. What changes is the
-        failure envelope — the bound becomes ``idle_timeout`` seconds of
-        inter-chunk silence rather than the request's total duration, so a
-        generation longer than any request deadline completes, and a stream
-        that dies raises :exc:`StreamIdleTimeoutError` with the partial body on
-        it rather than discarding it. Every attempt of the corrective-retry
-        loop is streamed; the descent ladder, the budget-exhaustion guard and
-        the served-model resolution are unchanged, because a streamed response
-        is re-assembled into the same object shape they already read.
-
-        ``total_timeout`` adds a SECOND, independent bound — see
-        :meth:`complete` for the full contract. It applies per attempt of
-        the corrective-retry loop, identically to ``idle_timeout``: each
-        streamed attempt gets its own fresh ``total_timeout`` budget, not a
-        budget shared across ``attempts``. A route that keeps producing
-        chunks past ``total_timeout`` raises :exc:`StreamTotalTimeoutError`.
-
-        ``sources`` / ``subject`` / ``prompt_id`` / ``prompt_version`` are
-        the trace inputs documented on :meth:`complete`. A structured answer
-        cites a source by carrying ``[c1]`` in any string field.
+        ``stream``, ``idle_timeout``, ``total_timeout``, ``thinking`` and the
+        trace inputs work as in :meth:`complete`. The timeouts apply to each
+        attempt, and the body is parsed when the stream has ended.
         """
         del sources, subject, prompt_id, prompt_version, thinking  # bound in _finalize_result
         if attempts < 1:
@@ -3378,10 +2528,8 @@ class LLMClient:
             escalated = self._escalated_budget(limit)
             if escalated is None:
                 raise
-            # Deliberately outside ``attempts``: the caller's retry budget
-            # bounds CORRECTIVE retries against the same request, and this is
-            # a different request. The escalation is bounded by being outside
-            # the loop — one, and only one, per logical call.
+            # Outside ``attempts``, which bounds retries of the same request.
+            # Happens at most once.
             logger.warning(
                 "llm structured provider=%s model=%s callsite=%s: the "
                 "completion budget was exhausted before any content "
@@ -3395,8 +2543,7 @@ class LLMClient:
             try:
                 result = _dispatch(escalated)
             except LLMError as exc:
-                # The exhausted attempt's spend is real and must not vanish
-                # because the escalated one also failed.
+                # The first attempt was billed even if both failed.
                 if exc.usage is not None:
                     _absorb_usage(exc.usage, exhausted.usage)
                 raise
@@ -3429,9 +2576,6 @@ class LLMClient:
             system_prompt=system,
             user_content=user_content,
             max_tokens=max_tokens,
-            # The structured path asks for caching unconditionally; whether a
-            # marker is actually placed is the served model's declared
-            # mechanism, not this call's preference (krepis-I67).
             cache_system=self._emit_cache_breakpoints(True, record=False),
             extra={
                 "tools": [tool],
@@ -3460,11 +2604,8 @@ class LLMClient:
             )
             self._usage_from_anthropic(msg, into=usage)
             tool_input = self._extract_tool_input(msg, schema_name)
-            # Same fault, Anthropic's spelling of it: the forced tool never
-            # got emitted because the budget ran out first. Raised outside the
-            # retry classification for the same reason as the openai path —
-            # the next attempt re-issues the identical ask under the identical
-            # ceiling.
+            # The budget ran out before the tool call. Not a validation failure:
+            # a retry under the same ceiling would fail too.
             if tool_input is None and getattr(msg, "stop_reason", None) == "max_tokens":
                 raise _budget_exhausted_error(
                     spec=self.spec,
@@ -3483,11 +2624,6 @@ class LLMClient:
                     model=getattr(msg, "model", self.spec.model),
                     provider=self.spec.provider,
                     registry_id=self.spec.registry_id,
-                    # The anthropic transport's structured-output idiom IS the
-                    # §7 ladder's tool_emulation rung (forced tool_choice on a
-                    # tool whose input_schema is the schema). Stamped so the
-                    # rung is present on every transport's result, not only the
-                    # one that can degrade.
                     structured_output_rung=_STRUCTURED_RUNG_TOOL_EMULATION,
                     usage=usage,
                     raw_request=payload,
@@ -3540,15 +2676,11 @@ class LLMClient:
         total_timeout: Optional[float] = None,
     ) -> StructuredResult:
         extra_body = self._openai_extra_body()
-        # Decided ONCE per call, not per ladder rung: re-deciding inside
-        # `_build` would also re-record the strip on every descent.
+        # Decided once per call, so that a descent does not record it twice.
         cache_breakpoint = self._emit_cache_breakpoints(True, record=False)
 
         def _build(rung: str) -> tuple[List[dict], dict[str, object]]:
-            """Request for one rung of the §7 ladder. The openai transport has
-            two reachable rungs (``tool_emulation`` is the anthropic idiom), and
-            building both here — rather than at one branch on entry — is what
-            lets the descent re-issue instead of aborting the caller's run."""
+            """Messages and request kwargs for one structured-output rung."""
             msgs: List[dict] = [
                 self._openai_system_message(
                     system, cache_breakpoint=cache_breakpoint
@@ -3591,11 +2723,8 @@ class LLMClient:
         raw_text = ""
         client = self._transport_client()
 
-        # ``budget`` rather than ``range(attempts)``: a rung descent is not a
-        # failed attempt, it is a different request, so it must not consume the
-        # caller's retry budget. It can happen at most once (there is exactly
-        # one rung below ``native`` on this transport), so the budget is bounded
-        # at ``attempts + 1``.
+        # A descent to the lower rung is another request, not a failed attempt,
+        # so it extends the budget. It happens at most once.
         descended = False
         budget = attempts
         attempt = -1
@@ -3614,45 +2743,26 @@ class LLMClient:
                 )
                 self._usage_from_openai(resp, into=usage)
                 raw_text = _choice_text(resp, caller_raises_on_empty=True)
-                # Deliberately OUTSIDE the retry classification below: a
-                # budget exhausted before any content is not an attempt
-                # failure, it is a certainty about every remaining attempt.
+                # Raises past the retry below: every remaining attempt would run
+                # out of budget too.
                 _reject_budget_exhausted(
                     resp, raw_text, spec=self.spec,
                     max_tokens=max_tokens, usage=usage,
                 )
-                # Also outside the retry classification, and computed before
-                # JSON validation: an unresolvable served model is a router/
-                # transport data-integrity problem, not a validation failure,
-                # and cannot be fixed by a corrective retry against the same
-                # response. Letting it fall into the validation except below
-                # would burn `attempts` retries on an unrecoverable condition
-                # and report it as "failed validation" (alpha-engine-config-I6543).
+                # Resolved before validation: an unknown served model is a fault
+                # of the router that a corrective retry cannot fix.
                 served_model = (
                     _resolve_group_served_model(resp, spec=self.spec)
                     if self.spec.provider == ROUTER_EDGE_PROVIDER
                     else getattr(resp, "model", self.spec.model)
                 )
             except (json.JSONDecodeError, NullChoicesError) as exc:
-                # Two body-level transport failures on what the SDK treated as
-                # a SUCCESSFUL transaction, both invisible to its own
-                # ``max_retries`` (status/connection-based) because the
-                # response was already considered final:
-                #
-                # - a non-JSON body (live incident 2026-07-20, krepis#38);
-                # - a null/empty ``choices`` array carrying the provider's
-                #   error in the body (OpenRouter's shape for an upstream
-                #   failure) — previously escaped as a bare
-                #   ``TypeError: 'NoneType' object is not subscriptable``.
-                #
-                # Both are ordinary bounded-retry attempt failures, not caller
-                # crashes.
+                # Failures inside a 200 body, which the SDK's ``max_retries`` does
+                # not see. Each counts as one failed attempt.
                 if not isinstance(exc, NullChoicesError):
                     # Answered, but unreadable: its usage is not reported.
                     # A null-choices body was already counted above.
                     self._usage_from_openai(None, into=usage)
-                # Cause-specific wording: "which body-level failure" is the
-                # first thing an operator needs off the log line.
                 kind = (
                     "a null-choices response body"
                     if isinstance(exc, NullChoicesError)
@@ -3674,9 +2784,7 @@ class LLMClient:
                     _retry_backoff_sleep(attempt)
                 continue
             except Exception as exc:  # noqa: BLE001 — re-raised unless it is a refusal
-                # §7 ladder descent, the ONLY case handled here. Anything else
-                # re-raises unchanged: this clause must not become a general
-                # transport catch-all.
+                # Only a refused ``response_format`` is handled here.
                 if not (
                     rung == _STRUCTURED_RUNG_NATIVE
                     and not descended
@@ -3780,61 +2888,24 @@ class LLMClient:
     ) -> GroundedResult:
         """One web-search-grounded generation.
 
-        Transport mapping:
+        - **anthropic**: the server-side ``web_search`` tool, at most
+          ``search.max_uses`` times. ``search.force_first`` forces a search.
+        - **openrouter**: the ``openrouter:web_search`` server tool.
+          ``searches`` is empty, because the response does not expose queries;
+          ``usage.web_search_requests`` has their number. ``force_first`` is not
+          supported. Set ``spec.reasoning`` for a reasoning model, which can
+          otherwise return an empty text.
 
-        - **anthropic** — declares the server-side ``web_search`` tool
-          (``max_uses`` capped per ``search.max_uses``);
-          ``search.force_first`` forces the tool via ``tool_choice``.
-          ``text`` is the post-final-tool text; ``searches`` carries one
-          event per issued query; ``citations`` carries every returned URL.
-        - **openrouter** — declares the ``openrouter:web_search`` server
-          tool. ``citations`` comes from ``url_citation`` annotations;
-          ``searches`` is EMPTY (the response does not expose queries) and
-          ``usage.web_search_requests`` carries the billed search count.
-          ``force_first`` is not supported and raises
-          :exc:`~krepis.llm_config.LLMConfigError`. ``spec.reasoning``, if
-          set, is forwarded into ``extra_body["reasoning"]`` — strongly
-          recommended for reasoning-capable models (see
-          :attr:`~krepis.llm_config.ModelSpec.reasoning`'s docstring for
-          why: an unset default can return an empty ``text`` even at a
-          generous ``max_tokens``).
+        Any other provider has no server-side search. That and ``force_first`` on
+        openrouter raise :exc:`~krepis.llm_config.LLMConfigError`.
 
-          On this transport, each of the two known-transient OpenRouter
-          failure classes below is retried up to ``attempts`` times
-          (same provider/model, no caller involvement) before raising —
-          live incidents on 2026-07-14, -16, and -20 each confirmed a
-          bare retry of the SAME call succeeds immediately (the failure
-          is stochastic sampling/gateway noise, not a persistent
-          condition), so escalating straight to a caller's cross-provider
-          fallback on the first occurrence wastes that fallback tier on
-          what a retry would have resolved for free:
+        On openrouter, two transient faults are retried up to ``attempts`` times:
+        a tool call that the gateway did not execute, and a body that is not JSON
+        or has no choices. When ``attempts`` is used up, :exc:`LLMError` carries
+        the usage of all of them.
 
-          1. **Unresolved tool call.** The model returned structured
-             ``tool_calls``, ``finish_reason="tool_calls"``, or its own
-             native tool-call token dialect leaked into ``content`` (e.g.
-             Kimi K2's ``<|tool_calls_section_begin|>...``) instead of a
-             final answer — the declared server-side tool was not
-             honored for this model on this transport.
-          2. **Non-JSON transport response.** The gateway returned a
-             malformed/non-JSON body on what the SDK treated as a
-             successful transaction — invisible to the SDK's own
-             ``max_retries`` (status/connection-based) since parsing
-             only fails after the response is already considered final.
-
-          Raises :exc:`LLMError` — carrying the accumulated usage across
-          all attempts — only once ``attempts`` is exhausted; per the
-          class's own contract (see :class:`LLMError`), this signals a
-          PERSISTENT failure and is the caller's cue to escalate to its
-          own cross-provider fallback, not a first-occurrence signal.
-
-        Any other openai-transport provider raises
-        :exc:`~krepis.llm_config.LLMConfigError` — plain OpenAI-compatible
-        endpoints have no server-side search; grounding there is the
-        caller's job (fetch + inject context).
-
-        ``sources`` / ``subject`` / ``prompt_id`` / ``prompt_version`` are
-        the trace inputs documented on :meth:`complete`. The web citations
-        the search RETURNS are traced too, as ``kind: "web"`` entries.
+        ``thinking`` and the trace inputs work as in :meth:`complete`. The web
+        citations are traced too, with ``kind: "web"``.
         """
         del sources, subject, prompt_id, prompt_version, thinking  # bound in _finalize_result
         if attempts < 1:
@@ -3919,20 +2990,12 @@ class LLMClient:
                 self._usage_from_openai(resp, into=usage)
                 choice = _first_choice(resp)
             except (json.JSONDecodeError, NullChoicesError) as exc:
-                # Two body-level failures on what the SDK treated as a
-                # successful transaction, both invisible to its own
-                # ``max_retries`` because the response was already considered
-                # final: a non-JSON body (live incident 2026-07-20, krepis#38)
-                # and a null/empty ``choices`` carrying the provider's error in
-                # the body. Neither is a ``RuntimeError``/``LLMError``
-                # subclass, so unclassified they crash the caller instead of
-                # engaging its cross-provider fallback.
+                # Failures inside a 200 body, which the SDK's ``max_retries`` does
+                # not see.
                 if not isinstance(exc, NullChoicesError):
                     # Answered, but unreadable: its usage is not reported.
                     # A null-choices body was already counted above.
                     self._usage_from_openai(None, into=usage)
-                # Cause-specific wording: "which body-level failure" is the
-                # first thing an operator needs off the log line.
                 kind = (
                     "a null-choices response body"
                     if isinstance(exc, NullChoicesError)
@@ -3957,21 +3020,9 @@ class LLMClient:
 
             text = (choice.message.content or "").strip()
 
-            # A declared server-side tool (``openrouter:web_search``) is
-            # meant to be resolved by the gateway before the response
-            # reaches us — if the model instead requested it as a
-            # client-side tool call that never got executed (structured
-            # ``tool_calls`` present, or a ``finish_reason`` of
-            # ``"tool_calls"``), OR its own native tool-call token dialect
-            # leaked as literal text into ``content``, this is NOT a
-            # usable grounded answer. Retry the same call (live incidents
-            # 2026-07-14/-16/-20 each confirmed this resolves on a bare
-            # retry — stochastic sampling noise, not a persistent
-            # condition) before raising loud so the caller's
-            # cross-provider fallback engages only on a genuinely
-            # persistent failure — live incident 2026-07-14: a 283-char
-            # "script" consisting of ``<|tool_calls_section_begin|>...``
-            # shipped as a live episode.
+            # The gateway should have executed the server-side tool. A tool call
+            # that is still open, or its raw tokens in the content, is not an
+            # answer. A plain retry usually succeeds.
             unresolved_tool_call = getattr(choice.message, "tool_calls", None)
             finish_reason = getattr(choice, "finish_reason", None)
             leak_match = _CONTROL_TOKEN_RE.search(text)
@@ -4025,15 +3076,14 @@ class LLMClient:
         )
 
 
-# ── JSON extraction (Think Tank lift) ─────────────────────────────────────
+# ── JSON extraction ───────────────────────────────────────────────────────
 
 
 def _extract_json(text: str) -> Any:
-    """Parse a JSON object out of model text (tolerates markdown fences).
+    """Parse a JSON object out of model text.
 
-    Lifted from ``thinktank/client.py`` — the fallback parser for models
-    without strict structured-output support that add fences or a preamble
-    sentence around the JSON body.
+    Tolerates markdown fences and text around the object. Raises
+    ``ValueError`` when there is none.
     """
     cleaned = _FENCE_RE.sub("", text).strip()
     try:
