@@ -244,7 +244,9 @@ def grade(events: Sequence[dict[str, str]], results: Sequence[dict[str, object]]
                               "audience": event["kind"], "case": scored["case"], "failed": scored["failed"],
                               "style": scored.get("style") or [],
                               "reasons": scored.get("reasons") or [], "status": result.get("status") or "missing",
-                              "excerpt": reply[:EXCERPT_CHARS] if isinstance(reply, str) else None},
+                              # A case that passed with a wording miss logs its codes only: the reply stays out.
+                              "excerpt": reply[:EXCERPT_CHARS] if isinstance(reply, str) and not scored["passed"]
+                              else None},
                              sort_keys=True))
     return cases
 

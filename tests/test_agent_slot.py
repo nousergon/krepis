@@ -995,7 +995,8 @@ def test_failed_case_log_line_names_the_rule_and_shows_the_reply_excerpt(capsys)
     assert case["reasons"] == [reply_check.PROSE_LABEL_LINE] and "excerpt" not in case
     line = json.loads(capsys.readouterr().out)
     assert line["event"] == "agent_slot_case_style" and line["style"] == ["prose"] and case["passed"]
-    assert line["reasons"] == [reply_check.PROSE_LABEL_LINE] and line["excerpt"] == reply[:slot.EXCERPT_CHARS]
+    assert line["excerpt"] is None
+    assert line["reasons"] == [reply_check.PROSE_LABEL_LINE]
 
 
 def test_missing_slot_record_ages_the_lag_and_pages_instead_of_crashing_the_swap(candidate, tmp_path, settings,
@@ -1241,3 +1242,31 @@ def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention(
     assert flat["status"] == "ok" and rising["status"] == "attention"
     assert {"key": "style_rising", "detail": "style misses rose 3 benches in a row: 0,1,2,3"} in rising["findings"]
     assert {"key": "case:dm:status", "detail": "passed; style: short"} in rising["findings"]
+
+
+def test_the_style_trend_counts_only_graded_benches_and_a_reused_verdict_leaves_it(candidate, tmp_path, settings,
+                                                                                   monkeypatch):
+    """A bench that graded nothing, or a verdict carried forward, must not break or extend a rising trend."""
+    _ = candidate
+    misses = iter([1, None, 2, 3, 4])
+
+    def execute(**_):
+        n = next(misses)
+        if n is None:
+            return {"verdict": "unknown", "reason": "router could not serve"}
+        return {"verdict": "pass", "reason": "graded", "image": PIN.reference, "image_digest": PIN.digest,
+                "cases": [{"audience": "dm", "case": "status", "passed": True, "failed": [], "style": ["short"] * n}]}
+
+    store = ObjectStore()
+    args = dict(agent=AGENT, s3=store, repo=candidate[0], state_dir=tmp_path / "trend", settings=settings,
+                cgroup="/test/containers", store_fn=lambda _: None, release_fn=lambda: RELEASE, lock=held,
+                run=lambda argv, *, timeout: subprocess.CompletedProcess(argv, 0, "", ""), execute_fn=execute)
+    monkeypatch.setattr(slot, "reusable", lambda *a, **k: False)
+    trends = [slot.slot_run(now=datetime(2026, 1, 1, 0, minute, tzinfo=timezone.utc), **args)["style_trend"]
+              for minute in range(5)]
+    assert trends == [[1], [1], [1, 2], [1, 2, 3], [1, 2, 3, 4]]
+    envelope = json.loads(store.objects["example", "checks/agent-slot-assistant/latest.json"])
+    assert envelope["status"] == "attention"
+    monkeypatch.setattr(slot, "reusable", lambda *a, **k: True)
+    reused = slot.slot_run(now=datetime(2026, 1, 1, 0, 9, tzinfo=timezone.utc), **args)
+    assert reused["style_trend"] == [1, 2, 3, 4]
