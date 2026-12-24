@@ -336,11 +336,9 @@ _ENTITY_400 = (
     'offset 355"}'
 )
 
-# The live message shape that was dropped six times in 21 days: a caller
-# template with intentional bold, into which a Step Functions failure cause was
-# interpolated — and that cause carried git's fetch summary line. The lone `*`
-# in ` * branch` makes the asterisk count odd, leaving a bold entity open.
-# `_escape_markdown` cannot fix this without breaking every intentional bold.
+# A git fetch summary interpolated into a bold failure template adds a lone
+# `*` in ` * branch`, leaving a bold entity open that `_escape_markdown`
+# cannot fix without breaking intentional bold.
 _REAL_DROPPED_MESSAGE = (
     "*Fleet-SF Watch — AUTO-FIX*\n"
     "Weekly Freshness SF: FAILED\n"
@@ -445,7 +443,7 @@ class TestParseModeMarkdownIsUnchanged:
 
     def test_the_wire_body_is_byte_identical_including_key_order(self, configured_env, mock_post):
         # "Byte-identical" means the serialised JSON, not a dict comparison
-        # (review A1): `requests` serialises in insertion order, so the order
+        # since `requests` serialises in insertion order, so the order
         # the payload is BUILT in is the order on the wire.
         import json
 

@@ -30,15 +30,13 @@ def _spec(**kw) -> SpotBootstrapSpec:
     return SpotBootstrapSpec(**base)
 
 
-# ── Run 5: the watchdog unit blocked its own bootstrap ───────────────────
+# ── The watchdog must not block bootstrap ──────────────────────
 
 
 def test_the_watchdog_unit_is_simple_never_oneshot():
-    """`systemctl start` on Type=oneshot blocks until ExecStart exits.
-
-    ExecStart here is an endless supervision loop, and TimeoutStartSec
-    defaults to infinity for oneshot — so the unit hung every bootstrap that
-    enabled it until SSM killed the command at its budget.
+    """`systemctl start` on Type=oneshot waits for the endless ExecStart
+    supervision loop with TimeoutStartSec defaulting to infinity, so bootstrap
+    hangs until SSM kills the command at its budget.
     """
     script = render_bootstrap(_spec())
     # Scoped to the unit stanza: the guard's ERROR message legitimately names
@@ -51,18 +49,15 @@ def test_the_watchdog_unit_is_simple_never_oneshot():
 
 
 def test_enabling_the_watchdog_is_time_bounded_and_says_why_on_failure():
-    """A bounded failure with a message beats an unbounded silence.
-
-    Run 5 consumed its whole 300s SSM budget and died under SIGKILL with no
-    output past the symlink line, which read as "bootstrap is slow" rather
-    than "systemctl is blocked forever".
+    """Bound watchdog startup to 60 seconds and explain failure, or a blocked
+    systemctl can exhaust the 300-second SSM budget with no useful output.
     """
     script = render_bootstrap(_spec())
     assert "timeout 60 systemctl enable --now ec2-spot-watchdog" in script
     assert "Type=oneshot blocks systemctl start forever" in script
 
 
-# ── Run 6: the interpreter was asserted, not installed ───────────────────
+# ── Install the interpreter before asserting it ────────────────
 
 
 def test_the_interpreter_is_installed_before_it_is_asserted():
@@ -93,15 +88,12 @@ def test_install_deps_has_no_system_python_fallback():
     assert "PY=python3" not in deps
 
 
-# ── Run 7: an interpolated variable that was never exported ──────────────
+# ── Interpolated variables must be exported ────────────────────
 
 
 def test_the_repo_url_is_a_literal_not_a_shell_variable():
-    """The clone ran against an empty string for a day.
-
-    The heredoc was single-quoted, so `${REPO_URL}` expanded ON THE SPOT
-    where it was unset — while a comment three lines up claimed the launcher
-    exported it. Baking the URL in removes the class, not just the instance.
+    """Bake the clone URL into the single-quoted heredoc, or `${REPO_URL}`
+    expands on the spot instance where it is unset, yielding an empty URL.
     """
     script = render_bootstrap(_spec())
     assert "https://github.com/nousergon/nousergon-data.git" in script
@@ -110,8 +102,8 @@ def test_the_repo_url_is_a_literal_not_a_shell_variable():
 
 
 def test_no_undeclared_shell_variable_survives_into_the_script():
-    """Generalises run 7: every `${VAR}` in the output must be either
-    exported by the preamble or a documented spot-side variable."""
+    """Every `${VAR}` in the output must be exported by the preamble or a
+    documented spot-side variable."""
     spec = _spec(
         exports={"S3_STAGING": "s3://bucket/prefix"},
         config_copies=(ConfigCopy(source_name="config.yaml", dest="/opt/cfg/config.yaml"),),
@@ -283,12 +275,8 @@ def _require_live_copy(repo: str, path: Path) -> None:
 
 @pytest.mark.parametrize("repo,path", sorted(_COPIES.items()))
 def test_the_rendered_script_carries_every_hardening_the_live_copy_has(repo: str, path: Path):
-    """No hardening is LOST in the move to Python.
-
-    A consolidation that silently drops a property of one of the copies is
-    the rewrite failure mode this arc has already paid for twice
-    (bugclass: a rewrite drops properties the original had). Each invariant
-    below is a fix somebody landed after an outage.
+    """Consolidating bootstrap copies must preserve every hardening invariant
+    below, or the rewrite reintroduces failures those copies already prevent.
     """
     _require_live_copy(repo, path)
     live = path.read_text()
@@ -359,10 +347,9 @@ def test_cli_json_mode_emits_a_parseable_envelope(capsys):
 
 
 def test_install_deps_does_not_pipe_the_install_through_tail():
-    """`pip install ... 2>&1 | tail -1` left one line of pip's run-as-root
-    warning as the entire record of a resolution that had quietly skipped a
-    strict-mode dependency. The predictor spot smoke then died on a missing
-    `flow_doctor` with nothing upstream to read."""
+    """`pip install ... 2>&1 | tail -1` can hide a skipped strict-mode
+    dependency behind a run-as-root warning, leaving a later missing
+    `flow_doctor` import without a useful install log."""
     deps = render_install_deps(_spec())
     assert "| tail -1" not in deps
 
@@ -423,11 +410,8 @@ def test_a_hard_runtime_cap_is_rendered_when_asked():
 
 
 def test_the_hard_cap_does_not_replace_the_liveness_watchdog():
-    """Two failure modes, two guarantees.
-
-    The backtester fork had the cap and no SSM-liveness unit; its twins had
-    the unit and no cap. Rendering one INSTEAD of the other would reproduce
-    the divergence inside the module that exists to end it.
+    """The runtime cap and SSM-liveness watchdog cover different failures;
+    rendering one must not replace the other.
     """
     script = render_bootstrap(_spec(max_runtime_seconds=600))
     assert "systemd-run --on-active=600" in script
@@ -575,8 +559,8 @@ git clone --depth 1 https://github.com/nousergon/x.git /home/ec2-user/x
 
 
 def test_the_detector_is_blind_to_the_name_and_the_function_prefix(tmp_path):
-    """The backtester fork renamed every function it shared with its twin.
-    A seventh copy will not be called `_spot_common.sh` either."""
+    """A bootstrap copy can rename every function and its file, so detection
+    must not depend on either name."""
     _write(tmp_path, "infrastructure/nested/provision_worker.bash", """
 spot_common_v2_bootstrap() {
   dnf install -y python3.12

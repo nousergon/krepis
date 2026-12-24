@@ -1,4 +1,4 @@
-"""Thinking levels (aec#15760): declared per model, chosen per call, translated once.
+"""Thinking levels: declared per model, chosen per call, translated once.
 
 The registry declares each model's ordered levels and the request-body fields
 each level sends; :func:`krepis.thinking.select` is the one translation. These

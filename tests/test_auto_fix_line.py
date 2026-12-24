@@ -283,8 +283,8 @@ def test_details_line_html_escapes():
 
 
 def test_markdown_details_link_survives_default_transport_escaping(post):
-    """codex 0b3bffbfa99290ce: ``[text](url)`` came out of send_message as
-    ``\\[Details on console\\](url)`` — literal text, no link."""
+    """Escaping a Markdown link in send_message yields literal text
+    instead of a clickable console link."""
     brief = tg.brief_alert("Router fell back.", "https://c/page/x", auto_fix="retries")
     tg.send_message(brief, auto_fix="retries")
     sent = post.call_args.kwargs["json"]["text"]
@@ -298,8 +298,8 @@ def test_markdown_details_link_survives_default_transport_escaping(post):
     "x" * 300 + ' <a href="https://c/' + "p" * 40 + '">link</a>',  # char cut inside a tag
 ])
 def test_html_brief_headline_closes_what_it_cuts(message):
-    """codex a788de1c87608cdd: tag-blind brief truncation left unclosed or
-    partial tags, which Telegram rejects for the whole message."""
+    """Tag-blind brief truncation leaves unclosed or partial tags,
+    which Telegram rejects for the whole message."""
     out = tg.brief_headline(message, tg.PARSE_MODE_HTML)
     assert len(out) <= tg.BRIEF_MAX_CHARS
     assert tg._open_tags(out) == []
