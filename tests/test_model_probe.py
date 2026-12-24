@@ -14,8 +14,11 @@ THINKING = {"wire": "openai", "default": "high", "levels": ["low", "medium", "hi
             "source": "https://example.invalid/thinking"}
 
 
-def _result(text, reasoning=0, level="medium"):
-    usage = SimpleNamespace(output_tokens=40, reasoning_tokens=reasoning)
+def _result(text, reasoning=0, level="medium", output=None):
+    # A short answer is billed what it says: 40 output tokens for "391" would
+    # itself read as untold thinking (see `_thought`).
+    usage = SimpleNamespace(output_tokens=len(text.encode()) + 2 if output is None else output,
+                            reasoning_tokens=reasoning)
     return SimpleNamespace(text=text, model="served", usage=usage, thinking_level=level)
 
 
@@ -94,9 +97,60 @@ def test_a_call_that_raises_names_its_exception_class_not_its_message(monkeypatc
 
 def test_declared_thinking_never_reported_is_not_observed_not_failed(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
-    client = FakeClient([_result("391"), _result("391")])
+    plain = SimpleNamespace(text="401", model="served", thinking_level="medium",
+                            usage=SimpleNamespace(output_tokens=3, reasoning_tokens=0))
+    client = FakeClient([_result("391"), _result("391"), plain])
     got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
     assert (got.status, got.thinking) == ("ok", "not_observed")
+    assert [c.get("question") for c in got.calls] == [None, None, "steps"]
+
+
+def test_a_model_that_answers_an_easy_question_without_thinking_is_reported_every_day(monkeypatch):
+    # Six models answered "17 x 23" in 3 to 5 tokens with no reasoning on
+    # 2026-12-24 and were reported daily. The control asks something that needs
+    # steps: a model whose thinking is engaged thinks here.
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    client = FakeClient([_result("391"), _result("391"), _result("401", reasoning=180)])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert got.calls[-1]["question"] == "steps"
+    assert got.calls[-1]["reasoning_tokens"] == 180
+    assert (got.status, got.thinking) == ("ok", "observed")
+    assert len(client.calls) == 3
+
+
+def test_a_control_call_billed_for_untold_thinking_is_observed(monkeypatch):
+    # 0 reasoning tokens but 300 output tokens for "401": the provider billed
+    # for thinking it neither showed nor counted.
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    control = SimpleNamespace(text="401", model="served", thinking_level="medium",
+                              usage=SimpleNamespace(output_tokens=300, reasoning_tokens=0))
+    client = FakeClient([_result("391"), _result("391"), control])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.thinking) == ("ok", "observed")
+
+
+def test_a_control_call_that_thought_nothing_is_not_observed(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    control = SimpleNamespace(text="401", model="served", thinking_level="medium",
+                              usage=SimpleNamespace(output_tokens=3, reasoning_tokens=0))
+    client = FakeClient([_result("391"), _result("391"), control])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.thinking) == ("ok", "not_observed")
+
+
+def test_a_control_call_that_raises_leaves_status_and_names_a_fixed_reason(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
+    client = FakeClient([_result("391"), _result("391"), RuntimeError("private upstream text")])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.thinking) == ("ok", "not_observed")
+    assert got.detail.startswith("steps: call_failed")
+    assert "private upstream text" not in got.detail
+    steps = got.calls[-1]
+    assert steps["question"] == "steps" and steps["elapsed_ms"] >= 0
+    # A raised control never fails the model, in the record either.
+    assert got.measured is True
+    record = mp.build_record([got])
+    assert record["status"] == "attention" and record["results"][0]["status"] == "ok"
 
 
 def test_undeclared_model_is_called_once(monkeypatch):

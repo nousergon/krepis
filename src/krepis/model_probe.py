@@ -26,10 +26,15 @@ What is probed, per kind:
 
 Grading is fixed logic (:func:`grade_text`), never a model: the prompt has one
 correct answer, and the reply must contain it. Thinking is recorded as
-``observed`` (reasoning tokens reported), ``not_observed`` or ``not_declared``;
-a declared model whose thinking is never observed is reported, not failed,
-because an adaptive model may answer a small arithmetic question without
-reasoning, and a missing count means unknown, never healthy.
+``observed`` (reasoning tokens reported), ``not_observed`` or ``not_declared``.
+
+A declared model whose thinking is never observed in the graded calls is asked
+one more question, the positive control (:data:`STEPS_SYSTEM`,
+:data:`STEPS_USER`), because an adaptive model decides for itself how much to
+think and a one-line multiplication may need none. That answer is not graded:
+it decides only whether thinking happened, so a missing count means unknown,
+never healthy, while a model that thinks when it must solve something is not
+reported every day.
 
 Outcomes: ``ok``, ``fail`` (a named reason), ``unavailable`` (the route or CLI
 could not be reached from here, or the provider refused every call for want of
@@ -65,6 +70,8 @@ __all__ = [
     "CHECK_ID",
     "PROMPT_SYSTEM",
     "PROMPT_USER",
+    "STEPS_SYSTEM",
+    "STEPS_USER",
     "EXPECTED",
     "REASONS",
     "ProbeResult",
@@ -81,6 +88,12 @@ __all__ = [
 CHECK_ID = "router-model-probe"
 PROMPT_SYSTEM = "You are a calculator. Reply with only the final number."
 PROMPT_USER = "What is 17 multiplied by 23?"
+#: The positive control, asked once when a declared model reports no thinking:
+#: a problem that has no one-step answer, so a model that thinks at all thinks here.
+STEPS_SYSTEM = "Reply with only the final number."
+STEPS_USER = "How many integers from 1 to 2000 are divisible by 6 or 10 but not by 15?"
+#: The control's answer (401). Not graded: the call is asked only to see thinking.
+EXPECTED_STEPS = "401"
 EXPECTED = "391"
 #: Agent CLI wall-clock bound per probe, seconds.
 AGENT_DEADLINE_S = 300.0
@@ -206,14 +219,15 @@ def error_reason(exc: BaseException) -> Tuple[str, str]:
     return "call_failed", type(exc).__name__
 
 
-def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, object]:
-    """One completion; a dict describing it, with ``status``/``reason``."""
+def _one_call(client: Completer, *, system: str, user: str, stream: bool, max_tokens: int,
+              question: Optional[str] = None) -> Dict[str, object]:
+    """One completion of *system*/*user*; a dict describing it, with ``status``/``reason``."""
     from .llm import BudgetExhaustedError, NullChoicesError, StreamIdleTimeoutError, StreamTotalTimeoutError
 
     started = time.monotonic()
     try:
         result = client.complete(
-            system=PROMPT_SYSTEM, user_content=PROMPT_USER, max_tokens=max_tokens,
+            system=system, user_content=user, max_tokens=max_tokens,
             cache_system=False, stream=stream)
     except Exception as exc:  # noqa: BLE001 - every failure is a graded outcome
         reason, name = error_reason(exc)
@@ -225,15 +239,33 @@ def _one_call(client: Completer, *, stream: bool, max_tokens: int) -> Dict[str, 
         measured = isinstance(status, int) or isinstance(
             exc, (BudgetExhaustedError, NullChoicesError, StreamIdleTimeoutError, StreamTotalTimeoutError))
         return {**diagnostic, "measured": measured, "stream": stream, "status": "fail", "reason": reason,
-                "error": name, "elapsed_ms": int((time.monotonic() - started) * 1000)}
+                "error": name, "elapsed_ms": int((time.monotonic() - started) * 1000),
+                **({"question": question} if question else {})}
     usage = result.usage
-    status, reason = grade_text(result.text)
+    # The control's answer is not graded: only `thinking` is read from it.
+    status, reason = ("ok", None) if question else grade_text(result.text)
     return {"measured": True, "stream": stream, "status": status, "reason": reason,
-            "thinking_level": result.thinking_level,
+            "thinking_level": result.thinking_level, "text": result.text or "",
             "output_tokens": int(usage.output_tokens or 0),
             "reasoning_tokens": int(usage.reasoning_tokens or 0),
             "usage_unknown": usage_unreported(usage),
-            "elapsed_ms": int((time.monotonic() - started) * 1000)}
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            **({"question": question} if question else {})}
+
+
+def _thought(call: Mapping[str, object]) -> bool:
+    """Whether *call* shows thinking: reported reasoning tokens, or output tokens the reply's text cannot explain.
+
+    A provider can bill for thinking it neither shows nor counts, so a reply
+    whose ``output_tokens`` runs past its own UTF-8 length (plus a margin for
+    the chat framing) is thinking too.
+    """
+    if cast(int, call.get("reasoning_tokens", 0) or 0) > 0:
+        return True
+    text = call.get("text")
+    if not isinstance(text, str):
+        return False
+    return cast(int, call.get("output_tokens", 0) or 0) > len(text.encode("utf-8")) + 16
 
 
 def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context: str,
@@ -272,10 +304,11 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
         out.status, out.reason, out.detail = "fail", "probe_configuration_invalid", type(exc).__name__
         return out
     modes = [False, True] if declared is not None and spec.supports_streaming else [False]
-    out.calls = [_one_call(client, stream=mode, max_tokens=max_tokens) for mode in modes]
+    out.calls = [_one_call(client, system=PROMPT_SYSTEM, user=PROMPT_USER,
+                           stream=mode, max_tokens=max_tokens) for mode in modes]
     out.thinking_level = next((str(c["thinking_level"]) for c in out.calls if c.get("thinking_level")), None)
     if declared is not None:
-        observed = any(cast(int, c.get("reasoning_tokens", 0) or 0) > 0 for c in out.calls)
+        observed = any(_thought(c) for c in out.calls)
         out.thinking = "observed" if observed else "not_observed"
     failed = [c for c in out.calls if c["status"] != "ok"]
     if failed:
@@ -283,7 +316,35 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
         out.status = "unavailable" if all(c["reason"] == "payment_required" for c in failed) else "fail"
         out.reason = str(failed[0]["reason"])
         out.detail = ", ".join(_call_detail(c) for c in failed)
+    if declared is not None and not failed and out.thinking == "not_observed":
+        control = _steps_call(client, max_tokens=max_tokens)
+        out.calls.append(control)
+        if control.get("steps_reason") is None:
+            out.thinking = "observed" if _thought(control) else "not_observed"
+        else:
+            # A raised control names its fixed reason; never the provider's text.
+            out.detail = ", ".join(d for d in (out.detail, _call_detail(control)) if d)
     return out
+
+
+def _steps_call(client: Completer, *, max_tokens: int) -> Dict[str, object]:
+    """The positive control, one buffered call on the same client and budget.
+
+    It decides only ``thinking``: the reply itself is never graded, so a wrong
+    or empty answer, or a raise, leaves the model's ``status`` and ``reason``
+    alone (the raise is recorded as ``steps: <fixed reason>``).
+    """
+    call = _one_call(client, system=STEPS_SYSTEM, user=STEPS_USER, stream=False,
+                     max_tokens=max_tokens, question="steps")
+    # The control never grades the model: a raise is kept as `steps_reason`, and
+    # the call itself still counts as the measured call it was.
+    return {**call, "measured": True, "status": "ok", "steps_reason": call["reason"]}
+
+
+def _question(call: Mapping[str, object]) -> str:
+    """The prompt a call asked: ``steps`` for the positive control, else its transport mode."""
+    question = call.get("question")
+    return str(question) if question else ("stream" if call["stream"] else "buffered")
 
 
 def _call_detail(call: Mapping[str, object]) -> str:
@@ -294,7 +355,7 @@ def _call_detail(call: Mapping[str, object]) -> str:
     fails ``call_failed`` reads the same whether a provider is down or the
     client could not import its transport SDK, and only the class says which.
     """
-    mode = "stream" if call["stream"] else "buffered"
+    mode = _question(call)
     error = call.get("error")
     detail = f"{mode}: {call['reason']}" + (f" ({error})" if error else "")
     if call.get("http_status") is not None:
