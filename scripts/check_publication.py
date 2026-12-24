@@ -27,7 +27,7 @@ REAL_IDS = {
 }
 
 # Other repositories compare their copy of these files byte for byte: a changed comment here turns them red.
-COPIED_ELSEWHERE = (":!src/krepis/dlp_config/gitleaks-custom.toml")
+COPIED_ELSEWHERE = (":!src/krepis/dlp_config/gitleaks-custom.toml",)
 # router.py joins with the next change, which rewords its second half.
 PRIVATE_ISSUE = {"private issue number": r"(?:\bI|\b(?:ops|aec|config)#)\d{3,5}\b"}
 
