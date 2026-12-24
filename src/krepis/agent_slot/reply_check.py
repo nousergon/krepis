@@ -144,7 +144,8 @@ def numbers(reply: str) -> frozenset[str]:
 
 def consistent(first: str, second: str) -> bool:
     """Two replies to the same question agree unless each states a number the other does not. One
-    reply giving more detail than the other is not a disagreement; 88 against 201 is."""
+    reply giving more detail than the other is not a disagreement; 88 against 201 is. Known limit:
+    sets lose which count belongs to which fact, so "88 merged, 5 open" agrees with "5 merged, 88 open"."""
     a, b = numbers(first), numbers(second)
     return a <= b or b <= a
 
