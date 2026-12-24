@@ -163,6 +163,8 @@ class _End(NamedTuple):
     detail: str = ""
     #: The lasting condition that a person is told about; "" for one that only the check shows.
     condition: str = ""
+    #: Short fixed cause name carried on the check finding as condition.
+    cause: str = ""
 
 
 class Notice(NamedTuple):
@@ -223,13 +225,13 @@ class Account:
     def ok(self, item: str) -> None:
         self._end(item, _End("ok"))
 
-    def find(self, item: str, detail: str, *, failing: bool = False, condition: str = "") -> None:
+    def find(self, item: str, detail: str, *, failing: bool = False, condition: str = "", cause: str = "") -> None:
         """End *item* as a finding. A failing one, or one with a *condition*, is alerted; *condition* is
         its name in the alert's key, for an item whose own name changes from run to run."""
-        self._end(item, _End("error" if failing else "attention", detail, condition or (item if failing else "")))
+        self._end(item, _End("error" if failing else "attention", detail, condition or (item if failing else ""), cause))
 
-    def unmeasured(self, item: str, reason: str) -> None:
-        self._end(item, _End("unmeasured", reason))
+    def unmeasured(self, item: str, reason: str, *, cause: str = "") -> None:
+        self._end(item, _End("unmeasured", reason, cause=cause))
 
     def tally(self, item: str, *, read: int, graded: int, ungraded: Mapping[str, int], refused: int = 0) -> None:
         """Owe and end a batch of *read* things, each graded, ungraded with a reason, or
@@ -259,12 +261,15 @@ class Account:
         """The check and every other write reached its store."""
         return self.published and not self._undelivered
 
-    def _ended(self, *outcomes: str) -> dict[str, str]:
+    def _all_ends(self) -> dict[str, _End]:
         ends = {item: end or _End("unmeasured", "no outcome") for item, end in self._ends.items()}
         if not ends:
             ends = {"measurements": _End("unmeasured", "none was owed")}
         ends.update({item: _End("unmeasured", why) for item, why in self._undelivered.items()})
-        return {item: end.detail for item, end in ends.items() if end.outcome in outcomes}
+        return ends
+
+    def _ended(self, *outcomes: str) -> dict[str, str]:
+        return {item: end.detail for item, end in self._all_ends().items() if end.outcome in outcomes}
 
     def failing(self) -> set[str]:
         return set(self._ended("error"))
@@ -298,8 +303,16 @@ class Account:
         return "; ".join(parts)
 
     def findings(self) -> list[dict[str, object]]:
-        return [{"key": item, "detail": detail[:500]} for outcomes in (("unmeasured",), ("error",), ("attention",))
-                for item, detail in self._ended(*outcomes).items()]
+        ends = self._all_ends()
+        out: list[dict[str, object]] = []
+        for outcome in ("unmeasured", "error", "attention"):
+            for item, end in ends.items():
+                if end.outcome == outcome:
+                    finding: dict[str, object] = {"key": item, "detail": end.detail[:500]}
+                    if end.cause:
+                        finding["condition"] = end.cause
+                    out.append(finding)
+        return out
 
     def _alert(self, io: HostIO, notice: Notice, *, source: str, label: str, details_url: str | None) -> None:
         told = {item: end for item, end in self._ends.items() if end and end.condition}
