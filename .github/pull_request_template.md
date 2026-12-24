@@ -5,8 +5,7 @@ ONE paragraph, at most 120 words, four sentences in this order:
   3. Proof: what you ran BEFORE opening and its result ("will verify in CI" is not acceptable).
   4. What the merge does: the workflow it triggers and what goes live, or that nothing does.
 No headings, tables, bullet lists, file lists or retold diff. A fifth sentence only for an
-out-of-scope finding (name the alpha-engine-config-I<N> it was filed as) or a cross-repo merge order.
-Rules: nous-ergon-ops policies/change-control-policy.md § PR body requirements.
+out-of-scope finding (name the system-ops-I<N> it was filed as) or a cross-repo merge order.
 
 Before opening, confirm (do not paste into the body):
   - tests added/updated; `pytest` passes and coverage stays >= 90%; `ruff check src/ tests/` clean
@@ -15,7 +14,7 @@ Before opening, confirm (do not paste into the body):
 -->
 
 
-Tracker: alpha-engine-config-I
+Tracker: system-ops-I
 Deploy-mechanism: N/A
 Merge: auto · Operator: none
 
