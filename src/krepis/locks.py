@@ -231,7 +231,7 @@ def _read_existing_holder(
     body = obj["Body"].read().decode("utf-8")
     try:
         return LockHolder.from_json(body)
-    except (json.JSONDecodeError, KeyError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         logger.warning(
             "Malformed lock body at s3://%s/%s — treating as absent: %s",
             bucket,

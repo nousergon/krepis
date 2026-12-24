@@ -641,12 +641,9 @@ def _scan(leaves: List[str]) -> _Scan:
     for f in findings:
         f_start = int(cast(int, f.get("StartLine", 1)))
         f_end = int(cast(int, f.get("EndLine", f_start)))
-        for i, (first, last) in enumerate(leaf_line_ranges):
-            if first <= f_end and last >= f_start:
-                dirty_leaf_idx.add(i)
-                hits.append(_Hit(new_leaves[i], str(f.get("Secret") or ""), str(f.get("RuleID", "unknown"))))
-    if not dirty_leaf_idx:  # nothing says which leaf it is
-        dirty_leaf_idx = set(range(len(new_leaves)))
+        found_in = [i for i, (first, last) in enumerate(leaf_line_ranges) if first <= f_end and last >= f_start]
+        hits.extend(_Hit(new_leaves[i], str(f.get("Secret") or ""), str(f.get("RuleID", "unknown"))) for i in found_in)
+        dirty_leaf_idx.update(found_in or range(len(new_leaves)))  # in none: nothing says which leaf it is
     _cache.mark_clean(
         [d for i, d in enumerate(new_digests) if i not in dirty_leaf_idx]
     )

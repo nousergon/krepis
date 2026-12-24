@@ -198,6 +198,16 @@ def test_a_text_that_starts_like_a_pdf_is_scanned() -> None:
     assert verdict == dlp.DLP_BLOCKED
 
 
+def test_a_finding_outside_every_text_leaves_none_of_them_known_as_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dlp, "_cache", dlp._LeafScanCache())
+    monkeypatch.setattr(dlp, "_verify_gitleaks_config_chain", lambda: None)
+    gitleaks_says(monkeypatch, 1, json.dumps([
+        {"File": "x/0.txt", "StartLine": 2, "EndLine": 2, "Secret": "one"},
+        {"File": "x/0.txt", "StartLine": 9, "EndLine": 9, "Secret": "two"}]))
+    assert dlp._scan(["one", "two"]).verdict == dlp.DLP_BLOCKED
+    assert dlp._cache.stats()["size"] == 0
+
+
 def test_a_scan_that_breaks_refuses_its_requests_and_leaves_none_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
     def fails(*_: object, **__: object) -> None:
         raise OSError("disk full")
