@@ -304,12 +304,12 @@ class TestChokepointIntegration:
             "krepis.telegram.requests.post", return_value=resp
         ), caplog.at_level(logging.WARNING, logger="krepis.telegram"):
             assert telegram.send_message(
-                "fill", severity="info", source="crucible-executor/trade-fill"
+                "fill", severity="info", source="example-repo/trade-fill"
             )
         detail = _emitted_detail(events_client)
         assert detail["severity"] == "info"
         assert detail["severity_raw"] == "info"
-        assert detail["source"] == "crucible-executor/trade-fill"
+        assert detail["source"] == "example-repo/trade-fill"
         assert "deprecated" not in caplog.text
 
     def test_a_non_silent_send_without_severity_records_warning_and_logs_deprecation(

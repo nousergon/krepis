@@ -1,4 +1,4 @@
-"""No operator action declared → no chat message (Brian, 2026-12-03 / 12-07)."""
+"""No operator action declared → no chat message."""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def test_a_declared_action_still_reaches_the_chat(run):
     assert len(sends) == 2
 
 
-@pytest.mark.parametrize("source", ["crucible-v2/failure", "crucible-executor/x", "data-collection/report.daily"])
+@pytest.mark.parametrize("source", ["crucible-v2/failure", "crucible-example/x", "data-collection/report.daily"])
 def test_trading_and_pipeline_sources_are_exempt(run, source):
     publish, sends, _ = run
     publish("pipeline failed", source=source)

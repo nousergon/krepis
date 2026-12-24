@@ -179,7 +179,7 @@ def test_every_outbound_alert_transport_is_covered() -> None:
         f"DLP egress test: {uncovered}. Route them through telegram.send_message "
         "/ alerts.publish / email_sender.send_email, or apply "
         "krepis.logging.redact_secrets before the send and add a behaviour "
-        "test here (alpha-engine-config-I13042)."
+        "test here."
     )
     stale = [mod for mod in OUTBOUND_SENDERS if mod not in found]
     assert not stale, f"OUTBOUND_SENDERS lists modules with no transport any more: {stale}"
