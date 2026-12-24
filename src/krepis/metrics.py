@@ -66,8 +66,7 @@ class MetricRecord(BaseModel):
             "separately because a kind does not pin a unit (a 'ratio' "
             "metric_type can be a fraction-of-one or a percent-of-hundred). "
             "Required whenever `value` is set (see the validator below): a "
-            "numeric field with no declared unit is the exact defect "
-            "observability-policy.md §3.4 forbids — `avg_volume_20d` was "
+            "numeric field with no declared unit is a defect — `avg_volume_20d` was "
             "emitted as a normalized ratio and consumed as raw shares, "
             "silently failing 901 of 903 tickers for months."
         ),

@@ -88,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m krepis.heartbeat",
         description=(
             "Emit progress heartbeats for a long-running phase at a declared "
-            "cadence (§116 rule 5).  Run as a background subprocess from bash "
+            "cadence.  Run as a background subprocess from bash "
             "and kill it when the phase completes."
         ),
     )
