@@ -1,6 +1,6 @@
 """Copy the router's calls into our table. Install the agent-slot-host extra.
 
-Each run publishes a check record with its cadence, so a failed or stopped timer turns red.
+With clear_after_days it then deletes older calls from the router's, if our table holds them. Each run publishes a check record with its cadence, so a failed or stopped timer turns red.
 Exit status: 0 when our table holds every call that the router does, else 2.
 """
 from __future__ import annotations
@@ -8,23 +8,24 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Generator
-from contextlib import AbstractContextManager, closing, contextmanager
-from datetime import UTC, datetime
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol, cast
 
 from pydantic import ValidationError
 
-from krepis.agent_slot.metrics import connect_store
+from krepis.agent_slot.metrics import connect_dsn, connect_store
 from krepis.check_record import report
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields, start_logging
 
 from .settings import Settings
-from .sync import Connection, Result, Unmeasured, logger, sync
+from .sync import Connection, Result, Unmeasured, clear, logger, sync
 
 CHECK_ID = "router_calls"
 CADENCE_MINUTES = 60
+APPLICATION = "krepis_router_calls"
 #: The closed UTC days whose counts the record names.
 DAYS = 3
 
@@ -36,14 +37,16 @@ class _Store(Connection, Protocol):
 
 
 @contextmanager
-def connected(parameter: str, region: str) -> Generator[Connection]:
-    with closing(cast(_Store, connect_store(parameter, region=region, application_name="krepis_router_calls"))) as store:
-        store.autocommit = True
-        yield store
+def connected(store: object) -> Generator[Connection]:
+    with closing(cast(_Store, store)) as opened:
+        opened.autocommit = True
+        yield opened
 
 
-def router_database(settings: Settings) -> AbstractContextManager[Connection]:
-    return connected(settings.source_dsn_parameter, settings.region)
+def router_database(settings: Settings) -> object:
+    if parameter := settings.source_dsn_parameter:
+        return connect_store(parameter, region=settings.region, application_name=APPLICATION)
+    return connect_dsn(cast(str, settings.source_dsn), application_name=APPLICATION)
 
 
 def verdict(result: Result, now: datetime) -> tuple[str | None, str]:
@@ -51,11 +54,26 @@ def verdict(result: Result, now: datetime) -> tuple[str | None, str]:
     closed = [day for day in sorted(result.router) if day < now.date()][-DAYS:]
     days = ", ".join(f"{day} {result.router[day]} and {result.router[day] - result.missing[day]}" for day in closed)
     summary = f"sent {result.sent}; calls of the last closed days, the router's and ours: {days or 'none'}"
-    if not result.missing:
+    if result.oldest_missing is None:
         return None, summary
-    first = min(result.missing)
-    error = f"{result.missing.total()} call(s) missing from our table, the first of {first}; {summary}"
+    hours = (now.replace(tzinfo=None) - result.oldest_missing) // timedelta(hours=1)
+    error = f"{result.missing.total()} call(s) missing from our table, the oldest from {hours} hours ago; {summary}"
     return error, error
+
+
+def run(settings: Settings, now: datetime, run_id: str) -> tuple[str | None, str]:
+    """The error, if any, and the summary."""
+    days = settings.clear_after_days
+    limit = now.replace(tzinfo=None) - timedelta(days=days) if days else None
+    with connected(router_database(settings)) as router:
+        with connected(connect_store(settings.dsn_parameter, region=settings.region, application_name=APPLICATION)) as ours:
+            result = sync(router, ours, settings.table, run_id, clear_before=limit)
+        error, summary = verdict(result, now)
+        try:
+            clear(router, result.clearable, run_id)
+        except Exception as exc:  # noqa: BLE001 - reported beside what the copy found
+            error = summary = f"clearing the router's table failed: {failure(exc)}; {summary}"
+    return error, summary
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -66,8 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     run_id = f"{now:%Y%m%dT%H%M%SZ}"
     try:
         settings = Settings.load(cast(Path, args.config))
-        with router_database(settings) as router, connected(settings.dsn_parameter, settings.region) as ours:
-            error, summary = verdict(sync(router, ours, settings.table, run_id), now)
+        error, summary = run(settings, now, run_id)
     except Unmeasured as exc:
         error = summary = str(exc)
     except ValidationError as exc:
