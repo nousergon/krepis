@@ -1,4 +1,4 @@
-"""Contract tests for the spot-teardown evidence chokepoint (I7442).
+"""Contract tests for the spot-teardown evidence chokepoint.
 
 The load-bearing property: a failure's staging prefix — which holds SSM's own
 upload of the full remote stdout/stderr — is never deleted while handling that
@@ -47,8 +47,12 @@ STAGING = "s3://alpha-engine-research/tmp/spot_predictor-backtest/20260815T12331
 PREFIX = "tmp/spot_predictor-backtest/20260815T123311Z-i-0123456789abcdef0"
 
 # The exact key shape SSM writes under OutputS3KeyPrefix, and the exact prefix
-# the 2026-08-15 teardown emptied.
-SSM_OUT = PREFIX + "/ssm-output/cmd-1/i-08a/awsrunShellScript/0.awsrunShellScript/stdout"
+# the teardown emptied on the failure that motivated this module.
+SSM_OUT = (
+    PREFIX
+    + "/ssm-output/cmd-1/<instance>/awsrunShellScript"
+    "/0.awsrunShellScript/stdout"
+)
 
 
 def _objects():
@@ -88,7 +92,9 @@ class TestFailedRun:
         preserved = [k for k in s3.objects if k.startswith(durable)]
         assert any(k.endswith("/stdout") for k in preserved)
         assert b"Killed" in s3.objects[
-            durable + "/ssm-output/cmd-1/i-08a/awsrunShellScript/0.awsrunShellScript/stdout"
+            durable
+            + "/ssm-output/cmd-1/<instance>/awsrunShellScript"
+            "/0.awsrunShellScript/stdout"
         ]
         assert SSM_OUT not in s3.objects
         assert result["durable_uri"].endswith(durable + "/")
@@ -298,7 +304,7 @@ NOW = datetime(2026, 8, 15, tzinfo=timezone.utc)
 
 
 class TestRetentionSweep:
-    """Retires crucible-backtester#675's per-repo bash prune (config-I7396)."""
+    """Retires an external consumer's per-repo bash prune."""
 
     def _objects_with_history(self):
         objects = _objects()

@@ -50,8 +50,8 @@ OOM_LINE_RE: Final = re.compile(
     r"|\bsignal 9\b"
 )
 
-#: Lines that name a time kill. The two watchdog names are systemd units that
-#: power the box off.
+#: Lines that name a time kill. The two `-watchdog` names are systemd units
+#: that power the box off.
 #:
 #: A bare ``timed out`` is left out: HTTP clients log it for a request that then
 #: succeeds on retry, and a false resource kill can stop a legitimate relaunch.
@@ -59,8 +59,7 @@ TIMEOUT_LINE_RE: Final = re.compile(
     r"\bexecutionTimeout\b"
     r"|\bExecutionTimedOut\b"
     r"|\bSIGALRM\b"
-    r"|\balpha-engine-watchdog\b"
-    r"|\bec2-spot-watchdog\b"
+    r"|\b\w+-watchdog\b"
     r"|\bTimeoutExpired\b"
 )
 
@@ -218,8 +217,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prog="python -m krepis.resource_kill",
         description=(
             "Classify a terminal failure as an OOM / TIMEOUT resource kill and "
-            "render the operator-facing cause line required by "
-            "sf-pipeline-policy §3 (alpha-engine-config-I7442)."
+            "render the operator-facing cause line."
         ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True)

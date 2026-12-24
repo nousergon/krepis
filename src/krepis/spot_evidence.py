@@ -1,7 +1,8 @@
 """
 Spot-teardown chokepoint: preserve the failure's evidence, THEN delete staging.
 
-**The defect this exists to make unrepresentable (alpha-engine-config-I7442).**
+**The defect this exists to make unrepresentable.** The fix: evidence is saved
+before staging is deleted.
 
 Every spot launcher in the fleet ended its EXIT trap with, in this order::
 
@@ -9,7 +10,7 @@ Every spot launcher in the fleet ended its EXIT trap with, in this order::
     aws s3 rm "$S3_STAGING" --recursive --quiet 2>/dev/null || true
     echo "  Instance terminated; S3 staging cleaned."
 
-``$S3_STAGING`` is ``s3://alpha-engine-research/tmp/spot_<stage>/<run-id>``, and
+``$S3_STAGING`` is ``s3://<bucket>/tmp/spot_<stage>/<run-id>``, and
 ``run_ssm`` configures SSM's ``OutputS3KeyPrefix`` as
 ``<that prefix>/ssm-output``. So the recursive delete above removes the SSM
 agent's own upload of the **full** remote stdout and stderr — the only copy of
@@ -23,7 +24,7 @@ truncated--``, and the full log it pointed at —
 — was empty. Both copies of the evidence were destroyed by the teardown that
 was handling the failure, and why the run failed is permanently unrecoverable.
 Six recovery executions over ~11 hours could not target the actual cause.
-Measured 2026-08-17: the ``alpha-engine-research`` bucket lifecycle carries
+Measured 2026-08-17: the staging bucket's lifecycle carries
 rules for ``staging/`` and ``features/`` **only**, so nothing else bounds
 ``tmp/`` and hand-deleting it was the only thing keeping it from growing
 without limit — which is why the delete is preserved here rather than removed.
@@ -72,7 +73,7 @@ logger = logging.getLogger(__name__)
 #: would come back.
 DURABLE_PREFIX: Final[str] = "_spot_evidence"
 
-#: Declared S3 surface (``krepis.s3_surface``, alpha-engine-config-I8156).
+#: Declared S3 surface (``krepis.s3_surface``).
 #: Evidence is COPIED out of a caller-named staging prefix into
 #: ``_spot_evidence/...`` and the staging copy is then deleted, so this module
 #: needs readwrite on its own namespace and readwrite on whichever staging
@@ -93,7 +94,7 @@ S3_SURFACE = (
 EVIDENCE_RETENTION_DAYS: Final[int] = 90
 
 #: Days a leftover ``tmp/spot_<slug>/<run-id>/`` prefix is kept. Reached here
-#: from `crucible-backtester#675` (config-I7396), which bounded its own
+#: from an external consumer's own prune, which bounded its own
 #: retention with a bash prune using ``date -u -v-Nd`` / ``date -u -d`` CLI
 #: fallbacks. That prune retires into this module: the bound belongs beside the
 #: thing it bounds, and it now covers all seven launcher families instead of
@@ -219,8 +220,8 @@ def _delete_staging(s3: _S3Client, bucket: str, prefix: str) -> tuple[bool, str]
 
     Reachable from exactly two places, both inside :func:`teardown`: the
     success branch (nothing to preserve) and the branch guarded by a successful
-    :func:`_preserve`. Do not add a third — those two guarded calls ARE the fix
-    for alpha-engine-config-I7442, and ``tests/test_spot_evidence.py``
+    :func:`_preserve`. Do not add a third — those two guarded calls ARE the fix:
+    evidence is saved before staging is deleted, and ``tests/test_spot_evidence.py``
     ``TestOrderingIsStructural`` fails if a third appears. Retention sweeps use
     :func:`_delete_prefix` instead; they operate on OTHER runs' prefixes, which
     have already been through this gate.
@@ -386,7 +387,7 @@ def teardown(
     resolved_now = now or datetime.now(timezone.utc)
 
     def _sweep() -> str:
-        """Bound both retained trees. Retires `crucible-backtester#675`'s
+        """Bound both retained trees. Retires an external consumer's
         per-repo bash prune, which only ever reached its own stage's prefix and
         needed a BSD/GNU `date` fallback to compute the cutoff."""
         if not prune or dry_run:
@@ -433,11 +434,11 @@ def teardown(
     if not ok:
         # The whole point. Staging is the only remaining copy of this failure's
         # evidence, so it is NOT deleted — an un-lifecycled prefix left behind
-        # is a cost; a lost diagnosis is a repeat of I7442.
+        # is a cost; a lost diagnosis is a repeat of the same defect.
         result["detail"] = (
             "EVIDENCE PRESERVATION FAILED ({}) — staging {} LEFT IN PLACE so the "
             "failure's only remaining log is not destroyed by its own teardown "
-            "(alpha-engine-config-I7442)".format(detail, staging_uri)
+            "(preserve before delete)".format(detail, staging_uri)
         )
         return result
 
@@ -466,8 +467,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             "(which holds SSM's full remote stdout/stderr) to a durable prefix "
             "BEFORE deleting it; on a successful run, just delete it. Replaces "
             "the `aws s3 rm \"$S3_STAGING\" --recursive` line every spot "
-            "launcher ran inside its own failure handler "
-            "(alpha-engine-config-I7442)."
+            "launcher ran inside its own failure handler. The fix: evidence is "
+            "saved before staging is deleted."
         ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -532,7 +533,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(_render(result))
     # Deliberately 0 on every path: the caller's `set -e` EXIT trap must
     # continue to re-exit with the WORKLOAD's status, and a janitor that can
-    # overwrite that status is the alpha-engine-config-I7442 class of defect
+    # overwrite that status is the same class of defect
     # one layer up. Failures are reported in the rendered line and the JSON.
     return 0
 

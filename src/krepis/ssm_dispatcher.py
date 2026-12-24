@@ -112,6 +112,7 @@ class _SsmClient(Protocol):
         self, *, CommandId: str, InstanceId: str
     ) -> _CommandInvocation: ...
 
+
 # Terminal statuses of get-command-invocation that map to exit code 1.
 TERMINAL_NON_SUCCESS: Final[frozenset[str]] = frozenset(
     {"Cancelled", "Failed", "TimedOut", "Cancelling", "TerminalError"}
@@ -791,7 +792,7 @@ def main(argv: list[str] | None = None) -> int:
             "AWS-RunShellScript, poll until terminal, stream stdout to "
             "this process, and propagate the inner exit status. The "
             "institutional replacement for the ~54-line run_ssm bash "
-            "helper mirrored across alpha-engine-* dispatcher scripts."
+            "helper mirrored across the fleet's dispatcher scripts."
         ),
     )
     subparsers = parser.add_subparsers(dest="cmd", required=True)
@@ -851,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
         "--diagnostics-bucket",
         default=None,
         help=(
-            "S3 bucket for the terminal-non-Success diagnostics JSON (L369). "
+            "S3 bucket for the terminal-non-Success diagnostics JSON. "
             "When set together with --diagnostics-prefix, every terminal "
             "non-Success outcome writes a JSON record with status + "
             "command_id + stdout/stderr tails + instance_id. Best-effort; "
@@ -874,7 +875,7 @@ def main(argv: list[str] | None = None) -> int:
             "Free-text description of the resource bound the launcher knows "
             "and this module cannot see — in practice the spot instance type, "
             "e.g. 'instance-type=c5.4xlarge'. Rendered into the limit= field "
-            "of a classified OOM/TIMEOUT cause (sf-pipeline-policy §3)."
+            "of a classified OOM/TIMEOUT cause."
         ),
     )
     script_grp = run_p.add_mutually_exclusive_group(required=True)
