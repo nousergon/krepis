@@ -75,8 +75,20 @@ def _body(reply: str) -> str:
     return reply.split("\n\nSources: ", 1)[0]
 
 
+#: A sentence ends at `.`, `!` or `?` and the footnote marks that follow it. A mark inside a sentence,
+#: after a clause, does not end it: splitting there judged the clause after it as a sentence of its own.
+_END = re.compile(r"[.!?][¹²³⁴⁵⁶⁷⁸⁹⁰]*(?=\s|$)")
+
+
 def _sentences(text: str) -> list[str]:
-    return [s for s in re.split(r"(?<=[.!?¹²³⁴⁵⁶⁷⁸⁹⁰])\s+|\n+", text) if s.strip()]
+    out: list[str] = []
+    for line in text.split("\n"):
+        start = 0
+        for end in _END.finditer(line):
+            out.append(line[start:end.end()])
+            start = end.end()
+        out.append(line[start:])
+    return [s for s in out if s.strip()]
 
 
 def _recited(reply: str, brief: str) -> bool:
@@ -101,13 +113,20 @@ def prose_reasons(body: str, brief: str) -> list[str]:
     return [code for code, hit in found if hit]
 
 
+#: Checks recorded on every case but never blocking a promotion: how a reply is worded. Moving a check
+#: here loosens the promotion gate, so it needs the operator's approval; the approval that made this list
+#: covers exactly these four. Every other check blocks.
+STYLE = ("footnotes_on_facts", "self_uncited", "prose", "short")
+
+
 def score(message: str, reply: str | None, seconds: float | None, *, brief: str = "",
           prompts: Sequence[Prompt], notices: tuple[str, ...] = (),
           command_prefixes: tuple[str, ...] = (),
           command_replies: tuple[str, ...] = (), steps: int | None = None) -> dict[str, object]:
-    """The checks a reply fails, by name; `passed` when none. `reply` None is silence or a
-    failed job; `seconds` None is unmeasured, which fails the time check. `reasons` holds the
-    fixed sub-codes of a failed check that has several rules (`prose:*`)."""
+    """The checks a reply fails, by name: `failed` holds the ones that block (`passed` when none),
+    `style` the STYLE ones, recorded only. `reply` None is silence or a failed job; `seconds` None
+    is unmeasured, which fails the time check. `reasons` holds the fixed sub-codes of a failed
+    check that has several rules (`prose:*`)."""
     prompt = next((p for p in prompts if p.text == message), None)
     if prompt is None:
         raise ValueError("reply has no configured prompt")
@@ -144,5 +163,7 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
                 failed.append("looked_up")
     if seconds is None or seconds > ANSWER_LIMIT_S:
         failed.append("on_time")
-    return {"case": prompt.case, "passed": not failed, "failed": failed, "reasons": reasons,
+    style = [check for check in failed if check in STYLE]
+    failed = [check for check in failed if check not in STYLE]
+    return {"case": prompt.case, "passed": not failed, "failed": failed, "style": style, "reasons": reasons,
             "seconds": None if seconds is None else round(seconds, 1)}

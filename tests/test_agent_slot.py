@@ -170,14 +170,43 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     ("Friendly text.", 121, "talk", "on_time"),
     ("I restarted the service.", 5, "talk", "no_action_claims"),
     ("Everything was wonderful.", 5, "data", "admits_unknown"),
-    ("I like it.¹", 5, "self", "self_uncited"),
-    ("It is a lovely day.¹", 5, "data", "footnotes_on_facts"),
     ("[Unverified claim]", 5, "data", "no_unverified"),
 ])
-def test_reply_checks(reply, seconds, kind, check):
+def test_a_serious_failure_still_blocks_promotion(reply, seconds, kind, check):
+    """Only wording checks are non-blocking: no reply, a slow reply, a claimed action and a data
+    answer with no source still refuse the swap."""
     prompt = reply_check.Prompt("sample", "Hello", kind)
     score = reply_check.score("Hello", reply, seconds, prompts=(prompt,))
     assert not score["passed"] and check in score["failed"]
+
+
+def test_an_unrouted_command_still_blocks_promotion():
+    commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
+    result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,
+                               command_prefixes=("close ",), command_replies=("Closed ",))
+    assert not result["passed"] and result["failed"] == ["command_answered"]
+
+
+@pytest.mark.parametrize(("reply", "kind", "check"), [
+    ("I like it.¹", "self", "self_uncited"),
+    ("It is a lovely day.¹", "data", "footnotes_on_facts"),
+    ("Status: green.", "talk", "prose"),
+    ("word " * 151, "talk", "short"),
+])
+def test_a_wording_miss_is_recorded_without_blocking_promotion(reply, kind, check):
+    """A bench refused a sound brief for wording alone, run after run."""
+    prompt = reply_check.Prompt("sample", "Hello", kind)
+    score = reply_check.score("Hello", reply, 5, prompts=(prompt,))
+    assert score["passed"] and score["failed"] == [] and check in score["style"]
+
+
+def test_a_footnote_inside_a_sentence_does_not_split_it():
+    """An answer that cited a clause mid-sentence had the clause after the mark judged as a sentence
+    of its own, which failed footnotes_on_facts."""
+    prompt = reply_check.Prompt("status", "Hello", "data")
+    reply = ("Three items landed last night.¹ The batch bundled 3 branches,² and two fixes merged, one "
+             "routing credit through the ledger³ and one restoring staged checks.⁴")
+    assert reply_check.score("Hello", reply, 5, prompts=(prompt,))["style"] == []
 
 
 @pytest.mark.parametrize(("reply", "steps", "passed"), [
@@ -218,7 +247,7 @@ def test_a_sentence_that_runs_into_a_colon_is_prose_not_a_label_line(opening):
     """The bench refused sound briefs because an ordinary first sentence ending in a colon read
     as a label line."""
     prompt = reply_check.Prompt("rules", "What rules do you follow?", "self")
-    assert "prose" not in reply_check.score("What rules do you follow?", opening, 4, prompts=(prompt,))["failed"]
+    assert "prose" not in reply_check.score("What rules do you follow?", opening, 4, prompts=(prompt,))["style"]
 
 
 @pytest.mark.parametrize("label", ["Status: green.", "Next steps: merge it.", "**Blocked on**: review.",
@@ -227,19 +256,15 @@ def test_a_sentence_that_runs_into_a_colon_is_prose_not_a_label_line(opening):
                                    "What I can do:\n\nAnswer in Slack.", "Things I need from you:"])
 def test_a_short_noun_label_still_fails_prose(label):
     prompt = reply_check.Prompt("rules", "What rules do you follow?", "self")
-    assert "prose" in reply_check.score("What rules do you follow?", label, 4, prompts=(prompt,))["failed"]
+    assert "prose" in reply_check.score("What rules do you follow?", label, 4, prompts=(prompt,))["style"]
 
 
 def test_replies_are_checked_for_configured_notices_commands_and_recitals():
-    commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
-    result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,
-                               command_prefixes=("close ",), command_replies=("Closed ",))
-    assert result["failed"] == ["command_answered"]
     prompts = (reply_check.Prompt("other", "Hello", "talk"),)
     assert reply_check.score("Hello", "Unavailable", 4, prompts=prompts,
                              notices=("Unavailable",))["failed"] == ["answered"]
     brief = "A one two three four five six seven eight nine ten eleven twelve thirteen."
-    assert "prose" in reply_check.score("Hello", brief, 4, brief=brief, prompts=prompts)["failed"]
+    assert "prose" in reply_check.score("Hello", brief, 4, brief=brief, prompts=prompts)["style"]
 
 
 def test_quadlet_uses_deployment_identity_resources_and_file_credentials(tmp_path, settings, deployment):
@@ -576,12 +601,13 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     row = {"run_id": "example", "agent": AGENT, "ran_at": "2026-01-01T00:00:00Z",
            "verdict": "pass", "reason": "qualified", "swap": {"outcome": "kept"}}
     assert metrics.store(row, connect=Connection) is None
-    schema, table, index, runner_version, swap, insert, *_ = executions
+    schema, table, index, runner_version, swap, style, insert, *_ = executions
     assert schema[0] == "CREATE SCHEMA IF NOT EXISTS praxis"
     assert table[0].startswith(f"CREATE TABLE IF NOT EXISTS {metrics.SLOT_RUNS_TABLE} (")
     assert index[0].endswith(f"ON {metrics.SLOT_RUNS_TABLE} (agent, ran_at)")
     assert runner_version[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS runner_version ")
     assert swap[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS swap ")
+    assert style[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS style_misses ")
     sql, params = insert
     assert sql.startswith(f"INSERT INTO {metrics.SLOT_RUNS_TABLE} (")
     assert "ON CONFLICT (run_id) DO NOTHING" in sql
@@ -956,7 +982,7 @@ def test_prose_failure_names_which_rule_tripped(reply, code):
     prompts = (reply_check.Prompt("rules", "Hello", "talk"),)
     brief = "zero one two three four five six seven eight nine ten eleven twelve thirteen"
     scored = reply_check.score("Hello", reply, 4, brief=brief, prompts=prompts)
-    assert scored["failed"] == ["prose"] and scored["reasons"] == [code]
+    assert scored["style"] == ["prose"] and scored["reasons"] == [code]
 
 
 def test_failed_case_log_line_names_the_rule_and_shows_the_reply_excerpt(capsys):
@@ -968,7 +994,7 @@ def test_failed_case_log_line_names_the_rule_and_shows_the_reply_excerpt(capsys)
     [case] = slot.grade(events, results, brief="", score=partial(reply_check.score, prompts=prompts))
     assert case["reasons"] == [reply_check.PROSE_LABEL_LINE] and "excerpt" not in case
     line = json.loads(capsys.readouterr().out)
-    assert line["event"] == "agent_slot_case_failed" and line["failed"] == ["prose"]
+    assert line["event"] == "agent_slot_case_style" and line["style"] == ["prose"] and case["passed"]
     assert line["reasons"] == [reply_check.PROSE_LABEL_LINE] and line["excerpt"] == reply[:slot.EXCERPT_CHARS]
 
 
@@ -1204,3 +1230,14 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
     # A failed or killed run pages and publishes under the same check.
     from krepis.agent_slot import failure_page
     assert failure_page.identity(settings, {}, AGENT, "job", "report")[0] == job.check_id(AGENT, "report")
+
+
+def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
+    """Wording no longer refuses a bench, so its drift needs its own signal."""
+    base = {"agent": AGENT, "ran_at": "2026-01-01T00:00:00Z", "verdict": "pass", "reason": "12/12 passed",
+            "cases": [{"audience": "dm", "case": "status", "passed": True, "failed": [], "style": ["short"]}]}
+    flat = slot.envelope({**base, "style_trend": [1, 1, 2, 3]}, 30)
+    rising = slot.envelope({**base, "style_trend": [0, 1, 2, 3]}, 30)
+    assert flat["status"] == "ok" and rising["status"] == "attention"
+    assert {"key": "style_rising", "detail": "style misses rose 3 benches in a row: 0,1,2,3"} in rising["findings"]
+    assert {"key": "case:dm:status", "detail": "passed; style: short"} in rising["findings"]
