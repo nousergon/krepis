@@ -182,29 +182,12 @@ class TestScanIntegration:
 
 # ── CWD fragility (alpha-engine-config-I8267) ──────────────────────────────
 
-# Real gitleaks-egress.toml + gitleaks-custom.toml chains checked into the
-# fleet, in preference order. Used only if present on this machine — CI and
-# other laptops may have none of them, in which case the class skips.
-_REAL_CONFIG_DIRS = [
-    os.path.expanduser("~/Development/claude-code-config/llm-routing"),
-    os.path.expanduser(
-        "~/Development/alpha-engine-config/infrastructure/groom-llm-routing"
-    ),
-]
-
-
-def _find_real_config_dir():
-    for d in _REAL_CONFIG_DIRS:
-        if os.path.isfile(os.path.join(d, "gitleaks-egress.toml")):
-            return d
-    # The ruleset packaged inside krepis. Consulted LAST so a laptop with a
-    # locally-managed config still exercises that one, and consulted at all so
-    # this class stops skipping on CI and on any machine without a fleet
-    # checkout — a guard that skips everywhere is not a guard.
-    return session_dlp.packaged_gitleaks_dir()
-
-
-_REAL_CONFIG_DIR = _find_real_config_dir()
+# The ruleset packaged inside krepis, and only that one. A fleet checkout on
+# the machine that ran the suite is not the ruleset this package ships, so
+# consulting it first proved the wrong rules on exactly the machines that had
+# one; the packaged directory is present wherever krepis is installed, so this
+# class runs — against the shipped rules — on every machine.
+_REAL_CONFIG_DIR = session_dlp.packaged_gitleaks_dir()
 _GITLEAKS_ON_PATH = shutil.which("gitleaks") is not None
 
 
