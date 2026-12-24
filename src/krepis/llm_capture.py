@@ -23,7 +23,17 @@ import os
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Union, cast
+from typing import (
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+    TypedDict,
+    Union,
+    cast,
+    runtime_checkable,
+)
 
 from krepis.llm_trace import (
     CAPTURE_FULL,
@@ -54,6 +64,94 @@ class SftProjectionError(ValueError):
     """A trace row cannot be turned into a complete SFT record."""
 
 
+@runtime_checkable
+class _ModelDumpable(Protocol):
+    """An SDK object that can render itself as plain data."""
+
+    def model_dump(self) -> object: ...
+
+
+class SftProvenance(TypedDict):
+    """Where a record came from, and the key that removes duplicates."""
+
+    source: str
+    content_hash: Optional[str]
+
+
+class SftTraceRef(TypedDict):
+    """The trace and span a projected record came from."""
+
+    trace_id: object
+    span_id: object
+    callsite_id: object
+    run_id: object
+
+
+class SftUsage(TypedDict):
+    """The usage counters a projected record keeps from its trace."""
+
+    input_tokens: object
+    output_tokens: object
+    cache_read_tokens: object
+    cache_create_tokens: object
+    reasoning_tokens: object
+    budget_escalations: object
+    attempts: object
+    web_search_requests: object
+    usage_unknown: object
+
+
+class _TraceMeta(TypedDict):
+    """The ``meta`` of a projected record."""
+
+    provider: object
+    trace: SftTraceRef
+
+
+class SftRecord(TypedDict):
+    """The JSON object of one captured call, as :func:`build_sft_record` gives it.
+
+    The keys, their order and their values are the record contract; a value stays
+    ``object`` where it is whatever the call produced.
+    """
+
+    schema_version: int
+    producer: str
+    captured_at: Optional[str]
+    model: object
+    call_seq: Optional[int]
+    input_messages: List[Dict[str, object]]
+    invocation_params: Dict[str, object]
+    output_message: object
+    output_text: object
+    structured_output: object
+    # The provider's usage object as ``dataclasses.asdict`` gives it, or None when
+    # the result carries none.
+    usage: object
+    cost_usd: Optional[float]
+    meta: Dict[str, object]
+    provenance: SftProvenance
+
+
+class TraceSftRecord(TypedDict):
+    """The record :func:`sft_record_from_trace` gives: it carries the trace usage."""
+
+    schema_version: int
+    producer: str
+    captured_at: object
+    model: object
+    call_seq: Optional[int]
+    input_messages: List[Dict[str, object]]
+    invocation_params: Dict[str, object]
+    output_message: object
+    output_text: object
+    structured_output: object
+    usage: SftUsage
+    cost_usd: Optional[float]
+    meta: _TraceMeta
+    provenance: SftProvenance
+
+
 def capture_enabled() -> bool:
     """True when either capture flag is set truthy (``1`` / ``true``)."""
     return any(
@@ -61,7 +159,7 @@ def capture_enabled() -> bool:
     )
 
 
-def content_hash(input_messages: Any) -> str:
+def content_hash(input_messages: object) -> str:
     """Return the SHA-256 of the model input, the key for removing duplicates.
 
     Must give the same result as ``nousergon_lib.sft.content_hash``, so that the
@@ -71,14 +169,14 @@ def content_hash(input_messages: Any) -> str:
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
 
-def _jsonable(obj: Any) -> Any:
+def _jsonable(obj: object) -> object:
     """Return a JSON-friendly view of an SDK object.
 
     Other objects pass through; ``json.dumps(default=str)`` handles them later.
     """
     if obj is None:
         return None
-    if hasattr(obj, "model_dump"):
+    if isinstance(obj, _ModelDumpable):
         try:
             return obj.model_dump()
         except Exception:  # noqa: BLE001 — capture must not break the call
@@ -86,36 +184,57 @@ def _jsonable(obj: Any) -> Any:
     return obj
 
 
-def _normalized_input_messages(raw_request: dict) -> List[dict]:
+def _normalized_input_messages(
+    raw_request: Mapping[str, object],
+) -> List[Dict[str, object]]:
     """Return the whole prompt as one message list.
 
     Anthropic requests carry the system prompt in a separate field; it becomes the
     first message. OpenAI requests have it in ``messages`` already.
     """
-    messages = list(raw_request.get("messages") or [])
+    messages: List[Dict[str, object]] = []
+    raw_messages = raw_request.get("messages")
+    if isinstance(raw_messages, list):
+        for msg in cast("List[object]", raw_messages):
+            messages.append(
+                dict(cast("Mapping[str, object]", msg))
+                if isinstance(msg, Mapping)
+                else cast("Dict[str, object]", msg)
+            )
     system = raw_request.get("system")
     if system:
         if isinstance(system, list):
+            blocks = cast("List[object]", system)
             text = "\n\n".join(
-                blk.get("text", "") if isinstance(blk, dict) else str(blk)
-                for blk in system
+                blk.get("text", "") if isinstance(blk, Mapping) else str(blk)
+                for blk in blocks
             )
         else:
             text = str(system)
-        messages = [{"role": "system", "content": text}] + messages
+        system_message: Dict[str, object] = {"role": "system", "content": text}
+        return [system_message] + messages
     return messages
 
 
+def _invocation_params(raw_request: Mapping[str, object]) -> Dict[str, object]:
+    """Return the request fields other than the prompt, made JSON-friendly."""
+    return {
+        k: _jsonable(v)
+        for k, v in raw_request.items()
+        if k not in ("messages", "system")
+    }
+
+
 def build_sft_record(
-    result: Any,
+    result: object,
     *,
     producer: str,
-    meta: Optional[dict] = None,
+    meta: Optional[Mapping[str, object]] = None,
     cost_usd: Optional[float] = None,
     call_seq: Optional[int] = None,
     source: str = "live",
     captured_at: Optional[str] = None,
-) -> dict:
+) -> SftRecord:
     """Return the SFT record of one :class:`krepis.llm.LLMResult`.
 
     A ``StructuredResult``'s ``data`` becomes ``structured_output``, and the
@@ -131,15 +250,11 @@ def build_sft_record(
     if source not in ("live", "replay", "synthetic"):
         raise ValueError(f"source must be live|replay|synthetic, got {source!r}")
 
-    raw_request = getattr(result, "raw_request", None) or {}
+    raw_request = _as_mapping(getattr(result, "raw_request", None))
     input_messages = _normalized_input_messages(raw_request)
-    invocation_params = {
-        k: _jsonable(v)
-        for k, v in raw_request.items()
-        if k not in ("messages", "system")
-    }
+    invocation_params = _invocation_params(raw_request)
 
-    record_meta = dict(meta or {})
+    record_meta: Dict[str, object] = dict(meta or {})
     record_meta.setdefault("provider", getattr(result, "provider", None))
     searches = getattr(result, "searches", None)
     citations = getattr(result, "citations", None)
@@ -149,7 +264,7 @@ def build_sft_record(
         record_meta["citations"] = citations
 
     usage = getattr(result, "usage", None)
-    usage_dict = asdict(usage) if usage is not None else None
+    usage_dict: object = asdict(usage) if usage is not None else None
 
     return {
         "schema_version": SFT_SCHEMA_VERSION,
@@ -175,7 +290,9 @@ def build_sft_record(
     }
 
 
-def append_sft_jsonl(path: Any, records: List[dict]) -> int:
+def append_sft_jsonl(
+    path: Union[str, os.PathLike[str]], records: List[Dict[str, object]]
+) -> int:
     """Append records to a JSONL file and return how many were written.
 
     Creates missing parent directories. Raises :exc:`SftCaptureWriteError` on
@@ -197,11 +314,11 @@ def append_sft_jsonl(path: Any, records: List[dict]) -> int:
 
 
 def capture_llm_call(
-    result: Any,
+    result: object,
     *,
     producer: str,
-    sink_path: Any,
-    meta: Optional[dict] = None,
+    sink_path: Union[str, os.PathLike[str]],
+    meta: Optional[Mapping[str, object]] = None,
     cost_usd: Optional[float] = None,
     call_seq: Optional[int] = None,
     source: str = "live",
@@ -221,7 +338,8 @@ def capture_llm_call(
         call_seq=call_seq,
         source=source,
     )
-    append_sft_jsonl(sink_path, [record])
+    # A record is a JSON object, which is what ``append_sft_jsonl`` writes.
+    append_sft_jsonl(sink_path, [dict(record)])
     return True
 
 
@@ -284,7 +402,7 @@ def sft_record_from_trace(
     call_seq: Optional[int] = None,
     source: str = "live",
     captured_at: Optional[str] = None,
-) -> Dict[str, object]:
+) -> TraceSftRecord:
     """Return the SFT record of one ``llm_trace.v1`` row and its blobs.
 
     It is the record that :func:`build_sft_record` gives for the live call, with
@@ -323,14 +441,8 @@ def sft_record_from_trace(
     raw_request = _blob_json(blobs, content.get("input_sha256"), "input")
     output_body = _blob_json(blobs, content.get("output_sha256"), "output")
 
-    input_messages = cast(
-        "List[Dict[str, object]]", _normalized_input_messages(dict(raw_request))
-    )
-    invocation_params = {
-        k: _jsonable(v)
-        for k, v in raw_request.items()
-        if k not in ("messages", "system")
-    }
+    input_messages: List[Dict[str, object]] = _normalized_input_messages(raw_request)
+    invocation_params = _invocation_params(raw_request)
 
     gen_ai = _as_mapping(row.get("gen_ai"))
     usage_ext = _as_mapping(ext.get("usage"))
@@ -351,7 +463,11 @@ def sft_record_from_trace(
         "run_id": ext.get("run_id"),
     }
 
-    return {
+    # ``usage`` holds exactly the counters of ``_TRACE_USAGE_GEN_AI`` and
+    # ``_TRACE_USAGE_EXTENSION`` and ``record_meta`` holds ``provider`` and
+    # ``trace`` on every path, so these casts name what was put in.
+    output_message = dict(output_body)
+    trace_record: TraceSftRecord = {
         "schema_version": SFT_SCHEMA_VERSION,
         "producer": producer,
         "captured_at": captured_at or row.get("ended_at"),
@@ -359,12 +475,12 @@ def sft_record_from_trace(
         "call_seq": call_seq,
         "input_messages": input_messages,
         "invocation_params": invocation_params,
-        "output_message": dict(output_body),
+        "output_message": output_message,
         "output_text": output_body.get("text"),
         "structured_output": output_body.get("data"),
-        "usage": usage,
+        "usage": cast("SftUsage", usage),
         "cost_usd": cost_usd,
-        "meta": record_meta,
+        "meta": cast("_TraceMeta", record_meta),
         "provenance": {
             "source": source,
             "content_hash": content_hash(input_messages)
@@ -372,3 +488,4 @@ def sft_record_from_trace(
             else None,
         },
     }
+    return trace_record
