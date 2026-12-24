@@ -68,7 +68,7 @@ def connection():
         # One database for every pytest worker: a test waits here until the one before it has closed.
         conn.cursor().execute("SELECT pg_advisory_lock(1)")
         conn.cursor().execute("""
-            DROP SCHEMA IF EXISTS usage CASCADE; DROP TABLE IF EXISTS "LiteLLM_SpendLogs"; CREATE SCHEMA usage;
+            DROP SCHEMA IF EXISTS usage CASCADE; DROP SCHEMA IF EXISTS console CASCADE; DROP TABLE IF EXISTS "LiteLLM_SpendLogs"; CREATE SCHEMA usage;
             SET timezone = 'Asia/Tokyo';
             CREATE TABLE "LiteLLM_SpendLogs" (request_id text, model text, "startTime" timestamp, "endTime" timestamp,
                 status text, prompt_tokens int, completion_tokens int, spend double precision, metadata jsonb,
@@ -211,7 +211,7 @@ def test_a_call_on_two_sides_of_a_boundary_is_counted_once_whenever_its_router_r
     arrives()
     rows, error = run(connection, settings)
     assert (error, counted(rows)) == (None, {day: 1})
-    connection.cursor().execute("DROP TABLE usage.calls_day; DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'straddle'")
+    connection.cursor().execute("DROP TABLE usage.calls_day CASCADE; DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'straddle'")
 
     rows, error = run(connection, settings)
     assert (error, counted(rows)) == (f"usage unknown for {traced_on}: no complete record from router", {})
@@ -643,6 +643,56 @@ def test_a_router_call_without_a_call_site_is_named_by_its_key(connection, setti
     assert {category: rows[day, "router", category, "model-a"]["calls"]
             for category in ("drafts", "batch", "reviews", "unattributed")} == {
         "drafts": 1, "batch": 2, "reviews": 1, "unattributed": 1}
+
+
+def test_a_console_login_that_reads_only_its_schema_sees_each_apps_calls(connection, settings):
+    """A call site shared by two apps is split by their keys; without a key the configured category names the app."""
+    history(connection)
+    router(connection, "a", tags=["callsite:review.pr"], user_api_key_alias="app-a", spend=1)
+    router(connection, "b", tags=["callsite:review.pr"], user_api_key_alias="app-b", spend=2, status="failure")
+    router(connection, "c", tags=["callsite:review.pr"], spend=4)
+    router(connection, "d", tags=["callsite:other"], user_api_key_alias="ALL", spend=8)
+    trace(connection, "e", cost=16)
+    cursor = connection.cursor()
+    cursor.execute("DROP ROLE IF EXISTS usage_console_read; CREATE ROLE usage_console_read; CREATE SCHEMA console;"
+                   "GRANT USAGE ON SCHEMA console TO usage_console_read;"
+                   "ALTER DEFAULT PRIVILEGES IN SCHEMA console GRANT SELECT ON TABLES TO usage_console_read")
+    connection.commit()
+    for _ in range(2):  # A second run replaces the view and keeps the grant.
+        assert run(connection, settings)[1] is None
+    connection.commit()
+    cursor.execute("SET ROLE usage_console_read")
+    cursor.execute("SELECT app, category, calls, calls_failed, spend_usd FROM console.calls_day "
+                   "WHERE day = %s AND category NOT IN ('ALL', 'beat') ORDER BY spend_usd", (DAY,))
+    seen = cursor.fetchall()
+    with pytest.raises(Exception, match="permission denied"):
+        cursor.execute("SELECT 1 FROM usage.calls_day")
+    connection.rollback()
+    cursor.execute("RESET ROLE; DROP OWNED BY usage_console_read; DROP ROLE usage_console_read")
+    connection.commit()
+    assert seen == [("app-a", "reviews", 1, 0, 1), ("app-b", "reviews", 1, 1, 2), ("reviews", "reviews", 1, 0, 4),
+                    ("unknown", "other", 1, 0, 8), ("drafts", "drafts", 1, 0, 16)]
+
+
+def test_a_table_stored_before_apps_keeps_its_days_and_gains_them(connection, settings):
+    history(connection)
+    router(connection, "a", user_api_key_alias="batch")
+    stored, _ = run(connection, settings)
+    connection.cursor().execute("DROP SCHEMA console CASCADE; ALTER TABLE usage.calls_day DROP app, "
+                                "ADD PRIMARY KEY (day, source, category, model)")
+    connection.commit()
+    rows, error = run(connection, settings, now=NOW + timedelta(days=1))
+    recomputed, kept = str(DAY), str(DAY - timedelta(days=2))
+    assert (error, day_rows(rows)) == (None, day_rows(stored))
+    assert rows[recomputed, "router", "batch", "model-a"]["app"] == "batch"
+    apps = {key[1:3]: row["app"] for key, row in rows.items() if key[0] == kept}
+    assert apps == {("ALL", "ALL"): "ALL", ("router", "ALL"): "ALL", ("trace", "ALL"): "ALL",
+                    ("router", "beat"): "unknown", ("trace", "beat"): "unknown"}
+
+
+def test_a_view_in_place_of_a_table_is_refused(settings):
+    with pytest.raises(ValueError, match="console_schema must not be the schema of the tables"):
+        DailySettings.model_validate({**settings.daily.model_dump(), "console_schema": "usage"})
 
 
 def test_days_skipped_by_a_manual_run_are_still_filled(connection, settings):

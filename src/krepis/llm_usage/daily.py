@@ -1,4 +1,4 @@
-"""Write one row per source, category and model for each closed usage day, then export the table."""
+"""Write one row per source, category, model and app for each closed usage day, then export the table."""
 from __future__ import annotations
 
 import json
@@ -35,7 +35,8 @@ class Connection(Protocol):
 def _sql(name: str, settings: DailySettings) -> str:
     text = Path(__file__).with_name(name).read_text(encoding="utf-8")
     return (text.replace("{schema}", settings.table.split(".")[0]).replace("{table}", settings.table)
-            .replace("{trace_table}", settings.trace_table))
+            .replace("{trace_table}", settings.trace_table).replace("{view}", settings.view)
+            .replace("{console_schema}", settings.console_schema))
 
 
 def lock(connection: Connection, settings: DailySettings) -> None:
@@ -81,7 +82,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     if since is not None and since > last:
         raise Unmeasured("the requested day has not closed; nothing was measured")
     cursor.execute(f"SELECT to_jsonb(t) FROM {settings.table} t WHERE day > %s::date - %s "
-                   "ORDER BY day DESC, source, category, model", (last, settings.export_days))
+                   "ORDER BY day DESC, source, category, model, app", (last, settings.export_days))
     rows = [row[0] for row in cursor.fetchall()]
     connection.commit()
     publish(json.dumps({"schema_version": 1, "generated_utc": now.isoformat(), "rows": rows}).encode())
