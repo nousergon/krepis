@@ -1,6 +1,6 @@
 {
  "litellm": "1.114.2",
- "captured": "Requests sent through the LiteLLM proxy app of this version; each row is what its get_logging_payload returned, cut to the columns the export reads, and metadata to the keys it reads. low is an alias of low-alpha with beta as its fallback. Answers came from a loopback server; for fallback_served and upstream_failed the upstream was a closed port; budget rows are from an app where low has two deployments of different providers. caller_text: the same app, but each request carried one marker text everywhere a caller can put any: every body field and metadata key the row builder reads, both metadata fields, and the x-litellm-*, session, tag and user-agent headers; in provider_unknown and the name_not_offered rows also custom_llm_provider or model.",
+ "captured": "Requests sent through the LiteLLM proxy app of this version; each row is what its get_logging_payload returned, cut to the columns the export reads, and metadata to the keys it reads. low is an alias of low-alpha with beta as its fallback. Answers came from a loopback server; for fallback_served and upstream_failed the upstream was a closed port; budget rows are from an app where low has two deployments of different providers. caller_text: the same app, but each request carried one marker text everywhere a caller can put any: every body field and metadata key the row builder reads, both metadata fields, and the x-litellm-*, session, tag and user-agent headers; in provider_unknown and the name_not_offered rows also custom_llm_provider or model. The chatgpt rows are what the key store held after Codex 0.167.2 ran through /backend-api/codex with an invented sign-in: an answer, its list of models, and a 401 from a loopback server in place of ChatGPT.",
  "rows": {
   "served": {
    "request_id": "c1",
@@ -145,6 +145,60 @@
    "status": "failure",
    "request_tags": "[]",
    "metadata": "{\"status\": \"failure\", \"user_api_key_alias\": null, \"usage_object\": null, \"spend_logs_metadata\": null, \"original_model_group\": null, \"attempted_fallbacks\": null}"
+  },
+  "chatgpt_served": {
+   "request_id": "chatcmpl-45e99d96-2ff6-4ed8-86ca-3bc8febcdd29",
+   "call_type": "pass_through_endpoint",
+   "spend": 0,
+   "total_tokens": 0,
+   "prompt_tokens": 0,
+   "completion_tokens": 0,
+   "startTime": "2026-12-24T03:22:39.723",
+   "endTime": "2026-12-24T03:22:40.236",
+   "model": "gpt-6-astra",
+   "model_group": "gpt-6-astra",
+   "custom_llm_provider": "chatgpt",
+   "cache_hit": "False",
+   "end_user": "",
+   "status": "success",
+   "request_tags": "[\"User-Agent: codex_exec\", \"User-Agent: codex_exec/0.167.2 (Ubuntu 24.4.0; x86_64) unknown (codex_exec; 0.167.2)\"]",
+   "metadata": "{\"status\": null, \"usage_object\": {\"total_tokens\": 0, \"prompt_tokens\": 0, \"completion_tokens\": 0, \"prompt_tokens_details\": null, \"completion_tokens_details\": {\"text_tokens\": 0, \"audio_tokens\": null, \"image_tokens\": null, \"video_tokens\": null, \"reasoning_tokens\": 0, \"accepted_prediction_tokens\": null, \"rejected_prediction_tokens\": null}}, \"user_api_key_alias\": \"praxis\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null}"
+  },
+  "chatgpt_refused": {
+   "request_id": "f3de5926-b761-4f10-90a6-1814f8b06946",
+   "call_type": "pass_through_endpoint",
+   "spend": 0,
+   "total_tokens": 0,
+   "prompt_tokens": 0,
+   "completion_tokens": 0,
+   "startTime": "2026-12-24T03:22:27.159",
+   "endTime": "2026-12-24T03:22:27.172",
+   "model": "gpt-6-astra",
+   "model_group": "",
+   "custom_llm_provider": "chatgpt",
+   "cache_hit": "False",
+   "end_user": "",
+   "status": "failure",
+   "request_tags": "[]",
+   "metadata": "{\"status\": \"failure\", \"usage_object\": null, \"user_api_key_alias\": \"praxis\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null}"
+  },
+  "chatgpt_models": {
+   "request_id": "21d3d35e-07c1-435b-9695-c962b7310271",
+   "call_type": "pass_through_endpoint",
+   "spend": 0,
+   "total_tokens": 0,
+   "prompt_tokens": 0,
+   "completion_tokens": 0,
+   "startTime": "2026-12-24T03:22:37.121",
+   "endTime": "2026-12-24T03:22:37.148",
+   "model": "unknown",
+   "model_group": "",
+   "custom_llm_provider": "chatgpt",
+   "cache_hit": "False",
+   "end_user": "",
+   "status": "success",
+   "request_tags": "[\"User-Agent: codex_exec\", \"User-Agent: codex_exec/0.167.2 (Ubuntu 24.4.0; x86_64) unknown\"]",
+   "metadata": "{\"status\": null, \"usage_object\": null, \"user_api_key_alias\": \"praxis\", \"attempted_fallbacks\": null, \"spend_logs_metadata\": null, \"original_model_group\": null}"
   }
  },
  "caller_text": {
