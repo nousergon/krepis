@@ -75,6 +75,18 @@ def test_the_rehearsal_role_isolates_a_run_whose_execution_has_another_name() ->
     assert rehearsal.rehearsal_token(env=env) == rehearsal.UNNAMED_TOKEN
 
 
+@pytest.mark.parametrize(
+    "run_token",
+    [TOKEN, "arn:aws:states" + ":us-east-1:111111111111:execution:pipe:" + TOKEN],
+)
+def test_the_rehearsal_role_hides_the_name_of_a_named_rehearsal(
+    run_token: str,
+) -> None:
+    """A named rehearsal keeps its name even when the role is set too."""
+    env = {"RUN_TOKEN": run_token, "AE_PIPELINE_ROLE": "rehearsal"}
+    assert rehearsal.rehearsal_token(env=env) == TOKEN
+
+
 def test_the_token_is_one_safe_path_segment() -> None:
     assert rehearsal.rehearsal_token("rehearsal-x/../y z", env={}) == "rehearsal-x..yz"
 
