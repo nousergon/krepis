@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=80", "setuptools-scm==10.3.4"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "krepis"
-version = "0.59.250"
+dynamic = ["version"]  # from the Git tag, see .github/workflows/publish.yml
 description = "krepis (Greek κρηπίς — the foundation a structure stands on): general-purpose Python primitives for production data and LLM pipelines on AWS — logging, SSM secrets, Telegram/SNS/Web Push alerts, bounded-backoff HTTP retry, S3 writer locks, the Anthropic payload chokepoint, LLM cost telemetry, the LLM-as-judge transport core, trading-calendar/date helpers, and EC2-spot/SSM resilience."
 readme = "README.md"
 # The fleet runs 3.12. The trading host is the one that still runs 3.11; when it moves, this becomes >=3.12.
@@ -70,12 +70,6 @@ Issues = "https://github.com/nousergon/krepis/issues"
 # lower this floor: krepis is the layer that puts flow-doctor on the import
 # path, so krepis is the layer that owes consumers a version where being on
 # that path is safe.
-# Release note (alpha-engine-config-I8308): the floor above merged in
-# krepis-PR184 and shipped to NOBODY — auto-version-bump keyed its trigger
-# on `src/` alone, so the dependency change never produced a release and
-# PyPI kept serving `flow-doctor>=0.8.1`. This edit is deliberate: it puts
-# pyproject.toml in the same commit as the trigger fix, so merging this PR
-# releases the floor by the merge button alone.
 flow_doctor = ["flow-doctor>=0.16.0"]
 # krepis.llm transports. Both SDKs are lazy-imported at call time, so a
 # consumer installs only the transport(s) its ModelSpec can resolve to:
@@ -152,6 +146,13 @@ dev = [
     # primitives).
     "exchange_calendars>=4.0",
 ]
+
+[tool.setuptools_scm]
+# An archive from GitHub carries its version in .git_archival.txt. Any other copy without Git history has none.
+fallback_version = "0.0.0"
+
+[tool.setuptools]
+include-package-data = false  # setuptools-scm would ship every tracked file; package-data below is the list
 
 [tool.setuptools.packages.find]
 where = ["src"]

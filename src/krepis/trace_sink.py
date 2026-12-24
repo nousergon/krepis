@@ -52,19 +52,30 @@ write it, and would log a failure on every flush.
 from __future__ import annotations
 
 import atexit
-import functools
 import gzip
 import json
 import logging
 import os
 import re
 import threading
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 from krepis import s3_surface
-from krepis._sink_identity import new_writer_id
+from krepis._process_default import ProcessDefault
+from krepis._s3_sink import (
+    DEFAULT_FLUSH_THRESHOLD,
+    MAX_RETAINED_MULTIPLE,
+    BufferedS3Sink,
+    Group,
+    P,
+    R,
+    Record,
+    S3Client,
+    partition_date,
+)
 from krepis.cost_sink import resolve_run_id
 from krepis.llm_trace import EXTENSION_NAMESPACE, TraceBlob
 
@@ -102,21 +113,13 @@ S3_SURFACE = (
     s3_surface.from_env_var(PREFIX_ENV_VAR, s3_surface.MODE_READWRITE),
 )
 
-DEFAULT_FLUSH_THRESHOLD = 200
 #: Flush pending blobs once they hold this many uncompressed bytes, so a run
 #: of large prompts does not hold hundreds of megabytes waiting for rows.
 DEFAULT_BLOB_FLUSH_BYTES = 8 * 1024 * 1024
-#: Retained-buffer cap after repeated failures, as a multiple of the
-#: thresholds above. Past it, the oldest records are dropped and counted.
-MAX_RETAINED_MULTIPLE = 10
 
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.\-]")
 
 TraceSinkCallable = Callable[[Dict[str, Any], Mapping[str, TraceBlob]], None]
-
-_DEFAULT_SINK: "Optional[S3JsonlTraceSink]" = None
-_DEFAULT_SINK_KEY: "Optional[Tuple[str, str, str, str]]" = None
-_DEFAULT_SINK_LOCK = threading.Lock()
 
 
 class TraceSinkConfigError(ValueError):
@@ -163,13 +166,6 @@ def _is_precondition_failed(exc: BaseException) -> bool:
     return code in ("PreconditionFailed", "412") or status == 412
 
 
-def _row_date(row: Mapping[str, Any]) -> str:
-    ts = row.get("started_at")
-    if isinstance(ts, str) and len(ts) >= 10 and ts[4] == "-" and ts[7] == "-":
-        return ts[:10]
-    return "unknown-date"
-
-
 class InMemoryTraceSink:
     """A trace sink that keeps everything in memory.
 
@@ -182,13 +178,13 @@ class InMemoryTraceSink:
         self.rows: List[Dict[str, Any]] = []
         self.blobs: Dict[str, TraceBlob] = {}
 
-    def __call__(self, row: Dict[str, Any], blobs: Mapping[str, TraceBlob]) -> None:
+    def __call__(self, row: Record, blobs: Mapping[str, TraceBlob]) -> None:
         self.rows.append(row)
         for sha, blob in blobs.items():
             self.blobs.setdefault(sha, blob)
 
 
-class S3JsonlTraceSink:
+class S3JsonlTraceSink(BufferedS3Sink):
     """Buffer trace rows and content blobs, and flush them to S3.
 
     Args:
@@ -210,62 +206,60 @@ class S3JsonlTraceSink:
     cap or at :meth:`close`), ``status_errors`` (failed status PUTs).
     """
 
+    label = "trace sink"
+    noun = "row"
+
     def __init__(
         self,
         *,
         bucket: str,
         prefix: str,
         run_id: Optional[str] = None,
-        s3_client: Any = None,
+        s3_client: Optional[S3Client] = None,
         flush_threshold: int = DEFAULT_FLUSH_THRESHOLD,
         blob_flush_bytes: int = DEFAULT_BLOB_FLUSH_BYTES,
         register_atexit: bool = True,
         status_name: Optional[str] = None,
     ) -> None:
-        if not bucket or not isinstance(bucket, str):
-            raise ValueError("S3JsonlTraceSink requires a non-empty bucket")
-        if not prefix or not isinstance(prefix, str) or not prefix.strip("/"):
+        super().__init__(bucket=bucket, prefix=prefix, run_id=run_id or resolve_run_id(), s3_client=s3_client,
+                         flush_threshold=flush_threshold, logger=logger)
+        self.prefix = self.prefix.lstrip("/")
+        if not self.prefix:
             raise ValueError("S3JsonlTraceSink requires a non-empty prefix")
-        self.bucket = bucket
-        self.prefix = prefix.strip("/")
-        self.run_id = run_id or resolve_run_id()
-        self.writer_id = new_writer_id()
-        self.flush_threshold = max(1, int(flush_threshold))
         self.blob_flush_bytes = max(1, int(blob_flush_bytes))
-        self.rows_written = 0
         self.blobs_written = 0
         self.blobs_deduplicated = 0
-        self.flush_errors = 0
         self.blob_errors = 0
-        self.rows_dropped = 0
         self.blobs_dropped = 0
         self.status_errors = 0
         self.status_key = status_key(self.prefix, status_name) if status_name else None
         self.last_rows_key: Optional[str] = None
         self.last_error: Optional[str] = None
-        self._s3 = s3_client
-        self._rows: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
-        self._seq: Dict[Tuple[str, str], int] = defaultdict(int)
         self._blobs: "OrderedDict[str, TraceBlob]" = OrderedDict()
         self._blob_bytes = 0
-        self._stored: set = set()
-        self._lock = threading.Lock()
-        self._flush_lock = threading.Lock()
+        self._stored: set[str] = set()
         self._status_lock = threading.Lock()
-        self._closed = False
         if register_atexit:
             atexit.register(self.close)
 
+    @property
+    def rows_written(self) -> int:
+        return self._written
+
+    @property
+    def rows_dropped(self) -> int:
+        return self._dropped
+
     # ── sink protocol ────────────────────────────────────────────────
 
-    def __call__(self, row: Dict[str, Any], blobs: Mapping[str, TraceBlob]) -> None:
+    def __call__(self, row: Record, blobs: Mapping[str, TraceBlob]) -> None:
         """Accept one row and the blobs it references."""
-        ext = row.get(EXTENSION_NAMESPACE)
-        if not isinstance(ext, dict):
-            ext = row[EXTENSION_NAMESPACE] = {}
+        given = row.get(EXTENSION_NAMESPACE)
+        ext = cast(Record, given) if isinstance(given, dict) else {}
+        row[EXTENSION_NAMESPACE] = ext
         if not ext.get("run_id"):
             ext["run_id"] = self.run_id
-        group = (_row_date(row), str(ext.get("callsite_id") or "unknown"))
+        group = (partition_date(row.get("started_at")), str(ext.get("callsite_id") or "unknown"))
         with self._lock:
             for sha, blob in blobs.items():
                 if sha in self._stored or sha in self._blobs:
@@ -273,8 +267,8 @@ class S3JsonlTraceSink:
                     continue
                 self._blobs[sha] = blob
                 self._blob_bytes += len(blob.data)
-            self._rows[group].append(row)
-            rows_over = len(self._rows[group]) >= self.flush_threshold
+            self._buffers[group].append(row)
+            rows_over = len(self._buffers[group]) >= self.flush_threshold
             blobs_over = self._blob_bytes >= self.blob_flush_bytes
         if rows_over:
             self.flush()
@@ -284,7 +278,7 @@ class S3JsonlTraceSink:
     def __enter__(self) -> "S3JsonlTraceSink":
         return self
 
-    def __exit__(self, *_exc: Any) -> None:
+    def __exit__(self, *_exc: object) -> None:
         self.close()
 
     # ── flushing ─────────────────────────────────────────────────────
@@ -292,8 +286,6 @@ class S3JsonlTraceSink:
     def flush(self) -> int:
         """Write pending blobs, then every buffered row group.
 
-        Sequences are reserved before PUT and never reused on retry. Gaps
-        are harmless because readers list by prefix.
         Returns the number of ROW objects written. Blobs go first so that a
         row is never readable before the content it points at; a blob that
         fails is re-buffered and its row is still written — a row pointing
@@ -302,42 +294,11 @@ class S3JsonlTraceSink:
         with self._lock:
             blobs_pending = len(self._blobs)
         self._flush_blobs()
-        # Reserve identities before I/O; overlapping flushes own distinct batches.
-        with self._flush_lock, self._lock:
-            groups = {k: v for k, v in self._rows.items() if v}
-            self._rows.clear()
-            seqs = {key: self._seq[key] for key in groups}
-            for key in groups:
-                self._seq[key] += 1
-        written = 0
-        failed: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-        for key, rows in groups.items():
-            if self._put_rows(key, seqs[key], rows):
-                written += 1
-            else:
-                failed[key] = rows
-        if failed:
-            cap = self.flush_threshold * MAX_RETAINED_MULTIPLE
-            with self._lock:
-                for key, rows in failed.items():
-                    if self._closed:
-                        self.rows_dropped += len(rows)
-                        continue
-                    merged = rows + self._rows[key]
-                    if len(merged) > cap:
-                        overflow = len(merged) - cap
-                        merged = merged[overflow:]
-                        self.rows_dropped += overflow
-                        logger.error(
-                            "trace sink: dropping %d row(s) for %s past the "
-                            "retained cap (%d) — rows_dropped=%d",
-                            overflow, key, cap, self.rows_dropped,
-                        )
-                    self._rows[key] = merged
-        if groups or blobs_pending:
+        written, failed = self._write_groups()
+        if written or failed or blobs_pending:
             self._put_status(
                 row_objects_written=written,
-                row_objects_failed=len(failed),
+                row_objects_failed=failed,
                 blobs_attempted=blobs_pending,
             )
         return written
@@ -346,12 +307,9 @@ class S3JsonlTraceSink:
         """Flush, then count anything still buffered as permanently lost."""
         self.flush()
         with self._lock:
-            self._closed = True
-            rows_left = sum(len(v) for v in self._rows.values())
+            rows_left = self._abandon()
             blobs_left = len(self._blobs)
-            self.rows_dropped += rows_left
             self.blobs_dropped += blobs_left
-            self._rows.clear()
             self._blobs.clear()
             self._blob_bytes = 0
         if rows_left or blobs_left:
@@ -398,44 +356,20 @@ class S3JsonlTraceSink:
                 self._blob_bytes = total
         return written
 
-    def _put_rows(self, key: Tuple[str, str], seq: int, rows: List[Dict[str, Any]]) -> bool:
-        date_str, callsite_id = key
-        object_key = rows_key(
-            self.prefix, date_str, callsite_id, self.run_id, self.writer_id, seq
-        )
-        body = "".join(
-            json.dumps(r, sort_keys=True, separators=(",", ":"), default=str) + "\n"
-            for r in rows
-        ).encode("utf-8")
-        try:
-            self._client().put_object(
-                Bucket=self.bucket,
-                Key=object_key,
-                Body=_gzip(body),
-                ContentType="application/gzip",
-                Metadata={"media-type": "application/x-ndjson"},
-            )
-        except Exception as exc:  # noqa: BLE001 — duck-typed boto errors
-            # DELIBERATE non-raising degradation, per the fail-loud rule's
-            # written-justification requirement:
-            # (a) swallowed: the S3 PUT failed (credentials, network, policy);
-            # (b) the primary deliverable survives: these rows describe calls
-            #     that already returned their answers to the caller;
-            # (c) recorded on: this ERROR line, `flush_errors`, the re-buffered
-            #     rows (retried on the next flush), and the freshness monitor
-            #     on the destination prefix, which catches sustained loss.
-            with self._lock:
-                self.flush_errors += 1
-            self._record_error(exc)
-            logger.error(
-                "trace sink PUT failed for s3://%s/%s (%d row(s)): %s",
-                self.bucket, object_key, len(rows), exc,
-            )
-            return False
-        with self._lock:
-            self.rows_written += len(rows)
-            self.last_rows_key = object_key
-        return True
+    def _key(self, group: Group, seq: int) -> str:
+        date, callsite_id = group
+        return rows_key(self.prefix, date, callsite_id, self.run_id, self.writer_id, seq)
+
+    def _body(self, records: List[Record]) -> bytes:
+        lines = (json.dumps(r, sort_keys=True, separators=(",", ":"), default=str) + "\n" for r in records)
+        return _gzip("".join(lines).encode("utf-8"))
+
+    def _put(self, key: str, body: bytes) -> None:
+        self._client().put_object(Bucket=self.bucket, Key=key, Body=body, ContentType="application/gzip",
+                                  Metadata={"media-type": "application/x-ndjson"})
+
+    def _put_done(self, key: str) -> None:
+        self.last_rows_key = key
 
     def _put_blob(self, sha: str, blob: TraceBlob) -> Optional[bool]:
         """PUT one blob if absent. True = written, False = already there,
@@ -455,10 +389,10 @@ class S3JsonlTraceSink:
                 # Content-addressed: an existing object at this key holds
                 # these exact bytes. Nothing was lost.
                 return False
-            # Same deliberate non-raising degradation as `_put_rows`; recorded
+            # Same deliberate non-raising degradation as for a group of rows; recorded
             # on this ERROR line, `blob_errors`, and the re-buffered blob.
             self.blob_errors += 1
-            self._record_error(exc)
+            self._put_failed(exc)
             logger.error(
                 "trace sink blob PUT failed for s3://%s/%s (%d bytes): %s",
                 self.bucket, object_key, len(blob.data), exc,
@@ -467,8 +401,8 @@ class S3JsonlTraceSink:
         self.blobs_written += 1
         return True
 
-    def _record_error(self, exc: BaseException) -> None:
-        self.last_error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
+    def _put_failed(self, error: Exception) -> None:
+        self.last_error = f"{type(error).__name__}: {error}"[:_MAX_ERROR_CHARS]
 
     def status(self, *, event: str = "flush", **last_flush: int) -> Dict[str, object]:
         """The body :meth:`flush` writes to the status pointer."""
@@ -510,7 +444,7 @@ class S3JsonlTraceSink:
                     CacheControl="no-cache",
                 )
             except Exception as exc:  # noqa: BLE001 — duck-typed boto errors
-                # Same deliberate non-raising degradation as `_put_rows`; the rows
+                # Same deliberate non-raising degradation as for a group of rows; the rows
                 # and blobs above are unaffected. Recorded on this ERROR line,
                 # `status_errors`, and the pointer's own age, which stops moving.
                 self.status_errors += 1
@@ -521,18 +455,18 @@ class S3JsonlTraceSink:
                 return False
             return True
 
-    def _client(self) -> Any:
-        if self._s3 is None:
-            import boto3
-
-            self._s3 = boto3.client("s3")
-        return self._s3
-
 
 # ── process-default sink ──────────────────────────────────────────────
 
 
-def default_trace_sink_from_env(*, s3_client: Any = None) -> "Optional[S3JsonlTraceSink]":
+_DEFAULT: "ProcessDefault[S3JsonlTraceSink]" = ProcessDefault(
+    label="trace sink", bucket_var=BUCKET_ENV_VAR, prefix_var=PREFIX_ENV_VAR, error=TraceSinkConfigError,
+    without="trace", disable="tracing", logger=logger,
+    counter=lambda sink: f"flush_errors={sink.flush_errors}, blob_errors={sink.blob_errors}, "
+                         f"rows_dropped={sink.rows_dropped}")
+
+
+def default_trace_sink_from_env(*, s3_client: Optional[S3Client] = None) -> "Optional[S3JsonlTraceSink]":
     """Return the process-scoped default trace sink, or ``None``.
 
     Reads :data:`BUCKET_ENV_VAR` and :data:`PREFIX_ENV_VAR`, and the optional
@@ -541,39 +475,11 @@ def default_trace_sink_from_env(*, s3_client: Any = None) -> "Optional[S3JsonlTr
     every :class:`krepis.llm.LLMClient` built in it. Exactly one set raises
     :exc:`TraceSinkConfigError` at client construction, before any spend.
     """
-    bucket = os.environ.get(BUCKET_ENV_VAR, "").strip()
-    prefix = os.environ.get(PREFIX_ENV_VAR, "").strip()
-    if not bucket and not prefix:
-        return None
-    if not bucket or not prefix:
-        missing = BUCKET_ENV_VAR if not bucket else PREFIX_ENV_VAR
-        present = PREFIX_ENV_VAR if not bucket else BUCKET_ENV_VAR
-        raise TraceSinkConfigError(
-            f"{present} is set but {missing} is not. The default trace sink "
-            f"needs both; a half-configured environment would trace nothing "
-            f"while looking exactly like one that was never configured. Set "
-            f"{missing}, or unset {present} to disable tracing deliberately."
-        )
-    status_name = os.environ.get(STATUS_ENV_VAR, "").strip() or None
-    key = (bucket, prefix, os.environ.get("KREPIS_RUN_ID", "").strip(), status_name or "")
-    global _DEFAULT_SINK, _DEFAULT_SINK_KEY
-    with _DEFAULT_SINK_LOCK:
-        if _DEFAULT_SINK is None or _DEFAULT_SINK_KEY != key:
-            run_id = resolve_run_id()
-            _DEFAULT_SINK = S3JsonlTraceSink(
-                bucket=bucket,
-                prefix=prefix,
-                run_id=run_id,
-                s3_client=s3_client,
-                register_atexit=True,
-                status_name=status_name,
-            )
-            _DEFAULT_SINK_KEY = key
-            logger.info(
-                "trace sink: process default active -> s3://%s/%s (run_id=%s)",
-                bucket, prefix, run_id,
-            )
-        return _DEFAULT_SINK
+    status_name = os.environ.get(STATUS_ENV_VAR, "").strip()
+    return _DEFAULT.get(
+        lambda bucket, prefix: S3JsonlTraceSink(
+            bucket=bucket, prefix=prefix, s3_client=s3_client, status_name=status_name or None),
+        status_name=status_name or None)
 
 
 def flush_default_trace_sink() -> int:
@@ -584,44 +490,16 @@ def flush_default_trace_sink() -> int:
     frozen Lambda container never runs ``atexit``. Returns 0 when no default
     sink is configured; never raises.
     """
-    with _DEFAULT_SINK_LOCK:
-        sink = _DEFAULT_SINK
-    if sink is None:
-        return 0
-    return sink.flush()
+    return _DEFAULT.flush()
 
 
-def flush_traces_on_exit(func: Callable[..., Any]) -> Callable[..., Any]:
+def flush_traces_on_exit(func: Callable[P, R]) -> Callable[P, R]:
     """Decorator: flush the process-default trace sink when ``func`` returns,
     including on the exception path. The Lambda-handler form of
     :func:`flush_default_trace_sink`; never raises."""
-
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return func(*args, **kwargs)
-        finally:
-            try:
-                with _DEFAULT_SINK_LOCK:
-                    sink = _DEFAULT_SINK
-                if sink is None:
-                    logger.debug("trace sink: no process-default sink configured")
-                else:
-                    n = sink.flush()
-                    logger.info(
-                        "trace sink: flushed %d row object(s) on handler exit "
-                        "(flush_errors=%d, blob_errors=%d, rows_dropped=%d)",
-                        n, sink.flush_errors, sink.blob_errors, sink.rows_dropped,
-                    )
-            except Exception:  # noqa: BLE001 — telemetry never fails the work
-                logger.exception("trace sink: flush on handler exit failed")
-
-    return wrapper
+    return _DEFAULT.flush_on_exit(func)
 
 
 def reset_default_trace_sink_for_tests() -> None:
     """Drop the memoized process default. Tests only."""
-    global _DEFAULT_SINK, _DEFAULT_SINK_KEY
-    with _DEFAULT_SINK_LOCK:
-        _DEFAULT_SINK = None
-        _DEFAULT_SINK_KEY = None
+    _DEFAULT.reset()

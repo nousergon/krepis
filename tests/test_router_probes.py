@@ -66,6 +66,7 @@ def _isolated_environ(monkeypatch):
     monkeypatch.setattr(os, "environ", os.environ.copy())
     for module in (dr, fd, host, se):  # it replaces every handler, pytest's included
         monkeypatch.setattr(module, "start_logging", lambda own: None)
+    monkeypatch.setattr(fd, "CONFIRM_AFTER_S", 0)
 
 
 class Recorder:
@@ -655,6 +656,24 @@ def test_group_with_no_servable_member_is_critical(tmp_path):
     assert (record["status"], code) == ("error", EXIT_FINDING)
     [(text, sent)] = rec.alerts
     assert sent["condition"] == "router-funded-depth:CRITICAL:beta,low" and "can serve NOTHING" in text and "funding fixes only" in sent["action"]
+
+
+def test_one_refused_call_is_not_reported_as_a_group_that_can_serve_nothing(tmp_path, monkeypatch):
+    asked, waited = [], []
+    monkeypatch.setattr(fd.time, "sleep", waited.append)
+
+    def serve(model):
+        asked.append(model)
+        if model == "beta":
+            return "unfunded", 402
+        return ("servable", 200) if asked.count(model) > 1 else ("cooled_down", 429)
+
+    rec = Recorder()
+    router = fd.RouterIO(list_models=lambda: _offer("alpha", "beta"), serve=serve)
+    record, _ = fd.run(RouterProbeSettings.load(_settings(tmp_path)), rec.io(), router, dry_run=False)
+    assert len(waited) == 1 and (asked.count("alpha"), asked.count("beta")) == (2, 1)
+    assert [g["servable_members"] for g in record["groups"] if g["group"] == "low"] == [["alpha"]]
+    assert [kw["severity"] for _, kw in rec.alerts] == ["WARNING"]  # beta's empty account, not the group
 
 
 def test_an_alert_from_another_host_keeps_the_components_name_which_its_tier_is_declared_for(tmp_path):
