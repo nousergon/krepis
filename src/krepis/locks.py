@@ -81,8 +81,10 @@ import logging
 import os
 import socket
 import time
+from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Protocol, TypedDict
+
 from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,43 @@ S3_SURFACE = (
     ),
 )
 DEFAULT_TTL_SECONDS = 3600
+
+
+class _ReadableBody(Protocol):
+    """The streaming body of an S3 ``GetObject`` response, as far as we use it."""
+
+    def read(self) -> bytes: ...
+
+
+class _GetObjectResponse(TypedDict):
+    """The fields of an S3 ``GetObject`` response that this module reads."""
+
+    Body: _ReadableBody
+
+
+class _S3Client(Protocol):
+    """The subset of the boto3 S3 client that this module calls."""
+
+    def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse: ...
+
+    def put_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Body: bytes,
+        IfNoneMatch: str,
+        ContentType: str,
+    ) -> object: ...
+
+    def delete_object(self, *, Bucket: str, Key: str) -> object: ...
+
+
+def _lock_int(value: object) -> int:
+    """Coerce a lock-record integer field, keeping ``int()``'s own behaviour."""
+    if isinstance(value, (str, int, float)):
+        return int(value)
+    raise TypeError(f"Lock integer field must be a number or string: {value!r}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,14 +166,26 @@ class LockHolder:
 
     @classmethod
     def from_json(cls, payload: str) -> "LockHolder":
-        d = json.loads(payload)
+        decoded: object = json.loads(payload)
+        if not isinstance(decoded, dict):
+            raise TypeError("Lock record must be a JSON object")
+        record: dict[object, object] = {}
+        for key, value in decoded.items():  # pyright: ignore[reportUnknownVariableType] - json.loads yields an untyped dict
+            record[key] = value
         return cls(
-            writer_id=str(d["writer_id"]),
-            started_at=str(d["started_at"]),
-            ttl_epoch=int(d["ttl_epoch"]),
-            hostname=str(d["hostname"]),
-            pid=int(d["pid"]),
+            writer_id=str(cls._field(record, "writer_id")),
+            started_at=str(cls._field(record, "started_at")),
+            ttl_epoch=_lock_int(cls._field(record, "ttl_epoch")),
+            hostname=str(cls._field(record, "hostname")),
+            pid=_lock_int(cls._field(record, "pid")),
         )
+
+    @staticmethod
+    def _field(record: dict[object, object], name: str) -> object:
+        """One field of a decoded JSON object; ``KeyError`` if it is missing."""
+        if name not in record:
+            raise KeyError(name)
+        return record[name]
 
 
 class LockHeldByAnotherWriterError(RuntimeError):
@@ -176,7 +227,7 @@ def _build_holder(writer_id: str, ttl_seconds: int) -> LockHolder:
 
 
 def _read_existing_holder(
-    s3_client, bucket: str, key: str
+    s3_client: _S3Client, bucket: str, key: str
 ) -> LockHolder | None:
     """Read + parse the current lock body, or None if absent / malformed.
 
@@ -215,7 +266,7 @@ def _read_existing_holder(
 
 
 def _try_conditional_put(
-    s3_client, bucket: str, key: str, holder: LockHolder
+    s3_client: _S3Client, bucket: str, key: str, holder: LockHolder
 ) -> bool:
     """Attempt ``put_object(IfNoneMatch='*')``. Return True on acquired,
     False on PreconditionFailed (lock now held by someone else).
@@ -248,8 +299,8 @@ def universe_writer_lock(
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     bucket: str = DEFAULT_BUCKET,
     lock_key: str = DEFAULT_LOCK_KEY,
-    s3_client=None,
-) -> Iterator[LockHolder]:
+    s3_client: _S3Client | None = None,
+) -> Generator[LockHolder, None, None]:
     """Acquire the universe-writer lock; release on context exit.
 
     Yields the :class:`LockHolder` so the caller can log it / surface it.
@@ -271,16 +322,22 @@ def universe_writer_lock(
     if s3_client is None:
         import boto3
 
-        s3_client = boto3.client("s3")
+        # boto3 builds its S3 methods at runtime, so neither the factory nor
+        # the returned client is described by installed types. This one
+        # dependency-boundary ignore keeps every call below checked against
+        # our own ``_S3Client`` protocol instead.
+        client: _S3Client = boto3.client("s3")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType, reportAssignmentType] - boto3's runtime-generated client is not typed
+    else:
+        client = s3_client
 
     lock_uri = f"s3://{bucket}/{lock_key}"
     holder = _build_holder(writer_id=writer_id, ttl_seconds=ttl_seconds)
 
     # First attempt — conditional PUT.
-    if not _try_conditional_put(s3_client, bucket, lock_key, holder):
+    if not _try_conditional_put(client, bucket, lock_key, holder):
         # Lock is held. Inspect it; if soft TTL has elapsed, treat as
         # abandoned and self-recover. Otherwise raise.
-        existing = _read_existing_holder(s3_client, bucket, lock_key)
+        existing = _read_existing_holder(client, bucket, lock_key)
         if existing is not None and existing.ttl_epoch > _now_epoch():
             raise LockHeldByAnotherWriterError(existing, lock_uri)
         # Stale-or-malformed: delete + retry exactly once.
@@ -292,18 +349,18 @@ def universe_writer_lock(
             _now_epoch(),
         )
         try:
-            s3_client.delete_object(Bucket=bucket, Key=lock_key)
+            client.delete_object(Bucket=bucket, Key=lock_key)
         except Exception as exc:  # noqa: BLE001 - best-effort cleanup
             logger.warning(
                 "Stale-lock delete failed at %s — proceeding anyway: %s",
                 lock_uri,
                 exc,
             )
-        if not _try_conditional_put(s3_client, bucket, lock_key, holder):
+        if not _try_conditional_put(client, bucket, lock_key, holder):
             # Someone else raced us to the delete-and-recover. Re-read
             # and raise with the new holder. Do NOT loop — caller
             # should retry deliberately with backoff if they want.
-            existing = _read_existing_holder(s3_client, bucket, lock_key)
+            existing = _read_existing_holder(client, bucket, lock_key)
             if existing is None:
                 # Race window with no holder visible — fallthrough to
                 # raise with a placeholder so the caller doesn't get
@@ -325,7 +382,7 @@ def universe_writer_lock(
         # exception. The hard S3-lifecycle TTL is the authoritative
         # purger if this delete misses.
         try:
-            s3_client.delete_object(Bucket=bucket, Key=lock_key)
+            client.delete_object(Bucket=bucket, Key=lock_key)
             logger.info("Released universe-writer lock at %s", lock_uri)
         except Exception as exc:  # noqa: BLE001 - best-effort cleanup
             logger.warning(
