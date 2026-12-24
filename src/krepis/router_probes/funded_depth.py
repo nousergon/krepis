@@ -74,6 +74,7 @@ CONFIRM_AFTER_S = 150
 
 COMPONENT_ID = "router-funded-depth"
 LABEL = "Router funded depth (can each model actually serve?)"
+CADENCE_MINUTES = 60  # a missed run must not leave the last answer looking fresh for a day
 TABLE = "praxis.router_funded_depth"
 COLUMNS = ("run_id", "model", "ran_at", "exec_context", "population", "offered",
            "verdict", "http_status", "duration_s", "detail")
@@ -259,7 +260,8 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
         pop = population(load_registry(settings), offered_ids(router.list_models()), context)
         account = Account(logger, run_id, [*pop.probe, *(f"group:{g}" for g in pop.production_groups)])
     except Exception as exc:  # noqa: BLE001 - what is owed is unknown: unmeasurable, reported
-        return {}, Account.refused(logger, run_id, exc).finish(published, check_id=check_id_for(context), label=LABEL)
+        return {}, Account.refused(logger, run_id, exc).finish(published, check_id=check_id_for(context),
+                                                              label=LABEL, cadence_minutes=CADENCE_MINUTES)
     log_step(logger, "population", run_id=run_id, outcome="ok", probe=len(pop.probe), owed=len(pop.owed),
              skipped=len(pop.skipped))
     results = confirm_empty_groups(probe_entries(pop.probe, router.serve), pop, router.serve, run_id)
@@ -291,7 +293,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
                 account.deliver(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
 
     return record, account.finish(published, check_id=check_id_for(context), source=COMPONENT_ID, label=LABEL,
-                                  deep_link=location, notice=notice(unfunded, empty, groups), record=store)
+                                  cadence_minutes=CADENCE_MINUTES, deep_link=location, notice=notice(unfunded, empty, groups), record=store)
 
 
 def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
@@ -329,7 +331,7 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
         edge = router or live_router(settings, host.get_secret(settings.router_credential_secret))
         return run(settings, host, edge, dry_run=bool(args.dry_run))[1]
     except Exception as exc:  # noqa: BLE001 - nothing can be measured without these
-        return Account.refused(logger, "", exc).finish(check_io, check_id=check_id, label=LABEL)
+        return Account.refused(logger, "", exc).finish(check_io, check_id=check_id, label=LABEL, cadence_minutes=CADENCE_MINUTES)
 
 
 if __name__ == "__main__":
