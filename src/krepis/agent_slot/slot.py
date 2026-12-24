@@ -78,6 +78,7 @@ class Slot:
     secrets: dict[str, str] = field(default_factory=dict)  # target environment variable -> SSM parameter
     prompts: tuple[Prompt, ...] | None = None
     live_secrets: dict[str, str] = field(default_factory=dict)  # live unit only (agent.yaml `live.secrets`)
+    jobs: dict[str, str] = field(default_factory=dict)  # job name -> systemd calendar (agent.yaml `live.jobs`)
 
 
 def manifest_prompts(raw: object) -> tuple[Prompt, ...]:
@@ -118,7 +119,8 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout) -> Sl
     text = ctx.text
     return Slot(config=text(row, "config", "slot"),
                 env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
-                prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None)
+                prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None,
+                jobs={name: calendar for name, (_, calendar) in ctx.live_jobs(doc).items()})
 
 
 # ---------------------------------------------------------------------------
@@ -146,16 +148,31 @@ def reusable(last: dict[str, object] | None, inputs: str, now: float, *, runner_
     return verdict == "unknown" and isinstance(at, (int, float)) and now - at < RETRY_S
 
 
-def slot_config(committed: dict[str, object], *, role: bytes, policies: bytes | None) -> dict[str, object]:
-    """Enable the committed config for the bench with fresh state and pinned role files."""
+def pin_role(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
+    """The committed config pointed at the staged role files by path and hash: the brief, the
+    policies when staged, and each scheduled job's prompt. The config's `jobs` must name exactly the
+    staged prompts (agent.yaml `live.jobs`), so no job runs an unpinned prompt."""
+    def pinned(name: str) -> tuple[str, str]:
+        return f"{ROLE_DIR}/{name}", hashlib.sha256((role_dir / name).read_bytes()).hexdigest()
+
     config = dict(committed)
-    config.update({"enabled": True, "state_path": f"{SLOT_MOUNT}/state/state.db",
-                   "context_path": f"{ROLE_DIR}/CONTEXT.md",
-                   "context_sha256": hashlib.sha256(role).hexdigest()})
-    if policies is not None:
-        config.update({"policy_context_path": f"{ROLE_DIR}/pinned-policies.md",
-                       "policy_context_sha256": hashlib.sha256(policies).hexdigest()})
+    config["context_path"], config["context_sha256"] = pinned("CONTEXT.md")
+    if (role_dir / "pinned-policies.md").is_file():
+        config["policy_context_path"], config["policy_context_sha256"] = pinned("pinned-policies.md")
+    jobs = ctx.mapping(config.get("jobs") or {}, "config jobs")
+    staged = sorted(path.stem for path in (role_dir / "jobs").glob("*.md"))
+    if sorted(jobs) != staged:
+        raise ValueError("config jobs must match agent.yaml live.jobs")
+    if jobs:
+        config["jobs"] = {name: {**ctx.mapping(row, "config job"),
+                                 **dict(zip(("prompt_path", "prompt_sha256"), pinned(f"jobs/{name}.md"), strict=True))}
+                          for name, row in jobs.items()}
     return config
+
+
+def slot_config(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
+    """Enable the committed config for the bench with fresh state and pinned role files."""
+    return {**pin_role(committed, role_dir), "enabled": True, "state_path": f"{SLOT_MOUNT}/state/state.db"}
 
 
 def script_events(sha: str, prompts: Sequence[object]) -> list[dict[str, str]]:
@@ -334,10 +351,8 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     build_s = round(time.monotonic() - started, 1)
     role_dir = work / "ctx" / "role"
     role = (role_dir / "CONTEXT.md").read_bytes()
-    policies_path = role_dir / "pinned-policies.md"
-    policies = policies_path.read_bytes() if policies_path.is_file() else None
     committed = ctx.mapping(json_document(ctx.show(repo, sha, slot.config).decode()), slot.config)
-    config = slot_config(committed, role=role, policies=policies)
+    config = slot_config(committed, role_dir)
     events = script_events(sha, prompts)
     run_dir = work / "run"
     prepare_run_dir(run_dir, config=config, events=events)

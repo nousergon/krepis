@@ -1,4 +1,4 @@
-"""The `ExecStopPost=` of the slot, health and state-backup units: page on a failed run, and
+"""The `ExecStopPost=` of the slot, health, state-backup and job units: page on a failed run, and
 publish a failure envelope when the run left none of its own.
 
 systemd sets `SERVICE_RESULT`, `EXIT_CODE` and `EXIT_STATUS` for `ExecStopPost=` (systemd.exec(5)).
@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document, yaml_document
 
-from . import backup_state, slot
+from . import backup_state, job, slot
 from .settings import LiveSettings, Settings, StrictModel
 
 #: Results that are not failures: success, and an ExecCondition= skip (systemd.service(5)).
@@ -48,10 +48,15 @@ class Registration(BaseModel):
     unit_failure_alert: FailureAlert | None = None
 
 
-def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str, unit: str) -> tuple[str, int, str]:
+def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str, unit: str,
+             job_name: str | None = None) -> tuple[str, int, str]:
     """The check id, cadence and label the unit's own run publishes under."""
     if unit == "slot":
         return slot.check_id(agent), settings.slot_cadence, slot.label(agent)
+    if unit == "job":
+        if job_name is None:
+            raise ValueError("a job unit needs its job name")
+        return job.check_id(agent, job_name), job.FAILED_CADENCE_MINUTES, job.label(agent, job_name)
     deployment = agents.get(agent)
     if unit == "state-backup":
         backup = deployment.state_backup if deployment is not None else None
@@ -132,12 +137,13 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, page: Page = default_page) -> int:
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("unit", choices=("slot", "health", "state-backup"))
+    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
+    parser.add_argument("--job")
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
-    check_id, cadence, label = identity(settings, agents, args.agent, args.unit)
+    check_id, cadence, label = identity(settings, agents, args.agent, args.unit, args.job)
     line = stop_post(settings=settings, check_id=check_id, cadence=cadence, label=label, env=os.environ,
                      s3=s3 or slot.s3_client(settings.region), page=page, now=datetime.now(timezone.utc))
     print(json.dumps(line, sort_keys=True))

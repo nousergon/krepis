@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import network
+from . import job, network
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -183,6 +183,22 @@ Unit={health_service_name}
 [Install]
 WantedBy=timers.target
 """
+    # Started by the live release's own timers (agent.yaml `live.jobs`, installed on activation).
+    job_service = f"""[Unit]
+Description=Agent {unit.agent}: scheduled job %i in the live container
+After={agent.unit}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.job {config} --agent {unit.agent} --job %i
+Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
+Environment={path}
+ExecStopPost=-{failure_page} job {config} --agent {unit.agent} --job %i
+TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
+{memory(unit.health_memory)}
+StandardOutput=journal
+StandardError=journal
+"""
     deploy_base = f"{release.product}-deploy"
     deploy_service = f"""[Unit]
 Description=Reconcile {release.product} with its configuration repository and pinned host release
@@ -230,6 +246,7 @@ WantedBy=timers.target
         ("agent-swap@.service", swap_service),
         (health_service_name, health_service),
         (f"{health_base}.timer", health_timer),
+        (f"agent-job-{unit.agent}@.service", job_service),
     ]
     if agent.state_backup is not None:
         units += state_backup_units(agent.state_backup, agent=unit.agent, python=python, config=config,
