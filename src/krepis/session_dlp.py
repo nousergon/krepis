@@ -447,6 +447,149 @@ class _Scan(NamedTuple):
     hits: Tuple[_Hit, ...] = ()
 
 
+_SCANNED_RE = re.compile(r"scanned ~(\d+) bytes")
+
+
+class _Turn:
+    """One request's text, waiting for a scan. It has an error until a scan has read it."""
+
+    __slots__ = ("text", "taken", "done", "findings", "error")
+
+    def __init__(self, text: bytes) -> None:
+        self.text = text
+        self.taken = False
+        self.done = threading.Event()
+        self.findings: List[Dict[str, object]] = []
+        self.error = "the gitleaks scan did not finish"
+
+
+class _Scanner:
+    """Gives every request that waits to the next gitleaks process (a group commit).
+
+    gitleaks compiles its rules at each start: 0.6 s of CPU whatever it scans, and it has no server mode. One process
+    for each request made ten requests at once cost ten starts, and on a busy host some ran out of time.
+    """
+
+    #: Processes at once: a request that scans slowly holds up one, and the others go on.
+    PROCESSES = 2
+    #: Text of one process that scans more than one request. The slowest text we know, one line full of
+    #: near-matches, takes about 5 s for this much.
+    BATCH_BYTES = 256 * 1024
+
+    def __init__(self) -> None:
+        self._slots = threading.Semaphore(self.PROCESSES)
+        self._lock = threading.Lock()
+        self._waiting: List[_Turn] = []
+
+    def scan(self, text: bytes) -> _Turn:
+        turn = _Turn(text)
+        with self._lock:
+            self._waiting.append(turn)
+        with self._slots:
+            while not turn.taken:
+                batch = self._take()
+                try:
+                    self._run(batch)
+                finally:
+                    for each in batch:
+                        each.done.set()
+        _ = turn.done.wait()  # another thread may be scanning it
+        return turn
+
+    def _take(self) -> List[_Turn]:
+        with self._lock:
+            size, count = 0, 0
+            for turn in self._waiting:
+                size += len(turn.text)
+                if count and size > self.BATCH_BYTES:
+                    break
+                count += 1
+            batch, self._waiting = self._waiting[:count], self._waiting[count:]
+            for turn in batch:
+                turn.taken = True
+        return batch
+
+    @classmethod
+    def _run(cls, batch: List[_Turn]) -> None:
+        def failed(error: str) -> None:
+            for turn in batch:
+                turn.error = error
+
+        # One file for each request, so that no rule matches across two of them. The report names each secret, so that
+        # it can be redacted, and gitleaks makes it readable by everyone. Only the directory, which nobody else can
+        # enter, protects it.
+        with tempfile.TemporaryDirectory(prefix="krepis-dlp-") as scan_dir:
+            source = os.path.join(scan_dir, "source")
+            os.mkdir(source)
+            for i, turn in enumerate(batch):
+                with open(os.path.join(source, f"{i}.txt"), "wb") as scan_file:
+                    _ = scan_file.write(turn.text)
+            report_path = os.path.join(scan_dir, "report.json")
+            try:
+                result = subprocess.run(
+                    [
+                        GITLEAKS_BIN, "detect", "--no-git",
+                        "--source", source,
+                        "--config", GITLEAKS_CONFIG,
+                        "--no-banner", "--exit-code", "1",
+                        "--report-format", "json", "--report-path", report_path,
+                    ],
+                    capture_output=True, text=True, timeout=GITLEAKS_TIMEOUT_S,
+                    # gitleaks-egress.toml's [extend] target is a RELATIVE path,
+                    # resolved against the process CWD — not against the config
+                    # file's own directory. Every consumer must run gitleaks from
+                    # the config's directory or the extend chain silently fails
+                    # to load (alpha-engine-config-I8267; the exact condition
+                    # that blocked 100% of outbound traffic on the dashboard box
+                    # in alpha-engine-config-I4451 / -I4511).
+                    cwd=GITLEAKS_DIR,
+                )
+            except subprocess.TimeoutExpired:
+                if len(batch) == 1:
+                    return failed("gitleaks scan timed out")
+                result = None
+            except FileNotFoundError:
+                return failed("gitleaks binary not found on PATH")
+            if result is None:  # one of them may be the cause, so each gets the time for itself
+                for turn in batch:
+                    cls._run([turn])
+                return
+            if result.returncode not in (0, 1):
+                return failed(f"gitleaks scan errored (exit {result.returncode})")
+            try:
+                with open(report_path, "rb") as fh:
+                    findings = cast("List[Dict[str, object]]", json.loads(fh.read()))
+            except (OSError, ValueError) as exc:
+                stderr_tail = (result.stderr or "").strip().replace("\n", " ")[-400:]
+                return failed(
+                    f"gitleaks exited {result.returncode} but wrote no readable report — the scan did "
+                    "NOT run (this is a scanner/config failure, NOT a secret finding). "
+                    f"report_error={type(exc).__name__} gitleaks_stderr={stderr_tail!r}")
+        # gitleaks skips a file that it can't open or takes for a binary one, and says so only in this count.
+        read = _SCANNED_RE.search(result.stderr or "")
+        if read is None or int(read[1]) != sum(len(turn.text) for turn in batch):
+            return failed("gitleaks did not read the whole text")
+        by_file: Dict[str, List[Dict[str, object]]] = {f"{i}.txt": [] for i in range(len(batch))}
+        placed = [by_file[name].append(f) for f in findings
+                  if (name := os.path.basename(str(f.get("File")))) in by_file]
+        if len(placed) != len(findings) or bool(findings) != (result.returncode == 1):
+            return failed("the gitleaks report does not say which request each finding is in")
+        for turn, found in zip(batch, by_file.values()):
+            turn.findings, turn.error = found, ""
+
+
+_scanner = _Scanner()
+
+
+def _new_scanner() -> None:
+    """For a forked child: a lock that another thread held at the fork stays locked there."""
+    global _scanner
+    _scanner = _Scanner()
+
+
+os.register_at_fork(after_in_child=_new_scanner)
+
+
 def _scan(leaves: List[str]) -> _Scan:
     """Scan the *leaves* that were not scanned clean before. The hits hold the secrets themselves."""
     t0 = _time.monotonic()
@@ -472,7 +615,7 @@ def _scan(leaves: List[str]) -> _Scan:
 
     # Flatten only the NEW leaves, tracking each leaf's line range so a
     # finding's line numbers map back to the leaf that must not be cached.
-    scan_lines: List[str] = []
+    scan_lines: List[str] = ["request"]  # gitleaks skips a text that starts like a binary file
     leaf_line_ranges: List[Tuple[int, int]] = []  # (first_line_1based, last_line_1based) per new leaf
     for leaf in new_leaves:
         substituted = _BASE64_BLOB_RE.sub(
@@ -491,71 +634,14 @@ def _scan(leaves: List[str]) -> _Scan:
             f"{config_chain_error} — failing closed"
         ), (_time.monotonic() - t0) * 1000.0, cache_ratio)
 
-    report: Optional[bytes] = None
-    # The report names each secret, so that it can be redacted, and gitleaks makes it readable by
-    # everyone. Only the directory, which nobody else can enter, protects it.
-    with tempfile.TemporaryDirectory(prefix="krepis-dlp-") as scan_dir:
-        source = os.path.join(scan_dir, "scan.txt")
-        report_path = os.path.join(scan_dir, "report.json")
-        with open(source, "wb") as scan_file:
-            scan_file.write(scan_text)
-        try:
-            result = subprocess.run(
-                [
-                    GITLEAKS_BIN, "detect", "--no-git",
-                    "--source", source,
-                    "--config", GITLEAKS_CONFIG,
-                    "--no-banner", "--exit-code", "1",
-                    "--report-format", "json", "--report-path", report_path,
-                ],
-                capture_output=True, text=True, timeout=GITLEAKS_TIMEOUT_S,
-                # gitleaks-egress.toml's [extend] target is a RELATIVE path,
-                # resolved against the process CWD — not against the config
-                # file's own directory. Every consumer must run gitleaks from
-                # the config's directory or the extend chain silently fails
-                # to load (alpha-engine-config-I8267; the exact condition
-                # that blocked 100% of outbound traffic on the dashboard box
-                # in alpha-engine-config-I4451 / -I4511).
-                cwd=GITLEAKS_DIR,
-            )
-        except subprocess.TimeoutExpired:
-            return _Scan(DLP_SCAN_ERROR, "gitleaks scan timed out — failing closed",
-                         (_time.monotonic() - t0) * 1000.0, cache_ratio)
-        except FileNotFoundError:
-            return _Scan(DLP_SCAN_ERROR, "gitleaks binary not found on PATH — failing closed",
-                         (_time.monotonic() - t0) * 1000.0, cache_ratio)
-        report_err = ""
-        try:
-            with open(report_path, "rb") as fh:
-                report = fh.read()
-        except OSError as exc:
-            report_err = f"{type(exc).__name__}: {exc}"
-
+    turn = _scanner.scan(scan_text)
     scan_ms = (_time.monotonic() - t0) * 1000.0
-
-    if result.returncode == 0:
+    if turn.error:
+        return _Scan(DLP_SCAN_ERROR, f"{turn.error} — failing closed", scan_ms, cache_ratio)
+    findings = turn.findings
+    if not findings:
         _cache.mark_clean(new_digests)
         return _Scan(DLP_OK, "", scan_ms, cache_ratio)
-
-    if result.returncode != 1:
-        return _Scan(DLP_SCAN_ERROR, f"gitleaks scan errored (exit {result.returncode}) — failing closed",
-                     scan_ms, cache_ratio)
-
-    # exit-code 1: findings OR config-load failure. Distinguish by the report.
-    findings: List[Dict[str, object]] = []
-    if report is not None:
-        try:
-            findings = cast("List[Dict[str, object]]", json.loads(report))
-        except ValueError as exc:
-            report, report_err = None, type(exc).__name__
-
-    if report is None:
-        stderr_tail = (result.stderr or "").strip().replace("\n", " ")[-400:]
-        return _Scan(DLP_SCAN_ERROR, (
-            "gitleaks exited 1 but wrote no readable report — the scan did "
-            "NOT run (this is a scanner/config failure, NOT a secret finding). "
-            f"report_error={report_err} gitleaks_stderr={stderr_tail!r}"
-        ), scan_ms, cache_ratio)
 
     # Cache clean leaves even on a block — only leaves overlapping a
     # finding stay uncached and will be re-scanned next time.
