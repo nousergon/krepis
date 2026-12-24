@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -147,6 +148,54 @@ def test_a_slow_request_does_not_take_the_others_with_it(monkeypatch: pytest.Mon
     batch = [dlp._Turn(b"one"), dlp._Turn(b"slow"), dlp._Turn(b"two")]
     dlp._Scanner._run(batch)
     assert [turn.error for turn in batch] == ["", "gitleaks scan timed out", ""]
+
+
+def test_a_quick_request_does_not_wait_for_the_slow_one_scanned_after_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    gitleaks_says(monkeypatch, 0, "[]", slow=b"slow")
+    run, quick, released = subprocess.run, dlp._Turn(b"quick"), []
+
+    def recorded(*args: Any, **options: Any) -> Any:
+        released.append(quick.done.is_set())
+        return run(*args, **options)
+
+    monkeypatch.setattr(subprocess, "run", recorded)
+    dlp._Scanner._run([quick, dlp._Turn(b"slow")])
+    assert released == [False, False, True]  # both at once, then the quick one, then the slow one
+    assert not quick.error
+
+
+def test_a_forked_child_can_scan_while_its_parent_does() -> None:
+    """A slot that a thread of the parent held at the fork would stay taken in the child for ever."""
+    scanner = dlp._scanner
+    for _ in range(scanner.PROCESSES):
+        assert scanner._slots.acquire(timeout=10)
+    try:
+        child = os.fork()
+        if not child:
+            code = 1
+            try:
+                mine = dlp._scanner
+                if mine is not scanner and all(mine._slots.acquire(blocking=False) for _ in range(mine.PROCESSES)):
+                    code = 0
+            finally:
+                os._exit(code)
+        deadline = time.monotonic() + 10
+        while (ended := os.waitpid(child, os.WNOHANG)) == (0, 0):
+            if time.monotonic() > deadline:
+                os.kill(child, signal.SIGKILL)
+                _ = os.waitpid(child, 0)
+                pytest.fail("the child did not finish")
+            time.sleep(0.01)
+        assert os.waitstatus_to_exitcode(ended[1]) == 0
+    finally:
+        scanner._slots.release(scanner.PROCESSES)
+
+
+@needs_gitleaks
+def test_a_text_that_starts_like_a_pdf_is_scanned() -> None:
+    """gitleaks skips a file that starts like a binary one."""
+    verdict, *_ = dlp.scan_request(json.dumps({"content": f"%PDF-1.4 {KEY}"}).encode())
+    assert verdict == dlp.DLP_BLOCKED
 
 
 def test_a_scan_that_breaks_refuses_its_requests_and_leaves_none_waiting(monkeypatch: pytest.MonkeyPatch) -> None:

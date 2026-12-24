@@ -543,6 +543,7 @@ class _Scanner:
             if result is None:  # one of them may be the cause, so each gets the time for itself
                 for turn in batch:
                     cls._run([turn])
+                    turn.done.set()  # its own result is final, so it does not wait for the others
                 return
             if result.returncode not in (0, 1):
                 return failed(f"gitleaks scan errored (exit {result.returncode})")
