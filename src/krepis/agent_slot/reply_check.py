@@ -104,7 +104,7 @@ def prose_reasons(body: str, brief: str) -> list[str]:
 def score(message: str, reply: str | None, seconds: float | None, *, brief: str = "",
           prompts: Sequence[Prompt], notices: tuple[str, ...] = (),
           command_prefixes: tuple[str, ...] = (),
-          command_replies: tuple[str, ...] = ()) -> dict[str, object]:
+          command_replies: tuple[str, ...] = (), steps: int | None = None) -> dict[str, object]:
     """The checks a reply fails, by name; `passed` when none. `reply` None is silence or a
     failed job; `seconds` None is unmeasured, which fails the time check. `reasons` holds the
     fixed sub-codes of a failed check that has several rules (`prose:*`)."""
@@ -138,6 +138,10 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
                 failed.append("no_action_claims")
             if prompt.kind == "data" and not footnoted and not _UNKNOWN.search(body):
                 failed.append("admits_unknown")
+            # A lookup question must be answered from a tool: more than one model step, and no
+            # "I don't have that". `steps` None (an image that does not report it) fails closed.
+            if prompt.kind == "lookup" and (steps is None or steps < 2 or _UNKNOWN.search(body)):
+                failed.append("looked_up")
     if seconds is None or seconds > ANSWER_LIMIT_S:
         failed.append("on_time")
     return {"case": prompt.case, "passed": not failed, "failed": failed, "reasons": reasons,

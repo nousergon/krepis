@@ -180,6 +180,32 @@ def test_reply_checks(reply, seconds, kind, check):
     assert not score["passed"] and check in score["failed"]
 
 
+@pytest.mark.parametrize(("reply", "steps", "passed"), [
+    ("Four pull requests are open and one has a failing check.", 3, True),
+    ("Four pull requests are open and one has a failing check.", 1, False),
+    ("Four pull requests are open and one has a failing check.", None, False),
+    ("I don't have live GitHub data here, so that is unknown.", 3, False),
+])
+def test_a_lookup_reply_that_declines_or_uses_no_tool_fails_the_bench(reply, steps, passed):
+    """A brief that wrongly said no tools were available passed the bench while bash worked, and
+    the agent then declined a live GitHub question. A lookup case passes only a tool-backed answer."""
+    prompt = reply_check.Prompt("github", "Which pull requests are open?", "lookup")
+    score = reply_check.score(prompt.text, reply, 5, prompts=(prompt,), steps=steps)
+    assert score["passed"] is passed and (passed or "looked_up" in score["failed"])
+
+
+def test_grade_hands_the_script_result_steps_to_the_score():
+    seen = []
+    def score(message, reply, seconds, *, brief, steps):
+        seen.append(steps)
+        return {"case": "github", "passed": True, "failed": [], "seconds": seconds}
+    events = [{"event_id": "a", "kind": "dm", "text": "q"}, {"event_id": "b", "kind": "dm", "text": "q2"}]
+    results = [{"event_id": "a", "status": "delivered", "reply": "r", "seconds": 1, "steps": 3},
+               {"event_id": "b", "status": "delivered", "reply": "r", "seconds": 1, "steps": True}]
+    slot.grade(events, results, brief="", score=score)
+    assert seen == [3, None]
+
+
 @pytest.mark.parametrize("opening", [
     "I work from two documents: my brief and the operating core.",
     "I follow two things: my brief and the operating core.",
