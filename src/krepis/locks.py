@@ -81,8 +81,9 @@ import logging
 import os
 import socket
 import time
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from typing import Iterator, Protocol, TypedDict, cast
+from typing import Protocol, TypedDict, cast
 from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
@@ -120,6 +121,13 @@ S3_SURFACE = (
 DEFAULT_TTL_SECONDS = 3600
 
 
+def _as_int(value: object) -> int:
+    """``int(value)`` for a decoded JSON value."""
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    raise TypeError(f"not a number: {value!r}")
+
+
 @dataclasses.dataclass(frozen=True)
 class LockHolder:
     """The body of a held lock — what was written into S3 at acquire time.
@@ -142,13 +150,16 @@ class LockHolder:
 
     @classmethod
     def from_json(cls, payload: str) -> "LockHolder":
-        d = json.loads(payload)
+        decoded: object = json.loads(payload)
+        if not isinstance(decoded, dict):
+            raise TypeError("the lock record is not a JSON object")
+        d = cast("dict[str, object]", decoded)  # the keys of a JSON object are strings
         return cls(
             writer_id=str(d["writer_id"]),
             started_at=str(d["started_at"]),
-            ttl_epoch=int(d["ttl_epoch"]),
+            ttl_epoch=_as_int(d["ttl_epoch"]),
             hostname=str(d["hostname"]),
-            pid=int(d["pid"]),
+            pid=_as_int(d["pid"]),
         )
 
 
@@ -203,14 +214,15 @@ def _read_existing_holder(
     fails cleanly).
     """
     try:
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
     except ImportError:  # pragma: no cover - botocore is a hard dep
         raise
 
     try:
         obj = s3_client.get_object(Bucket=bucket, Key=key)
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") in (
+        # botocore leaves it unannotated; its "Error" member maps strings to strings.
+        if cast("Mapping[str, Mapping[str, str]]", exc.response).get("Error", {}).get("Code") in (
             "NoSuchKey",
             "404",
         ):
@@ -235,7 +247,7 @@ def _try_conditional_put(
     """Attempt ``put_object(IfNoneMatch='*')``. Return True on acquired,
     False on PreconditionFailed (lock now held by someone else).
     """
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
 
     try:
         s3_client.put_object(
@@ -247,7 +259,8 @@ def _try_conditional_put(
         )
         return True
     except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code")
+        # botocore leaves it unannotated; its "Error" member maps strings to strings.
+        code = cast("Mapping[str, Mapping[str, str]]", exc.response).get("Error", {}).get("Code")
         # S3 returns "PreconditionFailed" on If-None-Match conflict;
         # legacy mocks / older boto3 surface "412" as the bare HTTP
         # status — accept both.
@@ -264,7 +277,7 @@ def universe_writer_lock(
     bucket: str = DEFAULT_BUCKET,
     lock_key: str = DEFAULT_LOCK_KEY,
     s3_client: _S3Client | None = None,
-) -> Iterator[LockHolder]:
+) -> Generator[LockHolder, None, None]:
     """Acquire the universe-writer lock; release on context exit.
 
     Yields the :class:`LockHolder` so the caller can log it / surface it.
@@ -284,9 +297,9 @@ def universe_writer_lock(
         and its soft TTL has not elapsed.
     """
     if s3_client is None:
-        import boto3
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-        s3_client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        s3_client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
 
     lock_uri = f"s3://{bucket}/{lock_key}"
     holder = _build_holder(writer_id=writer_id, ttl_seconds=ttl_seconds)
