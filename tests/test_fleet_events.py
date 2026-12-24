@@ -34,7 +34,7 @@ def fake_events_boto3():
     events_client.put_events.return_value = {"FailedEntryCount": 0, "Entries": [{}]}
     s3_client = MagicMock()
     sts_client = MagicMock()
-    sts_client.get_caller_identity.return_value = {"Account": "711398986525"}
+    sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
     sns_client = MagicMock()
     sns_client.publish.return_value = {"MessageId": "m-1"}
 

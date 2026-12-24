@@ -768,7 +768,7 @@ class TestFailureMessageNamesTheCause:
     @pytest.mark.parametrize("line", [
         "Batch 12/19 — 600 refreshed so far (65%)",
         "INFO [data-collector] Applied daily delta: 932 tickers updated",
-        "==> Terminating spot instance i-0b1bd59ff7ad9e2b0...",
+        "==> Terminating spot instance i-0123456789abcdef4...",
     ])
     def test_routine_progress_lines_are_not_mistaken_for_causes(self, line):
         assert not ssm_log_capture._CAUSE_RE.search(line), line

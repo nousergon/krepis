@@ -32,7 +32,7 @@ from krepis import alerts
 def fake_boto3():
     """boto3 stub returning mocked SNS + STS clients keyed by service."""
     sts_client = MagicMock()
-    sts_client.get_caller_identity.return_value = {"Account": "711398986525"}
+    sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
     sns_client = MagicMock()
     sns_client.publish.return_value = {"MessageId": "test-msg-id-abc123"}
 

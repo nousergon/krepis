@@ -16,7 +16,7 @@ def run(monkeypatch):
     sns_client = MagicMock()
     sns_client.publish.return_value = {"MessageId": "m"}
     sts_client = MagicMock()
-    sts_client.get_caller_identity.return_value = {"Account": "711398986525"}
+    sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
     fake = MagicMock()
     fake.client.side_effect = lambda service, **kw: {"sns": sns_client, "sts": sts_client}[service]
     monkeypatch.setenv("AWS_REGION", "us-east-1")

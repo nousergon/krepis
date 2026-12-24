@@ -285,7 +285,7 @@ class TestResourceKillClassification:
         )
         err = io.StringIO()
         rc = ssm_dispatcher.run(
-            "i-077d2a5479affe1d3",
+            "i-0123456789abcdef2",
             "evaluator: evaluator",
             "x",
             stdout_stream=io.StringIO(),
@@ -297,7 +297,7 @@ class TestResourceKillClassification:
         text = err.getvalue()
         assert "RESOURCE KILL (OOM)" in text
         assert "response_code=137" in text
-        assert "i-077d2a5479affe1d3" in text
+        assert "i-0123456789abcdef2" in text
 
     def test_timeout_status_is_named_even_without_a_response_code(self):
         # SSM's own executionTimeout kill: the plugin never produced an
@@ -377,7 +377,7 @@ class TestResourceKillClassification:
         ssm_dispatcher.run(
             "i", "evaluator", "x",
             output_bucket="alpha-engine-research",
-            output_key_prefix="tmp/spot_evaluator/20260813-i-077d2a5479affe1d3/ssm-output",
+            output_key_prefix="tmp/spot_evaluator/20260813-i-0123456789abcdef2/ssm-output",
             stdout_stream=io.StringIO(), stderr_stream=err,
             sleep=lambda s: None, boto3_client=ssm,
             s3_client=MagicMock(),
@@ -385,7 +385,7 @@ class TestResourceKillClassification:
         text = err.getvalue()
         assert (
             "s3://alpha-engine-research/tmp/spot_evaluator/"
-            "20260813-i-077d2a5479affe1d3/ssm-output/" in text
+            "20260813-i-0123456789abcdef2/ssm-output/" in text
         )
 
 
@@ -836,7 +836,7 @@ class TestShipDiagnostics:
             exit_window_utc="2026-05-27T17:55:00+00:00",
             stdout_tail="last 4KB of stdout\n",
             stderr_tail="last 4KB of stderr\n",
-            instance_id="i-09b539c844515d549",
+            instance_id="i-0123456789abcdef1",
         )
 
     def test_writes_json_under_date_keyed_path(self):
@@ -866,7 +866,7 @@ class TestShipDiagnostics:
         assert payload["exit_window_utc"] == "2026-05-27T17:55:00+00:00"
         assert payload["stdout_tail"] == "last 4KB of stdout\n"
         assert payload["stderr_tail"] == "last 4KB of stderr\n"
-        assert payload["instance_id"] == "i-09b539c844515d549"
+        assert payload["instance_id"] == "i-0123456789abcdef1"
 
     def test_strips_trailing_slash_on_prefix(self):
         s3 = MagicMock()
@@ -915,7 +915,7 @@ class TestRunWritesDiagnosticsOnTerminalFailure:
         )
         s3 = MagicMock()
         rc = ssm_dispatcher.run(
-            "i-018eb3307a21329bf",
+            "i-0123456789abcdef3",
             "morning-enrich",
             "echo started; exit 1",
             output_bucket="bkt",
@@ -936,7 +936,7 @@ class TestRunWritesDiagnosticsOnTerminalFailure:
         assert payload["status"] == "Failed"
         assert payload["command_id"] == "cmd-abc"
         assert payload["description"] == "morning-enrich"
-        assert payload["instance_id"] == "i-018eb3307a21329bf"
+        assert payload["instance_id"] == "i-0123456789abcdef3"
         assert "boom" in payload["stderr_tail"]
         assert "started" in payload["stdout_tail"]
         # exit_window_utc is an ISO-formatted UTC timestamp

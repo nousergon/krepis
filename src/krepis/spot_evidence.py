@@ -19,7 +19,7 @@ the workload's output that is not subject to SSM's 24KB
 On 2026-08-15 the weekly run's ``PredictorBacktest`` stage failed after ~4
 hours. The captured ``_ssm_logs`` copy ended at ``2026-08-15 12:44--output
 truncated--``, and the full log it pointed at —
-``tmp/spot_predictor-backtest/20260815T123311Z-i-08a4371deec28ef07/ssm-output/``
+``tmp/spot_predictor-backtest/20260815T123311Z-i-0123456789abcdef0/ssm-output/``
 — was empty. Both copies of the evidence were destroyed by the teardown that
 was handling the failure, and why the run failed is permanently unrecoverable.
 Six recovery executions over ~11 hours could not target the actual cause.
@@ -145,7 +145,7 @@ def _run_id(prefix: str) -> str:
     """Last path segment of the staging prefix — the launcher's run id.
 
     Shape: ``<UTC timestamp>-<instance-id>``, e.g.
-    ``20260815T123311Z-i-08a4371deec28ef07``. Already unique per attempt, so it
+    ``20260815T123311Z-i-0123456789abcdef0``. Already unique per attempt, so it
     is the natural leaf of the durable key and no second uniquifier is needed.
     """
     return prefix.rstrip("/").rsplit("/", 1)[-1] or "unknown-run"
