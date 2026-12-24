@@ -18,7 +18,6 @@ import threading
 import tracemalloc
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,7 +124,7 @@ def _settings(tmp_path, registry=REGISTRY, **over):
     doc = {"region": "us-east-1", "exec_context": "ec2", "registry_path": str(reg),
            "router_url": "https://example.net:8443", "router_credential_secret": "ROUTER_PROBE",
            "metrics_dsn_parameter": "/x/DSN", "results_bucket": "bucket-x", "funded_depth_prefix": "fd",
-           "spend_export_prefix": "spend", "state_dir": str(tmp_path / "state"), "request_timeout_s": 5,
+           "spend_export_prefix": "spend", "router_calls_table": "x.call", "state_dir": str(tmp_path / "state"), "request_timeout_s": 5,
            **over}
     path = tmp_path / "settings.yaml"
     path.write_text(yaml.safe_dump({"router_probes": doc}))
@@ -195,62 +194,45 @@ def _prepare_partial(tmp_path):
 
 
 class Cur:
-    """information_schema and table answers from *tables*: ``{name: [{column: value}, ...]}``."""
+    """A connection to the table of the router's calls: *rows*, or None when it is absent. *newest* starts the newest call."""
 
-    def __init__(self, tables, columns=None):
-        self.tables, self.columns, self.result, self.name = tables, columns or {}, [], None
+    def __init__(self, rows, newest=datetime.max.replace(tzinfo=timezone.utc)):
+        self.rows, self.newest, self.result = rows, newest, None
 
     def connection(self):
-        return SimpleNamespace(cursor=self._named, close=lambda: None)
-
-    def _named(self, name=None):
-        self.name = name
-        return self
+        return SimpleNamespace(cursor=lambda name: self, close=lambda: None)
 
     def close(self):
         pass
 
-    def execute(self, sql, params=None):
-        if "information_schema" in sql:
-            name = params[0]
-            self.result = [(c,) for c in (self.columns.get(name, COLUMNS[name]) if name in self.tables else [])]
-        else:
-            cols = [c.strip('"') for c in sql[len("select "):sql.index(" from ")].split(", ")]
-            self.result = (tuple(row[c] for c in cols) for row in self.tables[sql.rsplit('"', 2)[-2]])
-            if self.name is None:  # the driver's own cursor holds the whole result from here on
-                self.result = list(self.result)
+    def execute(self, sql):
+        assert sql.endswith(" from x.call")
+        if self.rows is None:
+            raise Leaky
+        cols = sql[len("select "):-len(" from x.call")].split(", ")
+        self.result = iter([(self.newest,)]) if cols == ["max(started_at)"] else (tuple(row[c] for c in cols) for row in self.rows)
 
     def __iter__(self):
-        return iter(self.result)
-
-    def fetchall(self):
-        return list(self.result)
+        return self.result
 
 
-#: Rows the deployed LiteLLM built for real requests; see the file for how they were captured.
-FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "litellm_spend_rows.json").read_text())
+#: What ``krepis.router_calls`` makes of rows that the deployed LiteLLM built for real requests.
+#: ``tests/test_router_calls.py`` keeps the file equal to that; litellm_spend_rows.json says how those were captured.
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "router_call_rows.json").read_text())
 CAPTURED, CALLER_TEXT = FIXTURE["rows"], FIXTURE["caller_text"]
-COLUMNS = {se.SPEND_TABLE: {*se.SPEND_FIELDS, *se.ATTRIBUTION_COLUMNS, "api_key", "end_user"},
-           se.TOKEN_TABLE: {*se.TOKEN_FIELDS, "token", "key_name"}}
 
 
-YESTERDAY = datetime(2026, 12, 20, 12, 0)  # LiteLLM stores its times without a zone
+YESTERDAY = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 
 
-def _spend(kind="served", asked=None, meta=None, **over):
-    """A captured row, moved to the last closed day; *asked* for that name, with *meta* in its metadata."""
-    row = {"api_key": None, **CAPTURED[kind], "startTime": YESTERDAY, **over}
-    if asked:
-        row["model_group"], meta = asked, {"original_model_group": asked, **(meta or {})}
-    return {**row, "metadata": json.dumps({**json.loads(row["metadata"]), **(meta or {})})}
+def _spend(kind="served", asked=None, **over):
+    """A captured call, moved to the last closed day; *asked* for that name."""
+    return {**CAPTURED[kind], "started_at": YESTERDAY, **({"group_asked": asked} if asked else {}), **over}
 
 
-KEYS = [{c: None for c in COLUMNS[se.TOKEN_TABLE]}]
-
-
-def _export(tmp_path, spend, keys=KEYS, registry=REGISTRY, columns=None, now=NOW, rec=None):
+def _export(tmp_path, spend, registry=REGISTRY, now=NOW, rec=None, **table):
     """``(payload, exit code, {finding key: detail}, recorder)``."""
-    cur = Cur({k: v for k, v in ((se.SPEND_TABLE, spend), (se.TOKEN_TABLE, keys)) if v is not None}, columns)
+    cur = Cur(spend, **table)
     rec = rec or Recorder()
     io = dataclasses.replace(rec.io(), connect=cur.connection)
     code = se.run(RouterProbeSettings.load(_settings(tmp_path, registry)), io, dry_run=False, now=now)
@@ -334,30 +316,21 @@ CASES_NOT_MEASURED = {
     "model_probe_agent/malformed": _agent_case("[1, 2]"),
     "model_probe_prepare/partial": _prepare_partial,
     "spend_export/table absent": _export_case(None),
-    "spend_export/spend empty": _export_case([]),
-    "spend_export/keys absent": _export_case([_spend()], keys=None),
-    "spend_export/column gone": _export_case([_spend()], columns={se.TOKEN_TABLE: set(se.TOKEN_FIELDS) - {"expires"}}),
-    "spend_export/bad timestamp": _export_case([_spend(), _spend(startTime="not a time")]),
-    "spend_export/no call that day": _export_case([_spend(startTime=YESTERDAY - timedelta(days=1))]),
+    "spend_export/spend empty": _export_case([], newest=None),
+    "spend_export/copy stopped within the day": _export_case([_spend()], newest=YESTERDAY),
+    "spend_export/no call that day": _export_case([_spend(started_at=YESTERDAY - timedelta(days=1))]),
     "spend_export/served under an unrouted name": _export_case([_spend(), _spend(asked="nobody")]),
     "spend_export/unknown served model": _export_case([_spend(), _spend(model="openai/unknown-x")]),
     "spend_export/no price card": _export_case([_spend(), _spend(model="openai/m-chaos")]),
     **{f"spend_export/no {column}": _export_case([_spend(), _spend(**{column: None})])
-       for column in ("status", "model", "spend", "prompt_tokens", "completion_tokens")},
-    **{f"spend_export/no word on {what}": _export_case([_spend(), _spend("fallback_served", meta=meta)]) for what, meta in {
-        "a fallback": {"attempted_fallbacks": None}, "which group a fallback answered for": {"original_model_group": None}}.items()},
-    "spend_export/spend not finite": _export_case([_spend(), _spend(spend=float("inf"))]),
+       for column in ("status", "model", "spend_usd", "input_tokens", "output_tokens")},
+    **{f"spend_export/no word on {what}": _export_case([_spend(), _spend("fallback_served", **{column: None})]) for what, column in {
+        "a fallback": "fallbacks", "which group a fallback answered for": "group_asked"}.items()},
+    "spend_export/spend not finite": _export_case([_spend(), _spend(spend_usd=float("inf"))]),
     "spend_export/a zoned time of the next UTC day": _export_case(
-        [_spend(startTime=YESTERDAY.replace(hour=23, tzinfo=timezone(timedelta(hours=-5))))]),
+        [_spend(started_at=YESTERDAY.replace(hour=23, tzinfo=timezone(timedelta(hours=-5))))]),
     "spend_export/config": _bad_config(se),
 }
-
-
-def test_a_router_without_consumer_keys_still_delivers_its_spend_and_says_so(tmp_path):
-    payload, code, findings, rec = _export(tmp_path, [_spend()], keys=[])
-    assert (code, rec.checks[-1]["status"], [*findings]) == (3, "attention", ["consumer keys"])
-    assert payload["consumer_records"] == [] and len(payload["spend_records"]) == 1
-    assert rec.alerts == []  # nobody has to act on it, and the unit counts 3 as success
 
 
 @pytest.mark.parametrize("case", sorted(CASES_NOT_MEASURED))
@@ -561,7 +534,7 @@ def test_a_dry_run_writes_nothing_and_logs_no_error(cli, tmp_path, caplog):
     if cli == "funded_depth":
         code = fd.main(["--config", cfg, "--dry-run"], io=rec.io(), router=_router(["alpha", "beta"], {"beta": "unfunded"}))
     else:
-        cur = Cur({se.SPEND_TABLE: [_spend()], se.TOKEN_TABLE: KEYS})
+        cur = Cur([_spend()])
         io = dataclasses.replace(rec.io(), connect=cur.connection)
         code = se.run(RouterProbeSettings.load(Path(cfg)), io, dry_run=True, now=NOW)
     found = EXIT_FINDING if cli == "funded_depth" else 0  # a finding that a real run would alert
@@ -922,8 +895,7 @@ def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path, cli):
     def connect():
         slow()
         working.clear()
-        cur = Cur({se.SPEND_TABLE: [_spend(startTime=datetime.now(timezone.utc) - timedelta(days=1, hours=1))],
-                   se.TOKEN_TABLE: KEYS})
+        cur = Cur([_spend(started_at=datetime.now(timezone.utc) - timedelta(days=1, hours=1))])
         return cur.connection()
 
     if cli == "model_probe":
@@ -1247,15 +1219,12 @@ def _leak_model_probe(tmp_path, rec):
 
 
 def _leak_export(tmp_path, rec):
-    key = hashlib.sha256(SENTINEL.encode()).hexdigest()
-    meta = {"user_api_key_alias": "probe", "user_api_key": key}
-    rows = [_spend(api_key=key, meta=meta), *({**row, "api_key": key, "startTime": YESTERDAY} for row in CALLER_TEXT.values())]
+    rows = [_spend(), *({**row, "started_at": YESTERDAY} for row in CALLER_TEXT.values())]
     # LiteLLM keeps the caller's text in all of these, so none of them may pass unchecked.
     assert {c for row in CALLER_TEXT.values() for c, v in row.items() if SENTINEL in str(v)} == {
-        "request_id", "call_type", "model", "model_group", "custom_llm_provider", "cache_hit", "end_user", "request_tags", "metadata"}
-    keys = [{**KEYS[0], "token": key, "key_name": f"sk-...{SENTINEL[-4:]}", "key_alias": "probe"}]
-    payload, code, _, ok = _export(tmp_path, rows, keys)
-    assert code == 0 and payload["spend_records"][0]["consumer"] == payload["consumer_records"][0]["consumer"] == "probe"
+        "request_id", "call_type", "model", "group_asked", "provider", "cache_hit", "callsite", "trace_id", "span_id", "run_id"}
+    payload, code, _, ok = _export(tmp_path, rows)
+    assert code == 0 and payload["spend_records"][0]["consumer"] == "probe"
     rec.objects = {k: gzip.decompress(v) for k, v in ok.objects.items()}
     rec.checks += ok.checks
     # Last: it runs on the real clock, and a state file never goes back a day.
@@ -1319,16 +1288,13 @@ def test_codex_calls_with_a_chatgpt_sign_in_do_not_make_the_day_unmeasured(tmp_p
 @pytest.mark.parametrize(("field", "kept", "refused"), [
     ("callsite_id", ["krepis.model_probe", "research.rank.v1", "a-b/c:d_e"],
      ["jane.doe@example.net", "Prose with spaces", "sk-a1b2c3d4e5f6a7b8", "0af76519-16cd-43dd-8448-eb211c80319c",
-      "averyveryverylongword", "a.b\n", "a..b", "-".join(["word"] * 14), "", 7]),
+      "averyveryverylongword", "a.b\n", "a..b", "-".join(["word"] * 14), "", None]),
     ("trace_id", ["0af7651916cd43dd8448eb211c80319c"], ["0AF7651916CD43DD8448EB211C80319C", "0af7651916cd43dd8448eb211c80319c\n", "t1"]),
     ("span_id", ["00f067aa0ba902b7"], ["00f067aa0ba902b", "a span"]),
     ("run_id", [], ["run-1"]),
 ])
 def test_what_a_request_declares_is_kept_only_in_its_shape(tmp_path, field, kept, refused):
-    rows = [_spend(meta={"spend_logs_metadata": {field: value}}) for value in [*kept, *refused]]
-    if field == "callsite_id":
-        rows += [_spend(request_tags=[f"callsite:{value}"]) for value in [*kept, *refused]]
-        kept, refused = kept * 2, refused * 2
+    rows = [_spend(**{"callsite" if field == "callsite_id" else field: value}) for value in [*kept, *refused]]
     payload, _, _, _ = _export(tmp_path, rows)
     got = [r.get(field) for r in payload["spend_records"] if r.get(field) is not None]
     assert (got, len(payload["spend_records"])) == (kept, len(kept) + len(refused))
@@ -1336,7 +1302,7 @@ def test_what_a_request_declares_is_kept_only_in_its_shape(tmp_path, field, kept
 
 def test_a_failed_call_whose_caller_named_its_own_group_counts_for_the_name_it_asked_for(tmp_path):
     """LiteLLM lets a refused request's own metadata replace the group; the name it asked for still counts."""
-    refused = {**CALLER_TEXT["budget_refused_name_not_offered"], "model": "low", "api_key": None, "startTime": YESTERDAY}
+    refused = {**CALLER_TEXT["budget_refused_name_not_offered"], "model": "low", "started_at": YESTERDAY}
     payload, code, found, _ = _export(tmp_path, [refused] * 10)
     assert (code, list(found)) == (EXIT_FINDING, ["traffic:low:2026-12-20"])
     assert len({r["request_id_sha256"] for r in payload["spend_records"]}) == 1
@@ -1362,9 +1328,8 @@ def test_a_group_with_too_few_calls_is_listed_not_graded(tmp_path, calls, code):
 @pytest.mark.parametrize(("fallback", "code"), [(5, 0), (6, EXIT_FINDING), (10, EXIT_FINDING)])
 def test_a_group_mostly_answered_by_a_fallback_is_found_under_the_name_asked_for(tmp_path, name, fallback, code):
     """LiteLLM files the answer under the fallback's own group, where it looks like a call for that one."""
-    assert CAPTURED["fallback_served"]["model_group"] == "beta"
     models = [{**m, "capabilities": {"streaming": True}} for m in REGISTRY["models"]]
-    calls = [_spend("fallback_served", meta={"original_model_group": name})] * fallback + [_spend(asked=name)] * (10 - fallback)
+    calls = [_spend("fallback_served", asked=name)] * fallback + [_spend(asked=name)] * (10 - fallback)
     payload, got, found, _ = _export(tmp_path, calls, registry={**REGISTRY, "models": models})
     detail = f"0 of 10 calls failed; a fallback answered {fallback} of 10"
     assert (got, found) == (code, {"traffic:low:2026-12-20": detail} if code else {})
@@ -1375,13 +1340,13 @@ def test_a_group_mostly_answered_by_a_fallback_is_found_under_the_name_asked_for
 
 def test_calls_that_have_no_price_still_count_in_their_groups_share(tmp_path):
     """Else a few fallback answers beside many good calls read as a group that only its fallback serves."""
-    fallback = [_spend("fallback_served", meta={"original_model_group": "low"})] * 12
-    unpriced = [_spend(asked="low", model="openai/unknown-x"), _spend(asked="low", spend=float("nan"))] * 10
+    fallback = [_spend("fallback_served", asked="low")] * 12
+    unpriced = [_spend(asked="low", model="openai/unknown-x"), _spend(asked="low", spend_usd=float("nan"))] * 10
     payload, code, found, rec = _export(tmp_path, fallback + unpriced)
     assert (code, list(found), rec.alerts) == (2, ["calls:2026-12-20"], [])
     assert payload["days"][0]["groups"] == {"low": {"calls": 32, "by_fallback": 12}}
     # calls that do not say whether a fallback answered: the group is not graded only where they could change the answer
-    silent = _spend(asked="low", meta={"attempted_fallbacks": None})
+    silent = _spend(asked="low", fallbacks=None)
     for unknown, alerts in ((12, 0), (1, 1)):
         (at := tmp_path / str(unknown)).mkdir()
         _, code, found, rec = _export(at, fallback + [silent] * unknown)
@@ -1389,7 +1354,7 @@ def test_calls_that_have_no_price_still_count_in_their_groups_share(tmp_path):
 
 
 def test_a_spend_that_is_not_a_number_leaves_the_export_valid_json(tmp_path):
-    _, code, _, rec = _export(tmp_path, [_spend(), _spend(spend=float("nan")), _spend(spend=Decimal("Infinity"))])
+    _, code, _, rec = _export(tmp_path, [_spend(), _spend(spend_usd=float("nan")), _spend(spend_usd=float("inf"))])
     doc = json.loads(gzip.decompress(*rec.objects.values()), parse_constant=pytest.fail)
     assert (code, [r["spend_usd"] for r in doc["spend_records"][1:]]) == (2, [None, None])
 
@@ -1401,15 +1366,13 @@ def test_a_chaos_target_fails_by_design(tmp_path):
 
 @pytest.mark.parametrize("served", ["openai/m-alpha", "m-alpha", "openai/M-Alpha"])
 def test_a_zero_priced_call_is_found_beside_paid_ones_however_the_model_is_spelled(tmp_path, served):
-    zero = _spend(spend=0, model=served, request_tags=["callsite:research.rank-v1"],
-                  meta={"spend_logs_metadata": {"trace_id": "0af7651916cd43dd8448eb211c80319c"}})
-    payload, code, found, rec = _export(tmp_path, [zero, _spend(), _spend(spend=0, cache_hit="True")])
+    zero = _spend(spend_usd=0, model=served, callsite="research.rank-v1", trace_id="0af7651916cd43dd8448eb211c80319c")
+    payload, code, found, rec = _export(tmp_path, [zero, _spend(), _spend(spend_usd=0, cache_hit="True")])
     assert (code, list(found)) == (EXIT_FINDING, ["zero_priced:openai/m-alpha:2026-12-20"])
     assert [kw["condition"] for _, kw in rec.alerts] == ["router-spend-export:WARNING:zero_priced:openai/m-alpha"]
     assert payload["days"][0]["zero_priced"]["openai/m-alpha"]["calls"] == 1
     row = payload["spend_records"][0]
-    assert "metadata" not in row and (row["callsite_id"], row["trace_id"]) == (
-        "research.rank-v1", "0af7651916cd43dd8448eb211c80319c")
+    assert (row["callsite_id"], row["trace_id"]) == ("research.rank-v1", "0af7651916cd43dd8448eb211c80319c")
 
 
 def _alpha(**over):
@@ -1425,7 +1388,7 @@ def _alpha(**over):
 ])
 def test_a_price_is_every_rows_price_or_the_call_is_ungraded(tmp_path, models, code):
     registry = {**REGISTRY, "models": [*models, *REGISTRY["models"][1:]]}
-    assert _export(tmp_path, [_spend(spend=0, asked="alpha")], registry=registry)[1] == code
+    assert _export(tmp_path, [_spend(spend_usd=0, asked="alpha")], registry=registry)[1] == code
 
 
 DAY = timedelta(days=1)
@@ -1436,8 +1399,8 @@ def _days(payload):
 
 
 def test_every_closed_day_is_graded_after_missed_runs_and_a_second_run_says_the_same(tmp_path):
-    late = _spend("upstream_failed", startTime=datetime(2026, 12, 20, 23, 59, 59))
-    rows = [_spend(startTime=YESTERDAY + n * DAY) for n in range(-1, 4)] + [late] * 9
+    late = _spend("upstream_failed", started_at=datetime(2026, 12, 20, 23, 59, 59))
+    rows = [_spend(started_at=YESTERDAY + n * DAY) for n in range(-1, 4)] + [late] * 9
     # Before the settle delay the day that just closed is not graded yet.
     payload, code, _, _ = _export(tmp_path, rows, now=datetime(2026, 12, 21, 0, 30, tzinfo=timezone.utc))
     assert payload["days"][0]["groups_without_calls"] == ["chaos_probe"]
@@ -1454,7 +1417,7 @@ def test_every_closed_day_is_graded_after_missed_runs_and_a_second_run_says_the_
 @pytest.mark.parametrize("step", ["connect", "put_object", "publish_check", "covered_through"])
 @pytest.mark.parametrize("first_run", [True, False])
 def test_a_day_whose_run_died_or_failed_is_graded_by_the_next_one(tmp_path, monkeypatch, first_run, step, error):
-    rows = [_spend(startTime=YESTERDAY + n * DAY) for n in range(-1, 2)]
+    rows = [_spend(started_at=YESTERDAY + n * DAY) for n in range(-1, 2)]
     if not first_run:
         assert _export(tmp_path, rows, now=NOW - DAY)[1] == 0
 
@@ -1486,12 +1449,12 @@ class _Clock(datetime):
 
 
 def _store(rows, rec):
-    cur = Cur({se.SPEND_TABLE: rows, se.TOKEN_TABLE: KEYS})
+    cur = Cur(rows)
     return dataclasses.replace(rec.io(), connect=cur.connection)
 
 
 def test_an_unmeasured_day_is_retried_for_a_week_then_reported_once_as_given_up(tmp_path):
-    rows = [_spend(startTime=YESTERDAY + n * DAY) for n in range(-1, 12)] + [_spend(model="openai/unknown-x")]
+    rows = [_spend(started_at=YESTERDAY + n * DAY) for n in range(-1, 12)] + [_spend(model="openai/unknown-x")]
     assert _export(tmp_path, rows, now=NOW - DAY)[1] == 0
     seen = []
     for n in range(se.MAX_DAYS + 2):
@@ -1510,11 +1473,10 @@ def test_the_memory_of_a_run_does_not_grow_with_the_table(tmp_path):
     """Neither the rows nor the records made of them: 2,000 rows of 20 kB, all of the day that is graded."""
     class Table:
         def __iter__(self):
-            row = _spend()
-            return ({**row, "metadata": row["metadata"][:-1] + ', "pad": "' + f"{n:020000}" + '"}'} for n in range(2000))
+            return (_spend(callsite=f"{n:020000}") for n in range(2000))
     assert _export(tmp_path, [_spend()])[1] == 0  # what the first run alone loads
     (tmp_path / "state" / "spend" / "covered_through").unlink()
-    cur, rec = Cur({se.SPEND_TABLE: Table(), se.TOKEN_TABLE: KEYS}), Recorder()
+    cur, rec = Cur(Table()), Recorder()
     settings = RouterProbeSettings.load(_settings(tmp_path))
     tracemalloc.start()
     try:
@@ -1526,7 +1488,7 @@ def test_the_memory_of_a_run_does_not_grow_with_the_table(tmp_path):
 
 
 def test_a_finding_whose_alert_was_lost_is_alerted_though_the_next_day_is_unmeasured(tmp_path):
-    rows = [_spend(spend=0), _spend(model="openai/unknown-x", startTime=YESTERDAY + DAY)]
+    rows = [_spend(spend_usd=0), _spend(model="openai/unknown-x", started_at=YESTERDAY + DAY)]
     lost = dataclasses.replace(_store(rows, Recorder()), alert=_raise)
     settings = RouterProbeSettings.load(_settings(tmp_path))
     assert se.run(settings, lost, dry_run=False, now=NOW) == 2

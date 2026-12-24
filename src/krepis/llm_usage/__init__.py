@@ -1,1 +1,1 @@
-"""Daily LLM usage from the router spend log and trace table."""
+"""Daily LLM usage from the router's calls and the trace table."""

@@ -48,6 +48,11 @@ def _sql(name: str) -> str:
     return Path(__file__).with_name(name).read_text(encoding="utf-8")
 
 
+def create_table(cursor: Cursor, table: str) -> None:
+    schema, name = table.split(".")
+    cursor.execute(_sql("schema.sql").format(schema=schema, table=table, name=name))
+
+
 def sync(router: Connection, ours: Connection, table: str, run_id: str) -> Result:
     source, target = router.cursor(), ours.cursor()
 
@@ -56,8 +61,7 @@ def sync(router: Connection, ours: Connection, table: str, run_id: str) -> Resul
                        f"{table} WHERE request_id = id AND started_at = at AT TIME ZONE 'UTC')", ([*calls], [*calls.values()]))
         return [cast(str, row[0]) for row in target.fetchall()]
 
-    schema, name = table.split(".")
-    target.execute(_sql("schema.sql").format(schema=schema, table=table, name=name))
+    create_table(target, table)
     calls, seen, missing, sent = _sql("calls.sql"), Counter[date](), Counter[date](), 0
     source.execute(IDS.format(after=""), (BATCH,))
     while page := {cast(str, call): cast(datetime, at) for call, at in source.fetchall()}:
