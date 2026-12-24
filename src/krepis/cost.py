@@ -18,10 +18,11 @@ load the tables shipped with this package; :func:`load_pricing` and
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime, timezone
 from importlib import resources
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -224,6 +225,21 @@ class ToolFeeTable(BaseModel):
 _DEFAULT_PRICING_RESOURCE = "model_pricing.yaml"
 
 
+def _table_rows(raw: object, key: str, *, where: str) -> list[object]:
+    """Return the list under ``key`` of a loaded pricing YAML."""
+    if not isinstance(raw, dict) or key not in raw:
+        raise PriceTableLoadError(
+            f"{where}: expected top-level mapping with {key!r} key; "
+            f"got {type(cast('object', raw)).__name__}"
+        )
+    rows = cast("dict[object, object]", raw)[key]
+    if not isinstance(rows, list):
+        raise PriceTableLoadError(
+            f"{where}: {key!r} must be a list; got {type(rows).__name__}"
+        )
+    return cast("list[object]", rows)
+
+
 def load_default_pricing() -> PriceTable:
     """Load the price table shipped with this package.
 
@@ -234,20 +250,10 @@ def load_default_pricing() -> PriceTable:
     with resources.files("krepis").joinpath(
         _DEFAULT_PRICING_RESOURCE
     ).open() as fh:
-        raw: Any = yaml.safe_load(fh)
+        raw: object = yaml.safe_load(fh)
 
-    if not isinstance(raw, dict) or "cards" not in raw:
-        raise PriceTableLoadError(
-            f"Packaged {_DEFAULT_PRICING_RESOURCE}: expected top-level "
-            f"mapping with 'cards' key; got {type(raw).__name__}"
-        )
-    if not isinstance(raw["cards"], list):
-        raise PriceTableLoadError(
-            f"Packaged {_DEFAULT_PRICING_RESOURCE}: 'cards' must be a "
-            f"list; got {type(raw['cards']).__name__}"
-        )
-
-    cards = [PriceCard.model_validate(entry) for entry in raw["cards"]]
+    rows = _table_rows(raw, "cards", where=f"Packaged {_DEFAULT_PRICING_RESOURCE}")
+    cards = [PriceCard.model_validate(row) for row in rows]
     return PriceTable(cards=cards)
 
 
@@ -259,20 +265,10 @@ def load_default_tool_fees() -> ToolFeeTable:
     with resources.files("krepis").joinpath(
         _DEFAULT_PRICING_RESOURCE
     ).open() as fh:
-        raw: Any = yaml.safe_load(fh)
+        raw: object = yaml.safe_load(fh)
 
-    if not isinstance(raw, dict) or "tool_fees" not in raw:
-        raise PriceTableLoadError(
-            f"Packaged {_DEFAULT_PRICING_RESOURCE}: expected top-level "
-            f"mapping with 'tool_fees' key; got {type(raw).__name__}"
-        )
-    if not isinstance(raw["tool_fees"], list):
-        raise PriceTableLoadError(
-            f"Packaged {_DEFAULT_PRICING_RESOURCE}: 'tool_fees' must be a "
-            f"list; got {type(raw['tool_fees']).__name__}"
-        )
-
-    fees = [ToolFee.model_validate(entry) for entry in raw["tool_fees"]]
+    rows = _table_rows(raw, "tool_fees", where=f"Packaged {_DEFAULT_PRICING_RESOURCE}")
+    fees = [ToolFee.model_validate(row) for row in rows]
     return ToolFeeTable(fees=fees)
 
 
@@ -297,20 +293,10 @@ def load_tool_fees(path: Path | str) -> ToolFeeTable:
         raise FileNotFoundError(f"pricing YAML not found at {path}")
 
     with path.open() as fh:
-        raw: Any = yaml.safe_load(fh)
+        raw: object = yaml.safe_load(fh)
 
-    if not isinstance(raw, dict) or "tool_fees" not in raw:
-        raise PriceTableLoadError(
-            f"{path}: expected top-level mapping with 'tool_fees' key; "
-            f"got {type(raw).__name__}"
-        )
-    if not isinstance(raw["tool_fees"], list):
-        raise PriceTableLoadError(
-            f"{path}: 'tool_fees' must be a list; got "
-            f"{type(raw['tool_fees']).__name__}"
-        )
-
-    fees = [ToolFee.model_validate(entry) for entry in raw["tool_fees"]]
+    rows = _table_rows(raw, "tool_fees", where=str(path))
+    fees = [ToolFee.model_validate(row) for row in rows]
     return ToolFeeTable(fees=fees)
 
 
@@ -336,19 +322,10 @@ def load_pricing(path: Path | str) -> PriceTable:
         raise FileNotFoundError(f"model_pricing.yaml not found at {path}")
 
     with path.open() as fh:
-        raw: Any = yaml.safe_load(fh)
+        raw: object = yaml.safe_load(fh)
 
-    if not isinstance(raw, dict) or "cards" not in raw:
-        raise PriceTableLoadError(
-            f"{path}: expected top-level mapping with 'cards' key; "
-            f"got {type(raw).__name__}"
-        )
-    if not isinstance(raw["cards"], list):
-        raise PriceTableLoadError(
-            f"{path}: 'cards' must be a list; got {type(raw['cards']).__name__}"
-        )
-
-    cards = [PriceCard.model_validate(entry) for entry in raw["cards"]]
+    rows = _table_rows(raw, "cards", where=str(path))
+    cards = [PriceCard.model_validate(row) for row in rows]
     return PriceTable(cards=cards)
 
 
@@ -564,8 +541,8 @@ def record_anthropic_call(
     pricing: PriceTable | None = None,
     tool_fees: ToolFeeTable | None = None,
     at: datetime | date | None = None,
-    extra_fields: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    extra_fields: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Return a flat, priced, JSON-ready record of one Anthropic ``Message``.
 
     Does no I/O; the caller writes the record. :func:`record_llm_call` does the
@@ -583,7 +560,7 @@ def record_anthropic_call(
     fees = tool_fees if tool_fees is not None else load_default_tool_fees()
     recompute_cost(metadata, table, tool_fee_table=fees, at=at)
 
-    record: dict[str, Any] = {
+    record: dict[str, object] = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "model": metadata.model_name,
         "input_tokens": metadata.input_tokens,
@@ -633,8 +610,22 @@ class _OpenAICompletionLike(Protocol):
     usage: _OpenAIUsageLike | None
 
 
+@runtime_checkable
+class _Number(Protocol):
+    def __int__(self) -> int: ...
+
+    def __float__(self) -> float: ...
+
+
+def _number(value: object) -> str | _Number:
+    """Return ``value`` if ``int()`` and ``float()`` take it, else raise ``TypeError``."""
+    if isinstance(value, (str, _Number)):
+        return value
+    raise TypeError(f"not a number: {type(value).__name__}")
+
+
 def metadata_from_claude_code_result(
-    result: dict[str, Any],
+    result: Mapping[str, object],
     *,
     model_name: str,
     provider: str,
@@ -653,21 +644,26 @@ def metadata_from_claude_code_result(
     figure is wrong for another provider's model and notional on a subscription.
     Set ``trust_reported_cost=True`` only for Anthropic on a pay-per-token key.
     """
-    usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+    # The result is parsed JSON, so the keys of an object in it are strings.
+    reported = result.get("usage")
+    usage: Mapping[str, object] = (
+        cast("dict[str, object]", reported) if isinstance(reported, dict) else {}
+    )
 
     per_model = result.get("modelUsage")
     if isinstance(per_model, dict) and per_model:
         totals: dict[str, int] = {}
-        for entry in per_model.values():
+        for entry in cast("dict[str, object]", per_model).values():
             if not isinstance(entry, dict):
                 continue
+            counts = cast("dict[str, object]", entry)
             for field in (
                 "input_tokens",
                 "output_tokens",
                 "cache_creation_input_tokens",
                 "cache_read_input_tokens",
             ):
-                totals[field] = totals.get(field, 0) + int(entry.get(field) or 0)
+                totals[field] = totals.get(field, 0) + int(_number(counts.get(field) or 0))
         if totals:
             usage = totals
 
@@ -676,14 +672,14 @@ def metadata_from_claude_code_result(
     return ModelMetadata(
         model_name=model_name,
         provider=provider,
-        input_tokens=int(usage.get("input_tokens") or 0),
-        output_tokens=int(usage.get("output_tokens") or 0),
-        cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0),
-        cache_create_tokens=int(usage.get("cache_creation_input_tokens") or 0),
+        input_tokens=int(_number(usage.get("input_tokens") or 0)),
+        output_tokens=int(_number(usage.get("output_tokens") or 0)),
+        cache_read_tokens=int(_number(usage.get("cache_read_input_tokens") or 0)),
+        cache_create_tokens=int(_number(usage.get("cache_creation_input_tokens") or 0)),
         # prompt_cache_miss_tokens stays 0 ("not reported"): the CLI does not
         # give a miss count.
         provider_reported_cost_usd=(
-            float(reported_cost) if reported_cost is not None else None
+            float(_number(reported_cost)) if reported_cost is not None else None
         ),
     )
 
@@ -722,7 +718,10 @@ def metadata_from_openai_completion(
         # A part of ``output_tokens``, never an addition to it: do not price it
         # separately. A proxied provider can deliver the details as a dict.
         reasoning_tokens=(
-            int(completion_details.get("reasoning_tokens", 0) or 0)
+            int(_number(
+                cast("dict[str, object]", completion_details).get("reasoning_tokens")
+                or 0
+            ))
             if isinstance(completion_details, dict)
             else int(getattr(completion_details, "reasoning_tokens", 0) or 0)
             if completion_details is not None
@@ -738,15 +737,15 @@ def metadata_from_openai_completion(
 # ── Records for any provider ──────────────────────────────────────────────
 
 
-def _metadata_from_llm_result(result: Any, *, model_name: str | None) -> ModelMetadata:
+def _metadata_from_llm_result(result: object, *, model_name: str | None) -> ModelMetadata:
     """Map a :class:`krepis.llm.LLMResult` onto a :class:`ModelMetadata`.
 
     Reads attributes only, so that this module does not import :mod:`krepis.llm`.
     """
-    u = result.usage
+    u = getattr(result, "usage")
     return ModelMetadata(
-        model_name=model_name if model_name is not None else result.model,
-        provider=result.provider,
+        model_name=model_name if model_name is not None else getattr(result, "model"),
+        provider=getattr(result, "provider"),
         input_tokens=u.input_tokens,
         output_tokens=u.output_tokens,
         cache_read_tokens=u.cache_read_tokens,
@@ -770,7 +769,7 @@ def _metadata_from_llm_result(result: Any, *, model_name: str | None) -> ModelMe
 COST_RECORD_SCHEMA_VERSION = 1
 
 
-def _apply_contract_columns(record: "dict[str, Any]") -> "dict[str, Any]":
+def _apply_contract_columns(record: "dict[str, object]") -> "dict[str, object]":
     """Add ``schema_version``, ``model_name`` and ``agent_id`` in place.
 
     The last two are aliases of ``model`` and ``callsite_id``, which readers of
@@ -786,15 +785,15 @@ def _apply_contract_columns(record: "dict[str, Any]") -> "dict[str, Any]":
 
 
 def record_llm_call(
-    result_or_msg: Any,
+    result_or_msg: object,
     *,
     provider: str | None = None,
     model_name: str | None = None,
     pricing: PriceTable | None = None,
     tool_fees: ToolFeeTable | None = None,
     at: datetime | date | None = None,
-    extra_fields: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    extra_fields: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Return a flat, priced, JSON-ready record of one LLM response.
 
     Accepts a :class:`krepis.llm.LLMResult` (preferred), an OpenAI-compatible
@@ -817,37 +816,39 @@ def record_llm_call(
         metadata = _metadata_from_llm_result(result_or_msg, model_name=model_name)
     elif hasattr(result_or_msg, "choices"):
         metadata = metadata_from_openai_completion(
-            result_or_msg,
+            cast("_OpenAICompletionLike", result_or_msg),  # it has ``choices``
             model_name=model_name,
             provider=provider if provider is not None else "openai",
         )
     else:
+        # The only documented shape left; another one fails on its first attribute.
         metadata = metadata_from_anthropic_message(
-            result_or_msg, model_name=model_name
+            cast("_AnthropicMessageLike", result_or_msg), model_name=model_name
         )
     if provider is not None:
         metadata.provider = provider
 
+    cost_usd: float | None
     # Unknown usage is never 0. This comes first because a cost reported from the
     # same incomplete usage is no better than a computed one.
     if usage_unreported(getattr(result_or_msg, "usage", None)):
-        metadata.cost_usd = None
+        cost_usd = None
         cost_source = "usage_unreported"
     elif metadata.provider_reported_cost_usd is not None:
-        metadata.cost_usd = metadata.provider_reported_cost_usd
+        cost_usd = metadata.provider_reported_cost_usd
         cost_source = "provider_reported"
     else:
         table = pricing if pricing is not None else load_default_pricing()
         fees = tool_fees if tool_fees is not None else load_default_tool_fees()
         try:
-            recompute_cost(metadata, table, tool_fee_table=fees, at=at)
+            cost_usd = recompute_cost(metadata, table, tool_fee_table=fees, at=at)
             cost_source = "price_card"
         except PriceCardLookupError:
             # Keep the row: its token counts do not depend on a price.
-            metadata.cost_usd = None
+            cost_usd = None
             cost_source = "unpriced"
 
-    record: dict[str, Any] = {
+    record: dict[str, object] = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "provider": metadata.provider,
         "model": metadata.model_name,
@@ -864,7 +865,7 @@ def record_llm_call(
         "addressed_registry_id": metadata.addressed_registry_id,
         "web_search_requests": metadata.web_search_requests,
         "web_fetch_requests": metadata.web_fetch_requests,
-        "cost_usd": metadata.cost_usd,
+        "cost_usd": cost_usd,
         "cost_source": cost_source,
     }
     if cost_source == "usage_unreported":
@@ -899,7 +900,19 @@ class LivePrimary(BaseModel):
         )
 
 
-def live_group_primaries(registry: Any) -> "list[LivePrimary]":
+class _RegistryLike(Protocol):
+    """The parts of :class:`krepis.model_registry.ModelRegistry` read here."""
+
+    @property
+    def groups(self) -> Iterable[str]: ...
+
+    @property
+    def models(self) -> Mapping[str, Mapping[str, object]]: ...
+
+    def live_group_ids(self, group: str, /) -> Sequence[str]: ...
+
+
+def live_group_primaries(registry: _RegistryLike) -> "list[LivePrimary]":
     """Return the primary of every live group, without chaos-probe groups.
 
     A ``chaos_probe: true`` entry is a fault-injection target that never bills.
@@ -914,17 +927,19 @@ def live_group_primaries(registry: Any) -> "list[LivePrimary]":
         if entry.get("chaos_probe") is True:
             continue
         out.append(
-            LivePrimary(
-                group=group,
-                model_id=primary_id,
-                api_model_name=entry.get("model") or primary_id,
+            LivePrimary.model_validate(
+                {
+                    "group": group,
+                    "model_id": primary_id,
+                    "api_model_name": entry.get("model") or primary_id,
+                }
             )
         )
     return out
 
 
 def unpriced_live_primaries(
-    registry: Any,
+    registry: _RegistryLike,
     pricing: "PriceTable | None" = None,
     when: "datetime | None" = None,
 ) -> "list[LivePrimary]":
