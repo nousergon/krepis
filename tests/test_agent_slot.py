@@ -1026,6 +1026,23 @@ ANALYZED = ("  Original form: Mon..Fri 13:00 UTC\nNormalized form: Mon..Fri *-*-
             "    Next elapse: Thu 2026-12-24 13:00:00 UTC\n       From now: 11h left\n"
             + "".join(f"   Iteration #{n}: Mon 2027-01-{n:02d} 13:00:00 UTC\n       From now: {n} days left\n"
                       for n in range(2, 9)))
+#: The same under systemd 252 (Amazon Linux 2023), which labels later starts "Iter. #N:"
+#: (src/analyze/analyze-calendar.c at v252).
+ANALYZED_252 = ANALYZED.replace("   Iteration #", "       Iter. #")
+
+
+def test_job_calendar_reads_systemd_252_output_as_well_as_255():
+    from krepis.agent_slot import job
+
+    def command_for(analyzed, code=0):
+        return lambda argv, *, timeout: subprocess.CompletedProcess(argv, code, analyzed, "")
+    for analyzed in (ANALYZED, ANALYZED_252):
+        assert job.calendar_refusal(command_for(analyzed), "Mon..Fri 13:00 UTC") is None
+        assert job.starts(command_for(analyzed), "Mon..Fri 13:00 UTC", 8)[-1].day == 8
+    # Output it cannot read is named as such, never as systemd's refusal.
+    unread = ANALYZED.replace("Iteration #", "Iteración #")
+    assert job.calendar_refusal(command_for(unread), "x") == "job calendar shows 1 of 8 starts"
+    assert job.calendar_refusal(command_for("", 1), "9am") == "job calendar refused by systemd (exit 1)"
 
 
 def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_release(
@@ -1155,7 +1172,7 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
                          "--config", deployment.config_target, "--job", "report", "--run-id", "report-2026-12-24"]
     assert published == [{"cadence_minutes": 1440, "status": "ok"}]
     # Release staging refuses what systemd refuses, and two starts on one UTC date (one run id).
-    assert job.calendar_refusal(command_for("")[1], "9am") == "job calendar refused by systemd"
+    assert job.calendar_refusal(command_for("")[1], "9am") == "job calendar refused by systemd (exit 1)"
     twice = ANALYZED.replace("Iteration #2: Mon 2027-01-02", "Iteration #2: Thu 2026-12-24")
     assert job.calendar_refusal(command_for(twice)[1], "x") == "job calendar starts more than once on one UTC date"
     # A failed or killed run pages and publishes under the same check.

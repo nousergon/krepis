@@ -32,8 +32,9 @@ if TYPE_CHECKING:
 EXEC_TIMEOUT_S = 5 * 60
 #: The cadence a failure envelope claims: the job's next start is unknown to the stop hook.
 FAILED_CADENCE_MINUTES = 24 * 60
-#: One start in `systemd-analyze calendar` output under TZ=UTC: "Next elapse:" or "Iteration #N:".
-START_LINE = re.compile(r"\s*(?:Next elapse|Iteration #\d+): \w{3} (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC")
+#: One start in `systemd-analyze calendar` output under TZ=UTC: "Next elapse:", then "Iteration #N:"
+#: from systemd 253 on, or "Iter. #N:" before it (252 is Amazon Linux 2023's). The output has no JSON form.
+START_LINE = re.compile(r"\s*(?:Next elapse|Iteration #\d+|Iter\. #\d+): \w{3} (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC")
 #: Starts checked for two on one UTC date, which share a run id: the run id makes a job at most daily.
 CHECKED_STARTS = 8
 
@@ -78,23 +79,33 @@ WantedBy=timers.target
 """
 
 
-def starts(command: Runner, calendar: str, count: int) -> list[datetime] | None:
-    """The calendar's next `count` starts in UTC, as systemd computes them, or None when systemd
-    refuses the calendar. `systemd-analyze calendar` is the parser `OnCalendar=` itself uses."""
+def analyze(command: Runner, calendar: str, count: int) -> tuple[int, list[datetime]]:
+    """systemd-analyze's exit code and the starts read from its output, in UTC: `systemd-analyze
+    calendar` is the parser `OnCalendar=` itself uses."""
     shown = command(["env", "TZ=UTC", "LC_ALL=C", "systemd-analyze", "calendar", f"--iterations={count}", calendar],
                     timeout=60)
     found = [datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
              for match in map(START_LINE.fullmatch, shown.stdout.splitlines()) if match]
-    return found[:count] if shown.returncode == 0 and len(found) >= count else None
+    return shown.returncode, found
+
+
+def starts(command: Runner, calendar: str, count: int) -> list[datetime] | None:
+    """The calendar's next `count` starts in UTC, or None when systemd refuses the calendar or its
+    output shows fewer starts."""
+    code, found = analyze(command, calendar, count)
+    return found[:count] if code == 0 and len(found) >= count else None
 
 
 def calendar_refusal(command: Runner, calendar: str) -> str | None:
-    """Why a job calendar cannot be installed: systemd refuses it, or two starts share a UTC date
-    (the second would reuse the first's run id and post nothing)."""
-    found = starts(command, calendar, CHECKED_STARTS)
-    if found is None:
-        return "job calendar refused by systemd"
-    if len({start.date() for start in found}) != len(found):
+    """Why a job calendar cannot be installed: systemd refuses it, its output shows fewer starts than
+    asked for (a calendar that ends, or output this module cannot read), or two starts share a UTC
+    date (the second would reuse the first's run id and post nothing)."""
+    code, found = analyze(command, calendar, CHECKED_STARTS)
+    if code != 0:
+        return f"job calendar refused by systemd (exit {code})"
+    if len(found) < CHECKED_STARTS:
+        return f"job calendar shows {len(found)} of {CHECKED_STARTS} starts"
+    if len({start.date() for start in found[:CHECKED_STARTS]}) != CHECKED_STARTS:
         return "job calendar starts more than once on one UTC date"
     return None
 
