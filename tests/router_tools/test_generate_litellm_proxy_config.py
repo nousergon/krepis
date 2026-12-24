@@ -199,7 +199,7 @@ def test_unavailable_primary_does_not_become_the_group_alias(tmp_path):
 
 
 def test_live_registry_emits_no_unavailable_models():
-    """The four members marked unavailable on 2026-08-09 stay unreachable"""
+    """Members marked unavailable stay unreachable"""
     cfg = g.generate(REGISTRY_PATH)
     doc = yaml.safe_load(REGISTRY_PATH.read_text())
     unavailable = {m["id"] for m in doc["models"] if m.get("status") == "unavailable"}

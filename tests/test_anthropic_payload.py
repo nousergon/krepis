@@ -1,12 +1,8 @@
 """
 Unit tests for ``krepis.anthropic_payload``.
 
-Pins the institutional-chokepoint contract for raw-Anthropic-SDK
-payload construction. Surfaced as a lib lift after the 2026-05-26
-morning-signal incident where the historical
-``{role: "assistant", content: prefill}`` opener-pin was combined with
-the ``web_search_20250305`` server tool, producing two consecutive
-silent HTTP 400 cron-firing failures before the operator noticed.
+The API rejects a request that combines a server tool with a trailing
+assistant message (a prefill) with HTTP 400.
 
 * Validator MUST raise on (server-tool + trailing assistant message)
   for every server-tool prefix in ``SERVER_TOOL_PREFIXES``.
@@ -16,10 +12,7 @@ silent HTTP 400 cron-firing failures before the operator noticed.
   optional tools, in the exact shape ``messages.create()`` expects.
 * ``build_web_search_tool`` MUST default to
   :data:`DEFAULT_WEB_SEARCH_MAX_USES` so consumers can't silently lose
-  the runaway-cost cap.
-
-See ``[[feedback_no_silent_fails]]`` + the alpha-engine SOTA
-sub-sub-rule (second-adoption signal → lift to lib).
+  the cap on runaway cost.
 """
 
 from __future__ import annotations
@@ -52,10 +45,9 @@ from krepis.anthropic_payload import (
     ],
 )
 def test_validate_rejects_server_tool_with_trailing_assistant(tool_type):
-    """The 2026-05-26 regression class: any server-side tool combined
-    with a trailing assistant message (prefill) returns HTTP 400. The
-    validator catches it at the producer site so the failure can never
-    reach a 5 AM cron firing."""
+    """Any server-side tool combined with a trailing assistant message
+    (prefill) returns HTTP 400. The validator catches it before the request
+    is sent."""
     payload = {
         "model": "claude-sonnet-4-5",
         "max_tokens": 100,
@@ -233,8 +225,8 @@ def test_build_messages_payload_extra_kwargs_pass_through():
 def test_build_messages_payload_validates_extra_that_breaks_invariant():
     """Validation runs AFTER the extra-merge so an ``extra`` dict that
     smuggles in an assistant prefill alongside a server tool still
-    trips the invariant. This is the load-bearing guarantee — callers
-    cannot bypass the chokepoint by routing fields through ``extra``."""
+    trips the invariant. Callers cannot bypass it by routing fields
+    through ``extra``."""
     with pytest.raises(PayloadInvariantError):
         build_messages_payload(
             model="claude-sonnet-4-5",
@@ -252,9 +244,7 @@ def test_build_messages_payload_validates_extra_that_breaks_invariant():
 
 
 def test_build_messages_payload_morning_signal_replication():
-    """The exact production shape used by morning-signal post-fix.
-    Pins the canonical raw-SDK consumer pattern so a future repo
-    landing on this lib module gets a working template."""
+    """The full request shape of a raw-SDK consumer."""
     opener = "Welcome to Morning Signal."
     payload = build_messages_payload(
         model="claude-sonnet-4-5",
@@ -269,7 +259,7 @@ def test_build_messages_payload_morning_signal_replication():
         tools=[build_web_search_tool(max_uses=20)],
     )
     # Validator already ran inside build_messages_payload — assert the
-    # shape matches what messages.create() expects post-fix.
+    # shape matches what messages.create() expects.
     assert payload["system"][0]["cache_control"] == {"type": "ephemeral"}
     assert payload["tools"][0]["max_uses"] == 20
     assert len(payload["messages"]) == 1  # no assistant prefill
@@ -296,9 +286,8 @@ def _custom_tool_spec():
 
 
 def test_build_batches_request_params_judge_shape():
-    """Replicates the alpha-engine-research judge call shape: no system
-    prompt, custom tool, forced tool_choice, no caching. Locks the
-    minimal viable Batches request envelope the judge actually ships."""
+    """The request shape of a batch judge call: no system prompt, custom
+    tool, forced tool_choice, no caching."""
     req = build_batches_request_params(
         custom_id="judge-abc-123",
         model="claude-haiku-4-5",
@@ -392,7 +381,7 @@ def test_build_batches_request_params_extra_merges_into_params():
     assert req["params"]["metadata"] == {"user_id": "judge-v3"}
 
 
-# ── 4-breakpoint ceiling (G3, §3.7) ──────────────────────────────────────────
+# ── 4-breakpoint ceiling ─────────────────────────────────────────────────────
 
 
 class TestCountCacheBreakpoints:
@@ -519,16 +508,13 @@ class TestValidate4BreakpointCeiling:
         assert MAX_CACHE_BREAKPOINTS == 4
 
 
-# ── 20-block lookback (G3, §3.7) ──────────────────────────────────────────────
+# ── 20-block lookback ────────────────────────────────────────────────────────
 
 
 class TestEnsureMessageBreakpointSpacing:
-    """``ensure_message_breakpoint_spacing`` — intermediate breakpoint
-    placement in multi-turn messages.
-
-    Both unenforced G3 rules are M1-only, and the fleet currently runs
-    zero active M1 models. These tests verify the logic is correct so
-    it fires when needed, and that the no-op path (M2/M4) is inert.
+    """``ensure_message_breakpoint_spacing``: intermediate breakpoint
+    placement in multi-turn messages, for models with explicit breakpoints. It
+    does nothing for the others.
     """
 
     def test_noop_when_supports_explicit_breakpoints_false(self):

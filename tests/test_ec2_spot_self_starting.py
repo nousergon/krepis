@@ -1,11 +1,9 @@
-"""Idempotent, self-starting launches (alpha-engine-config-I11597).
+"""Idempotent, self-starting launches.
 
-The incident these pin (alpha-engine-config-I11532, 2026-09-23): a dispatcher
-Lambda launched a box, was killed while waiting for SSM, and its async retry
-found a running box that never received its job. A self-starting box carries
-its job in user-data, so the only step left is RunInstances, and these tests
-pin that step as replay-safe: the same idempotency key never produces a second
-instance, whichever path the replay takes.
+A self-starting box carries its job in user-data, so the only step is
+RunInstances. These tests pin that step as replay-safe: the same idempotency
+key never produces a second instance, whichever path the replay takes. A
+dispatcher that is killed after the launch can then simply be retried.
 
 ``_FakeEc2`` implements the two EC2 behaviours the design rests on, rather than
 a MagicMock that would accept any call:
@@ -360,8 +358,8 @@ class TestSelfStartingLaunch:
         assert ec2.run_calls == []
 
     def test_provenance_vocabulary_matches_the_shared_contract(self):
-        """Same strings nousergon_lib.spot_dispatch writes (I5727): a
-        self-starting launch must be countable in the same terms."""
+        """Same strings nousergon_lib.spot_dispatch writes: a self-starting
+        launch must be countable in the same terms."""
         assert ec2_spot.LAUNCH_MARKET_TAG == "LaunchMarket"
         assert ec2_spot.LAUNCH_REASON_TAG == "LaunchReason"
         assert {

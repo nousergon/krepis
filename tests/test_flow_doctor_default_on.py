@@ -74,13 +74,12 @@ def test_default_on_activates_with_yaml_when_deployed_and_allowed_in_tests(
 
 
 def test_default_on_stays_off_in_a_dev_shell_even_with_yaml(monkeypatch, tmp_path):
-    """alpha-engine-config-I8196: a laptop dev shell must NOT page by default.
+    """A dev shell must NOT page by default.
 
-    Not deployed, no explicit FLOW_DOCTOR_ENABLED — a yaml alone used to be
-    sufficient to activate (every alpha-engine repo ships one), which let a
-    plain diagnostic run in a worktree dispatch a real SES email, GitHub
-    issue and Telegram page. The yaml is now the deployed-runtime opt-in
-    only; a dev shell needs FLOW_DOCTOR_ENABLED=1 explicitly.
+    Not deployed, no explicit FLOW_DOCTOR_ENABLED: the yaml is an opt-in for
+    deployed runtimes only. Otherwise a plain diagnostic run in a checkout
+    would send a real email, GitHub issue and Telegram page. A dev shell needs
+    FLOW_DOCTOR_ENABLED=1.
     """
     monkeypatch.setenv("FLOW_DOCTOR_ALLOW_IN_TESTS", "1")  # bypass the pytest guard
     fake = _fake_fd_module()
@@ -114,8 +113,7 @@ def test_kill_switch_overrides_everything(monkeypatch, tmp_path):
 def test_should_activate_precedence():
     assert _flow_doctor_should_activate("x.yaml") is False  # pytest guard, no opt-in
     with mock.patch.dict("os.environ", {"FLOW_DOCTOR_ALLOW_IN_TESTS": "1"}):
-        # Not deployed -> case 4 requires _is_deployed() too (I8196): a dev
-        # shell does not activate on the yaml's mere presence.
+        # Not deployed: the yaml's mere presence does not activate.
         assert _flow_doctor_should_activate("x.yaml") is False
         assert _flow_doctor_should_activate(None) is False  # no yaml
     with mock.patch.dict(
@@ -132,17 +130,16 @@ def test_should_activate_precedence():
 
 def test_collection_time_import_suppressed_without_pytest_env(monkeypatch):
     """Entrypoints call setup_logging at module top, which under pytest runs at
-    COLLECTION time — before the runner sets PYTEST_CURRENT_TEST. The
-    ``"pytest" in sys.modules`` check must close that gap (2026-06-11: an
-    alpha-engine-data test run leaked real alert emails + GitHub issues for
-    synthetic fixture tickers through exactly this import-time window)."""
+    COLLECTION time, before the runner sets PYTEST_CURRENT_TEST. The
+    ``"pytest" in sys.modules`` check closes that gap; without it a test run
+    could send real alerts."""
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     # pytest is necessarily importable-and-imported while this suite runs,
     # so sys.modules alone must suppress the default-on path.
     assert _flow_doctor_should_activate("x.yaml") is False
     monkeypatch.setenv("FLOW_DOCTOR_ALLOW_IN_TESTS", "1")
-    # Bypassing the pytest guard alone is not enough post-I8196 — case 4 also
-    # requires _is_deployed().
+    # Bypassing the pytest guard alone is not enough: activation from the yaml
+    # also requires _is_deployed().
     assert _flow_doctor_should_activate("x.yaml") is False
     monkeypatch.setenv("ALPHA_ENGINE_DEPLOYED", "1")
     assert _flow_doctor_should_activate("x.yaml") is True
@@ -162,24 +159,18 @@ def test_is_deployed_detection(monkeypatch):
 
 def test_dev_shell_missing_package_never_crashes(monkeypatch, tmp_path):
     """A dev shell (not deployed, no explicit opt-in) must NEVER crash a
-    developer over a missing extra — post-I8196 it doesn't even attempt
-    activation (case 4 requires _is_deployed()), which is the stronger
-    guarantee: no activation attempt at all, not just a graceful one."""
+    developer over a missing extra: it doesn't even attempt activation."""
     monkeypatch.setenv("FLOW_DOCTOR_ALLOW_IN_TESTS", "1")  # bypass the pytest guard only
     with mock.patch.dict("sys.modules", {"flow_doctor": None}):
         setup_logging("test", flow_doctor_yaml=_yaml(tmp_path))  # no raise
     assert get_flow_doctor() is None
 
 
-# NOTE: there is no longer a reachable (activates AND non-strict) state.
-# Activation now requires either _is_deployed() (case 4, -> strict=True
-# because _attach_flow_doctor computes strict = _is_deployed() or explicit
-# FLOW_DOCTOR_ENABLED=="1") or an explicit FLOW_DOCTOR_ENABLED=1 (case 2,
-# which itself forces strict=True). The graceful/non-strict degrade branch in
-# _attach_flow_doctor is therefore unreachable via default-on post-I8196 by
-# design — see test_deployed_missing_package_fails_loud below for the
-# strict-on-deploy coverage, and test_dev_shell_missing_package_never_crashes
-# above for the (never even attempts activation) dev-shell guarantee.
+# NOTE: there is no reachable (activates AND non-strict) state. Activation
+# requires _is_deployed() or FLOW_DOCTOR_ENABLED=1, and each of them makes
+# _attach_flow_doctor strict. See test_deployed_missing_package_fails_loud
+# below for the deployed case and test_dev_shell_missing_package_never_crashes
+# above for the dev shell.
 
 
 def test_deployed_missing_package_fails_loud(monkeypatch, tmp_path):

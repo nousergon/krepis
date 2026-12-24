@@ -1,10 +1,9 @@
-"""Tests for scripts/autobump.py — the merge-time version writer (config-I2716).
+"""Tests for scripts/autobump.py, the merge-time version writer.
 
-The bump script is the ONLY routine writer of the version lines; a defect
-here mis-versions a PyPI release (unrecoverable — PyPI forbids re-uploading
-a version number). Covers: happy-path patch bump in both files, lockstep
-violation fail-loud, malformed/duplicate version-line fail-loud, and that
-the regexes match the REAL repo files.
+The bump script is the ONLY routine writer of the version lines, and PyPI
+never accepts the same version number twice. Covers: happy-path patch bump in
+both files, failure when the files disagree, failure on a malformed or
+duplicate version line, and that the regexes match the REAL repo files.
 """
 
 from __future__ import annotations
@@ -81,9 +80,8 @@ def test_regexes_match_real_repo_files() -> None:
 
 
 def test_the_bumper_targets_this_package_not_the_reference_repo(tmp_path):
-    """Copied from nousergon-lib (alpha-engine-config-I7197). A copy that still
-    writes `src/nousergon_lib/__init__.py` would bump nothing here and the
-    workflow would push an empty commit forever."""
+    """A script that writes another package's path would bump nothing here,
+    and the workflow would push an empty commit forever."""
     import scripts.autobump as ab  # noqa: PLC0415
 
     assert ab.INIT == Path("src/krepis/__init__.py")

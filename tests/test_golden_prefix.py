@@ -1,21 +1,18 @@
 """Golden-prefix test: verify prompt assembly is byte-identical across processes.
 
-G4 conformance gate from ``prompt-caching-policy.md`` §7 — prefix determinism
-enforcement for §3.3 (the ~entirety of M2 caching, since all 13 active M2
-models have no ``cache_control`` marker discipline to get wrong).
+Providers that cache by prefix only hit when the prefix bytes are the same.
 
 The test builds a representative prompt using the **real** ``krepis``
 prompt-assembly path in **two separate subprocesses** (not two calls in one
 process) with different ``PYTHONHASHSEED`` values, then asserts the rendered
 prefix bytes are identical. An in-process comparison cannot catch
-``PYTHONHASHSEED``-dependent set/dict iteration, which is exactly the class
-§3.3 names as the primary nondeterminism vector.
+``PYTHONHASHSEED``-dependent set/dict iteration.
 
 Each subprocess exercises the real :func:`krepis.anthropic_payload.build_messages_payload`
 path, serializes the result deterministically, and prints a SHA-256 digest.
 The parent process compares digests across seeds.
 
-Hazards covered (per policy §3.3):
+Hazards covered:
 - Unsorted mapping keys -> ``json.dumps(sort_keys=True)`` renders them sorted
 - Float repr drift -> JSON float serialization is deterministic on CPython
 - Set iteration -> different ``PYTHONHASHSEED`` changes set iteration order
@@ -32,8 +29,6 @@ import textwrap
 # ── subprocess payload assembly code ─────────────────────────────────────
 # This MUST use the REAL krepis prompt-assembly path.  A reimplementation
 # in the test would pass forever while the shipping assembler drifts.
-# `build_messages_payload` and `build_web_search_tool` are the production
-# entry points consumed by morning-signal and crucible-research.
 #
 # NOTE: this is a plain (non-f) string, so dict/set braces are single.
 # The entire code block is dedented at call time via textwrap.dedent().
@@ -140,7 +135,7 @@ def _run_subprocess(seed: str) -> tuple[str, str]:
 
 
 class TestGoldenPrefix:
-    """G4 prefix-determinism conformance tests."""
+    """Prefix-determinism conformance tests."""
 
     def test_golden_prefix_matches_across_hash_seeds(self):
         """Building the same prompt in two subprocesses with different
@@ -173,9 +168,7 @@ class TestGoldenPrefix:
 
     # ── adversarial: test fails when determinism is deliberately broken ──
     # These verify the test harness itself is sensitive to the hazards it
-    # claims to catch.  A golden-prefix test that has only ever been seen
-    # passing green proves nothing (see bugclass alpha-engine-I260727:
-    # record_asserts_action_that_never_happened).
+    # claims to catch.
 
     def test_detects_unsorted_tool_order(self):
         """The test MUST detect when tool definitions are supplied in

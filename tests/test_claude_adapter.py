@@ -92,7 +92,7 @@ def test_usage_limit_is_reported_as_its_marker_only(tmp_path):
 
 def test_the_cli_s_informational_events_do_not_refuse_a_clean_turn(tmp_path):
     """The event sequence Claude Code 2.1.337 writes for one tool-free print turn
-    (types and order as measured 2026-12-08; payloads trimmed)."""
+    (types and order as measured; payloads trimmed)."""
     program = lines(
         {"type": "active_goal", "session_id": SESSION, "value": None},
         {"type": "autocompact_state", "session_id": SESSION, "value": None},
@@ -110,8 +110,8 @@ def test_the_cli_s_informational_events_do_not_refuse_a_clean_turn(tmp_path):
 
 
 def test_a_turn_that_thinks_is_not_refused_for_its_thinking_progress_frames(tmp_path):
-    """A turn whose model thinks writes `system/thinking_tokens` frames before the answer;
-    refusing them failed Gen's first answer that thought (2026-12-08T22:28Z)."""
+    """A turn whose model thinks writes `system/thinking_tokens` frames before the
+    answer; they must not refuse the turn."""
     program = lines(
         {"type": "system", "subtype": "init", "session_id": SESSION},
         {"type": "system", "subtype": "thinking_tokens", "session_id": SESSION, "tokens": 120},

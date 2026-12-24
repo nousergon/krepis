@@ -4,7 +4,7 @@ Unit tests for ``krepis.email_sender``.
 Locks the email-send contract: secret resolution + argument override,
 recipient parsing, Gmail-SMTP primary vs SES fallback selection, html
 multipart shape, fire-and-forget failure handling (no exception ever
-propagates to the caller), and the dedup gate (config#2291).
+propagates to the caller), and the dedup gate.
 """
 
 from __future__ import annotations
@@ -184,11 +184,10 @@ class TestSesFallback:
             assert es.send_email("s", "b") is False
 
 
-# ── send_email — dedup gate (config#2291) ───────────────────────────────────
+# ── send_email — dedup gate ─────────────────────────────────────────────────
 #
-# Mirrors krepis.alerts' dedup tests (TestPublishWithDedup) against the
-# shared krepis._dedup mechanism, exercised here through email_sender's
-# own marker namespace (EMAIL_DEDUP_MARKER_PREFIX).
+# The shared krepis._dedup mechanism, exercised through email_sender's own
+# marker namespace (EMAIL_DEDUP_MARKER_PREFIX).
 
 
 @pytest.fixture
@@ -253,8 +252,8 @@ class TestSendEmailDedup:
     def test_second_send_within_window_is_suppressed(
         self, gmail_env, mock_smtp, fake_boto3_with_s3,
     ):
-        """The config#2291 scenario: 3 phase invocations for one trading_day
-        collapse to exactly ONE actual SMTP/SES send."""
+        """3 phase invocations for one trading_day collapse to exactly ONE
+        actual SMTP/SES send."""
         _, server = mock_smtp
         fake, store = fake_boto3_with_s3
         with patch.dict("sys.modules", {"boto3": fake}):

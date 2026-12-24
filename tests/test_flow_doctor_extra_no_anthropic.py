@@ -1,20 +1,14 @@
 """``krepis[flow_doctor]`` must never pull the ``anthropic`` distribution.
 
-alpha-engine-config-I7722: the extra previously read
-``flow-doctor[diagnosis,s3]>=0.8.1,<0.14``. ``flow-doctor[diagnosis]``
-resolved to ``anthropic>=0.40``, so every ``krepis[flow_doctor]`` consumer
-installed the Anthropic SDK transitively — including ``crucible-executor``,
-which had deliberately removed direct LLM exposure as a guardrail
-("executor should not have any llm exposure") five months earlier. Nothing
-detected the reintroduction for ~3 months.
+``flow-doctor[diagnosis]`` requires the Anthropic SDK, so an extra that names
+it would install the SDK in every ``krepis[flow_doctor]`` consumer, including
+those that must not be able to call a model.
 
 ``krepis.logging`` (the only consumer of this extra inside krepis) touches
-exactly two names off the bare ``flow_doctor`` package root —
+exactly two names off the bare ``flow_doctor`` package root,
 ``flow_doctor.FlowDoctor.from_config()`` and
-``flow_doctor.FlowDoctorHandler(...)`` — both base-package exports needing
-no extra. Both tests below read the *live* ``pyproject.toml`` declaration
-rather than a hardcoded copy of it, so a future hand-edit that reintroduces
-a forcing extra is caught here without this file also needing an edit.
+``flow_doctor.FlowDoctorHandler(...)``, and neither needs an extra. Both tests
+below read the *live* ``pyproject.toml`` declaration rather than a copy of it.
 """
 
 from __future__ import annotations

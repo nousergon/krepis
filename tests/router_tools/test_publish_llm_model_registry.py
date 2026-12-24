@@ -42,7 +42,7 @@ DENIED = ClientError({"Error": {"Code": "AccessDenied", "Message": "LEAKED"},
 
 
 class Publisher:
-    """``nousergon_lib.fleet_check_result``'s contract: a failed write is swallowed and gives None."""
+    """The contract of the check-result writer: a failed write is swallowed and gives None."""
 
     def __init__(self, s3):
         self.s3 = s3

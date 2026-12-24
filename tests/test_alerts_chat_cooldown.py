@@ -1,4 +1,4 @@
-"""One chat message per condition per 24 hours (Brian, 2026-11-30)."""
+"""One chat message per condition per 24 hours."""
 
 from __future__ import annotations
 

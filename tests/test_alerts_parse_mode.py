@@ -1,10 +1,8 @@
 """``parse_mode`` threads from ``krepis.alerts.publish`` to the Telegram wire.
 
-alpha-engine-config-I9925. These assert what reaches ``send_message`` — its
-keyword arguments — rather than which internal function was invoked, and the
-end-to-end case asserts the HTTP payload itself. Kept in its own module
-because ``test_alerts.py`` trips the session DLP content scan on an unrelated
-fixture; nothing here depends on that file.
+These assert what reaches ``send_message``, its keyword arguments, and the
+end-to-end case asserts the HTTP payload itself. A module of its own because
+``test_alerts.py`` trips the session DLP content scan on an unrelated fixture.
 """
 
 from __future__ import annotations
@@ -134,7 +132,7 @@ class TestPublishEndToEnd:
         assert post.call_count == 1
         payload = post.call_args.kwargs["json"]
         assert payload["parse_mode"] == "HTML"
-        # Informational: no footer (Brian 2026-11-04).
+        # Informational: no footer.
         assert payload["text"] == (
             "[INFO] crucible/report.morning: <b>LADDER</b> phase&lt;0&gt;"
         )

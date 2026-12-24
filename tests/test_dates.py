@@ -22,8 +22,7 @@ _NYSE = ZoneInfo("America/New_York")
 
 
 class TestNowDualSpecTable:
-    """now_dual() output matches the worked-examples table in
-    alpha-engine-docs/private/DATE_CONVENTIONS.md verbatim."""
+    """now_dual() output matches a table of worked examples."""
 
     def test_saturday_attributes_to_prior_friday(self):
         # Sat 00:00 UTC = Fri 8 PM ET — Fri's session closed at 4 PM ET.
@@ -189,7 +188,7 @@ class TestExpectedLastClose:
         assert expected_last_close(_date(2026, 5, 23)) == _date(2026, 5, 22)
 
     def test_sunday_returns_friday(self):
-        # The 2026-05-24 SF recovery's exact reference point.
+        # From a Sunday, the last close is Friday's.
         assert expected_last_close(_date(2026, 5, 24)) == _date(2026, 5, 22)
 
     def test_memorial_day_monday_returns_prior_friday(self):
@@ -214,11 +213,10 @@ class TestTradingDaysStale:
     (inclusive). Zero when last_date carries the most recent available close."""
 
     def test_saturday_redrive_friday_macro_is_zero(self):
-        # Original Saturday-SF semantic: Fri close on Sat run_date.
+        # Friday's close on a Saturday run date.
         assert trading_days_stale(_date(2026, 5, 22), _date(2026, 5, 23)) == 0
 
     def test_sunday_redrive_friday_macro_is_zero(self):
-        # The exact case that broke calendar-day arithmetic on 2026-05-24.
         # Fri→Sun = 2 calendar days, 0 trading days.
         assert trading_days_stale(_date(2026, 5, 22), _date(2026, 5, 24)) == 0
 
@@ -249,7 +247,7 @@ class TestIsFreshInTradingDays:
     publish-latency in consumer-side preflights (polygon T+1)."""
 
     def test_default_strict_passes_on_sunday_with_friday_macro(self):
-        # The 2026-05-24 SF recovery: must pass under the new trading-day gate.
+        # Friday's data on a Sunday is fresh in trading days.
         assert is_fresh_in_trading_days(_date(2026, 5, 22), _date(2026, 5, 24))
 
     def test_default_strict_fails_when_one_session_behind(self):
@@ -280,8 +278,7 @@ class TestIsFreshInTradingDays:
 
 class TestResolveTradingDay:
     """``resolve_trading_day(date_str)`` normalizes a calendar date to the most
-    recent NYSE trading day on or before it — the canonical artifact-keying
-    helper lifted from the backtester + evaluator duplicates."""
+    recent NYSE trading day on or before it, the key of an artifact."""
 
     def test_saturday_walks_back_to_friday(self):
         assert resolve_trading_day("2026-05-30") == "2026-05-29"
@@ -306,13 +303,10 @@ class TestResolveTradingDay:
         assert resolve_trading_day("2026-05-30T12:00:00Z") == "2026-05-29"
 
     def test_none_defaults_to_today_utc_normalized(self):
-        # Default (None) == normalizing today's UTC calendar date — the
-        # docstring's claim, and now_dual's convention (I9999 §2: this used
-        # to call date.today(), the system-LOCAL date, contradicting both
-        # its own docstring and now_dual's explicit UTC-only rule). NOTE
-        # this is today-itself when today is a trading day (it normalizes
-        # a calendar KEY), distinct from now_dual().trading_day's
-        # last-*closed*-session.
+        # Default (None) == normalizing today's UTC calendar date, as now_dual
+        # does, never the system-LOCAL date. When today is a trading day the
+        # result is today: this normalizes a calendar KEY, unlike
+        # now_dual().trading_day, the last *closed* session.
         from datetime import timezone as _timezone
         today_utc = datetime.now(_timezone.utc).date().isoformat()
         assert resolve_trading_day() == resolve_trading_day(today_utc)
@@ -335,8 +329,8 @@ class TestResolveTradingDay:
             assert resolve_trading_day() == "2026-05-26"
 
     def test_parse_failure_raises_by_default(self):
-        # I9999: the canonical artifact-keying helper must fail loud on an
-        # input it cannot interpret, not write it verbatim into an S3 key.
+        # The result is used in artifact keys, so an input it cannot interpret
+        # must fail and not pass through verbatim.
         for bad in ["latest", "", "2026-13-45", "${RUN_DATE}", "not-a-date", "None"]:
             with pytest.raises(ValueError, match=re.escape(bad) if bad else None):
                 resolve_trading_day(bad)

@@ -1,12 +1,9 @@
 """
-Unit tests for ``krepis._dedup`` — the shared S3-marker dedup substrate
-extracted from ``krepis.alerts`` when ``krepis.email_sender`` became its
-second consumer (config#2291).
+Unit tests for ``krepis._dedup``, the S3-marker dedup that ``krepis.alerts``
+and ``krepis.email_sender`` share.
 
-``krepis.alerts`` and ``krepis.email_sender`` each have their own test
-suites pinning their *public* dedup contract through their own module
-functions; this file pins the shared mechanism directly so a regression
-here is caught at the source rather than only downstream.
+Both have their own suites for their *public* dedup contract; this file pins
+the shared mechanism directly so a regression is caught at the source.
 """
 
 from __future__ import annotations
