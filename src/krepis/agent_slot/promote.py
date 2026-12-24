@@ -290,7 +290,7 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
     queue = partial(metrics.queue_metrics, outbox=Path(settings.state_root) / "metrics-outbox")
     root = Path(deployment.root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    release = partial(image.read_release, args.config)
+    release = partial(image.read_release, args.config, args.agent)
     wait = RECOVER_LOCK_WAIT_S if args.command == "recover" else SWAP_LOCK_WAIT_S
     s3 = slot.s3_client(settings.region)
     runtime = live.BoxRuntime(root, repo, agent=args.agent, settings=settings, deployment=deployment)

@@ -178,6 +178,14 @@ class HealthPublishSettings(StrictModel):
     run_source: str = Field(min_length=1)
 
 
+class UnitLimits(StrictModel):
+    """The live unit's `MemoryMax=` (bytes) and `TasksMax=`. Without them the swap carries over the limits of the
+    unit that runs now, so an agent with no unit yet (a first install) needs them."""
+
+    memory_max: PositiveInt
+    tasks_max: PositiveInt
+
+
 class LiveSettings(StrictModel):
     unit: str
     bundle_unit: str
@@ -200,6 +208,8 @@ class LiveSettings(StrictModel):
     health_path: str | None = None
     #: Where activation installs the release's job timers (agent.yaml `live.jobs`).
     job_timer_dir: str = "/etc/systemd/system"
+
+    limits: UnitLimits | None = None
 
     health_publish: HealthPublishSettings | None = None
     state_backup: StateBackupSettings | None = None

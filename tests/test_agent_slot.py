@@ -66,7 +66,7 @@ def deployment(tmp_path):
         unit="assistant.service", bundle_unit=str(tmp_path / "assistant.service"),
         quadlet_path=str(tmp_path / "assistant.container"), generator=str(tmp_path / "generator"),
         state=str(tmp_path / "state.db"),
-        root=str(tmp_path / "rollouts"), credential_dir=str(tmp_path / "credentials"), python="/usr/bin/python3",
+        root=str(tmp_path / "assistant"), credential_dir=str(tmp_path / "credentials"), python="/usr/bin/python3",
         image_uid=1000, account="assistant", container_name="assistant",
         config_target="/etc/agent/config.json", description="Example assistant",
         committed_hold="images/assistant/hold.json",
@@ -559,6 +559,57 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     assert sum("stop" in argv for argv in calls) == stops and paths[1].read_text().startswith("[Service]")
 
 
+def test_a_first_install_takes_its_limits_from_config_and_a_failed_one_is_taken_off_not_kept(
+        candidate, tmp_path, settings, deployment, monkeypatch):
+    """An agent with no unit, no pointer and no database: nothing to preserve or back up, the limits come from
+    `live.limits`, and going back takes the agent off again rather than keeping a failed candidate running."""
+    from types import SimpleNamespace
+
+    from krepis.agent_slot.settings import UnitLimits
+
+    repo, sha = candidate
+    Path(deployment.generator).touch()
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    calls = []
+
+    def run(argv, *, timeout):
+        calls.append(argv)
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, DIGEST, "")
+        # systemctl(1) exits 5 for a unit that is not loaded, as a first install's is not.
+        return subprocess.CompletedProcess(argv, 5 if "stop" in argv or "is-failed" in argv else 0, "", "")
+
+    root = Path(deployment.root)
+    root.mkdir()
+    runtime = live.BoxRuntime(root, repo, agent=AGENT, settings=settings, deployment=deployment, run=run)
+    staged = context.stage(repo, sha, AGENT, tmp_path / "reference", settings.layout, role=ROLE, digest=DIGEST)
+    record = {"ops_sha": sha, "image": PIN.reference, "image_digest": DIGEST,
+              "inputs_sha256": staged["agent_inputs_sha256"]}
+    assert runtime.first_install()
+    with pytest.raises(swap.Refused, match="live.limits"):
+        runtime.prepare(record, RELEASE)
+    runtime.deployment = deployment.model_copy(update={"limits": UnitLimits(memory_max=1 << 30, tasks_max=64)})
+    runtime.prepare(record, RELEASE)
+    key = "rel:" + staged["agent_inputs_sha256"]
+    release = root / key.replace(":", "-")
+    unit = (release / Path(deployment.quadlet_path).name).read_text()
+    assert "MemoryMax=1073741824\n" in unit and "TasksMax=64\n" in unit
+    assert not (release / "before.db").exists() and not (root / "bundle-unit.service").exists()
+    assert not any("show" in argv for argv in calls)
+    runtime.activate(key)
+    assert Path(deployment.quadlet_path).is_file()
+    runtime.activate(None)
+    assert not Path(deployment.quadlet_path).exists() and not Path(deployment.bundle_unit).exists()
+    assert calls[-2:] == [["systemctl", "stop", deployment.unit], ["systemctl", "daemon-reload"]]
+    # Once a unit exists the agent is no longer new, and a missing state folder refuses a first install.
+    Path(deployment.quadlet_path).write_text("[Container]\n")
+    assert not runtime.first_install()
+    Path(deployment.quadlet_path).unlink()
+    runtime.deployment = deployment.model_copy(update={"state": str(tmp_path / "missing" / "state.db")})
+    with pytest.raises(swap.Refused, match="state folder"):
+        runtime.first_install()
+
+
 def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settings, deployment, monkeypatch):
     repo, sha = candidate
     Path(deployment.generator).touch()
@@ -718,7 +769,6 @@ def config_document(settings, deployment, *, agent=AGENT):
             "enable": [f"agent-slot@{agent}.timer", f"{agent}-health.timer", f"{agent}-deploy.timer"],
         },
         "systemd": {
-            "agent": agent,
             "path": ["/usr/bin", "/bin"],
             "failure_registry": "/srv/example/registry",
             "guard_allow_tcp_ports": [8080],
@@ -761,7 +811,8 @@ def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
     document["deploy"]["root"] = settings.deploy_root
     folder = tmp_path / "releases" / RELEASE.id / "config"
     folder.mkdir(parents=True)
-    (folder / image.ROLE_BRIEF).write_bytes(ROLE)
+    (folder / AGENT).mkdir()
+    (folder / AGENT / image.ROLE_BRIEF).write_bytes(ROLE)
     (folder / "config.yaml").write_text(json.dumps(document))
     Path(settings.deploy_root).mkdir(exist_ok=True)
     args = ["--config", str(folder / "config.yaml"), "--agent", AGENT]

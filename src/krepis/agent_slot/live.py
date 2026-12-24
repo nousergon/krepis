@@ -211,6 +211,7 @@ class BoxRuntime:
         and the release deployed now; refused unless they hash to the benched inputs."""
         if not Path(self.deployment.generator).is_file():
             raise swap.Refused("pinned Quadlet generator is not installed")
+        first = self.first_install()
         image = str(record["image"])
         ensure_image(record, self.run, settings=self.settings, ref=image)
         context.require_release(self.repo, str(record["ops_sha"]), self.settings.config_folder, release.id)
@@ -250,9 +251,15 @@ class BoxRuntime:
             atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, calendar))
         # The bind-mounted config has no secrets. The mapped user must be able to read it.
         (image_dir / "config.json").chmod(0o644)
-        caps = _checked(self.run, ["systemctl", "show", self.deployment.unit,
-                                  "--property=MemoryMax,TasksMax"]).splitlines()
-        limits = dict(line.split("=", 1) for line in caps if "=" in line)
+        if self.deployment.limits is not None:
+            memory_max, tasks_max = self.deployment.limits.memory_max, self.deployment.limits.tasks_max
+        elif first:
+            raise swap.Refused("a first install needs live.limits: there is no running unit to take them from")
+        else:
+            caps = _checked(self.run, ["systemctl", "show", self.deployment.unit,
+                                      "--property=MemoryMax,TasksMax"]).splitlines()
+            limits = dict(line.split("=", 1) for line in caps if "=" in line)
+            memory_max, tasks_max = int(limits["MemoryMax"]), int(limits["TasksMax"])
         identity = pwd.getpwnam(self.deployment.account)
         parameter_refs = {**manifest.secrets, **manifest.live_secrets}
         # Names only: the unit's ExecStartPre reads the values from SSM onto a ramfs.
@@ -264,18 +271,39 @@ class BoxRuntime:
         swap.atomic_json(spec, signed.ensure_spec(release.pin, podman=self.settings.podman,
                                                   cosign=self.settings.cosign, cache=self.verified))
         content = quadlet(image, uid=identity.pw_uid, gid=identity.pw_gid,
-                          memory_max=int(limits["MemoryMax"]), tasks_max=int(limits["TasksMax"]),
+                          memory_max=memory_max, tasks_max=tasks_max,
                           config=image_dir / "config.json", role=role,
                           deployment=self.deployment, umount=self.settings.umount, image_spec=spec, refs=refs, targets=list(parameter_refs),
                           proc_unmask=manifest.proc_unmask)
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
-        preserve_bundle(self.root, Path(self.deployment.bundle_unit))
-        backup_state(Path(self.deployment.state), image_dir / "before.db",
-                     self.deployment.state_tables)
+        if not first:
+            preserve_bundle(self.root, Path(self.deployment.bundle_unit))
+        # A first install has no database yet, unless an earlier first install that was taken off again made one.
+        if not first or Path(self.deployment.state).exists():
+            backup_state(Path(self.deployment.state), image_dir / "before.db",
+                         self.deployment.state_tables)
+
+    def first_install(self) -> bool:
+        """Whether the agent has never run here: no promoted release, and no unit of any kind. Its state folder must
+        already exist (the host creates it, owned by the agent's account), because the unit mounts it."""
+        state = swap.read_pointer(self.root)
+        if state.get("current") is not None or state.get("pending"):
+            return False
+        if any(path.exists() for path in (Path(self.deployment.bundle_unit), Path(self.deployment.quadlet_path),
+                                          self.root / "bundle-unit.service")):
+            return False
+        if not Path(self.deployment.state).parent.is_dir():
+            raise swap.Refused("a first install needs the agent's state folder, owned by its account")
+        return True
 
     def activate(self, release: str | None) -> None:
         source = (self.root / "bundle-unit.service" if release is None else
                   swap.release_dir(self.root, release) / Path(self.deployment.quadlet_path).name)
+        if release is None and not source.exists() and not Path(self.deployment.bundle_unit).exists():
+            # No retained bundle and no bundle unit: nothing ran before this agent's first release (a first install,
+            # see `first_install`), so going back means taking the agent off again, never keeping a failed candidate.
+            self._remove()
+            return
         # Read the unit before stopping anything: a release without one must leave the running unit alone.
         try:
             unit = source.read_text()
@@ -290,7 +318,7 @@ class BoxRuntime:
             _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in stale)])
         for path in stale:
             path.unlink()
-        _checked(self.run, ["systemctl", "stop", self.deployment.unit], timeout=30)
+        self._stop()
         if release is None:
             atomic_text(Path(self.deployment.bundle_unit), unit)
             Path(self.deployment.quadlet_path).unlink(missing_ok=True)
@@ -303,6 +331,23 @@ class BoxRuntime:
         self._start()
         if timers:
             _checked(self.run, ["systemctl", "enable", "--now", *sorted(timers)])
+
+    def _stop(self) -> None:
+        # systemctl(1) exits 5 for a unit that is not loaded: a first install has no unit to stop yet.
+        proc = self.run(["systemctl", "stop", self.deployment.unit], timeout=30)
+        if proc.returncode not in (0, 5):
+            raise swap.Refused(f"systemctl stop exited {proc.returncode}")
+
+    def _remove(self) -> None:
+        installed = Path(self.deployment.job_timer_dir)
+        timers = sorted(installed.glob(job.timer_name(self.agent, "*")))
+        if timers:
+            _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in timers)])
+        for path in timers:
+            path.unlink()
+        self._stop()
+        Path(self.deployment.quadlet_path).unlink(missing_ok=True)
+        _checked(self.run, ["systemctl", "daemon-reload"])
 
     def _start(self) -> None:
         # daemon-reload can unload the stopped unit. ResetFailedUnit deliberately

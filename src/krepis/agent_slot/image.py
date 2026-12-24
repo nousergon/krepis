@@ -32,7 +32,8 @@ RELEASE_UNREADABLE = "config_release_unreadable"
 COSIGN_MINIMUM = (3, 0, 1)
 #: cosign's name for the SLSA v1 provenance predicate type.
 PROVENANCE = "slsaprovenance1"
-#: The role brief beside the deployment file in its release; mounted as /etc/agent/role/CONTEXT.md.
+#: Each agent's role brief, `<agent>/CONTEXT.md` beside the deployment file in its release; mounted as
+#: /etc/agent/role/CONTEXT.md.
 ROLE_BRIEF = "CONTEXT.md"
 PULL_TIMEOUT_S = 15 * 60
 VERIFY_TIMEOUT_S = 5 * 60
@@ -60,14 +61,14 @@ class Release:
     role: bytes
 
 
-def read_release(config: Path) -> Release:
-    """Read the pin and the role from the one release directory `config` resolves to, so a deploy
+def read_release(config: Path, agent: str) -> Release:
+    """Read the pin and `agent`'s role from the one release directory `config` resolves to, so a deploy
     that moves `current` meanwhile cannot pair one release's pin with another's role. An unreadable
     or invalid release is `config_release_unreadable` with the exception type only."""
     try:
         path = config.resolve(strict=True)
         pin = Runtime.read(path).image
-        return Release(id=path.parent.parent.name, pin=pin, role=(path.parent / ROLE_BRIEF).read_bytes())
+        return Release(id=path.parent.parent.name, pin=pin, role=(path.parent / agent / ROLE_BRIEF).read_bytes())
     except (OSError, ValueError, yaml.YAMLError) as error:
         raise ImageRefused(RELEASE_UNREADABLE, type(error).__name__) from None
 

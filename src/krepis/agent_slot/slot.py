@@ -636,7 +636,7 @@ def main(argv: list[str] | None = None) -> int:
                       state_dir=state_dir, run=run_command, settings=settings, now=datetime.now(timezone.utc),
                       cgroup=enter_leaf(own_cgroup(PROC_CGROUP.read_text())), execute_fn=execute,
                       store_fn=partial(metrics.queue_metrics, outbox=outbox),
-                      release_fn=partial(signed.read_release, args.config),
+                      release_fn=partial(signed.read_release, args.config, args.agent),
                       lock=partial(signed.shared_deploy_lock, Path(settings.deploy_root), wait=LOCK_WAIT_S))
     print(json.dumps({k: record.get(k) for k in ("agent", "ops_sha", "verdict", "reason", "reused",
                                                  "image_digest", "unchanged", "store_error")}, sort_keys=True))

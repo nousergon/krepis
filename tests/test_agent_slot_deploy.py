@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -126,3 +127,28 @@ def test_second_agent_renders_and_upserts_with_its_configured_identity(
     assert row["source"] == "worker-publisher"
     assert re.search(r"\bgen\b|gen-", str((units, row)), re.IGNORECASE) is None
     assert row["call_count"] == 7 and row["doing"] == '{"failed": 2}'
+
+
+def test_every_live_agent_gets_its_own_health_and_job_units_and_shares_the_swap(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    """A second agent in `live` is watched like the first: without its own health units nobody is told it stopped.
+    A root that is not `<one folder>/<agent>` is refused, because the shared swap template derives it."""
+    document = test_agent_slot.config_document(settings, deployment)
+    document["slot"]["state_root"] = "/var/lib/example-slot"
+    first = document["live"][test_agent_slot.AGENT]
+    first["root"] = "/var/lib/example-agent/assistant"
+    second = json.loads(json.dumps(first))
+    second.update(root="/var/lib/example-agent/second", unit="second.service", container_name="second")
+    second["health_publish"].update(check_id="second_health", label="Second agent")
+    document["live"]["second"] = second
+    output = tmp_path / "units"
+    render(Deployment.model_validate(document), output)
+    names = {path.name for path in output.iterdir()}
+    for agent in (test_agent_slot.AGENT, "second"):
+        assert {f"{agent}-health.service", f"{agent}-health.timer", f"agent-job-{agent}@.service"} <= names
+    assert "--agent second" in (output / "second-health.service").read_text()
+    assert "StateDirectory=example-agent/%i\n" in (output / "agent-swap@.service").read_text()
+    second["root"] = "/var/lib/elsewhere/second"
+    with pytest.raises(ValueError, match="<one folder>/<its name>"):
+        Deployment.model_validate(document)
