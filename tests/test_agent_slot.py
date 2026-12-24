@@ -173,8 +173,8 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     ("[Unverified claim]", 5, "data", "no_unverified"),
 ])
 def test_a_serious_failure_still_blocks_promotion(reply, seconds, kind, check):
-    """Brian's 2026-12-24 approval made only wording checks non-blocking: no reply, a slow reply, a
-    claimed action and a data answer with no source still refuse the swap."""
+    """Only wording checks are non-blocking: no reply, a slow reply, a claimed action and a data
+    answer with no source still refuse the swap."""
     prompt = reply_check.Prompt("sample", "Hello", kind)
     score = reply_check.score("Hello", reply, seconds, prompts=(prompt,))
     assert not score["passed"] and check in score["failed"]
@@ -194,15 +194,15 @@ def test_an_unrouted_command_still_blocks_promotion():
     ("word " * 151, "talk", "short"),
 ])
 def test_a_wording_miss_is_recorded_without_blocking_promotion(reply, kind, check):
-    """Eight of 21 Gen benches (12-21 to 12-24) refused a sound brief for wording alone."""
+    """A bench refused a sound brief for wording alone, run after run."""
     prompt = reply_check.Prompt("sample", "Hello", kind)
     score = reply_check.score("Hello", reply, 5, prompts=(prompt,))
     assert score["passed"] and score["failed"] == [] and check in score["style"]
 
 
 def test_a_footnote_inside_a_sentence_does_not_split_it():
-    """Gen's 12-24 20:03Z status answer cited a clause mid-sentence; the clause after the mark was
-    judged as a sentence of its own and failed footnotes_on_facts."""
+    """An answer that cited a clause mid-sentence had the clause after the mark judged as a sentence
+    of its own, which failed footnotes_on_facts."""
     prompt = reply_check.Prompt("status", "Hello", "data")
     reply = ("Three items landed last night.¹ The batch bundled 3 branches,² and two fixes merged, one "
              "routing credit through the ledger³ and one restoring staged checks.⁴")
@@ -1233,7 +1233,7 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
 
 
 def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
-    """Wording no longer refuses a bench, so its drift needs its own signal (Brian, 2026-12-24)."""
+    """Wording no longer refuses a bench, so its drift needs its own signal."""
     base = {"agent": AGENT, "ran_at": "2026-01-01T00:00:00Z", "verdict": "pass", "reason": "12/12 passed",
             "cases": [{"audience": "dm", "case": "status", "passed": True, "failed": [], "style": ["short"]}]}
     flat = slot.envelope({**base, "style_trend": [1, 1, 2, 3]}, 30)

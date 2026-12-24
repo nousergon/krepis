@@ -113,9 +113,9 @@ def prose_reasons(body: str, brief: str) -> list[str]:
     return [code for code, hit in found if hit]
 
 
-#: Checks recorded on every case but never blocking a promotion: how a reply is worded. Brian chose
-#: "Block only serious failures" (2026-12-24 20:37Z); his approval covers exactly these four. Every
-#: other check blocks.
+#: Checks recorded on every case but never blocking a promotion: how a reply is worded. Moving a check
+#: here loosens the promotion gate, so it needs the operator's approval; the approval that made this list
+#: covers exactly these four. Every other check blocks.
 STYLE = ("footnotes_on_facts", "self_uncited", "prose", "short")
 
 
