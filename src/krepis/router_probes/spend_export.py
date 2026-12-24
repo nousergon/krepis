@@ -25,7 +25,9 @@ The three counts must equal the rows read, and a day with no graded call is
 unmeasured. It also owes every group asked for in :data:`TRAFFIC_MIN_CALLS`
 calls, graded or not, a finding when callers got errors or mostly a fallback's
 answer, and unmeasured when a call does not say which it got; a smaller one is
-listed in ``low_traffic``, neither owed nor healthy. A model
+listed in ``low_traffic``, neither owed nor healthy. A call with a ChatGPT sign-in,
+such as Codex makes, asks for no model of ours and has no bill: it is only counted, in
+``chatgpt_calls``. A model
 is a finding when calls were priced $0 against a non-zero card.
 :class:`~krepis.router_probes._common.Account` turns that into the check
 status and the exit code.
@@ -125,6 +127,8 @@ SETTLE = timedelta(hours=1)
 MAX_DAYS = 7
 #: LiteLLM's own ``model`` for a request it refused because it named none or one it does not offer.
 NOT_OFFERED = "unknown-model"
+#: LiteLLM's provider for a call that it passed on with the caller's own ChatGPT sign-in.
+CHATGPT = "chatgpt"
 
 Record = dict[str, object]
 
@@ -303,7 +307,7 @@ def known_names(r: Record, routes: Mapping[str, Route], models: ServedModels) ->
         group, served = served, ""
     r["model_group_requested"] = group if not group or group in routes else NOT_OFFERED
     r["model_served"] = served if not served or models.match(served) else NOT_OFFERED
-    r["provider"] = r["provider"] if r["provider"] in models.providers else None
+    r["provider"] = r["provider"] if r["provider"] in models.providers | {CHATGPT} else None
     r["call_type"] = r["cache_hit"] = None
 
 
@@ -326,13 +330,16 @@ class Day:
 
     def __init__(self, day: date) -> None:
         self.day = day
-        self.read = self.graded = self.rejected = 0
+        self.read = self.graded = self.rejected = self.chatgpt = 0
         self.reasons: Counter[str] = Counter()
         self.groups: dict[str, Counter[str]] = {}
         self.chaos: set[str] = set()
         self.zero: dict[str, Counter[str]] = {}
 
     def add(self, r: Mapping[str, object], routes: Mapping[str, Route], models: ServedModels) -> None:
+        if r["provider"] == CHATGPT:
+            self.chatgpt += 1
+            return
         self.read += 1
         route = routes.get(str(r["model_group_requested"]))
         if route:
@@ -400,7 +407,7 @@ def grade_day(account: Account, d: Day) -> Record:
         account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card",
                      condition=f"zero_priced:{model}")
     return {"day": str(day), "calls_read": d.read, "calls_graded": d.graded, "calls_ungraded": dict(d.reasons),
-            "rejected_requests": d.rejected,
+            "rejected_requests": d.rejected, "chatgpt_calls": d.chatgpt,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
             "zero_priced": {m: dict(seen) for m, seen in sorted(d.zero.items())}}
 

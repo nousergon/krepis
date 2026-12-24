@@ -13,9 +13,16 @@ published only when every fact was measured. An alarm on ``> 0`` that also
 treats missing data as breaching therefore covers an open door, a blind probe
 and a dead probe.
 
+With ``ready_url`` it also asks whether the service behind the door answers: the
+backend's readiness route, reached through the edge without a credential. A shut
+door says nothing about that, because the edge refuses on its own. The metric
+``unready_metric_name`` is ``0`` for HTTP 200 and ``1`` for anything else, no
+answer included, and is published on every run. Alarm on two periods in a row, so
+that one restart of the backend pages nobody.
+
 Run it off the probed host and outside its private network::
 
-    python -m krepis.edge_exposure --config edge.json   # 0 shut, 1 violated, 2 not measured
+    python -m krepis.edge_exposure --config edge.json   # 0 shut and ready, 1 violated or not ready, 2 not measured
 
 or as a Lambda with handler ``krepis.edge_exposure.handler`` and the same JSON
 as the schedule's constant input. The handler raises when nothing was violated
@@ -62,6 +69,9 @@ class Config:
     timeout_seconds: int = 10
     #: When set, a 301/302/303/307/308 whose Location starts with this https URL prefix is a refusal.
     login_url_prefix: str = ""
+    #: When set, this https URL on the edge must answer 200. It and ``unready_metric_name`` are given together.
+    ready_url: str = ""
+    unready_metric_name: str = ""
 
     @classmethod
     def parse(cls, raw: object) -> Config:
@@ -69,20 +79,23 @@ class Config:
             raise TypeError("config must be a JSON object")
         values = cast("dict[str, object]", raw)
         known = {f.name: int if f.type == "int" else str for f in fields(cls)}
-        optional = {"timeout_seconds", "login_url_prefix"}
+        optional = {"timeout_seconds", "login_url_prefix", "ready_url", "unready_metric_name"}
         required = set(known) - optional
         if set(values) - set(known) or required - set(values):
             raise ValueError(f"config needs {sorted(required)} and may set {sorted(optional)}")
         for name, value in values.items():
-            # login_url_prefix may be given empty, meaning "no login prefix configured".
+            # An optional text field may be given empty, meaning "not configured".
             if name in optional and value == "":
                 continue
             if type(value) is not known[name] or not value or (isinstance(value, int) and value < 0):
                 raise ValueError(f"{name} must be a non-empty {known[name].__name__}")
         config = cls(**values)  # pyright: ignore[reportArgumentType]  # types checked just above
-        edge = urlsplit(config.edge_url)
-        if edge.scheme != "https" or not edge.hostname or edge.username or edge.query or edge.port == 0:
-            raise ValueError("edge_url must be an https URL with a host and no credentials or query")
+        for name in ("edge_url", "ready_url") if config.ready_url else ("edge_url",):
+            url = urlsplit(cast(str, getattr(config, name)))
+            if url.scheme != "https" or not url.hostname or url.username or url.query or url.port == 0:
+                raise ValueError(f"{name} must be an https URL with a host and no credentials or query")
+        if bool(config.ready_url) != bool(config.unready_metric_name) or config.unready_metric_name == config.metric_name:
+            raise ValueError("ready_url and unready_metric_name go together, and the metric is not metric_name")
         if config.login_url_prefix:
             login = urlsplit(config.login_url_prefix)
             if (login.scheme != "https" or not login.hostname or login.username or login.password
@@ -99,11 +112,13 @@ class Report:
     violations: dict[str, str] = field(default_factory=dict[str, str])
     unmeasured: dict[str, str] = field(default_factory=dict[str, str])
     certificate_days: float | None = None
+    #: Why the service behind the edge is not ready; None when it is, or when no ``ready_url`` is configured.
+    unready: str | None = None
 
 
-def _edge(config: Config, authorization: str | None) -> tuple[int, str | None, float]:
-    """``(status, location, certificate days left)`` of one verified request."""
-    url = urlsplit(config.edge_url)
+def _edge(config: Config, authorization: str | None, target: str = "") -> tuple[int, str | None, float]:
+    """``(status, location, certificate days left)`` of one verified request, to ``edge_url`` unless given a target."""
+    url = urlsplit(target or config.edge_url)
     connection = http.client.HTTPSConnection(
         str(url.hostname), url.port or 443, timeout=config.timeout_seconds,
         context=ssl.create_default_context())
@@ -142,8 +157,17 @@ def _is_refusal(config: Config, status: int, location: str | None) -> bool:
         and location.startswith(config.login_url_prefix)
 
 
+def _unready(config: Config) -> str | None:
+    """Why ``ready_url`` does not answer 200. From outside, a silent edge is a service that is down."""
+    try:
+        status, _, _ = _edge(config, None, config.ready_url)
+    except (OSError, http.client.HTTPException, KeyError) as exc:
+        return f"no answer: {type(exc).__name__}"
+    return None if status == 200 else f"HTTP {status}"
+
+
 def measure(config: Config) -> Report:
-    """Measure all three facts. Never raises for an unreachable target."""
+    """Measure every configured fact. Never raises for an unreachable target."""
     report = Report()
     edge_answered = False
     for check, authorization in (("missing_credential", None), ("unrecognised_credential", UNRECOGNISED)):
@@ -175,6 +199,8 @@ def measure(config: Config) -> Report:
             report.unmeasured["backend"] = "closed or unreachable: the edge did not answer either"
     except OSError as exc:
         report.unmeasured["backend"] = f"{type(exc).__name__}: {exc}"
+    if config.ready_url:
+        report.unready = _unready(config)
     return report
 
 
@@ -183,14 +209,19 @@ class _CloudWatch(Protocol):
 
 
 def run(config: Config) -> Report:
-    """Measure, log one JSON line, and publish the count unless it would be a false 0."""
+    """Measure, log one JSON line, and publish: the violation count unless it would be a false 0, readiness always."""
     report = measure(config)
     print(json.dumps({"event": "edge_exposure", "metric": config.metric_name, **asdict(report)}, sort_keys=True))
+    counts: dict[str, int] = {}
     if report.violations or not report.unmeasured:
+        counts[config.metric_name] = len(report.violations)
+    if config.ready_url:
+        counts[config.unready_metric_name] = int(report.unready is not None)
+    if counts:
         client = cast(_CloudWatch, boto3.client(  # pyright: ignore[reportUnknownMemberType]  # untyped SDK
             "cloudwatch", region_name=resolve_region()))
         client.put_metric_data(Namespace=config.metric_namespace, MetricData=[
-            {"MetricName": config.metric_name, "Value": float(len(report.violations)), "Unit": "Count"}])
+            {"MetricName": name, "Value": float(count), "Unit": "Count"} for name, count in counts.items()])
     return report
 
 
@@ -211,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - any failure here means nothing was measured or recorded
         print(f"edge exposure not measured: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
-    return 1 if report.violations else 2 if report.unmeasured else 0
+    return 1 if report.violations or report.unready else 2 if report.unmeasured else 0
 
 
 if __name__ == "__main__":

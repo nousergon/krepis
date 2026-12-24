@@ -1289,6 +1289,13 @@ def test_calls_for_a_name_the_router_lacks_are_counted_and_the_callers_text_is_n
     assert "gone-group" not in out and "please answer" not in out
 
 
+def test_codex_calls_with_a_chatgpt_sign_in_do_not_make_the_day_unmeasured(tmp_path):
+    codex = [_spend("chatgpt_served"), _spend("chatgpt_models"), *[_spend("chatgpt_refused")] * 10]
+    payload, code, found, _ = _export(tmp_path, [_spend(), *codex])
+    day = payload["days"][0]
+    assert (code, found, day["chatgpt_calls"], day["calls_read"], day["rejected_requests"]) == (0, {}, 12, 1, 0)
+
+
 @pytest.mark.parametrize(("field", "kept", "refused"), [
     ("callsite_id", ["krepis.model_probe", "research.rank.v1", "a-b/c:d_e"],
      ["jane.doe@example.net", "Prose with spaces", "sk-a1b2c3d4e5f6a7b8", "0af76519-16cd-43dd-8448-eb211c80319c",
