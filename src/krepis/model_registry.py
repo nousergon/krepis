@@ -623,6 +623,7 @@ class Capabilities(Strict):
 
 
 class Reasoning(Strict):
+    enabled: Optional[bool] = None
     exclude: Optional[bool] = None
     effort: Optional[Name] = None
 
