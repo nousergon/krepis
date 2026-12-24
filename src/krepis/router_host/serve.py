@@ -264,7 +264,7 @@ def qualify(router: Router, folder: Path, *, fetch: Callable[[str], str] | None 
     _run("check_litellm_config", [python, "-I", "-c", LITELLM_LOADS], {**env, **keys}, given=config)
     if router.scan_requests:
         _run("check_request_scan", [python, "-I", "-m", SCAN], env)
-    if router.secrets.database_url is not None:
+    if router.has_key_store:
         _run("check_prisma_engine", [python, "-I", "-c", PRISMA_ENGINE], env)
         _run("check_prisma_cli", [str(VENV / "bin" / "prisma"), "--version"], env)
 
@@ -280,6 +280,8 @@ def resolve_secrets(router: Router, fetch: Callable[[str], str]) -> dict[str, st
             raise Refused(f"{env} resolved to an empty value")
         log("resolve_secret", env, "ok")
         resolved[env] = value
+    if router.local_database:
+        resolved["DATABASE_URL"] = router.local_database.dsn
     return resolved
 
 
@@ -305,7 +307,7 @@ def resolve_upstream_keys(router: Router, fetch: Callable[[str], str]) -> tuple[
 def migrate(router: Router, *, fetch: Callable[[str], str] | None = None) -> None:
     """litellm takes its own lock and applies only what the key store lacks. Its older resolver also
     drops every table of the schema that litellm doesn't know, so a shared key store needs the newer one."""
-    if router.secrets.database_url is None:
+    if not router.has_key_store:
         log("migrate_key_store", PROXY_UNIT, "no_key_store")
         return
     secrets = resolve_secrets(router, fetch or partial(ssm_secret, region=router.region))
