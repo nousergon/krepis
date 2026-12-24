@@ -1081,7 +1081,7 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
             if "systemd-analyze" in argv:
                 return subprocess.CompletedProcess(argv, 0 if analyzed else 1, analyzed, "")
             if "inspect" in argv:
-                return subprocess.CompletedProcess(argv, 0, '["node", "/opt/agent/cli.js"]', "")
+                return subprocess.CompletedProcess(argv, 0, '["node", "cli.js"]', "")
             return subprocess.CompletedProcess(argv, exit_code, '{"outcome": "failed", "reason": "model"}\n', "")
         return calls, command
 
@@ -1105,7 +1105,7 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
     status, line = run(command)
     assert status == 0 and line["run_id"] == "report-2026-12-24"
     assert calls[0][-1] == "Mon..Fri 13:00 UTC"
-    assert calls[-1] == ["podman", "exec", deployment.container_name, "node", "/opt/agent/cli.js", "job",
+    assert calls[-1] == ["podman", "exec", deployment.container_name, "node", "cli.js", "job",
                          "--config", deployment.config_target, "--job", "report", "--run-id", "report-2026-12-24"]
     assert published == [{"cadence_minutes": 1440, "status": "ok"}]
     # Release staging refuses what systemd refuses, and two starts on one UTC date (one run id).
