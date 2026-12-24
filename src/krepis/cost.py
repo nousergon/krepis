@@ -285,6 +285,9 @@ def load_tool_fees(path: Path | str) -> ToolFeeTable:
           - tool_name: web_search
             effective_from: 2026-01-01
             per_1k_requests_usd: 10.00
+          - tool_name: web_fetch
+            effective_from: 2026-01-01
+            per_1k_requests_usd: 0.00
 
     Raises :exc:`FileNotFoundError` if the file is missing and
     :exc:`PriceTableLoadError` if the section is missing or malformed.
