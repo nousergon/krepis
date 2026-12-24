@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly copy of the router's calls
+
+[Timer]
+OnCalendar=*-*-* *:05:00 UTC
+Persistent=true
+RandomizedDelaySec=90
+
+[Install]
+WantedBy=timers.target

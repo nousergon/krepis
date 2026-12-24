@@ -101,7 +101,7 @@ openai = ["openai==3.51.0"]
 # only if it actually sends Web Push notifications.
 webpush = ["pywebpush>=1.14"]
 router-tools = ["psutil>=6", "nousergon-lib>=0.124.150"]
-# Runtime dependencies for the systemd agent-slot host and `krepis.llm_usage`. The deployment
+# Runtime dependencies for the systemd agent-slot host, `krepis.llm_usage` and `krepis.router_calls`. The deployment
 # file's `deploy` section is nousergon_lib.host_deploy's, and [github_app] provides the deploy's
 # git credential helper.
 agent-slot-host = ["nousergon-lib[github_app]>=0.124.286", "psycopg2-binary>=2.9.10"]
@@ -167,6 +167,7 @@ where = ["src"]
 
 "krepis.agent_slot" = ["sql/*.sql"]
 "krepis.llm_usage" = ["*.sql"]
+"krepis.router_calls" = ["*.sql"]
 
 [tool.uv]
 # uv.lock is the DEV lockfile only: CI and every consumer install with pip against the ranges above, never from it.
