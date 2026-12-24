@@ -23,7 +23,7 @@ import os
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Union, cast
+from typing import Dict, Mapping, Optional, Sequence, Union, cast
 
 from krepis.llm_trace import (
     CAPTURE_FULL,
@@ -61,7 +61,7 @@ def capture_enabled() -> bool:
     )
 
 
-def content_hash(input_messages: Any) -> str:
+def content_hash(input_messages: object) -> str:
     """Return the SHA-256 of the model input, the key for removing duplicates.
 
     Must give the same result as ``nousergon_lib.sft.content_hash``, so that the
@@ -71,7 +71,7 @@ def content_hash(input_messages: Any) -> str:
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
 
-def _jsonable(obj: Any) -> Any:
+def _jsonable(obj: object) -> object:
     """Return a JSON-friendly view of an SDK object.
 
     Other objects pass through; ``json.dumps(default=str)`` handles them later.
@@ -80,25 +80,35 @@ def _jsonable(obj: Any) -> Any:
         return None
     if hasattr(obj, "model_dump"):
         try:
-            return obj.model_dump()
+            return getattr(obj, "model_dump")()
         except Exception:  # noqa: BLE001 — capture must not break the call
             return str(obj)
     return obj
 
 
-def _normalized_input_messages(raw_request: dict) -> List[dict]:
+def _normalized_input_messages(raw_request: Mapping[str, object]) -> list[object]:
     """Return the whole prompt as one message list.
 
     Anthropic requests carry the system prompt in a separate field; it becomes the
     first message. OpenAI requests have it in ``messages`` already.
     """
-    messages = list(raw_request.get("messages") or [])
+    # Keep list's runtime iterable/sequence handling, including __getitem__-only
+    # objects; validating against Iterable would reject previously accepted input.
+    messages = list[object](raw_request.get("messages") or [])  # pyright: ignore[reportArgumentType] -- list validates the dynamic input itself.
     system = raw_request.get("system")
     if system:
         if isinstance(system, list):
-            text = "\n\n".join(
-                blk.get("text", "") if isinstance(blk, dict) else str(blk)
-                for blk in system
+            blocks = cast("list[object]", system)
+            parts = (
+                cast("dict[object, object]", blk).get("text", "")
+                if isinstance(blk, dict) else str(blk)
+                for blk in blocks
+            )
+            # Do not stringify dictionary text values: join has always rejected
+            # non-strings, while non-dictionary blocks are stringified above.
+            text = cast(
+                str,
+                "\n\n".join(parts),  # pyright: ignore[reportArgumentType, reportCallIssue] -- join validates text values and always returns str; preserve its errors for non-strings.
             )
         else:
             text = str(system)
@@ -107,15 +117,15 @@ def _normalized_input_messages(raw_request: dict) -> List[dict]:
 
 
 def build_sft_record(
-    result: Any,
+    result: object,
     *,
     producer: str,
-    meta: Optional[dict] = None,
+    meta: Optional[Mapping[str, object]] = None,
     cost_usd: Optional[float] = None,
     call_seq: Optional[int] = None,
     source: str = "live",
     captured_at: Optional[str] = None,
-) -> dict:
+) -> dict[str, object]:
     """Return the SFT record of one :class:`krepis.llm.LLMResult`.
 
     A ``StructuredResult``'s ``data`` becomes ``structured_output``, and the
@@ -131,7 +141,7 @@ def build_sft_record(
     if source not in ("live", "replay", "synthetic"):
         raise ValueError(f"source must be live|replay|synthetic, got {source!r}")
 
-    raw_request = getattr(result, "raw_request", None) or {}
+    raw_request: Mapping[str, object] = getattr(result, "raw_request", None) or {}
     input_messages = _normalized_input_messages(raw_request)
     invocation_params = {
         k: _jsonable(v)
@@ -175,7 +185,9 @@ def build_sft_record(
     }
 
 
-def append_sft_jsonl(path: Any, records: List[dict]) -> int:
+def append_sft_jsonl(
+    path: str | os.PathLike[str], records: Sequence[object]
+) -> int:
     """Append records to a JSONL file and return how many were written.
 
     Creates missing parent directories. Raises :exc:`SftCaptureWriteError` on
@@ -197,11 +209,11 @@ def append_sft_jsonl(path: Any, records: List[dict]) -> int:
 
 
 def capture_llm_call(
-    result: Any,
+    result: object,
     *,
     producer: str,
-    sink_path: Any,
-    meta: Optional[dict] = None,
+    sink_path: str | os.PathLike[str],
+    meta: Optional[Mapping[str, object]] = None,
     cost_usd: Optional[float] = None,
     call_seq: Optional[int] = None,
     source: str = "live",
@@ -323,9 +335,7 @@ def sft_record_from_trace(
     raw_request = _blob_json(blobs, content.get("input_sha256"), "input")
     output_body = _blob_json(blobs, content.get("output_sha256"), "output")
 
-    input_messages = cast(
-        "List[Dict[str, object]]", _normalized_input_messages(dict(raw_request))
-    )
+    input_messages = _normalized_input_messages(dict(raw_request))
     invocation_params = {
         k: _jsonable(v)
         for k, v in raw_request.items()
