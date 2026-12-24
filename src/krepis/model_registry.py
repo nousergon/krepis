@@ -475,13 +475,24 @@ class Registry:
         rejections and are logged as two different reasons: a member excluded
         for status may come back, a member excluded for capability never will
         for this call shape.
+
+        An empty answer is a WARNING only when nothing was required. A
+        capability-scoped enumeration is what the config generator asks of every
+        group for every capability, and leaving out a group that lacks one is
+        the normal answer — seven such warnings at every start are not seven
+        findings, they are noise that hides the real one. An empty answer with
+        no *requires*, a group with no live member at all, stays a WARNING that
+        names the group. The return value is the same either way, and
+        :class:`CapabilityUnavailableError` still refuses the resolve at the
+        caller.
         """
         live: List[str] = []
         for mid, _reason in self._group_members(group, requires=requires, transport=transport):
             if _reason is None:
                 live.append(mid)
         if not live:
-            logger.warning(
+            log_empty = logger.warning if not requires else logger.debug
+            log_empty(
                 "group %r has no live members%s — no alias will be generated",
                 group,
                 f" declaring {list(requires)}" if requires else "",
