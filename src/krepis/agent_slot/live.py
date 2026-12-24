@@ -241,6 +241,9 @@ class BoxRuntime:
             shutil.rmtree(timers)
         timers.mkdir()
         for name, calendar in manifest.jobs.items():
+            # Checked here, before the live unit stops: activation's `enable` would refuse it after.
+            if refusal := job.calendar_refusal(self.run, calendar):
+                raise swap.Refused(refusal)
             atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, calendar))
         # The bind-mounted config has no secrets. The mapped user must be able to read it.
         (image_dir / "config.json").chmod(0o644)

@@ -975,6 +975,13 @@ def test_missing_slot_record_ages_the_lag_and_pages_instead_of_crashing_the_swap
     assert json.loads((root / promote.LAG_STATE).read_text())["since"] == 0.0
 
 
+#: `systemd-analyze calendar --iterations=8 'Mon..Fri 13:00 UTC'` under TZ=UTC, as systemd 255 prints it.
+ANALYZED = ("  Original form: Mon..Fri 13:00 UTC\nNormalized form: Mon..Fri *-*-* 13:00:00 UTC\n"
+            "    Next elapse: Thu 2026-12-24 13:00:00 UTC\n       From now: 11h left\n"
+            + "".join(f"   Iteration #{n}: Mon 2027-01-{n:02d} 13:00:00 UTC\n       From now: {n} days left\n"
+                      for n in range(2, 9)))
+
+
 def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_release(
         candidate, tmp_path, settings, deployment, monkeypatch):
     """A job's prompt is a release input (bench and live), its config entry points at it by hash, and
@@ -1012,6 +1019,8 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
 
     def run(argv, *, timeout):
         calls.append(argv)
+        if "systemd-analyze" in argv:
+            return subprocess.CompletedProcess(argv, 0, ANALYZED, "")
         output = "MemoryMax=268435456\nTasksMax=40" if argv[-1] == "--property=MemoryMax,TasksMax" else ""
         return subprocess.CompletedProcess(argv, 1 if "is-failed" in argv else 0, output, "")
 
@@ -1047,8 +1056,8 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
         context.live_jobs({"live": {"jobs": {"report": {"prompt": "p.md", "calendar": "daily\nExecStart=x"}}}})
 
 
-def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start(settings, deployment):
-    """No timer: nothing runs. A run uses the image entrypoint and the UTC date as run id; its
+def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start(tmp_path, settings, deployment):
+    """No installed timer: nothing runs. A run uses the image entrypoint and the UTC date as run id; its
     envelope's cadence reaches the timer's next start; a failed exec publishes nothing."""
     from datetime import datetime, timezone
 
@@ -1064,34 +1073,45 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
     def build(**kwargs):
         return {"cadence_minutes": kwargs["cadence_minutes"], "status": kwargs["status"]}
 
-    def command_for(next_start, exit_code=0):
+    def command_for(analyzed, exit_code=0):
         calls = []
 
         def command(argv, *, timeout):
             calls.append(argv)
-            if argv[:2] == ["systemctl", "show"]:
-                return subprocess.CompletedProcess(argv, 0, next_start, "")
+            if "systemd-analyze" in argv:
+                return subprocess.CompletedProcess(argv, 0 if analyzed else 1, analyzed, "")
             if "inspect" in argv:
                 return subprocess.CompletedProcess(argv, 0, '["node", "/opt/agent/cli.js"]', "")
-            return subprocess.CompletedProcess(argv, exit_code, "", "")
+            return subprocess.CompletedProcess(argv, exit_code, '{"outcome": "failed", "reason": "model"}\n', "")
         return calls, command
+
+    timers = tmp_path / "systemd"
+    timers.mkdir()
+    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
 
     def run(command):
         return job.run(settings=settings, agent=AGENT, job="report", deployment=deployment, command=command,
                        s3=Store(), build=build, now=now)
 
-    calls, command = command_for("\n")
-    assert run(command)[1]["reason"] == "job_timer_missing" and len(calls) == 1
-    next_day = f"@{int(now.timestamp()) + 86400}\n"
+    calls, command = command_for(ANALYZED)
+    assert run(command)[1]["reason"] == "job_timer_missing" and calls == []
+    (timers / job.timer_name(AGENT, "report")).write_text(job.timer(AGENT, "report", "Mon..Fri 13:00 UTC"))
+    next_day = ANALYZED.replace("Thu 2026-12-24", "Fri 2026-12-25")
     calls, command = command_for(next_day, exit_code=3)
     status, line = run(command)
     assert (status, line["reason"], line["exit_code"], published) == (1, "job_failed", 3, [])
+    assert line["agens"] == {"outcome": "failed", "reason": "model"}
     calls, command = command_for(next_day)
     status, line = run(command)
     assert status == 0 and line["run_id"] == "report-2026-12-24"
+    assert calls[0][-1] == "Mon..Fri 13:00 UTC"
     assert calls[-1] == ["podman", "exec", deployment.container_name, "node", "/opt/agent/cli.js", "job",
                          "--config", deployment.config_target, "--job", "report", "--run-id", "report-2026-12-24"]
     assert published == [{"cadence_minutes": 1440, "status": "ok"}]
+    # Release staging refuses what systemd refuses, and two starts on one UTC date (one run id).
+    assert job.calendar_refusal(command_for("")[1], "9am") == "job calendar refused by systemd"
+    twice = ANALYZED.replace("Iteration #2: Mon 2027-01-02", "Iteration #2: Thu 2026-12-24")
+    assert job.calendar_refusal(command_for(twice)[1], "x") == "job calendar starts more than once on one UTC date"
     # A failed or killed run pages and publishes under the same check.
     from krepis.agent_slot import failure_page
     assert failure_page.identity(settings, {}, AGENT, "job", "report")[0] == job.check_id(AGENT, "report")

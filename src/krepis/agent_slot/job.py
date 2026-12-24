@@ -4,9 +4,10 @@ The release's timer (`timer` below) starts the rendered `agent-job-<agent>@<job>
 runs this. The job runs as `<image entrypoint> job --config <config target> --job <job> --run-id
 <job>-<UTC date>` by `podman exec` in the running live container, so it uses the live release's
 pinned prompt, config and credentials. Agens claims the run id before it posts, so a second start
-on one UTC day never posts twice. Success publishes an `ok` envelope that stays fresh until the
-timer's next start. A failure prints one structured line with a fixed reason code and exits
-non-zero; the unit's `failure_page` stop hook publishes the error envelope and pages."""
+on one UTC day never posts twice; release staging refuses a calendar with two starts on one date.
+Success publishes an `ok` envelope that stays fresh until the calendar's next start. A failure
+prints one structured line with a fixed reason code and exits non-zero; the unit's `failure_page`
+stop hook publishes the error envelope and pages."""
 from __future__ import annotations
 
 import json
@@ -31,8 +32,20 @@ if TYPE_CHECKING:
 EXEC_TIMEOUT_S = 5 * 60
 #: The cadence a failure envelope claims: the job's next start is unknown to the stop hook.
 FAILED_CADENCE_MINUTES = 24 * 60
-#: `systemctl show --timestamp=unix` (systemd 248+): the timer's next start as `@<epoch seconds>`.
-NEXT_START = re.compile(r"@(\d+)")
+#: One start in `systemd-analyze calendar` output under TZ=UTC: "Next elapse:" or "Iteration #N:".
+START_LINE = re.compile(r"\s*(?:Next elapse|Iteration #\d+): \w{3} (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC")
+#: Starts checked for two on one UTC date, which share a run id: the run id makes a job at most daily.
+CHECKED_STARTS = 8
+
+
+def agens_line(stdout: str) -> dict[str, object] | None:
+    """Agens's last structured line (fixed fields, no message text), so a failure is traced without a rerun."""
+    lines = stdout.strip().splitlines()
+    try:
+        row = cast(object, json.loads(lines[-1])) if lines else None
+    except ValueError:
+        return None
+    return cast(dict[str, object], row) if isinstance(row, dict) else None
 
 
 def check_id(agent: str, job: str) -> str:
@@ -65,6 +78,37 @@ WantedBy=timers.target
 """
 
 
+def starts(command: Runner, calendar: str, count: int) -> list[datetime] | None:
+    """The calendar's next `count` starts in UTC, as systemd computes them, or None when systemd
+    refuses the calendar. `systemd-analyze calendar` is the parser `OnCalendar=` itself uses."""
+    shown = command(["env", "TZ=UTC", "LC_ALL=C", "systemd-analyze", "calendar", f"--iterations={count}", calendar],
+                    timeout=60)
+    found = [datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+             for match in map(START_LINE.fullmatch, shown.stdout.splitlines()) if match]
+    return found[:count] if shown.returncode == 0 and len(found) >= count else None
+
+
+def calendar_refusal(command: Runner, calendar: str) -> str | None:
+    """Why a job calendar cannot be installed: systemd refuses it, or two starts share a UTC date
+    (the second would reuse the first's run id and post nothing)."""
+    found = starts(command, calendar, CHECKED_STARTS)
+    if found is None:
+        return "job calendar refused by systemd"
+    if len({start.date() for start in found}) != len(found):
+        return "job calendar starts more than once on one UTC date"
+    return None
+
+
+def installed_calendar(deployment: LiveSettings, agent: str, job: str) -> str | None:
+    """The `OnCalendar=` of the job's installed timer, which activation wrote from the release."""
+    try:
+        text = (Path(deployment.job_timer_dir) / timer_name(agent, job)).read_text()
+    except OSError:
+        return None
+    found = [line.removeprefix("OnCalendar=") for line in text.splitlines() if line.startswith("OnCalendar=")]
+    return found[0] if len(found) == 1 else None
+
+
 def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, command: Runner,
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime) -> tuple[int, dict[str, object]]:
     """One job run: its exit status and the structured line `main` prints."""
@@ -79,10 +123,9 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
         return 1, {**event, "outcome": "error", "reason": reason, **detail}
 
     # The next start bounds this run's freshness; read first, so a job with no timer posts nothing.
-    shown = command(["systemctl", "show", timer_name(agent, job), "--property=NextElapseUSecRealtime",
-                     "--value", "--timestamp=unix"], timeout=60)
-    next_start = NEXT_START.fullmatch(shown.stdout.strip()) if shown.returncode == 0 else None
-    if next_start is None or int(next_start[1]) <= now.timestamp():
+    calendar = installed_calendar(deployment, agent, job)
+    upcoming = starts(command, calendar, 1) if calendar is not None else None
+    if not upcoming:
         return failed("job_timer_missing")
     inspected = command([settings.podman, "container", "inspect", "--format", "{{json .Config.Entrypoint}}",
                          deployment.container_name], timeout=60)
@@ -100,8 +143,8 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     except subprocess.TimeoutExpired:
         return failed("job_timeout")
     if result.returncode != 0:
-        return failed("job_failed", exit_code=result.returncode)
-    cadence = max(1, math.ceil((int(next_start[1]) - now.timestamp()) / 60))
+        return failed("job_failed", exit_code=result.returncode, agens=agens_line(result.stdout))
+    cadence = max(1, math.ceil((upcoming[0] - now).total_seconds() / 60))
     try:
         envelope = build(check_id=identity, label=label(agent, job), status="ok",
                          summary=f"{label(agent, job)}: run {run_id} done", cadence_minutes=cadence,
