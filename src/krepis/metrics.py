@@ -1,27 +1,15 @@
-"""metrics — the System Report Card v2 ``MetricRecord`` contract + status derivation.
+"""The ``MetricRecord`` of a report card, and how its status is derived.
 
-A ``MetricRecord`` is the unit of the v2 report card: every graded component
-(research / predictor / executor / backtester / substrate / agent / portfolio)
-emits one, carrying not just a value but its statistical context — CI, sample
-size vs floor, target, red-line, trend, and a derived status/letter. The letter
-is *derived* from the status, never the source of truth (RC v2 Principle 2).
+A record holds a value with its context: confidence interval, sample size, target,
+red line and trend. Producers and readers use the same ``derive_*`` functions, so that
+the same numbers give the same status everywhere.
 
-This module is the shared chokepoint: the producer (the evaluator's grading
-layer) and every consumer (dashboard console, public site) agree on the schema
-AND on the status semantics via the pure ``derive_*`` helpers here — so the same
-``(value, CI, N)`` maps to the same GREEN/WATCH/RED everywhere.
+``N/A`` has four forms:
 
-The N/A taxonomy distinguishes the four engineering states that the legacy
-"insufficient data" string conflated:
-  - ``N/A-NOT-IMPL``     grader exists, producer analysis not yet wired
-  - ``N/A-NOT-RUN``      producer implemented but did not run this cycle
-  - ``N/A-LOW-N``        ran, but N below half the floor — CI too wide to read
-  - ``N/A-MISSING-INPUT``ran, but a required upstream artifact was absent
-
-Authoritative design: ``alpha-engine-docs/private/system-report-card-revamp-260522.md``.
-Module-level aggregation (critical-gate module roll-up, BH-FDR over a tile's
-component family) lives in the evaluator, not here — this is the per-component
-contract only.
+- ``N/A-NOT-IMPL``: nothing produces the value yet.
+- ``N/A-NOT-RUN``: the producer did not run in this cycle.
+- ``N/A-LOW-N``: fewer samples than half the floor.
+- ``N/A-MISSING-INPUT``: a required input was absent.
 """
 
 from __future__ import annotations
@@ -44,13 +32,9 @@ CriticalityLiteral = Literal["critical", "supporting", "diagnostic"]
 MetricTypeLiteral = Literal[
     "ic", "lift", "ratio", "pct", "count", "duration",
     "sharpe", "calibration", "p_value", "zscore", "log_return",
-    # Report Card v3 (alpha-engine-config-I7473, T2 §3): a component's measured
-    # leave-one-out / baseline-substitution marginal contribution to the ONE
-    # objective (net-of-cost 21d log-alpha vs SPY). Producers emit it with
-    # ``unit="log_alpha_21d"`` and ``red_line=0.0`` (a component whose measured
-    # contribution is <= 0 is not paying for its complexity budget). Kept a
-    # distinct kind from ``lift`` because ``lift`` records are IC/precision-
-    # space deltas that never ran through the cost-bearing simulator.
+    # A component's own measured contribution to the objective after costs, in
+    # the unit ``log_alpha_21d`` with ``red_line=0.0``. ``lift`` is a difference
+    # in a statistic and does not include costs.
     "contribution_lift",
 ]
 TrendDecorationLiteral = Literal["↑↑", "↑", "→", "↓", "↓↓"]
@@ -59,10 +43,9 @@ _NA_PREFIX = "N/A"
 
 
 class MetricRecord(BaseModel):
-    """One graded component of the System Report Card v2.
+    """One graded component of the report card.
 
-    ``extra="allow"`` for forward-compat: a newer producer may add fields a
-    older consumer hasn't learned yet without breaking the read.
+    Unknown fields are allowed, so that an older reader accepts a newer record.
     """
 
     model_config = ConfigDict(extra="allow")
@@ -115,16 +98,7 @@ class MetricRecord(BaseModel):
 
     @model_validator(mode="after")
     def _unit_required_when_value_present(self) -> "MetricRecord":
-        """A numeric field with no unit is forbidden, never merely discouraged.
-
-        Fires only when `value` is not None (an N/A-* record legitimately has
-        neither a value nor a unit — there is nothing to be misread). This is
-        the console-native report card's own unit contract
-        (alpha-engine-config-I7477, console-policy.md §5.8: "`unit` is
-        required" for a Signal's `value` field) enforced at the one chokepoint
-        every producer already imports, rather than left to whichever
-        consumer happens to check.
-        """
+        """Reject a value without a unit, because a reader could misread it."""
         if self.value is not None and not self.unit:
             raise ValueError(
                 f"MetricRecord {self.name!r} sets `value`={self.value!r} with "
@@ -139,11 +113,11 @@ def derive_trend_decoration(
     *,
     higher_is_better: bool = True,
 ) -> TrendDecorationLiteral:
-    """Map a rolling value window to a trend glyph (RC v2 Principle 5).
+    """Return the trend glyph for the last four values.
 
-    Looks at the last four points: ``↑↑`` if all 3 steps improved, ``↑`` if the
-    most recent 2 of those steps improved, ``↓↓``/``↓`` mirrored, else ``→``.
-    Improvement is "increase" when ``higher_is_better`` else "decrease".
+    ``↑↑`` when all three steps improve, ``↑`` when the last two do, ``↓`` and
+    ``↓↓`` likewise for a decline, else ``→``. ``higher_is_better`` says which
+    direction is an improvement.
     """
     if not values or len(values) < 2:
         return "→"
@@ -169,11 +143,7 @@ def derive_trend_decoration(
 
 
 def derive_letter(status: StatusLiteral) -> str:
-    """Project a status onto the summary letter band (RC v2 Principle 2).
-
-    The letter is a display convenience only — ``status`` + ``value`` are the
-    source of truth. Any ``N/A-*`` projects to ``"N/A"``.
-    """
+    """Return the summary letter of a status. For display only."""
     if status.startswith(_NA_PREFIX):
         return "N/A"
     return {"GREEN": "A", "WATCH": "C", "RED": "F"}[status]
@@ -192,16 +162,12 @@ def derive_status(
     ran: bool = True,
     input_present: bool = True,
 ) -> StatusLiteral:
-    """Derive the GREEN/WATCH/RED/``N/A-*`` status for one component.
+    """Return the status of one component.
 
-    Encodes RC v2 Principles 2 (status taxonomy) and 6 (sample-size discipline)
-    so producer and consumers agree. Direction is inferred from the
-    ``target``/``red_line`` ordering: ``target >= red_line`` ⇒ higher-is-better,
-    else lower-is-better (e.g. max-drawdown, ECE).
-
-    The four N/A conditions take precedence in order: not-implemented →
-    not-run → missing-input → low-N. Above the floor, status follows the value
-    and (when provided) the confidence interval relative to target/red-line.
+    The first condition that applies gives an ``N/A`` status, in this order: not
+    implemented, not run, missing input, too few samples. Otherwise the value and
+    its confidence interval are compared with ``target`` and ``red_line``. Higher
+    is better when ``target >= red_line``, or when one of them is missing.
     """
     if not implemented:
         return "N/A-NOT-IMPL"
@@ -220,7 +186,7 @@ def derive_status(
     def _at_or_worse(a: float, b: float) -> bool:
         return a <= b if higher_is_better else a >= b
 
-    # RED: value at/below the red-line, or the CI sits entirely on the bad side.
+    # At or beyond the red line, or a confidence interval that reaches it.
     if red_line is not None:
         if _at_or_worse(value, red_line):
             return "RED"
@@ -228,18 +194,17 @@ def derive_status(
         if bad_bound is not None and _at_or_worse(bad_bound, red_line):
             return "RED"
 
-    # Between half-floor and floor: CI too wide to claim GREEN regardless.
+    # Too few samples for GREEN.
     if n_samples < n_floor:
         return "WATCH"
 
     if target is not None:
         if _at_or_better(value, target):
-            # GREEN needs the whole CI clear of the red-line (when both known).
+            # GREEN needs an interval that stays clear of the red line.
             good_bound = ci_low if higher_is_better else ci_high
             if red_line is not None and good_bound is not None and _at_or_worse(good_bound, red_line):
                 return "WATCH"
             return "GREEN"
         return "WATCH"
 
-    # No target given: above red-line with adequate N ⇒ GREEN.
     return "GREEN"
