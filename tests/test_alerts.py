@@ -204,15 +204,15 @@ class TestPublish:
                 alerts.publish(
                     "x", severity="error", source="test",
                     auto_fix="retry at 06:10",
-                    resolution="alpha-engine-config#123 — widen the window",
+                    resolution="example-repo#123 — widen the window",
                 )
         sent = send.call_args.args[0]
         assert sent.endswith(
             "*Auto-fix:* retry at 06:10\n"
-            "*Resolution:* alpha-engine-config#123 — widen the window\n"
+            "*Resolution:* example-repo#123 — widen the window\n"
             "*You:* nothing."
         )
-        assert "Resolution: alpha-engine-config#123" in sns.publish.call_args.kwargs["Message"].replace("*", "")
+        assert "Resolution: example-repo#123" in sns.publish.call_args.kwargs["Message"].replace("*", "")
 
     def test_severity_phone_push_alias_matches_canonical(self):
         """SEVERITY_PUSH is a deprecated alias (CONTRIBUTING.md additive-only
