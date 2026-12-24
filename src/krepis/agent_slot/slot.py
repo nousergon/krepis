@@ -217,11 +217,13 @@ Score = Callable[..., dict[str, object]]
 
 
 def grade(events: Sequence[dict[str, str]], results: Sequence[dict[str, object]], *, brief: str,
-          score: Score) -> list[dict[str, object]]:
+          score: Score, compared: frozenset[str] = frozenset()) -> list[dict[str, object]]:
     """One graded case per scripted event, by the installed reply check. A missing result is
-    a failed case (`answered`), never skipped."""
+    a failed case (`answered`), never skipped. For each case named in `compared` (the data
+    questions), the DM and mention replies must state the same numbers, or both fail `consistent`."""
     by_id = {str(r.get("event_id")): r for r in results}
     cases: list[dict[str, object]] = []
+    replies: list[str | None] = []
     for event in events:
         result = by_id.get(event["event_id"], {})
         delivered = result.get("status") == "delivered"
@@ -236,19 +238,38 @@ def grade(events: Sequence[dict[str, str]], results: Sequence[dict[str, object]]
                       "style": scored.get("style") or [], "reasons": scored.get("reasons") or [],
                       "seconds": scored["seconds"], "status": result.get("status") or "missing",
                       "served": result.get("served"), "error": result.get("error")})
-        if not scored["passed"] or scored.get("style"):
+        replies.append(reply if isinstance(reply, str) else None)
+    _compare(cases, replies, compared)
+    for event, case, reply in zip(events, cases, replies):
+        if not case["passed"] or case["style"]:
             # The reply goes to the journal only, never into the record: bench prompts are fixed, so
             # it holds no person's conversation, but the S3 and Postgres records carry no reply text.
-            print(json.dumps({"event": "agent_slot_case_failed" if not scored["passed"] else "agent_slot_case_style",
+            print(json.dumps({"event": "agent_slot_case_failed" if not case["passed"] else "agent_slot_case_style",
                               "event_id": event["event_id"],
-                              "audience": event["kind"], "case": scored["case"], "failed": scored["failed"],
-                              "style": scored.get("style") or [],
-                              "reasons": scored.get("reasons") or [], "status": result.get("status") or "missing",
+                              "audience": event["kind"], "case": case["case"], "failed": case["failed"],
+                              "style": case["style"], "reasons": case["reasons"], "status": case["status"],
                               # A case that passed with a wording miss logs its codes only: the reply stays out.
-                              "excerpt": reply[:EXCERPT_CHARS] if isinstance(reply, str) and not scored["passed"]
+                              "excerpt": reply[:EXCERPT_CHARS] if reply is not None and not case["passed"]
                               else None},
                              sort_keys=True))
     return cases
+
+
+def _compare(cases: list[dict[str, object]], replies: Sequence[str | None], compared: frozenset[str]) -> None:
+    """Fail both audiences of a data question whose two replies state different numbers. A pair
+    with a missing reply already failed `answered`; there is nothing to compare."""
+    seen: dict[str, int] = {}
+    for i, case in enumerate(cases):
+        name = str(case["case"])
+        if name not in compared:
+            continue
+        j = seen.setdefault(name, i)
+        first, second = replies[j], replies[i]
+        if j == i or first is None or second is None or reply_check.consistent(first, second):
+            continue
+        for k in (j, i):
+            cases[k]["failed"] = [*cast(list[str], cases[k]["failed"]), reply_check.PAIR_CHECK]
+            cases[k]["passed"] = False
 
 
 #: How much of a failed reply the slot's log line shows.
@@ -427,7 +448,8 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
         _ok(proc if proc.returncode != 0 else subprocess.CompletedProcess(proc.args, 1, "", "no results"),
             "podman run script")
     cases = grade(events, cast(list[dict[str, object]], results_doc),
-                  brief=role.decode(errors="replace"), score=score)
+                  brief=role.decode(errors="replace"), score=score,
+                  compared=frozenset(p.case for p in prompts if p.kind in ("data", "lookup")))
     verdict, reason = verdict_of(cases)
     return {"inputs_sha256": staged["agent_inputs_sha256"], "image": pin.reference,
             "image_digest": pin.digest, "signature": signature["signature"], "verdict": verdict,
