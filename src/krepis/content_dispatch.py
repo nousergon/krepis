@@ -26,6 +26,7 @@ from typing import Callable, Optional, cast
 from .workload_admission import (
     ContentCandidate, ContentProfile, ContentRequest, admit_content,
 )
+from .native_receipts import require_durable
 
 
 class AlreadyDispatched(ValueError):
@@ -86,7 +87,7 @@ class DispatchJournal:
         if type(max_inflight) is not int or not 1 <= max_inflight <= 2**31 - 1:
             raise ValueError("invalid capacity")
         self.db = db
-        self._durable()
+        require_durable(db)
         db.executescript("""
             CREATE TABLE IF NOT EXISTS content_dispatch_config (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -118,16 +119,7 @@ class DispatchJournal:
 
     def verify_durability(self) -> None:
         """Refuse unavailable durability before a service-owned journal write."""
-        self._durable()
-
-    def _durable(self) -> None:
-        if self.db.isolation_level is not None or self.db.in_transaction:
-            raise ValueError("independent autocommit connection required")
-        main = next(row[2] for row in self.db.execute("PRAGMA database_list") if row[1] == "main")
-        mode = self.db.execute("PRAGMA main.journal_mode").fetchone()[0]
-        sync = self.db.execute("PRAGMA main.synchronous").fetchone()[0]
-        if not main or mode not in {"wal", "delete", "truncate", "persist"} or sync < 2:
-            raise ValueError("durable synchronous disk-backed journal required")
+        require_durable(self.db)
 
     def capacity_available(self) -> bool:
         """Point-in-time capacity, never a reservation or provider quota claim.
@@ -150,7 +142,7 @@ class DispatchJournal:
 
     def _claim(self, consumer: str, request_id: str, binding: str,
                candidate: ContentCandidate, preflight: Optional[Callable[[], None]] = None) -> str:
-        self._durable()
+        require_durable(self.db)
         self.db.execute("BEGIN IMMEDIATE")
         try:
             existing = self.db.execute(
@@ -183,7 +175,7 @@ class DispatchJournal:
 
     def _finish(self, consumer: str, request_id: str, status: str,
                 result: Optional[ContentResult] = None) -> None:
-        self._durable()
+        require_durable(self.db)
         encoded = json.dumps(asdict(result), ensure_ascii=False) if result is not None else None
         cursor = self.db.execute(
             "UPDATE content_dispatch_attempts SET status=?,result_json=? "
