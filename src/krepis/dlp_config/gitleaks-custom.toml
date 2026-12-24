@@ -125,6 +125,18 @@ regex = '''\bsk-ant-api03-[A-Za-z0-9_-]{8,}'''
 tags = ["anthropic", "fleet-custom", "gitleaks-defect-workaround"]
 
 # ------------------------------------------------------------------
+# Claude plan (Pro/Max) OAuth access token
+# ------------------------------------------------------------------
+# Matches the token value (prefix "sk-ant-oat01-" + URL-safe base64 body),
+# using the same short open-ended {8,} quantifier as nousergon-anthropic-api-key
+# to avoid the gitleaks 8.30.1 useDefault long-quantifier defect.
+[[rules]]
+id = "nousergon-anthropic-oauth-token"
+description = "Claude plan (Pro/Max) OAuth access token (sk-ant-oat01- + token body); short open-ended quantifier avoids the useDefault long-quantifier defect"
+regex = '''\bsk-ant-oat01-[A-Za-z0-9_-]{8,}'''
+tags = ["anthropic", "fleet-custom", "gitleaks-defect-workaround"]
+
+# ------------------------------------------------------------------
 # DeepSeek API key
 # ------------------------------------------------------------------
 # ASSUMPTION FLAGGED FOR VERIFICATION: built from DeepSeek's publicly
