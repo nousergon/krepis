@@ -678,10 +678,11 @@ def test_a_model_named_like_a_group_member_is_probed_not_taken_for_an_alias(tmp_
     assert [f["key"] for f in rec.checks[0]["findings"]] == ["low-rogue"] and code == EXIT_FINDING
 
 
-def _request(base_url, *, path, timeout, **_):
-    """The endpoint probe library's contract: a transport failure is status 0, never an exception."""
+def _request(base_url, *, model, key, timeout):
+    """The provider answer's contract: a transport failure is status 0, never an exception."""
     try:
-        with urllib.request.urlopen(base_url + path, timeout=timeout) as resp:
+        with urllib.request.urlopen(base_url + "/chat/completions", timeout=timeout,
+                                    data=b'{"model": "m", "messages": []}') as resp:
             return resp.status, ""
     except OSError as exc:
         return 0, type(exc).__name__
@@ -690,16 +691,18 @@ def _request(base_url, *, path, timeout, **_):
 def test_a_router_that_gives_no_answer_is_unmeasured_not_unable_to_serve(tmp_path, monkeypatch):
     """Through the live adapter, against a closed port."""
     keys = set()
-    monkeypatch.setitem(sys.modules, "nousergon_lib.llm_endpoint_probe",
-                        SimpleNamespace(request=lambda url, **k: keys.add(k["headers"].get("Authorization")) or _request(url, **k),
-                                        classify=lambda status, body: "unreachable"))
+
+    def ask(url, *, model, key, timeout):
+        keys.add(key)
+        return _request(url, model=model, key=key, timeout=timeout)
+    monkeypatch.setattr(fd, "ask", ask)
     rec, cfg = Recorder(), _settings(tmp_path, router_url="https://localhost:1")
     settings = RouterProbeSettings.load(cfg)
     router = dataclasses.replace(fd.live_router(settings, "k"), list_models=lambda: _offer("alpha", "beta"))
     record, code = fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
     assert (record["status"], code, rec.alerts) == ("error", 2, [])
     assert set(record["coverage"]["unmeasured"]) == {"alpha", "beta", "chaos", "group:low"}
-    assert keys == {"Bearer k"}
+    assert keys == {"k"}
     assert fd.main(["--config", str(cfg)], io=rec.io()) == 2  # nor is an offer that never came
 
 
@@ -1551,7 +1554,6 @@ def test_a_refused_command_line_is_not_repeated(module, argv, capsys):
 def test_an_offer_that_repeats_its_list_is_refused(tmp_path, monkeypatch):
     """The second list would hide a model that the router offers and nobody declared."""
     import krepis.http_retry
-    monkeypatch.setitem(sys.modules, "nousergon_lib.llm_endpoint_probe", SimpleNamespace())
     body = b'{"data": [{"id": "alpha"}, {"id": "rogue"}], "data": [{"id": "alpha"}]}'
     monkeypatch.setattr(krepis.http_retry, "request_with_retry",
                         lambda *a, **k: SimpleNamespace(content=body, raise_for_status=lambda: None))

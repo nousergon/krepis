@@ -2,12 +2,13 @@
 
 One ``max_tokens=1`` completion per entry through the router's authenticated
 edge, with the probe's own consumer credential so its calls are attributable.
-The verdict is the HTTP answer, classified by
-``nousergon_lib.llm_endpoint_probe.classify`` (``servable``, ``unfunded``,
-``unauthorized``, ``route_unconfigured``, ``wrong_path``, ``cooled_down``,
-``not_served``, ``timeout``, ``unreachable``, ``dlp_blocked``, ``error``). A
-balance read cannot answer this: it is per account, needs an adapter per
-provider, and money in an account does not prove a model answers.
+The verdict is the HTTP answer, read by the same
+:func:`krepis.provider_answer.classify` the daily model probe uses
+(``servable``, ``unfunded``, ``unauthorized``, ``route_unconfigured``,
+``wrong_path``, ``cooled_down``, ``not_served``, ``timeout``, ``unreachable``,
+``dlp_blocked``, ``error``). A balance read cannot answer this: it is per
+account, needs an adapter per provider, and money in an account does not prove
+a model answers.
 
 The population is the union of what the router offers (``GET /v1/models``)
 and every registry row that is active and reachable from this host's declared
@@ -38,13 +39,13 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from importlib import import_module
 from pathlib import Path
 from typing import Annotated, cast
 
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from krepis.model_registry import EXCLUDED_STATUSES, Registry, entry_reachable_from
+from krepis.provider_answer import ask, classify
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
 from krepis.strict_config import json_document
@@ -277,7 +278,6 @@ def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
 
     from krepis.http_retry import request_with_retry
 
-    probe_lib = import_module("nousergon_lib.llm_endpoint_probe")
     session = requests.Session()
     session.headers["Authorization"] = f"Bearer {key}"
 
@@ -287,10 +287,8 @@ def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
         return json_document(resp.content.decode())
 
     def serve(model: str) -> tuple[str, int]:
-        status, body = cast("tuple[int, str]", probe_lib.request(
-            settings.router_url, wire="openai", model=model, path="/chat/completions",
-            headers={"Authorization": f"Bearer {key}"}, timeout=settings.request_timeout_s))
-        return cast(str, probe_lib.classify(status, body)), status
+        status, body = ask(settings.router_url, model=model, key=key, timeout=settings.request_timeout_s)
+        return classify(status, body), status
 
     return RouterIO(list_models=list_models, serve=serve)
 
