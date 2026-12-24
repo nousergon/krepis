@@ -10,6 +10,8 @@ from .settings import Deployment
 PROXY_UNIT = "litellm-proxy.service"
 #: systemd creates it empty for each start and removes it at each stop.
 RUNTIME = "litellm-proxy"
+#: Someone waits for every answer, so on a busy host the router goes before the jobs, which have 100 or less.
+CPU_WEIGHT = 1000
 
 
 def _restart_metric(deployment: Deployment) -> str:
@@ -49,6 +51,7 @@ Restart=always
 RestartSec={unit.restart_s}
 TimeoutStartSec={unit.timeout_start_s}
 TimeoutStopSec={unit.timeout_stop_s}
+CPUWeight={CPU_WEIGHT}
 {_restart_metric(deployment)}
 [Install]
 WantedBy=multi-user.target
