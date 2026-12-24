@@ -37,8 +37,7 @@ def _flow_doctor_extra_requirement() -> str:
     ``flow_doctor`` optional-dependency extra in ``pyproject.toml``.
 
     Regex, not tomllib — matches the stdlib-free convention already used by
-    ``tests/test_version_pin.py`` for reading this same file, and keeps the
-    3.9 floor honest without a tomllib backport dependency.
+    ``tests/test_version_pin.py`` for reading this same file.
     """
     text = _PYPROJECT.read_text()
     match = re.search(

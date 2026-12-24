@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import get_args
 
@@ -687,7 +686,6 @@ def test_a_long_prompt_and_a_cache_write_are_not_priced_at_the_standard_rate(tmp
         "cache_creation_input_token_cost": 2.5, "cache_creation_input_token_cost_above_272k_tokens": 5}
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="litellm is older there, and the router host has 3.12")
 @pytest.mark.parametrize("above", get_args(LongPrompt.model_fields["above_tokens"].annotation))
 def test_litellm_charges_the_long_price_from_every_length_that_a_row_can_state(tmp_path, above):
     """litellm reads the length from the name of a setting, and ignores a length it does not know."""
@@ -891,3 +889,21 @@ def test_route_openrouter_wins_over_provider_for_wire_format(folded_case) -> Non
         label = "test_" + run_case.__name__.removeprefix("_case_")
         with folded_case(case=label):
             run_case()
+
+
+def test_a_short_database_outage_does_not_stop_every_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _write(tmp_path, [_model()], {"low": ["alpha"]})
+    settings_path = tmp_path / "proxy-settings.json"
+    settings_path.write_text(json.dumps({}), encoding="utf-8")
+    monkeypatch.setenv("LITELLM_PROXY_SETTINGS_PATH", str(settings_path))
+    assert "user_api_key_cache_ttl" not in g.generate(registry)["general_settings"]
+
+    settings_path.write_text(json.dumps({"user_api_key_cache_ttl": 3600}), encoding="utf-8")
+    assert g.generate(registry)["general_settings"]["user_api_key_cache_ttl"] == 3600
+
+    for bad in (0, -1, True, "3600"):
+        settings_path.write_text(json.dumps({"user_api_key_cache_ttl": bad}), encoding="utf-8")
+        with pytest.raises(ValueError, match="user_api_key_cache_ttl"):
+            g.generate(registry)

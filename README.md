@@ -54,8 +54,8 @@ Run the test suite:
 python -m pytest -q
 ```
 
-A healthy result is all tests passing with coverage ≥ 90%. The CI matrix
-tests Python 3.9 through 3.13 on every PR and push to `main`.
+A healthy result is all tests passing with coverage ≥ 90%. CI runs them on
+Python 3.12, the version the fleet runs, on every PR and push to `main`.
 
 ## Host locks
 

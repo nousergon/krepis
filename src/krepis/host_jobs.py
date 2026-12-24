@@ -21,6 +21,7 @@ from pydantic_core import PydanticCustomError
 
 from krepis import host_cli
 from krepis.agent_slot.settings import StrictModel, UnitPath
+from krepis.edge_secrets import ROUTER_WAIT
 from krepis.edge_secrets import Config as EdgeSettings
 from krepis.host_units import CONFINED, METADATA_SERVICE, Account, Deploy, Units
 from krepis.llm_usage.settings import Settings as UsageSettings
@@ -156,7 +157,7 @@ def render(deployment: Deployment, directory: Path) -> None:
     if deployment.edge_secrets:
         # A refused change runs the 60 s commands five times and confirms twice; the rest is for the secret store.
         units.job("edge-secrets", "Edge bearer tokens from the secret store", "krepis.edge_secrets",
-                  limit_s=390 + 2 * math.ceil(deployment.edge_secrets.confirm_seconds))
+                  limit_s=390 + ROUTER_WAIT + 2 * math.ceil(deployment.edge_secrets.confirm_seconds))
     units.deployer(deployment.systemd.deploy_memory)
     units.write(directory)
 

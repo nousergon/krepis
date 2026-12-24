@@ -8,15 +8,11 @@ code.
 
 krepis carries no `[tool.coverage]` section in `pyproject.toml` at all — the
 whole gate is the single `--cov=krepis --cov-fail-under=90` invocation in
-`.github/workflows/test.yml`, run once per matrix leg (Python 3.9–3.13). So
-these tests read that workflow file (plain text/regex — `tomllib` is 3.11+
-and this repo's matrix runs 3.9, so a TOML parse would take the 3.9/3.10 legs
-down at collection) and assert what a passing suite cannot otherwise notice:
+`.github/workflows/test.yml`, run once. So these tests read that workflow file and assert what a passing suite cannot otherwise notice:
 
 * the measured source is the WHOLE ``krepis`` package (C1), never a path or
   submodule narrower than that;
-* the floor is enforced by a non-zero exit (C2), appears exactly once (not
-  once per matrix leg with different values), and is a ratchet that may be
+* the floor is enforced by a non-zero exit (C2), appears exactly once, and is a ratchet that may be
   raised and never lowered (C3);
 * no coverage config anywhere in the repo sets an ``omit`` — krepis has none
   today, and this test forces a future one into review rather than letting it
