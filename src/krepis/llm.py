@@ -95,7 +95,7 @@ def _warn_dlp_disabled_once() -> None:
         "krepis.session_dlp is the only DLP control on paths that cannot "
         "reach the localhost egress proxy (Lambda, spot boxes), so outbound "
         "request bodies are leaving UNSCANNED. Every LLMResult from this "
-        "process carries dlp_verdict=%r (alpha-engine-config-I10001).",
+        "process carries dlp_verdict=%r.",
         DLP_DISABLED,
     )
 
@@ -214,7 +214,7 @@ def _resolve_group_served_model(resp: Any, *, spec: Any) -> str:
                 f"{served_model!r}, which is shaped like a derived deployment "
                 f"name for this group but does not resolve through the local "
                 f"LLM_MODEL_REGISTRY.yaml. The router and this consumer are "
-                f"reading different registries (alpha-engine-config-I6543)."
+                f"reading different registries."
             )
         return served_model
     hidden = getattr(resp, "_hidden_params", None)
@@ -223,9 +223,9 @@ def _resolve_group_served_model(resp: Any, *, spec: Any) -> str:
         f"response did not report a served model distinct from the group "
         f"alias (model field was {served_model!r}). Refusing to bill or "
         f"record the call under the alias — it is not a real model and "
-        f"carries no price card (alpha-engine-config-I6543). "
+        f"carries no price card. "
         f"A group-addressed spec must carry `group_primary_model` — set by "
-        f"krepis.router.resolve_group_spec() since the I10399 resolver — so "
+        f"krepis.router.resolve_group_spec() since that resolver returns a group name — so "
         f"an echo of the group name (which litellm sends exactly when NO "
         f"fallback occurred) can be billed to the primary the resolution "
         f"named. This spec does not carry one, so it was hand-built or built "
@@ -2233,7 +2233,7 @@ class LLMClient:
                 "provider=%s model=%s — the wire carries %d. A registry-side "
                 "budget change cannot reach this call while the override "
                 "stands, and on a reasoning model max_tokens bounds reasoning "
-                "+ content together (alpha-engine-config#6396).",
+                "+ content together.",
                 max_tokens, self.spec.max_tokens, self.spec.provider,
                 self.spec.model, max_tokens,
             )
@@ -2536,7 +2536,7 @@ class LLMClient:
                 "(max_tokens=%d) — re-issuing ONCE at max_tokens=%d. A "
                 "call site that escalates routinely has an undersized base "
                 "ceiling; the count is on the cost record as "
-                "budget_escalations (alpha-engine-config-I6917).",
+                "budget_escalations.",
                 self.spec.provider, self.spec.model, self.callsite_id,
                 limit, escalated,
             )
@@ -2798,14 +2798,12 @@ class LLMClient:
                 messages, kwargs = _build(rung)
                 logger.error(
                     "llm structured provider=%s model=%s: the endpoint REFUSED "
-                    "response_format (%s: %s). Descending the "
-                    "model-portability-policy §7 ladder native -> prompt_only "
+                    "response_format (%s: %s). Falling back from native to prompt_only "
                     "for this call and recording the drop on the result "
                     "(dropped_params, structured_output_rung). The registry "
                     "declares this deployment can serve strict structured "
                     "output and the endpoint disagrees — that contradiction is "
-                    "a registry defect to fix, not a condition to live on "
-                    "(alpha-engine-config-I7232).",
+                    "a registry defect to fix, not a condition to live on.",
                     self.spec.provider,
                     self.spec.model,
                     exc.__class__.__name__,

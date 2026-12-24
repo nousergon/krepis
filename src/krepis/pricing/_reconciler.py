@@ -3,7 +3,7 @@ Generic upstream-price reconciler — fetch, normalise, compare.
 
 **Why this exists.** Prices and context limits are *provider facts*, not our
 facts. Hand-maintaining them guarantees drift. The two surfaces that consume
-these facts — the alpha-engine-config registry and ``krepis.model_pricing.yaml``
+these facts — the operator's model registry and ``krepis.model_pricing.yaml``
 — should derive from the same upstream-normalisation-and-comparison core so a
 bugfix to the normaliser reaches both consumers at once.
 

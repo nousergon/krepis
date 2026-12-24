@@ -244,7 +244,7 @@
   "$id": "https://nousergon.dev/schemas/krepis-router-resolve-v2.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": true,
-  "description": "The routing decision returned by ``krepis.router.resolve_group_structured()``\nand printed by ``python3 -m krepis.router resolve <group> --json``.\n\nThis is a CROSS-REPO CONTRACT: consumers live in alpha-engine-config (groom\ndriver, groom_run.sh, disposition audit, reviewed-merge sweep) and\nclaude-code-config (the clauder wrapper). Evolve it ADDITIVELY -- emit a new\nfield alongside the old for one release, migrate consumers, then remove. A\nsame-commit rename has broken every consumer twice\n(alpha-engine-config-I4453, and the resolve-group->resolve CLI rename before\nit).",
+  "description": "The routing decision returned by ``krepis.router.resolve_group_structured()``\nand printed by ``python3 -m krepis.router resolve <group> --json``.\n\nThis is a CROSS-REPO CONTRACT: consumers live in other repositories.\nEvolve it ADDITIVELY -- emit a new\nfield alongside the old for one release, migrate consumers, then remove. A\nsame-commit rename has broken every consumer twice.",
   "properties": {
     "schema_version": {
       "description": "Contract version. Consumers MUST branch on this rather than probing for fields.",
@@ -253,7 +253,7 @@
       "type": "integer"
     },
     "model": {
-      "description": "Model identifier to send on the wire. On the litellm_proxy route from resolve_group_structured() this is a MODEL GROUP -- the bare group name, or '{group}-cap-{sorted capabilities}' when the caller declared `requires` -- because a fallback chain is declared on a group and addressing a concrete deployment silently opts out of it (alpha-engine-config-I10399, reversing config-I6727). From resolve_model_structured() it is the registry entry id, which is a deliberate pin with no chain. Otherwise the concrete registry model string.",
+      "description": "Model identifier to send on the wire. On the litellm_proxy route from resolve_group_structured() this is a MODEL GROUP -- the bare group name, or '{group}-cap-{sorted capabilities}' when the caller declared `requires` -- because a fallback chain is declared on a group and addressing a concrete deployment silently opts out of it. From resolve_model_structured() it is the registry entry id, which is a deliberate pin with no chain. Otherwise the concrete registry model string.",
       "title": "Model",
       "type": "string"
     },
@@ -317,7 +317,7 @@
         }
       ],
       "default": null,
-      "description": "What KIND of name `model`/`deployment_id` is. 'group' and 'capability_group' are names LiteLLM applies a fallback chain to; 'deployment' addresses one concrete entry and has no chain. A consumer or auditor can tell the two apart without pattern-matching the string (alpha-engine-config-I10399). Absent from producers older than that fix.",
+      "description": "What KIND of name `model`/`deployment_id` is. 'group' and 'capability_group' are names LiteLLM applies a fallback chain to; 'deployment' addresses one concrete entry and has no chain. A consumer or auditor can tell the two apart without pattern-matching the string. Absent from producers older than that fix.",
       "title": "Wire Addressing"
     },
     "auth_token_type": {
