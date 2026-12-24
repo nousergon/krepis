@@ -15,9 +15,11 @@ What is probed, per kind:
   :func:`krepis.router.resolve_native_egress_spec` for a ``native_egress``
   row, and called through :class:`krepis.llm.LLMClient` at the router's
   default thinking level (:data:`krepis.thinking.ROUTER_DEFAULT`) on the
-  registry row's own ``max_tokens``. A model that declares thinking levels is
-  called twice, once buffered and once streamed, because thinking frames
-  arrive on a different path in each.
+  registry row's own ``max_tokens``. A model that declares streaming is
+  called twice, once buffered and once streamed, because a streamed answer
+  arrives on a different path and a wrong streaming flag stays hidden while
+  only the buffered call is made; a model that declares no streaming is
+  called once, buffered.
 * **Agent CLIs** (``agent_registry``, active). Resolved with
   :func:`krepis.router.resolve_agent_structured` and run exactly as the
   answer says (``argv``, prompt on ``stdin`` or as the last argument) under
@@ -29,8 +31,8 @@ correct answer, and the reply must contain it. Thinking is recorded as
 ``observed`` (reasoning tokens reported), ``not_observed`` or ``not_declared``;
 a declared model whose thinking is never observed is reported, not failed,
 and a missing count means unknown, never healthy. A second question is put to a
-declared model only when every graded call passed without showing thinking: it
-exercises thinking while not counting for the grade.
+model that declares thinking levels only when every graded call passed without
+showing thinking: it exercises thinking while not counting for the grade.
 
 Outcomes: ``ok``, ``fail`` (a named reason), ``unavailable`` (the route or CLI
 could not be reached from here, or the provider refused every call for want of
@@ -302,7 +304,11 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
     except Exception as exc:  # noqa: BLE001 - configuration failure belongs to this target
         out.status, out.reason, out.detail = "fail", "probe_configuration_invalid", type(exc).__name__
         return out
-    modes = [False, True] if declared is not None and spec.supports_streaming else [False]
+    # A declared streaming flag is graded by the check that owns it, whether or not
+    # the row also declares thinking levels: ``krepis.router_probes.declared_routes``
+    # leaves streaming to this probe, so a row asked only buffered hides a wrong flag
+    # until a caller that streams is routed to it.
+    modes = [False, True] if spec.supports_streaming else [False]
     out.calls = [_one_call(client, stream=mode, max_tokens=max_tokens) for mode in modes]
     out.thinking_level = next((str(c["thinking_level"]) for c in out.calls if c.get("thinking_level")), None)
     graded = list(out.calls)

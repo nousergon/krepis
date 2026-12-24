@@ -159,10 +159,12 @@ def test_the_thinking_threshold_is_strict_utf8_bytes(monkeypatch):
 
 
 def test_no_follow_up_for_undeclared_models_failed_calls_or_thinking_already_seen(monkeypatch):
+    # A streaming row is still asked twice (buffered and streamed); neither call is a follow-up.
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
-    client = FakeClient([_result("391", output_tokens=3, level="default")])
+    client = FakeClient([_result("391", output_tokens=3, level="default")] * 2)
     mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
-    assert len(client.calls) == 1 and client.calls[0]["user_content"] == mp.PROMPT_USER
+    assert [c["stream"] for c in client.calls] == [False, True]
+    assert all(c["user_content"] == mp.PROMPT_USER for c in client.calls)
 
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING, False), {}))
     client = FakeClient([_result("390", output_tokens=3)])
@@ -193,10 +195,35 @@ def test_follow_up_tokens_and_time_enter_the_existing_sums(monkeypatch):
 
 
 def test_undeclared_model_is_called_once(monkeypatch):
-    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    # No thinking levels and no streaming: one buffered call and nothing else.
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(streaming=False), {}))
     client = FakeClient([_result("391", level="default")])
     got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
     assert got.status == "ok" and got.thinking == "not_declared" and len(client.calls) == 1
+    assert client.calls[0]["stream"] is False
+
+
+def test_a_streaming_model_without_thinking_levels_is_asked_twice(monkeypatch):
+    # The thinking levels no longer decide the modes: the streaming flag does.
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    client = FakeClient([_result("391", level="default")] * 2)
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert got.status == "ok" and got.thinking == "not_declared"
+    assert [c["stream"] for c in client.calls] == [False, True]
+    assert [c["stream"] for c in got.calls] == [False, True], "no follow-up for a row that declares no thinking"
+
+
+def test_a_wrong_streaming_flag_of_a_model_without_thinking_levels_is_never_seen(monkeypatch):
+    # streaming: true, no thinking levels. The buffered call answers and the
+    # streamed one raises: with one buffered call only, that broken flag stays
+    # hidden until a caller that streams is routed to the row.
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    client = FakeClient([_result("391", level="default"), ValueError("bad frame")])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.reason) == ("fail", "stream_broken")
+    assert got.detail.startswith("stream:")
+    assert got.thinking == "not_declared"
+    assert [c["stream"] for c in client.calls] == [False, True]
 
 
 def test_native_egress_row_resolves_through_the_native_spec(monkeypatch):
@@ -384,7 +411,8 @@ def test_probe_grades_429_from_the_primary_provider_once(monkeypatch, message, s
 
     monkeypatch.setattr(openai, "OpenAI", make_client)
     monkeypatch.setenv("X", "test-key")
-    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    # No streaming declared, so exactly one call: this control counts requests.
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(streaming=False), {}))
     got = mp.probe_api_model("m1", {}, exec_context="ec2")
 
     assert (got.status, got.reason) == (status, reason)
