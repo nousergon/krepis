@@ -252,8 +252,8 @@ class FakeLambda:
 
 
 class TestMergeLambdaEnvironment:
-    """alpha-engine-config-I7179: turning cost telemetry on is an environment
-    edit across three repos' Lambdas, and the merge that does it may not
+    """Turning cost telemetry on is an environment
+    edit, and the merge that does it may not
     delete the live-only variables it does not know about."""
 
     def test_existing_variables_survive(self):
@@ -331,12 +331,8 @@ class TestMergeLambdaEnvCli:
 
 
 class TestRemoveLambdaEnvironmentKeys:
-    """alpha-engine-config-I7925: an expired /alpha-engine/GITHUB_TOKEN sat in
-    the predictor Lambda's environment, was read from site-packages by a
-    first-party dependency, and halted the 2026-08-21 preopen. Removing a
-    credential from a live function is the removal counterpart of
-    I7179's merge, and carries the same two invariants plus the L4497
-    alias-pinning footgun."""
+    """Removing a credential from a live function must preserve other
+    variables, keep values out of output, and account for pinned aliases."""
 
     def _unpinned(self, variables):
         client = FakeLambda(variables)
@@ -375,7 +371,7 @@ class TestRemoveLambdaEnvironmentKeys:
             remove_lambda_environment_keys("f", [], client=FakeLambda())
 
     def test_pinned_alias_without_promotion_raises_instead_of_no_op(self):
-        """L4497: update-function-configuration mutates $LATEST only. An edit
+        """update-function-configuration mutates $LATEST only. An edit
         that cannot reach traffic is a failure, not a success."""
         client = FakeLambda({"GITHUB_TOKEN": "dead"})
         client.aliases = [{"Name": "live", "FunctionVersion": "517"}]
@@ -409,11 +405,10 @@ class TestRemoveLambdaEnvironmentKeys:
         assert client.aliases[0]["FunctionVersion"] == "517"
 
     def test_defer_publish_needs_no_permission_to_list_aliases(self):
-        """The crucible-predictor deploy role holds no `lambda:ListAliases`.
-        Enumerating anyway raised, so `publish-version` and the alias move
-        never ran and the deploy finished PARTIAL — the live alias serving a
-        stale image while main had moved on (run 32509752554, 2026-08-21,
-        alpha-engine-config-I7925). `defer_publish` is a claim about what the
+        """A deploy role may lack `lambda:ListAliases`.
+        Enumerating anyway would prevent `publish-version` and the alias move,
+        leaving the live alias serving a stale image.
+        `defer_publish` is a claim about what the
         CALLER does next, so the alias state cannot change the outcome."""
 
         class NoListAliases(FakeLambda):
@@ -442,14 +437,9 @@ class TestRemoveLambdaEnvironmentKeys:
         assert not any(c[0] == "write" for c in client.calls)
 
     def test_assert_unaliased_needs_no_permission_to_list_aliases(self):
-        """The other true case, and the one 0.59.24 did not cover.
-
-        `crucible-research`'s alerts Lambda has NO alias and no version
-        promotion, so its deploy deliberately does not pass `--defer-publish`
-        — there is no later publish step to carry a deferred edit. Two deploys
-        failed on the same AccessDenied with 0.59.24 installed (runs
-        32512239555 and 32514368875, alpha-engine-config-I8037). A caller that
-        is correct had no expressible path: it cannot claim a publish it does
+        """A Lambda with no alias and no version promotion does not pass
+        `--defer-publish`: there is no later publish step to carry a deferred
+        edit. The caller cannot claim a publish it does
         not perform, and it cannot read aliases it is not permitted to list.
         """
 

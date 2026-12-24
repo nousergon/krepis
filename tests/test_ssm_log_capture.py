@@ -1001,7 +1001,7 @@ class TestOrphanHoldoverDoesNotHangTheCapture:
             )
         err = capfd.readouterr().err
         assert "holding its output pipe" in err
-        assert "I6948" in err
+        assert "waiting for an EOF that cannot arrive" in err
         # And it survives in the shipped artifact, not only on the console.
         assert "holding its output pipe" in isolated_logfile.read_text()
 
