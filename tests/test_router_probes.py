@@ -645,6 +645,7 @@ def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
     assert {s["model"] for s in record["skipped"]} == {"low", "low-alpha", "chaos_probe", "credit"}
     assert [g["group"] for g in record["groups"]] == ["low"]  # the chaos group never reads as an empty group
     assert {f["key"] for f in rec.checks[0]["findings"]} == {"beta", "group:low"}
+    assert rec.checks[0]["cadence_minutes"] == 60  # it runs hourly: a missed run turns stale within hours, not days
     assert [(kw["severity"], kw["condition"]) for _, kw in rec.alerts] == [("WARNING", "router-funded-depth:WARNING:beta")]
     insert = rec.sql[-1]
     assert "INSERT INTO praxis.router_funded_depth" in insert[0] and "chaos_probe" in insert[1]
