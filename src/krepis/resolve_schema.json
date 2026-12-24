@@ -486,7 +486,7 @@
         }
       ],
       "default": null,
-      "description": "Registry entries skipped during resolution, with the reason. R12/R29: a consumer that discards this cannot tell a fallback from a primary, and a resolution that dropped the group's declared primary logs identically to one that did not. Reasons distinguish 'not reachable from execution context X', 'no <wire>-wire endpoint declared', 'egress proxy not reachable' and the deprecated exclude_route constraint.",
+      "description": "Registry entries skipped during resolution, with the reason. A consumer that discards this cannot tell a fallback from a primary, and a resolution that dropped the group's declared primary logs identically to one that did not. Reasons distinguish 'not reachable from execution context X', 'no <wire>-wire endpoint declared', 'egress proxy not reachable' and the deprecated exclude_route constraint.",
       "title": "Skipped Entries"
     },
     "exec_context": {
@@ -505,7 +505,7 @@
         }
       ],
       "default": null,
-      "description": "The execution context this resolution was performed for (model-router-policy R29). DECLARED by the caller, never inferred by the resolver. Entries the registry does not mark reachable_from this context are filtered out and recorded in skipped_entries. Added at schema_version 2 as an additive field; consumers predating it ignore it safely. The enum is rendered from krepis.router.EXEC_CONTEXTS, so a context added there cannot be missing here.",
+      "description": "The execution context this resolution was performed for. DECLARED by the caller, never inferred by the resolver. Entries the registry does not mark reachable_from this context are filtered out and recorded in skipped_entries. Added at schema_version 2 as an additive field; consumers predating it ignore it safely. The enum is rendered from krepis.router.EXEC_CONTEXTS, so a context added there cannot be missing here.",
       "title": "Exec Context"
     },
     "wire": {

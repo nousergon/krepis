@@ -249,10 +249,9 @@ SEVERITY_PUSH: Final[frozenset[str]] = SEVERITY_PHONE_PUSH
 #
 # `console_only` is the one that could become a silent drop, so it is the one
 # that requires evidence: `console_artifact` must name the artifact / envelope
-# URI. The pattern it encodes already exists downstream in
-# `crucible-dashboard/infrastructure/emit_box_health_hygiene.py`, which routes
-# its `notice` tier to the console alone and is safe for reasons this argument
-# is asserting on the caller's behalf: the envelope is published on EVERY run
+# URI. A box-health report is the pattern it encodes: that report routes its
+# `notice` tier to the console alone and is safe for reasons this argument is
+# asserting on the caller's behalf: the envelope is published on EVERY run
 # including clean ones, `ran_at` + `cadence_minutes` make a dead emitter read
 # STALE rather than green, and a missing artifact renders `unreadable`, never
 # `ok`. A destination that can go dark without saying so is a drop with extra

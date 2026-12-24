@@ -37,11 +37,9 @@ retired per-frame tracker used, so downstream aggregators that glob
 :class:`krepis.llm.LLMClient` consults it whenever the caller passed no
 ``cost_sink``. That inversion is the whole point: while the sink was a
 constructor argument, every call site had to remember to pass it, so cost
-telemetry covered exactly the call sites whose authors happened to think
-of it — measured 2026-08-13, one process (the Think Tank) out of every
-LLM-calling stage in the Alpha Engine weekly pipeline
-(``alpha-engine-config-I7179``). A new call site now emits by
-construction, and *forgetting* is no longer expressible.
+telemetry covered exactly the call sites whose authors happened to think of it.
+A new call site now emits by construction, and *forgetting* is no longer
+expressible.
 
 Nothing fleet-specific is added by that: with neither variable set the
 default is ``None`` and a public consumer pays nothing.
@@ -111,10 +109,9 @@ def resolve_run_id(env_var: str = "KREPIS_RUN_ID") -> str:
     inventing a second one destroys that join. Falls back to a random id so
     a sink is never unusable for want of configuration.
 
-    **No format is imposed.** An earlier fleet aggregator required run ids to
-    start with an ISO date and silently discarded 100% of production rows for
-    17 days when a producer's id format changed
-    (alpha-engine-config-I5206). Run ids are opaque here, deliberately.
+    **No format is imposed.** An aggregator that requires run ids to start
+    with an ISO date silently discards every row of a producer whose id
+    format differs. Run ids are opaque here, deliberately.
     """
     value = os.environ.get(env_var, "").strip()
     return value or f"krepis-{uuid.uuid4().hex[:12]}"
