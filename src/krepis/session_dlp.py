@@ -131,7 +131,7 @@ def packaged_gitleaks_dir() -> Optional[str]:
     with a message naming the missing config — the same fail-closed outcome as
     any other unusable ruleset, never a silent skip.
     """
-    candidates = []
+    candidates: List[str] = []
     try:
         from importlib.resources import files as _files
 
@@ -251,6 +251,9 @@ _UUID_RE = re.compile(
 
 # ── leaf cache ───────────────────────────────────────────────────────────
 
+#: Path, modification time and size of each file of the gitleaks config chain.
+_ConfigSig = Tuple[Tuple[str, Optional[int], Optional[int]], ...]
+
 
 class _LeafScanCache:
     """LRU set of string-leaf digests already scanned clean.
@@ -262,15 +265,15 @@ class _LeafScanCache:
 
     def __init__(self, capacity: int = 100_000) -> None:
         self._capacity = capacity
-        self._clean: OrderedDict = OrderedDict()
+        self._clean: OrderedDict[bytes, bool] = OrderedDict()
         self._lock = threading.Lock()
-        self._config_sig: Optional[tuple] = None
+        self._config_sig: Optional[_ConfigSig] = None
         self.hits = 0
         self.misses = 0
 
     @staticmethod
-    def _config_signature() -> tuple:
-        sig = []
+    def _config_signature() -> _ConfigSig:
+        sig: List[Tuple[str, Optional[int], Optional[int]]] = []
         paths = [GITLEAKS_CONFIG]
         try:
             with open(GITLEAKS_CONFIG, encoding="utf-8", errors="replace") as f:
@@ -333,7 +336,7 @@ class _LeafScanCache:
             self.misses += 1
             return False
 
-    def mark_clean(self, digests: list) -> None:
+    def mark_clean(self, digests: List[bytes]) -> None:
         with self._lock:
             for d in digests:
                 self._clean[d] = True
@@ -341,7 +344,7 @@ class _LeafScanCache:
             while len(self._clean) > self._capacity:
                 self._clean.popitem(last=False)
 
-    def stats(self) -> dict:
+    def stats(self) -> Dict[str, int]:
         with self._lock:
             return {
                 "size": len(self._clean),
@@ -855,7 +858,7 @@ class DLPPreflight:
             return None
         return self.ruleset_sha256 == self.packaged_sha256
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> Dict[str, object]:
         return {
             "ready": self.ready,
             "enabled": self.enabled,
@@ -896,7 +899,7 @@ def _hash_config_chain(config_dir: str) -> Optional[str]:
     """
     entry = os.path.join(config_dir, _ENTRY_CONFIG_FILENAME)
     h = hashlib.sha256()
-    seen = set()
+    seen: Set[str] = set()
     queue = [entry]
     while queue:
         path = queue.pop(0)
