@@ -1,18 +1,11 @@
-"""
-Environment-reachable dry-run + ad-hoc provenance (``metron-ops-I340``).
+"""Environment-reachable dry-run + ad-hoc provenance.
 
-THE DEFECT THESE PIN. Twice measured, in two repos, by two mechanisms: to
-prove a detector fires, somebody forced the detector's input condition true
-against the LIVE transport, and the operator was paged for a condition that
-did not exist (metron-ops-I340 on 2026-09-17, a CRITICAL compliance page whose
-flag reads false on all 168 recorded runs of that detector; a deploy canary's
-wiring probe on 2026-08-21, whose ``log.error`` reached flow-doctor). Nothing
-in either delivered page distinguished it from a real detection.
+Forcing a detector's input against live transport can page the operator for
+a synthetic condition indistinguishable from a real detection.
 
-``publish(dry_run=True)`` already existed and would have prevented both — for
-a caller able to edit the call site. 216 non-test files across 17 repos call
-``publish``. So the fix is at this layer and has two halves, and this file
-pins both plus the invariants they must not disturb:
+``publish(dry_run=True)`` requires editing the call site; an environment
+override also serves callers unable to do that. These tests pin both
+safeguards and the invariants they must not disturb:
 
 * the dry-run is reachable from the ENVIRONMENT, one-way;
 * an alert no scheduled context produced SAYS SO, in the delivered text only,
@@ -62,18 +55,14 @@ def fake_boto3():
 def ad_hoc_env(monkeypatch):
     """Make the process look like a hand-run: no scheduled-context variable.
 
-    Clears EVERY name in ``SCHEDULED_CONTEXT_ENV_VARS`` rather than the one the
-    runner happens to set, so the outcome is the same on a laptop (none set)
-    and in GitHub Actions (``GITHUB_ACTIONS`` and ``CI`` both set). A test that
-    passes only on one of the two is grading the runner.
+    Clear EVERY name in ``SCHEDULED_CONTEXT_ENV_VARS`` so the outcome is the
+    same on a laptop and in GitHub Actions, which sets ``GITHUB_ACTIONS`` and
+    ``CI``.
 
-    RETURNS A CALLABLE THAT THE TEST BODY MUST INVOKE, and that is not a style
-    choice: pytest re-sets ``PYTEST_CURRENT_TEST`` at the start of every phase,
-    so a ``delenv`` performed during fixture SETUP is undone before the test
-    body runs. Clearing it from the body is the only point at which it stays
-    cleared. (Measured while writing these tests — nine of them passed
-    vacuously with the suffix suppressed by the very variable they had just
-    deleted.)
+    Returns a callable THE TEST BODY MUST INVOKE: pytest re-sets
+    ``PYTEST_CURRENT_TEST`` at the start of every phase, undoing fixture-setup
+    deletion before the test body runs. Clear it in the body or the suffix
+    stays suppressed and tests can pass vacuously.
     """
     def _apply():
         for name in alerts.SCHEDULED_CONTEXT_ENV_VARS:
@@ -186,13 +175,9 @@ class TestEnvDryRunReachesPublish:
     def test_the_env_var_can_never_turn_a_dry_run_OFF(
         self, monkeypatch, ad_hoc_env, no_side_channels, fake_boto3, value
     ):
-        """One-way, and the direction is load-bearing.
-
-        If the variable could override a caller's ``dry_run=True``, then a
-        stray export in a shell profile would turn every deliberately-silent
-        call site into a real page — which is the 09-17 incident with an extra
-        step.
-        """
+        """The environment must never override a caller's ``dry_run=True``;
+        a stray shell export would otherwise turn deliberately silent calls
+        into real pages."""
         ad_hoc_env()
         fake, _sts, sns = fake_boto3
         monkeypatch.setenv(alerts.DRY_RUN_ENV_VAR, value)
@@ -315,11 +300,9 @@ class TestAdHocPublishCarriesProvenance:
     ):
         """ALERT001/ALERT002 shape check, held locally.
 
-        ``nousergon-data/infrastructure/overseer/alert_message_lint.py`` fails a
-        message that asks the reader for a decision (ALERT001) or tells them to
-        go inspect a named surface (ALERT002). krepis does not run that lint in
-        its own CI, so the property is pinned HERE rather than assumed — this
-        module's text ships into 17 repos that DO run it.
+        Messages must not ask the reader for a decision (ALERT001) or tell them
+        to inspect a named surface (ALERT002). These tests pin the property
+        locally because krepis does not run the consumers' lint in its CI.
         """
         ad_hoc_env()
         suffix = alerts._provenance_suffix().lower()
@@ -475,8 +458,8 @@ class TestProvenanceChangesNothingElse:
 
 
 class TestRegistryUnreadablePropagation:
-    """alpha-engine-config-I13894: an unreadable registry is told apart from a
-    missing row on the result and on the bus event. Both still PAGE."""
+    """An unreadable registry is told apart from a missing row on the result
+    and on the bus event. Both still PAGE."""
 
     def _run(self, monkeypatch, ad_hoc_env, fake_boto3):
         ad_hoc_env()

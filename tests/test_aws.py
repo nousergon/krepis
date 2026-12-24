@@ -252,9 +252,8 @@ class FakeLambda:
 
 
 class TestMergeLambdaEnvironment:
-    """alpha-engine-config-I7179: turning cost telemetry on is an environment
-    edit across three repos' Lambdas, and the merge that does it may not
-    delete the live-only variables it does not know about."""
+    """Merging Lambda environment updates must preserve live-only variables
+    that the caller does not know about."""
 
     def test_existing_variables_survive(self):
         client = FakeLambda({"ANTHROPIC_API_KEY": "live-only", "RAG_DATABASE_URL": "x"})
@@ -285,8 +284,7 @@ class TestMergeLambdaEnvironment:
     @pytest.mark.parametrize("value", ["", None])
     def test_empty_value_is_refused(self, value):
         """An empty variable reads as unset at the consumer and silently
-        disables whatever it gates — the failure this whole issue is
-        about, one layer down."""
+        disables whatever it gates."""
         with pytest.raises(LambdaEnvMergeError):
             merge_lambda_environment("f", {"K": value}, client=FakeLambda())
 
@@ -331,12 +329,9 @@ class TestMergeLambdaEnvCli:
 
 
 class TestRemoveLambdaEnvironmentKeys:
-    """alpha-engine-config-I7925: an expired /alpha-engine/GITHUB_TOKEN sat in
-    the predictor Lambda's environment, was read from site-packages by a
-    first-party dependency, and halted the 2026-08-21 preopen. Removing a
-    credential from a live function is the removal counterpart of
-    I7179's merge, and carries the same two invariants plus the L4497
-    alias-pinning footgun."""
+    """Removing stale credentials prevents dependencies from reading them;
+    removal must preserve other variables, refuse absent keys by default, and ensure
+    edits reach traffic even when an alias pins a published version."""
 
     def _unpinned(self, variables):
         client = FakeLambda(variables)
@@ -375,7 +370,7 @@ class TestRemoveLambdaEnvironmentKeys:
             remove_lambda_environment_keys("f", [], client=FakeLambda())
 
     def test_pinned_alias_without_promotion_raises_instead_of_no_op(self):
-        """L4497: update-function-configuration mutates $LATEST only. An edit
+        """update-function-configuration mutates $LATEST only. An edit
         that cannot reach traffic is a failure, not a success."""
         client = FakeLambda({"GITHUB_TOKEN": "dead"})
         client.aliases = [{"Name": "live", "FunctionVersion": "517"}]
@@ -409,12 +404,10 @@ class TestRemoveLambdaEnvironmentKeys:
         assert client.aliases[0]["FunctionVersion"] == "517"
 
     def test_defer_publish_needs_no_permission_to_list_aliases(self):
-        """The crucible-predictor deploy role holds no `lambda:ListAliases`.
-        Enumerating anyway raised, so `publish-version` and the alias move
-        never ran and the deploy finished PARTIAL — the live alias serving a
-        stale image while main had moved on (run 32509752554, 2026-08-21,
-        alpha-engine-config-I7925). `defer_publish` is a claim about what the
-        CALLER does next, so the alias state cannot change the outcome."""
+        """With `defer_publish`, the caller must publish and move the alias;
+        enumerating without `lambda:ListAliases` would abort before those
+        steps and leave traffic on a stale image, so alias state must not
+        change the outcome."""
 
         class NoListAliases(FakeLambda):
             def list_aliases(self, FunctionName):  # noqa: N803
@@ -442,15 +435,9 @@ class TestRemoveLambdaEnvironmentKeys:
         assert not any(c[0] == "write" for c in client.calls)
 
     def test_assert_unaliased_needs_no_permission_to_list_aliases(self):
-        """The other true case, and the one 0.59.24 did not cover.
-
-        `crucible-research`'s alerts Lambda has NO alias and no version
-        promotion, so its deploy deliberately does not pass `--defer-publish`
-        — there is no later publish step to carry a deferred edit. Two deploys
-        failed on the same AccessDenied with 0.59.24 installed (runs
-        32512239555 and 32514368875, alpha-engine-config-I8037). A caller that
-        is correct had no expressible path: it cannot claim a publish it does
-        not perform, and it cannot read aliases it is not permitted to list.
+        """A caller with no alias or version promotion must be able to declare
+        that traffic uses $LATEST without listing aliases it cannot read or
+        claiming a deferred publish it will not perform.
         """
 
         class NoListAliases(FakeLambda):
