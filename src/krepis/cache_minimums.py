@@ -33,7 +33,7 @@ def _load() -> dict[str, int]:
     ) as fh:
         # The packaged YAML has a string-keyed top-level mapping.
         raw = cast("dict[str, object]", yaml.safe_load(fh))
-    minimums = (raw or {}).get("minimums") or {}
+    minimums: object = (raw or {}).get("minimums") or {}
     if not isinstance(minimums, dict) or not minimums:
         raise ValueError(
             f"krepis/{_MINIMUMS_RESOURCE} carries no 'minimums' mapping — refusing to "

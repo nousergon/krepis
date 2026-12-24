@@ -58,7 +58,7 @@ def test_flow_doctor_extra_declaration_names_no_forcing_sub_extra():
         f"consumer. krepis.logging only needs the bare flow_doctor package "
         f"root; a diagnosis/storage transport is a consumer's own choice "
         f"via their own flow-doctor.yaml, declared in the consumer's own "
-        f"requirements, not here (alpha-engine-config-I7722)."
+        f"requirements, not here."
     )
 
 
@@ -120,10 +120,10 @@ def test_flow_doctor_extra_resolves_without_anthropic():
         assert "anthropic" not in resolved_names, (
             f"krepis[flow_doctor] resolved to include the anthropic "
             f"distribution — full resolved set: {resolved_names}. This is "
-            f"exactly the alpha-engine-config-I7722 regression: a "
+            f"exactly the regression this test guards against: a "
             f"transitive extra silently forcing the Anthropic SDK onto "
             f"every krepis[flow_doctor] consumer, including repos "
-            f"(crucible-executor) that deliberately carry zero LLM "
+            f"that deliberately carry zero LLM "
             f"exposure as a guardrail."
         )
     finally:

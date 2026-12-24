@@ -35,11 +35,12 @@ Contributions are licensed under the same MIT license that covers the project
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-python -m pytest -q
+python -m pytest -q -n auto
 ```
 
-The test suite must be green on the full supported Python matrix
-(3.9–3.13) before a PR is merged. New modules and behaviours need tests.
+A pull request runs only the test files that import what it changed, directly or through other modules, on Python
+3.12. The merge queue runs them all, and a pull request merges only when that is green. The same for your uncommitted
+work: `python -m pytest -q -n auto --impacted --impacted-git-mode=unstaged`. New modules and behaviours need tests.
 
 ## What a change has to satisfy
 

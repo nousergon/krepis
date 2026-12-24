@@ -2451,7 +2451,7 @@ models:
             "FALLBACK ENGAGED" in r.getMessage() and "med-qwen3-max" in r.getMessage()
             for r in caplog.records
             if r.levelno >= logging.WARNING
-        ), "model-router-policy R12 makes serving from a fallback an ALERT"
+        ), "serving from a fallback is an ALERT"
 
     def test_primary_recovery_is_announced(self, caplog):
         fake = FakeOpenAI([

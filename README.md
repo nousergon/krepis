@@ -55,8 +55,8 @@ Run the test suite:
 python -m pytest -q
 ```
 
-A healthy result is all tests passing with coverage ≥ 90%. CI runs them on
-Python 3.12, the version the fleet runs, on every PR and push to `main`.
+A healthy result is all tests passing with coverage ≥ 90%. The merge queue runs them all on
+Python 3.12, the version the fleet runs; a pull request runs those that its change can reach.
 
 ## Host locks
 

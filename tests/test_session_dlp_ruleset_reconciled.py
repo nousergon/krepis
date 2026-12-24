@@ -107,10 +107,9 @@ class TestReconciledRuleset:
 
 # ── End to end on the real engine ───────────────────────────────────────────
 #
-# Randomised, like claude-code-config's test_gitleaks_class_coverage.py: the
-# Telegram defect was found precisely because that test randomises, and one
-# fixed string would have hidden it. Values are assembled from fragments so
-# this file carries no secret-shaped literal for the repo's own gitleaks CI.
+# Randomised: one fixed string can hide a rule that misses other tokens of the
+# same class. Values are assembled from fragments so this file carries no
+# secret-shaped literal for the repo's own gitleaks CI.
 
 _B62 = string.ascii_letters + string.digits
 _UPPER = string.ascii_uppercase + string.digits

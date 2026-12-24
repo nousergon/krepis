@@ -1,37 +1,26 @@
-"""The single derivation of ``LLM_MODEL_REGISTRY.yaml`` (model-router-policy R6/R6a).
+"""The single derivation of ``LLM_MODEL_REGISTRY.yaml``.
 
-``model-router-policy.md`` §3.2 R6 requires that "whatever code turns the
-registry into an in-process router and into a proxy config MUST be the same
-code. Two independent mappings of the same registry will drift, and the drift
-is invisible until it is a production incident."
+Whatever code turns the registry into an in-process router and into a proxy
+config must be the same code. Two independent mappings of the same registry
+drift, and the drift is invisible until it is a production incident. The facts
+two mappings most easily disagree on:
 
-Two mappings existed anyway, from the policy's adoption until 2026-08-12:
-:func:`krepis.router._parse_registry` and ``alpha-engine-config``'s
-``scripts/generate_litellm_proxy_config.py``. The generator did not import
-krepis; it said in its own docstring that it reproduced krepis's behaviour and
-kept step by hand. **All three divergences that accumulated ran the same way —
-the proxy was correct and the in-process router was not:**
+===  =========================  ===============================================
+ #   Fact                       The one answer
+===  =========================  ===============================================
+ 1   Status filter              every status but ``active`` is excluded
+ 2   Prefix and credential      branch on ``route`` first, then ``provider``
+ 3   ``tpm`` below the floor    clamped to the floor
+===  =========================  ===============================================
 
-===  =========================  ==========================  ===============================
- #   Fact                       In-process router           Proxy generator
-===  =========================  ==========================  ===============================
- 1   Status filter              none                        excludes deprecated+unavailable
- 2   Prefix and credential      branched on ``provider``    branches on ``route``
- 3   ``tpm`` below the floor    passed through              clamped to the floor
-===  =========================  ==========================  ===============================
+Without the status filter, an entry the registry says cannot serve is
+reachable in one path and not in the other: a deprecated or forbidden model
+must not be reachable at runtime.
 
-Measured against the live registry on 2026-08-12, divergence 1 alone made five
-``status: unavailable`` deployments reachable in-process — ``low-gpt-oss-120b``,
-``med-qwen3-max``, ``med-deepseek-v4-flash-openrouter-max``, ``high-qwen3-max``
-and ``high-deepseek-v4-pro-openrouter-max`` — while the proxy correctly excluded
-every one. That is R4 ("a deprecated or forbidden model MUST NOT be reachable at
-runtime") violated on one of the two paths, which is exactly the failure R6
-predicts and exactly the shape nothing could see.
-
-This module is where that stops. It owns every fact derivable from the
-registry: discovery, parsing, status filtering, group ordering, and the
-per-deployment litellm parameters. Its consumers own **only their own naming and
-serialisation**, which legitimately differ:
+This module owns every fact derivable from the registry: discovery, parsing,
+status filtering, group ordering, and the per-deployment litellm parameters.
+Its consumers own **only their own naming and serialisation**, which
+legitimately differ:
 
 * :mod:`krepis.router` builds an in-process :class:`litellm.Router` in which
   every group member is named ``{group}-{mid}``.
@@ -40,8 +29,7 @@ serialisation**, which legitimately differ:
 
 That seam is the point: the topologies differ on purpose, the *facts* do not.
 A consumer that reads ``LLM_MODEL_REGISTRY.yaml`` itself has re-forked the
-derivation regardless of how thin its parse looks, and R6a's fork-detection
-check exists to fail the pull request that does it.
+derivation regardless of how thin its parse looks.
 
 Credential representation is the one derived fact whose shape is per-consumer,
 so it is a parameter rather than a branch: an in-process router needs the key's
@@ -80,10 +68,9 @@ logger = logging.getLogger(__name__)
 #: A mapping parsed from the registry YAML (the document or one of its rows).
 #: Its values are whatever the YAML holds; nothing narrower is known statically.
 RegistryMapping = Dict[str, Any]
-# Public ``entry`` parameters take ``Any``: strict consumers (alpha-engine-config
-# scripts/generate_litellm_proxy_config.py and others) pass bare ``dict`` rows parsed
-# from YAML, and a ``Dict[str, Any]`` parameter turns each call into a new
-# reportUnknownArgumentType error in their CI (krepis#309 lesson).
+# Public ``entry`` parameters take ``Any``: strict consumers pass bare ``dict``
+# rows parsed from YAML, and a ``Dict[str, Any]`` parameter turns each call
+# into a new reportUnknownArgumentType error in their CI.
 RegistryEntryArg = Any  # pyright: ignore[reportExplicitAny]
 
 #: Every value a row's ``status`` may take, in any section of the registry.
@@ -96,25 +83,23 @@ ExecContext = Literal["laptop", "ec2", "lambda", "ci"]
 #: Statuses excluded from every generated surface.
 #:
 #: ``deprecated`` is the permanent exit. ``unavailable`` is the
-#: funded-depth-honesty state (alpha-engine-config-I6561): the entry stays in
-#: the registry as the record of what exists, but a member that cannot serve —
-#: an unfunded provider account, a 404ing route — must not be emitted as
-#: reachable depth. Flip back to ``active`` when the entry's own retest note
-#: says so.
+#: funded-depth-honesty state: the entry stays in the registry as the record of
+#: what exists, but a member that cannot serve — an unfunded provider account,
+#: a 404ing route — must not be emitted as reachable depth. Flip back to
+#: ``active`` when the entry's own retest note says so.
 #:
 #: ``pending`` is a row declared before it is proven: named in the registry
 #: (an agent CLI awaiting its first headless probe, for example) but not
 #: reachable until that proof flips it to ``active``.
 #:
-#: Model-router-policy R4 makes this the derivation layer's job specifically:
-#: deprecated rows MAY remain in the registry as documentation, and it is
-#: derivation that must filter them out.
+#: This is the derivation layer's job specifically: deprecated rows MAY remain
+#: in the registry as documentation, and it is derivation that must filter
+#: them out.
 EXCLUDED_STATUSES: "frozenset[str]" = frozenset(get_args(Status)) - {"active"}
 
 #: Placeholder credential for any route whose real key lives in the egress
-#: proxy (model-router-policy R25 key isolation: the router process holds a
-#: placeholder only, and an unusable key present in the process is a standing
-#: liability with no upside).
+#: proxy (key isolation: the router process holds a placeholder only, and an
+#: unusable key present in the process is a standing liability with no upside).
 EGRESS_PLACEHOLDER_ENV = "EGRESS_PROXY_PLACEHOLDER"
 
 #: Value used when :data:`EGRESS_PLACEHOLDER_ENV` is unset. litellm requires a
@@ -144,43 +129,30 @@ MIN_ADMISSIBLE_TPM = 1_000_000
 #: A group is a capability tier, not a call shape. Two members of one tier can
 #: differ on whether they will accept a given request at all — `low`'s primary
 #: (`deepseek-v4-flash-low`) refuses a forced `tool_choice` outright while
-#: thinking mode is on, and `glm-4.7-flash` accepts it (both measured
-#: 2026-08-20, alpha-engine-config-I7897). The registry has recorded that
-#: difference in `capabilities.tool_choice` since the schema was written; what
-#: did not exist was any way for the difference to reach ROUTING. It did not,
-#: and the eval judge addressed `low`, got the member the registry itself says
-#: cannot serve a forced tool call, and took a permanent 400 on every attempt
-#: (alpha-engine-config-I7904).
+#: thinking mode is on, and `glm-4.7-flash` accepts it. The registry records
+#: that difference in `capabilities.tool_choice`; a consumer that does not
+#: require it can be handed a member that refuses its forced tool call, a
+#: permanent 400 on every attempt.
 #:
 #: Listed here rather than derived from the union of `capabilities` keys on
 #: purpose: `prompt_caching` / `cache_min_tokens` / `automatic_prefix_caching`
 #: are COST facts a consumer reads off the resolved route. Only a flag that
-#: decides whether a request is ACCEPTED belongs here — requiring anything
-#: else would silently narrow a chain for a preference rather than a contract.
-#: `streaming` joined it 2026-08-25 (alpha-engine-config-I8164) and passes the
-#: same test: a route that cannot stream does not serve a streamed request more
-#: slowly, it does not serve it at all, so the flag decides ACCEPTANCE. It is
-#: also the one call shape whose absence cannot be discovered from a successful
-#: response — a client that fell back to a non-streaming request would get a
-#: valid completion and the original request-deadline failure envelope back.
+#: decides whether a request is ACCEPTED belongs here — requiring anything else
+#: would silently narrow a chain for a preference rather than a contract.
+#: `streaming` passes the same test: a route that cannot stream does not serve
+#: a streamed request more slowly, it does not serve it at all, so the flag
+#: decides ACCEPTANCE. It is also the one call shape whose absence cannot be
+#: discovered from a successful response — a client that fell back to a
+#: non-streaming request would get a valid completion and the original
+#: request-deadline failure envelope back.
 #:
-#: `batches` joined 2026-08-29 (alpha-engine-config-I9308). It was deliberately
-#: LEFT OUT above on the reasoning that it "names a different API surface
-#: entirely" — but that framing described the wrong axis. A batch submission
-#: either is accepted by a route (an async fan-out endpoint exists there) or
-#: it is not; a route that cannot serve one does not serve it more slowly or
-#: more expensively, exactly the acceptance test `streaming` already passes.
-#: The prior exclusion is also what let six `LLM_MODEL_REGISTRY.yaml` rows
-#: declare `capabilities.batches: true` on OpenRouter routes that expose no
-#: Message Batches endpoint at all — a lie about the MODEL rather than the
-#: ROUTE — sit unnoticed for weeks, because nothing at resolve time ever
-#: consulted the flag (alpha-engine-config-I9263/I9308). Those six rows are
-#: corrected to `false` in the same change that adds this entry. Until a
-#: route somewhere declares `batches: true` truthfully, a group required to
-#: serve it resolves to zero live members and
-#: :class:`CapabilityUnavailableError` fires at resolve time (R20 fail
-#: closed) — a registry gap, honestly reported, not a `ValueError` saying the
-#: flag itself is unknown.
+#: `batches` passes it too: a batch submission either is accepted by a route
+#: (an async fan-out endpoint exists there) or it is not. The flag is a fact
+#: about the ROUTE, not the model: an OpenRouter route exposes no Message
+#: Batches endpoint, whatever the model supports elsewhere. While no route
+#: declares `batches: true`, a group required to serve it resolves to zero
+#: live members and :class:`CapabilityUnavailableError` fires at resolve time
+#: (fail closed) — a registry gap, honestly reported.
 ROUTABLE_CAPABILITIES = ("tool_choice", "streaming", "batches")
 
 # Registry key, canonical price-card key, LiteLLM key.
@@ -216,17 +188,17 @@ def litellm_prices(entry: Mapping[str, object]) -> Dict[str, float]:
 class RegistryNotFoundError(FileNotFoundError):
     """Raised when no registry file can be located.
 
-    Its own type because fail-closed (model-router-policy R20) is the required
-    behaviour and callers must be able to distinguish "no registry" from any
-    other ``FileNotFoundError`` raised while reading one.
+    Its own type because fail-closed is the required behaviour and callers must
+    be able to distinguish "no registry" from any other ``FileNotFoundError``
+    raised while reading one.
     """
 
 
 class CapabilityUnavailableError(RuntimeError):
     """No live member of a group declares a capability the caller requires.
 
-    Raised at RESOLVE time, before any request is built. Fail-closed (R20) is
-    the required behaviour: the alternative is to hand back a deployment the
+    Raised at RESOLVE time, before any request is built. Fail-closed is the
+    required behaviour: the alternative is to hand back a deployment the
     registry itself says cannot accept the call, which is a permanent 400 the
     caller then re-reads as an availability problem.
 
@@ -258,10 +230,9 @@ def find_registry(explicit: Optional[Path] = None) -> Path:
     could be one in a leftover checkout of a repository about to be frozen, and
     the program then ran on an old list of models and said nothing.
 
-    There is exactly ONE source of truth (R1), so a miss raises rather than
+    There is exactly ONE source of truth, so a miss raises rather than
     falling back to any built-in list. A hardcoded model list reachable when
-    discovery fails is a per-consumer copy of the registry, which is the thing
-    R1 forbids.
+    discovery fails would be a per-consumer copy of the registry.
     """
     if explicit is not None:
         p = Path(explicit)
@@ -301,45 +272,34 @@ def entry_declares_capability(entry: RegistryEntryArg, capability: str) -> bool:
 
 
 def entry_reachable_from(entry: RegistryEntryArg, exec_context: str) -> bool:  # pyright: ignore[reportExplicitAny]  # see RegistryEntryArg
-    """Whether *entry* declares itself reachable from *exec_context* (R28).
+    """Whether *entry* declares itself reachable from *exec_context*.
 
     An entry with no ``reachable_from`` key is **not** reachable from anywhere.
 
-    This branch used to be permissive — an undeclared entry was treated as
-    reachable from every context, with a warning — as the R19
-    additive-then-remove migration position, to be removed "once the validator
-    is enforcing."  The validator has been enforcing since #6203
-    (``scripts/validate_llm_model_registry.py`` fails a pull request on a
-    route-bearing row with no ``reachable_from``, asserted by
-    ``test_missing_reachable_from_fails``), so this is that removal.
-
-    It is not bookkeeping.  On 2026-08-03 the copy of the registry the Director
-    Lambda actually reads — an S3 object published by hand, one day behind the
-    repo — still had no ``reachable_from`` on the ``ultra`` chain.  The
-    permissive branch read that silence as universal reachability and served
-    ``glm-5.2`` at ``openrouter.ai`` from a Lambda, DLP-unscanned, while logging
-    a healthy route (alpha-engine-config-I6183, model-router-policy R26).  A
-    default that turns *absence of a declaration* into *permission* converts a
-    stale artifact into a policy breach, silently, which is what R20 (fail
-    closed) forbids.
+    The registry validator fails a route-bearing row with no
+    ``reachable_from``, so an entry without one came from a stale or
+    hand-written copy. A default that turns *absence of a declaration* into
+    *permission* converts a stale artifact into a policy breach, silently: a
+    Lambda could be served a direct provider endpoint, with no DLP scan, while
+    logging a healthy route.
 
     A skipped entry is recorded in ``skipped_entries`` with the reason naming
     the missing declaration, so this surfaces as a diagnosable resolution
-    failure rather than an unexplained one — and, per R20, resolution raises
-    only when nothing in the chain can serve.
+    failure rather than an unexplained one — and resolution raises only when
+    nothing in the chain can serve.
 
-    Public since ``alpha-engine-config-I10349`` — the single implementation of
-    this predicate now has one public name, so a second package (``crucible``)
-    needing it does not have to choose between importing a private symbol or
-    re-deriving the rule. ``krepis.router._entry_reachable_from`` is a thin
-    alias kept for existing in-module callers.
+    The single implementation of this predicate has one public name, so a
+    second package needing it does not have to choose between importing a
+    private symbol or re-deriving the rule.
+    ``krepis.router._entry_reachable_from`` is a thin alias kept for existing
+    in-module callers.
     """
     declared = entry.get("reachable_from")
     if declared is None:
         logger.error(
             "Registry entry %r declares no reachable_from and is therefore "
-            "UNREACHABLE from every context. model-router-policy R28 makes the "
-            "field required and the registry validator enforces it, so this "
+            "UNREACHABLE from every context. The field is "
+            "required and the registry validator enforces it, so this "
             "entry came from a registry copy that is stale or hand-written. "
             "Fix the registry — do not read the omission as permission.",
             entry.get("id", "<unknown>"),
@@ -1027,12 +987,12 @@ def api_key_env(entry: RegistryEntryArg) -> str:  # pyright: ignore[reportExplic
     if route == "openrouter":
         return "OPENROUTER_API_KEY"
     if route == "egress_proxy":
-        # The egress proxy holds the real key and ignores this placeholder (R25).
+        # The egress proxy holds the real key and ignores this placeholder.
         return EGRESS_PLACEHOLDER_ENV
     if provider == "anthropic":
         # Only reachable via route: direct. The proxy shim deliberately does NOT
-        # resolve ANTHROPIC_API_KEY (config-I4456, model-router-policy R25) — so a
-        # direct-route Anthropic entry will 401 until that ruling changes.
+        # resolve ANTHROPIC_API_KEY (key isolation) — so a direct-route Anthropic
+        # entry will 401.
         return "ANTHROPIC_API_KEY"
     return EGRESS_PLACEHOLDER_ENV
 
@@ -1065,19 +1025,18 @@ def extra_body(entry: RegistryEntryArg) -> Optional[RegistryMapping]:  # pyright
     meaning "no reasoning", and forwarding it verbatim sends the literal four
     characters upstream as a reasoning directive.
 
-    ``openrouter_provider_pinning`` (config#4532) is honoured only for an
-    entry whose upstream is actually OpenRouter — OpenRouter requests without
-    a pinned provider reselect the upstream per request, which invalidates
-    prefix caches. When set, the generated config injects
-    ``extra_body.provider`` so every request to this entry targets the same
-    (set of) upstream provider(s).
+    ``openrouter_provider_pinning`` is honoured only for an entry whose
+    upstream is actually OpenRouter — OpenRouter requests without a pinned
+    provider reselect the upstream per request, which invalidates prefix
+    caches. When set, the generated config injects ``extra_body.provider`` so
+    every request to this entry targets the same (set of) upstream provider(s).
 
-    An entry reaches OpenRouter one of two ways: ``route: openrouter``
-    (direct, real key in-process), or ``route: egress_proxy`` with
-    ``upstream_host: openrouter.ai`` (proxied — the R25/R26-conformant
-    shape, alpha-engine-config-I6286). Both must honour pinning; neither is
-    ``provider``, which names the underlying model vendor (e.g.
-    ``anthropic``) and is a different field from the routing path.
+    An entry reaches OpenRouter one of two ways: ``route: openrouter`` (direct,
+    real key in-process), or ``route: egress_proxy`` with
+    ``upstream_host: openrouter.ai`` (proxied — the shape that keeps the key out of the process
+    and the traffic scanned). Both must honour pinning; neither is
+    ``provider``, which names the underlying model vendor (e.g. ``anthropic``)
+    and is a different field from the routing path.
     """
     result: RegistryMapping = {}
     params: RegistryMapping = entry.get("params") or {}
@@ -1086,7 +1045,7 @@ def extra_body(entry: RegistryEntryArg) -> Optional[RegistryMapping]:  # pyright
         result["reasoning"] = reasoning
     # `thinking` is a SEPARATE upstream control from `reasoning`, not a synonym,
     # and the difference decides whether a forced tool call is accepted at all.
-    # Measured against api.deepseek.com through the egress proxy, 2026-08-21,
+    # Measured against api.deepseek.com through the egress proxy,
     # `deepseek-v4-flash` + forced `tool_choice`:
     #
     #   no thinking field            -> 400 Thinking mode does not support this tool_choice
@@ -1095,11 +1054,7 @@ def extra_body(entry: RegistryEntryArg) -> Optional[RegistryMapping]:  # pyright
     #
     # `reasoning` asks the provider not to BILL or RETURN a reasoning trace;
     # `thinking` turns the mode off. Only the second one changes what the
-    # request is allowed to contain. Until this passthrough existed the
-    # registry could not express the one setting that works, which is why the
-    # group's answer to a tool-calling consumer had to be a different vendor
-    # (alpha-engine-config-I7897) rather than a different parameter
-    # (alpha-engine-config-I7904).
+    # request is allowed to contain.
     thinking = params.get("thinking")
     if thinking and thinking != "null":
         result["thinking"] = thinking
@@ -1147,7 +1102,7 @@ def deployment_params(
         else:
             # Fail loud rather than emitting a deployment that cannot reach
             # anything: an egress_proxy entry without a base URL is a registry
-            # defect the R2 validator is supposed to catch.
+            # defect the registry validator is supposed to catch.
             logger.warning(
                 "egress_proxy entry %r has no api_base — requests will fail without a base URL",
                 entry.get("id", entry.get("model", "<unknown>")),
@@ -1178,7 +1133,7 @@ def declared_tpm(entry: RegistryEntryArg, floor: int) -> Optional[int]:  # pyrig
     single prompt is skipped, the selector returns None, and the group raises
     ``RouterRateLimitError: No deployments available … cooldown_list=[]``.
     Nothing is cooling down and nothing recovers, because the next request is
-    the same size (alpha-engine-config-I5846).
+    the same size.
 
     Clamping rather than raising is deliberate: a hard failure aborts config
     generation, and the proxy shim's degraded path then serves the

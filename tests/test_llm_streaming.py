@@ -296,7 +296,7 @@ class TestTotalDurationBoundFires:
         )
         assert err.partial_text, (
             "the partial generation must ride the exception, same contract "
-            "as the idle path — discarding it is what I8164 removed"
+            "as the idle path — it must never be discarded"
         )
         assert err.chunks > 0
         assert stream.closed, "the abandoned stream must be closed, not leaked"

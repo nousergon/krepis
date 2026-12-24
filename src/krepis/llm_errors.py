@@ -11,7 +11,7 @@ The decision uses the HTTP status only, never a provider or model name.
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Optional
 
 #: 4xx codes for a temporary condition: timeout, conflict, too early, rate limit.
 TRANSIENT_4XX_STATUSES = frozenset({408, 409, 425, 429})
@@ -87,7 +87,7 @@ def http_status_of(exc: BaseException) -> Optional[int]:
         if isinstance(value, str) and value.isdigit() and 100 <= int(value) < 600:
             return int(value)
 
-    response: Any = getattr(exc, "response", None)
+    response: object = getattr(exc, "response", None)
     value = getattr(response, "status_code", None)
     if isinstance(value, int) and 100 <= value < 600:
         return value

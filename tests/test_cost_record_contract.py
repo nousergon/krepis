@@ -114,8 +114,7 @@ def test_every_declared_contract_column_reaches_the_written_row(column, monkeypa
         assert column in row, (
             f"{column!r} is declared by nousergon-lib's transparency_inventory.yaml "
             "cost_telemetry row but never reaches the written record. The weekly "
-            "substrate health check asserts these columns present and will FAIL "
-            "(alpha-engine-config-I7393)."
+            "substrate health check asserts these columns present and will FAIL."
         )
         assert row[column] not in (None, ""), (
             f"{column!r} is present but empty — assert_columns_present would pass "

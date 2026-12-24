@@ -1,5 +1,7 @@
 """Tests for ``krepis.llm_config`` — spec parsing + env→SSM→default resolution."""
 
+import json
+
 import pytest
 
 from krepis.llm_config import (
@@ -72,6 +74,31 @@ class TestParseJson:
     def test_reasoning_defaults_to_none(self):
         spec = parse_model_spec('{"provider": "openai", "model": "x"}')
         assert spec.reasoning is None
+
+    @pytest.mark.parametrize(
+        ("field", "wrong", "expected"),
+        [
+            ("provider", 1, "a string"),
+            ("model", None, "a string"),
+            ("max_tokens", True, "an integer"),
+            ("max_tokens", "secret-looking", "an integer"),
+            ("base_url", 1, "a string or null"),
+            ("api_key_env", [], "a string or null"),
+            ("reasoning", "low", "an object or null"),
+            ("structured_outputs", None, "true or false"),
+            ("supports_automatic_prefix_caching", 1, "true or false"),
+            ("supports_prompt_caching", "true", "true, false or null"),
+            ("supports_streaming", 0, "true or false"),
+        ],
+    )
+    def test_wrong_value_type_never_reaches_a_provider_call(self, field, wrong, expected):
+        value = json.dumps({"provider": "openai", "model": "x", field: wrong})
+        with pytest.raises(LLMConfigError) as err:
+            parse_model_spec(value, source="env MODEL")
+        assert str(err.value) == (
+            f"model spec JSON field '{field}' must be {expected} (from env MODEL); "
+            f"got {type(wrong).__name__}"
+        )
 
 
 # ── ModelSpec transport / resolution ──────────────────────────────────────

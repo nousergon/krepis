@@ -15,7 +15,7 @@ Usage::
 
     # resolve-shell-env — print KEY=value lines for `eval` in a shell caller.
     # Replaces a bash-side `resolve --json` + contract-checking `python3 -c`
-    # heredoc (alpha-engine-config-I7373/G16) with one krepis-side derivation.
+    # heredoc with one krepis-side derivation.
     eval "$(python3 -m krepis.router resolve-shell-env med)"
     # → RESOLVED_MODEL, ROUTE, PROVIDER, ANTHROPIC_BASE_URL, DEPLOYMENT_ID,
     #   AUTH_TYPE set in the calling shell
@@ -30,17 +30,14 @@ Usage::
 
 Registry lookup
     Reads ``$LLM_MODEL_REGISTRY_PATH`` (env var), or AWS AppConfig if unset.
-    Failing that it FAILS CLOSED — there is exactly one source of truth
-    (model-router-policy R1), so a built-in model list would be a
-    per-consumer copy of the registry and is deliberately absent. This
-    paragraph documented a ``_builtin_model_list`` fallback for some time
-    after the function was removed; a docstring promising a hardcoded model
-    list is an R1 violation to everyone who reads it.
+    Failing that it FAILS CLOSED — there is exactly one source of truth for
+    model identity, so a built-in model list would be a per-consumer copy of
+    the registry and is deliberately absent.
 
 Derivation
     This module does not parse the registry. :mod:`krepis.model_registry` is
-    the single derivation (model-router-policy R6/R6a) and is shared with the
-    proxy-config generator in ``alpha-engine-config``; what lives here is the
+    the single derivation and is shared with the proxy-config generator
+    (:mod:`krepis.generate_litellm_proxy_config`); what lives here is the
     in-process naming topology only.
 """
 
@@ -72,18 +69,15 @@ logger = logging.getLogger(__name__)
 
 # ── Resolution contract version ──────────────────────────────────────────
 # The dict returned by resolve_group_structured() / `resolve <group> --json`
-# is a CROSS-REPO CONTRACT with consumers in alpha-engine-config (groom
-# driver, groom_run.sh, disposition audit, reviewed-merge sweep) and
-# claude-code-config (the clauder wrapper).  It is versioned, schema'd
-# (resolve_schema.json), and evolved ADDITIVELY.
+# is a CROSS-REPO CONTRACT with consumers outside this package.  It is
+# versioned, schema'd (resolve_schema.json), and evolved ADDITIVELY.
 #
-# Field renames are the recurring failure mode here: `resolve-group` -> `resolve`
-# broke the wrapper (2026-07-24), and `anthropic_base_url` -> `api_base_url`
-# broke all four alpha-engine-config consumers (alpha-engine-config-I4453) --
-# two of which degraded to an EMPTY base URL and targeted api.anthropic.com.
+# A field rename breaks consumers silently: one that reads a removed
+# `anthropic_base_url` can degrade to an EMPTY base URL and target
+# api.anthropic.com.
 #
-# Rule (model-router-policy R19): emit BOTH names for one release, migrate
-# consumers, then remove.  Never a same-commit rename.
+# Rule: emit BOTH names for one release, migrate consumers, then remove.
+# Never a same-commit rename.
 RESOLVE_SCHEMA_VERSION = 2
 
 #: Infix separating a group name from its capability qualifier on the wire.
@@ -92,20 +86,16 @@ RESOLVE_SCHEMA_VERSION = 2
 #: ``{group}-cap-{sorted capabilities}`` — a name derived from WHAT IT ASKED
 #: FOR, never from which member the derivation happened to pick.
 #:
-#: It used to address ``{group}-{capable[0]}``, and that name means several
+#: A deployment name such as ``{group}-{capable[0]}`` would mean several
 #: things at once: the group's default primary, its streaming primary, its
 #: tool_choice primary. Each meaning carries a different fallback chain under
-#: one key, and whichever the generator wrote last won. Measured live
-#: 2026-09-09 (alpha-engine-config-I10399): the Director's plan call put
-#: ``ultra-glm-5.2-direct`` on the wire and took Zhipu's 429 with
-#: ``Available Model Group Fallbacks=[]`` while ``ultra``'s declared chain —
-#: one key away, in the same config — answered the identical prompt.
+#: one key, and whichever the generator wrote last would win, leaving the
+#: others with no fallbacks.
 #:
-#: `alpha-engine-config/scripts/generate_litellm_proxy_config.py` emits these
-#: names; this module addresses them. The two derivations are deliberately
-#: separate implementations, held together by a contract test on both sides
-#: rather than by an import (importing would put a krepis version floor on a
-#: script the launchd shim runs at every router start).
+#: :mod:`krepis.generate_litellm_proxy_config` emits these names; this module
+#: addresses them. The two derivations are deliberately separate
+#: implementations, held together by a contract test on both sides rather
+#: than by an import.
 CAPABILITY_NAME_INFIX = "cap"
 
 
@@ -142,7 +132,7 @@ def group_wire_model(group: str, requires: tuple[str, ...] = ()) -> str:
 
     The bare group when nothing is required; the capability-scoped group name
     when something is. Both are names LiteLLM applies a fallback chain to — a
-    concrete deployment name is not, which is the whole of I10399.
+    concrete deployment name is not.
     """
     return group if not requires else capability_group_name(group, requires)
 
@@ -154,8 +144,8 @@ _DEPRECATED_RESOLVE_ALIASES = (
     # supports_automatic_prefix_caching was the per-provider path's name for
     # the same field the LiteLLM path already emits as automatic_prefix_caching.
     # The wrapper reads the shorter name, so on the per-provider path it
-    # silently defaulted to False (krepis-I100). Both names are now emitted in
-    # both paths; remove the alias once every consumer reads the canonical name.
+    # silently defaulted to False. Both names are now emitted in both paths;
+    # remove the alias once every consumer reads the canonical name.
     ("supports_automatic_prefix_caching", "automatic_prefix_caching", 4),
 )
 
@@ -175,7 +165,7 @@ def _with_compat_aliases(info: dict) -> dict:
 
 _egress_placeholder = "unused-placeholder-see-key-isolation-config3007"
 
-# LiteLLM proxy — the central model router on the dashboard box.  When healthy,
+# LiteLLM proxy — the central model router, on its own host.  When healthy,
 # this is the PREFERRED endpoint for the Claude CLI because it:
 #   1. Translates between wire formats (CLI format ↔ provider-native format),
 #      making every provider CLI-compatible regardless of its native API format.
@@ -192,56 +182,50 @@ LITELLM_PROXY_URL = "http://127.0.0.1:8980"
 #: instruction starts naming a variable the code no longer reads.
 LITELLM_PROXY_URL_ENV = "KREPIS_LITELLM_PROXY_URL"
 
-# Env-var overrides for every CLI-compatible endpoint (config#4923).
-# Each resolves at resolution time from (env var → default constant), so a
-# box-level bootstrap can export the override alongside its --port without
-# krepis needing a config file or code change.
+# Env-var overrides for every CLI-compatible endpoint. Each resolves at
+# resolution time from (env var → default constant), so a box-level bootstrap
+# can export the override alongside its --port without krepis needing a config
+# file or code change.
 _ENV_OVERRIDE_MAP: dict[tuple[str, str | None], str] = {
     ("egress_proxy", "deepseek"): "KREPIS_DEEPSEEK_EGRESS_URL",
     ("openrouter", None):         "KREPIS_OPENROUTER_API_URL",
     ("litellm_proxy", None):      LITELLM_PROXY_URL_ENV,
 }
 
-# ── Execution context (model-router-policy R28/R29) ──────────────────────
+# ── Execution context ────────────────────────────────────────────────────
 # A DIRECT PROVIDER endpoint is not a global fact.  `http://127.0.0.1:8990` is
-# true on the laptop and on the dashboard box and meaningless inside a Lambda
+# true on the laptop and on the router's host and meaningless inside a Lambda
 # container.  `reachable_from` scopes those, and only those.
 #
-# It does NOT scope the litellm_proxy route.  model-router-policy §3.4a R27a is
-# categorical: the router is addressed by (url, credential) and reaching it may
-# not depend on host, VPC, subnet, security group or private IP.  So the proxy
-# path below is gated on its HEALTH PROBE and never on context — its
-# unavailability is an outage, never a reachability fact about the caller.
+# It does NOT scope the litellm_proxy route.  The rule is categorical: the
+# router is addressed by (url, credential) and reaching it may not depend on
+# host, VPC, subnet, security group or private IP.  So the proxy path below is
+# gated on its HEALTH PROBE and never on context — its unavailability is an
+# outage, never a reachability fact about the caller.
 #
-# The names say WHERE CODE RUNS, never how it is attached.  An earlier draft of
-# this constant read `lambda_vpc`, and a context name asserting a network
-# attachment is an invitation to the R27a violation that cost a 2h20m
-# fleet-wide SSM outage on 2026-08-03 (nous-ergon-ops-I417): the endpoint
-# created to give one VPC-attached Lambda a private path to SSM carried a
-# VPC-wide private-DNS override behind a security group that blocked the VPC.
+# The names say WHERE CODE RUNS, never how it is attached.  A name such as
+# `lambda_vpc`, which asserts a network attachment, invites a consumer to
+# reach the router through its network position, which the rule above forbids.
 #
-# R29: the context is a DECLARED input, never inferred from hostname, the
+# The context is a DECLARED input, never inferred from hostname, the
 # metadata service, or the presence of an env var.  Inference is what makes a
 # mis-resolution look like a health failure.
 EXEC_CONTEXT_LAPTOP = "laptop"
 EXEC_CONTEXT_EC2 = "ec2"
 EXEC_CONTEXT_LAMBDA = "lambda"
-# A GitHub-hosted Actions runner (alpha-engine-config-I7853).  The first
-# context here that is not one of our own hosts, and the reason it needed
-# naming: crucible-research's `Judge Perturbation Smoke` reused the production
-# judge's `lambda` declaration because there was no truer word available, and a
-# consumer that has to lie about where it runs is a vocabulary gap, never a
-# consumer defect (R29's corollary: give the registry the vocabulary and the
-# resolver the input, rather than letting the caller act on what it knows).
+# A GitHub-hosted Actions runner.  The first context here that is not one of
+# the operator's own hosts.  A consumer that has to lie about where it runs is
+# a vocabulary gap, never a consumer defect: give the registry the vocabulary
+# and the resolver the input, rather than letting the caller act on what it
+# knows.
 #
 # ZERO direct-provider entries are reachable from here, and that is the
 # designed shape rather than an omission: a CI runner has no egress proxy, so a
 # provider endpoint it could reach would be an UNCOMPELLED egress path with
-# nothing observing it (llm-egress-proxy-policy §2a, CI row — custodial: it
-# holds one credential, for the router, and no provider key).  The router edge
-# is the single path there, which R28 already guarantees is enough, since the
-# litellm_proxy route carries no `reachable_from` and is offered in every
-# context.  Its unavailability from CI is an OUTAGE, not a degraded mode.
+# nothing observing it.  CI holds one credential, for the router, and no
+# provider key.  The router edge is the single path there, which is enough,
+# since the litellm_proxy route carries no `reachable_from` and is offered in
+# every context.  Its unavailability from CI is an OUTAGE, not a degraded mode.
 EXEC_CONTEXT_CI = "ci"
 EXEC_CONTEXTS: tuple[str, ...] = get_args(ExecContext)
 DEFAULT_EXEC_CONTEXT = EXEC_CONTEXT_LAPTOP
@@ -258,16 +242,13 @@ WIRE_OPENAI = "openai"
 WIRE_FORMATS = (WIRE_ANTHROPIC, WIRE_OPENAI)
 DEFAULT_WIRE = WIRE_ANTHROPIC
 
-# The `(route, provider) -> URL` table this module used to carry
-# (`_CLI_COMPATIBLE_ENDPOINTS`, later the `_LEGACY_CLI_ENDPOINTS` migration
-# shim) is GONE (alpha-engine-config-I6186).  model-router-policy R7 forbids
-# hardcoded hosts or ports in library code, and R29 names the failure it
-# caused: a resolver that dropped an entry because its own table lacked a row
-# for that provider had invented a routing fact at layer 3.  Its removal
-# condition held: every route-bearing `LLM_MODEL_REGISTRY.yaml` row declares
-# `endpoints`, and the registry validator fails a row that does not.  An entry
-# that declares no endpoint for the caller's wire is now skipped with a
-# reason naming the entry — a registry fact, never a dict lookup.
+# There is no `(route, provider) -> URL` table here.  Library code holds no
+# hardcoded hosts or ports, and a resolver that dropped an entry because its
+# own table lacked a row for that provider would have invented a routing fact.
+# Every route-bearing `LLM_MODEL_REGISTRY.yaml` row declares `endpoints`, and
+# the registry validator fails a row that does not.  An entry that declares no
+# endpoint for the caller's wire is skipped with a reason naming the entry —
+# a registry fact, never a dict lookup.
 
 
 def _resolve_litellm_proxy_url() -> str:
@@ -276,12 +257,12 @@ def _resolve_litellm_proxy_url() -> str:
 
     This is the URL the LiteLLM health probe targets and the ``api_base_url``
     returned on the LiteLLM route — keeping the two in sync with one source
-    of truth (config#4923)."""
+    of truth."""
     return os.environ.get(LITELLM_PROXY_URL_ENV, LITELLM_PROXY_URL)
 
 
 def _resolve_exec_context(exec_context: str | None = None) -> str:
-    """Return the caller's declared execution context (R29).
+    """Return the caller's declared execution context.
 
     Resolution order: explicit argument → ``KREPIS_EXEC_CONTEXT`` env var →
     :data:`DEFAULT_EXEC_CONTEXT`.
@@ -289,30 +270,28 @@ def _resolve_exec_context(exec_context: str | None = None) -> str:
     The value is DECLARED, never inferred.  krepis does not read the EC2
     metadata service, the Lambda runtime env vars, or the hostname to guess
     where it is running: a wrong guess produces a resolution that looks like a
-    health failure, which is the exact confusion R29 exists to prevent.
+    health failure.
 
     Raises :exc:`ValueError` on an unrecognised context rather than falling
     back to the default — an unknown context means the caller believes it is
     somewhere krepis has no reachability facts about, and resolving anyway
     would hand it an endpoint chosen on a vocabulary mismatch.
 
-    STAGED (alpha-engine-config-I7409 deliverable 1/3): an UNDECLARED context
-    (neither argument nor env var set) still resolves to
-    :data:`DEFAULT_EXEC_CONTEXT` for now, but logs a loud warning naming the
-    call — R29 says this may never be inferred, and a silent default to
-    ``laptop`` (the most-connected environment) is how a Lambda or spot box
+    STAGED: an UNDECLARED context (neither argument nor env var set) still
+    resolves to :data:`DEFAULT_EXEC_CONTEXT` for now, but logs a loud warning
+    naming the call — the context may never be inferred, and a silent default
+    to ``laptop`` (the most-connected environment) is how a Lambda or spot box
     with no local egress proxy fails with an opaque "no model reachable"
     instead of an honest "you never said where you are". The warning makes
-    the fleet sweep for every remaining undeclared call site observable from
-    logs (deliverable 2) instead of asserted from reading code; once a full
+    every remaining undeclared call site observable from logs; once a full
     week of scheduled runs shows zero occurrences, this flips to raising.
     """
     _declared = exec_context or os.environ.get("KREPIS_EXEC_CONTEXT")
     if not _declared:
         logger.warning(
             "krepis.router: exec_context UNDECLARED (no argument, no "
-            "KREPIS_EXEC_CONTEXT env var) — defaulting to %r (R29 violation, "
-            "staged per alpha-engine-config-I7409). Set KREPIS_EXEC_CONTEXT "
+            "KREPIS_EXEC_CONTEXT env var) — defaulting to %r for now (the "
+            "context must be declared). Set KREPIS_EXEC_CONTEXT "
             "explicitly at this call site's launcher/deploy config to one of "
             "%s.", DEFAULT_EXEC_CONTEXT, list(EXEC_CONTEXTS),
         )
@@ -321,11 +300,11 @@ def _resolve_exec_context(exec_context: str | None = None) -> str:
         raise ValueError(
             f"Unknown execution context {ctx!r}. Declared contexts are "
             f"{list(EXEC_CONTEXTS)} — they name where code runs, never how it "
-            "is attached (model-router-policy R28). Set KREPIS_EXEC_CONTEXT to "
+            "is attached. Set KREPIS_EXEC_CONTEXT to "
             "one of them, or add the new context to this constant AND to the "
             "registry's reachable_from vocabulary. A context name encoding a "
             "network posture (e.g. 'lambda_vpc') is a defect: reaching the "
-            "router may not depend on network position (§3.4a R27a)."
+            "router may not depend on network position."
         )
     return ctx
 
@@ -333,14 +312,11 @@ def _resolve_exec_context(exec_context: str | None = None) -> str:
 def _entry_reachable_from(entry: RegistryMapping, exec_context: str) -> bool:
     """Thin alias for :func:`krepis.model_registry.entry_reachable_from`.
 
-    The predicate itself — including the R28 rule that an entry declaring no
-    ``reachable_from`` is reachable from nowhere — moved to
-    :mod:`krepis.model_registry` in ``alpha-engine-config-I10349`` so it has
-    one public name (``model_registry.entry_reachable_from``) alongside its
-    sibling ``entry_declares_capability``, rather than living only as a
-    private router symbol a second package would otherwise have to import
-    directly or re-derive. This alias exists so no existing caller of this
-    private name in this module needs to change.
+    The predicate itself — including the rule that an entry declaring no
+    ``reachable_from`` is reachable from nowhere — lives in
+    :mod:`krepis.model_registry` so it has one public name alongside its
+    sibling ``entry_declares_capability``. This alias exists so no existing
+    caller of this private name in this module needs to change.
     """
     from . import model_registry as _mr
 
@@ -350,8 +326,7 @@ def _entry_reachable_from(entry: RegistryMapping, exec_context: str) -> bool:
 def _entry_endpoint(entry: dict, wire: str) -> str:
     """Return *entry*'s declared base URL for the *wire* format.
 
-    The registry owns endpoints (model-router-policy §2 layer 1), so this
-    reads them rather than deciding them:
+    The registry owns endpoints, so this reads them rather than deciding them:
 
     1. Per-route env-var override (``_ENV_OVERRIDE_MAP``) — a box-level
        bootstrap exporting its own port, which is a deployment fact rather
@@ -394,7 +369,7 @@ def _entry_endpoint(entry: dict, wire: str) -> str:
         f"registry entry {entry.get('id', '<unknown>')!r} "
         f"(route={route!r}, provider={provider!r}) declares no endpoint for "
         f"the {wire!r} wire format — declare endpoints.{wire} on the row "
-        "(model-router-policy R7; alpha-engine-config-I6186)"
+        "(the registry owns endpoints, not this library)"
     )
 
 
@@ -403,7 +378,7 @@ def _probe_egress_proxy(url: str, timeout: int = 3) -> bool:
 
     Returns ``True`` if the proxy responds with ``200`` at ``/__proxy_health__``.
     Used by :func:`_resolve_group_json` to fail at resolve time rather than
-    returning a dead endpoint (config#4923).
+    returning a dead endpoint.
 
     Pure / no side-effects beyond the network call.  Tested by mocking
     ``http.client``.
@@ -430,7 +405,7 @@ def _probe_egress_proxy(url: str, timeout: int = 3) -> bool:
 
 
 # ── Router-edge credential resolution ────────────────────────────────────
-# Same resolution order as the LiteLLM proxy shim and the clauder script,
+# Same resolution order as the LiteLLM proxy shim,
 # except that the NAME is this consumer's own — `router_credential_secret_name()`
 # — rather than the literal `LITELLM_MASTER_KEY`:
 #   1. <name> env var
@@ -439,11 +414,11 @@ def _probe_egress_proxy(url: str, timeout: int = 3) -> bool:
 # Returns the key string, or None if unresolvable.
 LITELLM_MASTER_KEY_SSM_PARAM = "/symposion/LITELLM_MASTER_KEY"
 
-# Health-probe timeout, seconds. Was 2, which suited a loopback proxy and
-# nothing else: a TLS handshake to an internet-facing edge from a cold Lambda
-# does not reliably complete in 2s, and the failure mode is silent — the route
-# is reported unreachable and resolution falls through to a direct provider.
-# Deliberately still short; this gates a routing decision, not a request.
+# Health-probe timeout, seconds. 2 is too short off loopback: a TLS handshake
+# to an internet-facing edge from a cold Lambda does not reliably complete in
+# 2s, and the failure mode is silent — the route is reported unreachable and
+# resolution falls through to a direct provider. Deliberately still short; this
+# gates a routing decision, not a request.
 LITELLM_PROBE_TIMEOUT_S = float(os.environ.get("KREPIS_LITELLM_PROBE_TIMEOUT_S", "5"))
 
 def resolve_router_credential(name: Optional[str] = None) -> Optional[str]:
@@ -462,19 +437,14 @@ def resolve_router_credential(name: Optional[str] = None) -> Optional[str]:
     re-deriving it, so a spec built with an explicit ``api_key_env`` resolves
     the credential it actually names.
 
-    **Public because both halves of the contract need it** (I6373 / I6414).
-    Route admission calls it to decide whether the edge is offered;
+    **Public because both halves of the contract need it.** Route admission
+    calls it to decide whether the edge is offered;
     :meth:`krepis.llm.LLMClient._resolve_api_key` calls it to authenticate the
-    request. While it was private, the call half could not reach it and read
-    ``os.environ`` alone: a consumer whose credential lived only in SSM — the
-    shape :func:`resolve_group_spec` is designed around, because an SSM-only
-    credential never enters an environment, a log, or an SSM command string —
-    passed admission and then died at the call with ``no API key for provider
-    'litellm_proxy'``. Measured 2026-08-04 on the Think Tank spot box
-    (``manifest_1d6e7a653137``, aborted after 5s with 0 theses written) and on
-    ``alpha-engine-research-runner``, both configured exactly as I6373 intends.
-    I6414 fixed the admission half only; the two halves still disagreed, one
-    layer further in.
+    request. If the call half read ``os.environ`` alone, a consumer whose
+    credential lives only in SSM — the shape :func:`resolve_group_spec` is
+    designed around, because an SSM-only credential never enters an
+    environment, a log, or an SSM command string — would pass admission and
+    then die at the call with ``no API key for provider 'litellm_proxy'``.
     """
     import os as _os
 
@@ -512,8 +482,7 @@ def _resolve_litellm_master_key() -> Optional[str]:
     """Back-compat alias for :func:`resolve_router_credential` with no name.
 
     Retained rather than renamed at every call site: this is the in-module
-    admission path, and keeping the private name means the I6414 change and
-    this one stay separable in ``git blame``.
+    admission path.
     """
     return resolve_router_credential()
 
@@ -521,8 +490,8 @@ def _resolve_litellm_master_key() -> Optional[str]:
 def _litellm_master_key_from_ssm(name: str = "LITELLM_MASTER_KEY") -> Optional[str]:
     """Last-resort lookup of the router-edge credential from SSM, via boto3.
 
-    ``name`` is the consumer's credential name (alpha-engine-config-I6414).
-    Which SSM parameter that maps to, in precedence order:
+    ``name`` is the consumer's credential name. Which SSM parameter that maps
+    to, in precedence order:
 
     1. ``$KREPIS_LITELLM_MASTER_KEY_SSM_PARAM`` when set — an explicit operator
        override always wins, and callers already setting it keep working.
@@ -542,40 +511,22 @@ def _litellm_master_key_from_ssm(name: str = "LITELLM_MASTER_KEY") -> Optional[s
     on the one code path whose failure takes a consumer entirely off the router.
 
     Split out of ``_resolve_litellm_master_key`` so tests can neutralise the one
-    leg that reaches outside the process. Until 2026-07-30 this ran inline and
-    the laptop had no working AWS credentials, so six tests in test_router.py
-    passed only because the call always failed — they were asserting the state
-    of the machine, not the behaviour of the code. Giving the laptop a machine
-    identity that actually works turned all six red at once.
-
-    This used to shell out to the ``aws`` CLI with ``--profile
-    ne-laptop-daemon``, and it could only ever have worked on the laptop.
-    Verified 2026-08-03 against the Director Lambda, where it fails three
-    times over: ``public.ecr.aws/lambda/python:3.12`` ships no ``aws`` binary,
-    so the ``subprocess.run`` raises ``FileNotFoundError``; there is no
-    ``ne-laptop-daemon`` profile in a Lambda; and ``alpha-engine-evaluator-role``
-    grants SSM only on ``/alpha-engine/*``, not ``/symposion/*``.
-
-    All three failures were swallowed by a bare ``except Exception: pass``, so
-    the only symptom was the LiteLLM path being skipped with a generic
-    "not resolvable" — indistinguishable from the proxy being down. That would
-    have surfaced as a mysterious routing failure the first time the Director
-    could actually reach the router (alpha-engine-config-I6194), not before.
-
-    Three changes:
+    leg that reaches outside the process; a test that let the real call run
+    would assert the state of the machine, not the behaviour of the code.
 
     * **boto3, not a subprocess.** The credential chain is then whatever the
       execution context provides — an instance profile, a task role, a Lambda
-      role, or the laptop's own — which is what "portable" means here. No
-      profile name in library code.
+      role, or the laptop's own. A Lambda image has no ``aws`` binary and no
+      named profile, so library code names neither.
     * **The parameter name is overridable** via
-      ``KREPIS_LITELLM_MASTER_KEY_SSM_PARAM``. A fleet-specific path baked into
-      an MIT library is a fact about our account, not about routing.
+      ``KREPIS_LITELLM_MASTER_KEY_SSM_PARAM``: a deployment-specific path is a
+      fact about one account, not about routing.
     * **The failure is recorded, not swallowed.** The caller needs to tell
       "no credentials", "no such parameter" and "access denied" apart; each is
-      a different fix. This still returns ``None`` rather than raising — the
-      SSM leg is one of three sources and an unresolvable key is a legitimate
-      skip — but it says why, at WARNING.
+      a different fix, and none of them is "the proxy is down". This still
+      returns ``None`` rather than raising — the SSM leg is one of three
+      sources and an unresolvable key is a legitimate skip — but it says why,
+      at WARNING.
     """
     param = os.environ.get("KREPIS_LITELLM_MASTER_KEY_SSM_PARAM", "").strip()
     if not param:
@@ -626,8 +577,7 @@ def _find_registry() -> Optional[Path]:
     Lookup order:
     1. ``$LLM_MODEL_REGISTRY_PATH`` (explicit override)
     2. AWS AppConfig — when ``KREPIS_APPCONFIG_APPLICATION`` is set, polls
-       AppConfig for the registry content and caches it to a local temp file
-       (config-I5199 AppConfig resolution path per Brian's 2026-07-28 ruling).
+       AppConfig for the registry content and caches it to a local temp file.
        Cached with the AppConfig poll interval as TTL; an existing cached
        file remains available on polling errors.
 
@@ -640,12 +590,12 @@ def _find_registry() -> Optional[Path]:
         p = Path(env_path)
         return p if p.exists() else None
 
-    # ── Tier 2: AppConfig (config-I4799, Brian's 2026-07-28 Option-A ruling) ─
+    # ── Tier 2: AppConfig ─────────────────────────────────────────────────
     # AppConfig is opt-in and is consulted only when no explicit path is set.
     return _find_registry_from_appconfig()
 
 
-# ── AppConfig registry resolution (config-I4799) ──────────────────────────
+# ── AppConfig registry resolution ─────────────────────────────────────────
 
 # AppConfig opt-in: the application must be set; profile and environment
 # have defaults. An explicit registry path takes precedence.
@@ -766,17 +716,12 @@ def _find_registry_from_appconfig() -> Optional[Path]:
             # KREPIS_APPCONFIG_APPLICATION — it asked for AppConfig, so
             # AppConfig failing is news, not noise.
             #
-            # It was debug, and that made the failure unobservable in every
-            # deployed environment: `krepis.logging.setup_logging` pins the
-            # root logger at INFO with no env override, so nothing below INFO
-            # can ever be emitted by a consumer that uses it. Measured
-            # 2026-08-04 on alpha-engine-research-runner — AppConfig resolution
-            # failed on every invocation and the only visible symptom was
-            # `FileNotFoundError: LLM_MODEL_REGISTRY.yaml not found — set
-            # LLM_MODEL_REGISTRY_PATH ...` raised much later from
-            # `_resolve_group_json`, naming neither AppConfig nor the cause.
-            # Enabling Lambda's own DEBUG log level does not help, because
-            # setup_logging clears the root handlers and re-pins the level.
+            # A debug record would be unobservable in every deployed
+            # environment: `krepis.logging.setup_logging` clears the root
+            # handlers and pins the root logger at INFO with no env override.
+            # The only visible symptom would then be a later
+            # `FileNotFoundError: LLM_MODEL_REGISTRY.yaml not found`, naming
+            # neither AppConfig nor the cause.
             #
             # Say what happens without a cached registry so the later
             # FileNotFoundError does not obscure the polling failure.
@@ -829,11 +774,11 @@ def _caching_flags(entry: dict) -> tuple[bool, bool]:
     call site.
 
     Forward-compatible with the registry's move to a single
-    ``capabilities.caching_mechanism`` enum
-    (``explicit_breakpoint`` | ``automatic_prefix`` | ``none``), which makes
-    the invalid both-true state unrepresentable rather than merely forbidden
-    (alpha-engine-config-I4463). The enum wins when present; the two legacy
-    booleans are the fallback until every registry entry carries it.
+    ``capabilities.caching_mechanism`` enum (``explicit_breakpoint`` |
+    ``automatic_prefix`` | ``none``), which makes the invalid both-true state
+    unrepresentable rather than merely forbidden. The enum wins when present;
+    the two legacy booleans are the fallback until every registry entry carries
+    it.
 
     An entry declaring BOTH legacy booleans is invalid. Rather than silently
     picking one, this resolves to ``automatic_prefix`` — the safe direction:
@@ -895,29 +840,27 @@ def _parse_registry(
     ``litellm.Router(model_list=…, fallbacks=…, model_group_alias=…)``.
 
     EVERY deployment — the primary included — is named with the qualified
-    ``{group}-{mid}`` form; the bare group name ("low", "med", …) is
-    registered only as a ``model_group_alias`` onto the primary's qualified
-    name. Naming the primary deployment with the bare group name (the
-    pre-0.39.0 shape) made LiteLLM report the group ALIAS as
-    ``response.model`` on every healthy primary-served call, which is
-    exactly the masquerade the served-model guard in ``krepis.llm`` rejects
-    (alpha-engine-config-I6543, 2026-08-09 comment). A group alias is an
-    addressing convenience, never a served-model identity.
+    ``{group}-{mid}`` form; the bare group name ("low", "med", …) is registered
+    only as a ``model_group_alias`` onto the primary's qualified name. Naming
+    the primary deployment with the bare group name would make LiteLLM report
+    the group ALIAS as ``response.model`` on every healthy primary-served call,
+    which is exactly the masquerade the served-model guard in ``krepis.llm``
+    rejects. A group alias is an addressing convenience, never a served-model
+    identity.
 
     ``fallbacks`` carries each group's chain under TWO keys: the bare group
-    name and the primary's qualified name. Measured against litellm 1.93.0:
-    the fallback lookup key is the model name AS ADDRESSED BY THE CALLER
+    name and the primary's qualified name. Measured against litellm 1.93.0: the
+    fallback lookup key is the model name AS ADDRESSED BY THE CALLER
     (``kwargs["model"]``) — alias resolution does not rewrite it — so the
     alias-keyed entry serves alias-addressed calls and the qualified-keyed
-    entry serves callers that address the primary deployment directly.
-    This function performs NO parsing of its own. Every registry fact it uses —
+    entry serves callers that address the primary deployment directly. This
+    function performs NO parsing of its own. Every registry fact it uses —
     discovery, YAML load, the status filter, per-group live membership and each
-    deployment's litellm params — comes from :mod:`krepis.model_registry`, which
-    is the single derivation model-router-policy R6 requires. What stays here is
-    the one thing that is genuinely this consumer's: the in-process naming
-    topology (qualified names, dual-keyed fallbacks, the alias map). See that
-    module's header for the three divergences that accumulated while a second
-    derivation existed, all three of which this path was on the wrong side of.
+    deployment's litellm params — comes from :mod:`krepis.model_registry`,
+    which is the single derivation. What stays here is the one thing that is
+    genuinely this consumer's: the in-process naming topology (qualified names,
+    dual-keyed fallbacks, the alias map). See that module's header for what
+    goes wrong when a second derivation exists.
     """
     from . import model_registry as _mr
 
@@ -973,19 +916,14 @@ def _parse_registry(
     # A fallback chain may only contain members that can serve the same call
     # shapes as the deployment they back. A chain that degrades a forced-tool
     # -call request from a tool-capable member onto one the registry says
-    # refuses `tool_choice` converts an availability blip into a permanent 400
-    # — which is the same wrong answer as I7904, arrived at from the other
-    # direction.
+    # refuses `tool_choice` converts an availability blip into a permanent 400.
     #
     # Each capability SET a consumer may declare gets its OWN name
-    # (:func:`capability_group_name`) and its own chain. It used to reuse the
-    # qualified name of the filtered primary, `{group}-{capable[0]}`, and
-    # where that collided with the group's own primary "the narrower chain
-    # wins" emptied the key the unfiltered resolution addresses. That is the
-    # in-process half of alpha-engine-config-I10399, whose proxy-side twin
-    # left `ultra-glm-5.2-direct` with `Available Model Group Fallbacks=[]`
-    # while `ultra`'s chain worked. One name, one meaning, one chain: nothing
-    # here overwrites a chain another meaning declared.
+    # (:func:`capability_group_name`) and its own chain. Reusing the qualified
+    # name of the filtered primary, `{group}-{capable[0]}`, would collide with
+    # the group's own primary, and the narrower chain would empty the key the
+    # unfiltered resolution addresses. One name, one meaning, one chain:
+    # nothing here overwrites a chain another meaning declared.
     for group_name in registry.groups:
         live_ids = registry.live_group_ids(group_name)
         if not live_ids:
@@ -1049,19 +987,15 @@ def _pin_litellm_logs_to_stderr() -> None:
     every record below WARNING to **stdout**, so building a Router prints
     ``LiteLLM Router:INFO: Routing strategy: simple-shuffle`` into that data
     channel: a line we did not write, in the output someone is parsing.
-    Measured 2026-09-07 — it turned ``groups`` output from four tokens into
-    twelve and failed ``tests/test_router.py::TestGroupResolutionThroughAlias
-    ::test_cli_groups_lists_all_groups`` on all five CI interpreters the day a
-    new litellm reached the unpinned CI install.
 
     The records are MOVED, not suppressed: same level, same formatter, same
     logger — only the sink is fixed at stderr. Nothing is silenced, because a
     swallow here would hide a router-build problem at exactly the moment
     someone is debugging one.
 
-    Setting ``handler.stream`` is NOT sufficient and was tried first: that
-    handler's ``emit`` re-resolves ``sys.stdout`` per record, so an assigned
-    stream is overwritten on the next line. The handler itself has to go.
+    Setting ``handler.stream`` is NOT sufficient: that handler's ``emit``
+    re-resolves ``sys.stdout`` per record, so an assigned stream is overwritten
+    on the next line. The handler itself has to go.
 
     Only handlers litellm installed are touched (``type(h).__module__``
     starts with ``litellm``) — a consumer that attached its own handler to
@@ -1095,8 +1029,7 @@ def _contract_aware_router_class() -> Any:
     That seam is an internal name, so :mod:`tests.test_router_contract_errors`
     asserts the override actually fires. If a future litellm renames it, that
     test goes red — which is the loud failure. A silently-restored
-    fallback-on-400 would be the quiet one, and it is the condition
-    alpha-engine-config-I7904 was filed for.
+    fallback-on-400 would be the quiet one.
 
     Built as a factory rather than a module-level class so importing
     :mod:`krepis.router` does not import litellm.
@@ -1164,14 +1097,10 @@ def get_router() -> Any:
             return _router
 
         # Routed through krepis.secrets.get_secret rather than a literal
-        # os.environ.get — mirrors nousergon-lib PR#345/346
-        # (alpha-engine-config-I7924/I7925): a literal `os.environ.get(NAME)`
-        # read of a pinned secret is invisible to a consumer's repo-tree
-        # secret scan once this module ships inside site-packages, which is
-        # exactly the shape that let a stale GITHUB_TOKEN halt preopen
-        # trading. get_secret() also gives this read the SSM-first
-        # resolution every other pinned secret in the fleet gets, instead of
-        # env-only (alpha-engine-config-I10233).
+        # os.environ.get: a literal read of a pinned secret is invisible to a
+        # consumer's repo-tree secret scan once this module ships inside
+        # site-packages. get_secret() also gives this read the SSM-first
+        # resolution every other pinned secret gets, instead of env-only.
         from .secrets import get_secret
 
         openrouter_key = get_secret("OPENROUTER_API_KEY", required=False) or ""
@@ -2419,7 +2348,7 @@ def _route_to_spec(
             structured_outputs if structured_outputs is not None
             else params.get("structured_outputs", True)
         ),
-        reasoning=params.get("reasoning"),
+        reasoning=cast("dict[str, object] | None", cast("dict[str, object]", params).get("reasoning")),
         # The model's declared levels and the one chosen at resolution, sent
         # by LLMClient through `krepis.thinking.select` (aec#15760). A group
         # route declares none, so only the default can be sent on it.

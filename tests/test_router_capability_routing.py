@@ -221,8 +221,9 @@ class TestResolution:
     def test_the_degraded_walk_names_the_capability_as_its_own_skip_reason(
         self, monkeypatch, mixed_registry
     ):
-        """R29: "excluded by status", "lacks a capability", "not reachable from
-        here" and "unhealthy" must stay four distinguishable answers."""
+        """The skip reasons "excluded by status", "lacks a capability", "not
+        reachable from here" and "unhealthy" must stay four distinguishable
+        answers."""
         _router._router = None
         try:
             with monkeypatch.context() as m:

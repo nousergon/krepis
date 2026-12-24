@@ -11,7 +11,7 @@ import logging
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Final
+from typing import Final, Mapping, Protocol, cast
 
 from krepis import _dedup
 from krepis.logging import redact_secrets
@@ -28,6 +28,18 @@ DEFAULT_AWS_REGION: Final[str] = "us-east-1"
 EMAIL_DEDUP_MARKER_PREFIX: Final[str] = "_email/_dedup"
 DEFAULT_EMAIL_DEDUP_BUCKET: Final[str] = _dedup.DEFAULT_DEDUP_BUCKET
 DEFAULT_EMAIL_DEDUP_WINDOW_MIN: Final[int] = 1440  # 24h — one send per calendar day by default
+
+
+class _SESClient(Protocol):
+    """The one method this module calls on the untyped SES client."""
+
+    def send_email(
+        self,
+        *,
+        Source: str,
+        Destination: Mapping[str, list[str]],
+        Message: Mapping[str, object],
+    ) -> object: ...
 
 
 def _resolve_recipients(recipients: list[str] | None) -> list[str]:
@@ -83,8 +95,12 @@ def _send_via_ses(
     try:
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # no boto3 stubs in the base install
         from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # ditto
+    except Exception as e:
+        logger.error("SES email error: %s", e)
+        return False
 
-        ses = boto3.client("ses", region_name=region)
+    try:
+        ses = cast("_SESClient", boto3.client("ses", region_name=region))  # pyright: ignore[reportUnknownMemberType]  # untyped SDK
         body_part: dict[str, dict[str, str]] = {
             "Text": {"Data": plain_body, "Charset": "UTF-8"},
         }
@@ -94,15 +110,16 @@ def _send_via_ses(
             "Subject": {"Data": subject, "Charset": "UTF-8"},
             "Body": body_part,
         }
-        ses.send_email(  # pyright: ignore[reportUnknownMemberType]
+        ses.send_email(
             Source=sender,
             Destination={"ToAddresses": recipients},
             Message=message,
         )
         logger.info("Email sent via SES: %r -> %d recipient(s)", subject, len(recipients))
         return True
-    except ClientError as e:  # pyright: ignore[reportPossiblyUnboundVariable, reportUnknownVariableType]  # unbound only if the import above raised; pre-existing behaviour kept
-        logger.error("SES send failed: %s", e.response["Error"]["Message"])  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+    except ClientError as e:
+        response = cast("Mapping[str, Mapping[str, str]]", e.response)
+        logger.error("SES send failed: %s", response["Error"]["Message"])
         return False
     except Exception as e:
         logger.error("SES email error: %s", e)
