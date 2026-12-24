@@ -105,7 +105,7 @@ class _S3Client(Protocol):
 DEFAULT_BUCKET = "alpha-engine-research"
 DEFAULT_LOCK_KEY = "locks/universe-writer.lock"
 
-#: Declared S3 surface (``krepis.s3_surface``, alpha-engine-config-I8156).
+#: Declared S3 surface (``krepis.s3_surface``).
 #: Conditional-put mutex objects live under the default key's top-level
 #: ``locks`` namespace; acquire and release both write, and a stale-lock probe
 #: reads. Callers passing their own ``key=`` own that prefix themselves, which

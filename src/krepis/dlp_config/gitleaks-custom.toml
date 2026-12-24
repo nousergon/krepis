@@ -7,7 +7,7 @@
 # TRAP: with `useDefault = true`, gitleaks 8.30.1 silently fails to match a long bounded
 # quantifier such as `{93}`. A rule for a long key therefore matches its fixed prefix with a
 # short open quantifier. Do not tighten one without a test that the rule still fires.
-title = "Fleet-specific secret-shape rules"
+title = "Fleet-specific secret-shape rules (config-I3011)"
 
 # Each rule needs a test that it fires and one that it stays quiet, with values that are
 # obviously fake.
