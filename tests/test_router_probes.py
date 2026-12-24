@@ -1458,6 +1458,16 @@ def _store(rows, rec):
     return dataclasses.replace(rec.io(), connect=cur.connection)
 
 
+def test_a_day_is_graded_before_its_last_calls_were_copied_or_holds_up_an_older_one(tmp_path):
+    spend, midnight = [_spend(), _spend(started_at=YESTERDAY + timedelta(days=1))], YESTERDAY.replace(hour=0) + timedelta(days=2)
+    _export(tmp_path, spend[1:])  # owes 12-20 from here on
+    late = midnight + se.SETTLE - timedelta(seconds=1)  # a pass until then can lack a call that was still running
+    payload, code, found, _ = _export(tmp_path, spend, now=NOW + timedelta(days=1), newest=late)
+    assert (code, list(found), [day["day"] for day in payload["days"]]) == (2, ["calls:2026-12-21"], ["2026-12-20"])
+    payload, code, *_ = _export(tmp_path, spend, now=NOW + timedelta(days=2), newest=midnight + timedelta(days=1) + se.SETTLE)
+    assert [day["day"] for day in payload["days"]] == ["2026-12-21", "2026-12-22"]
+
+
 def test_an_unmeasured_day_is_retried_for_a_week_then_reported_once_as_given_up(tmp_path):
     rows = [_spend(started_at=YESTERDAY + n * DAY) for n in range(-1, 12)] + [_spend(model="openai/unknown-x")]
     assert _export(tmp_path, rows, now=NOW - DAY)[1] == 0

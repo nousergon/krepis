@@ -106,7 +106,7 @@ DECLARED = {"callsite_id": re.compile(rf"(?=.{{1,64}}\Z){_WORD}([._:/-]{_WORD})*
 TRAFFIC_MIN_CALLS = 10
 TRAFFIC_ERROR_SHARE = 0.10
 TRAFFIC_FALLBACK_SHARE = 0.50
-#: A day is graded once its last calls have had time to be written.
+#: A day is graded once its last calls are written. LiteLLM writes a call when it ends, so this is longer than one may take.
 SETTLE = timedelta(hours=1)
 #: A closed day is graded, or graded again, until it is this old.
 MAX_DAYS = 7
@@ -142,16 +142,16 @@ def _jsonable(value: object) -> object:
     return value
 
 
-def check_holds(conn: Connection, table: str, day: date) -> None:
-    """Refuse to grade *day* until *table* has a later call. The copy sends calls in the order of their start, so before
-    that it may have stopped within the day; graded then, the day would not be read again."""
+def copied_until(conn: Connection, table: str) -> datetime:
+    """Every call that started before this is in *table*. Each pass of the copy compares all the router's calls, in the
+    order of their start, so one that sent this newest call also sent what the router had written until about then; and
+    a call is written within SETTLE of its start."""
     with closing(conn.cursor("newest_call")) as cur:
         _ = cur.execute(f"select max(started_at) from {table}")
         newest = cast("datetime | None", next(iter(cur))[0])
     if newest is None:
         raise Unmeasured(f"{table} has no rows")
-    if newest.astimezone(timezone.utc).date() <= day:
-        raise Unmeasured(f"{table} has no call from after {day}: its copy may be behind")
+    return newest.astimezone(timezone.utc) - SETTLE
 
 
 def spend_records(conn: Connection, table: str) -> Iterator[Record]:
@@ -396,10 +396,10 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
             atomic_text(state, covered.model_dump_json())
         registry = load_registry(settings)
         routes, models = wire_routes(registry), ServedModels(registry)
-        grades = Grades(days, registry, routes, models)
         body = _io.BytesIO()
         with closing(cast(Connection, io.connect())) as conn, gzip.GzipFile(fileobj=body, mode="wb", mtime=0) as gz:
-            check_holds(conn, settings.router_calls_table, closed)
+            until = copied_until(conn, settings.router_calls_table)
+            grades = Grades([day for day in days if day < until.date()], registry, routes, models)
             head = {"schema_version": SCHEMA_VERSION, "exported_at": now.isoformat(),
                     "source": {"runtime": "litellm", "field_maps": "krepis.router_probes.spend_export"}}
             opening = _dumps(head)[:-1] + ',"spend_records":['
@@ -409,6 +409,10 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
                 _ = gz.write((opening + _dumps(r)).encode())
                 opening = ","
             graded = grades.close(account)
+            for day in days:
+                if day not in grades.days:
+                    account.owe(f"calls:{day}")
+                    account.unmeasured(f"calls:{day}", f"{settings.router_calls_table} may lack calls of {day}: its copy is behind")
             given_up = (start - since).days - 1
             if given_up:
                 account.owe("days given up")
