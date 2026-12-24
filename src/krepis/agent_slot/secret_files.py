@@ -101,6 +101,9 @@ def remove(directory: Path, *, mounts: str = "/proc/self/mounts",
     report; an empty list means the directory and its mount are gone."""
     failed: list[str] = []
     try:
+        if directory.is_dir():
+            # `write` leaves the directory read-only (0500); its owner, root or not, can make it writable to empty it.
+            directory.chmod(0o700)
         for path in sorted(directory.iterdir()) if directory.is_dir() else ():
             try:
                 path.unlink(missing_ok=True)
