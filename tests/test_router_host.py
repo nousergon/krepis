@@ -112,6 +112,8 @@ def _limited(**budget: object) -> dict[str, object]:
 
 
 KEY_STORE = _set("router.secrets", database_url="/example/router/dsn")
+LOCAL_DSN = "postgresql://example@localhost/example?host=/run/example-db"
+LOCAL_DATABASE = {"dsn": LOCAL_DSN, "unit": "example-db.service"}
 
 
 def release(root: Path, doc: dict[str, object] | None = None) -> Path:
@@ -160,6 +162,7 @@ def test_a_restart_metric_without_dimensions_is_a_command_that_aws_takes(tmp_pat
     yaml.safe_dump(_set("router", environment={"DISABLE_SCHEMA_UPDATE": "false"})),
     yaml.safe_dump(_set("router", environment={"USE_V2_MIGRATION_RESOLVER": "false"})),
     yaml.safe_dump(_set("router.secrets", database_url=None)),
+    yaml.safe_dump(_set("router", local_database={**LOCAL_DATABASE, "dsn": LOCAL_DSN.replace("@", ":LEAKED@")})),
     yaml.safe_dump(_set("systemd", restart_metric=None)),
     yaml.safe_dump(_set("router.listen", host=0)),
     yaml.safe_dump(_set("systemd", timeout_start_s=True)),
@@ -174,7 +177,8 @@ def test_a_restart_metric_without_dimensions_is_a_command_that_aws_takes(tmp_pat
 ], ids=["shadowed-secret", "bad-key", "unknown-field", "literal-dsn", "broken-yaml", "wrong-int-tag",
         "wrong-timestamp-tag", "user-directive", "empty-user", "region-directive", "input-of-another-release",
         "input-outside-the-release", "metric-specifier", "namespace-directive", "dimension-space",
-        "migrations-back-on-at-start", "migration-that-drops-tables", "blank-key-store", "blank-metric",
+        "migrations-back-on-at-start", "migration-that-drops-tables", "blank-key-store", "password-for-a-local-database",
+        "blank-metric",
         "address-that-is-a-number", "time-that-is-not-a-number", "scan-switch-that-is-text", "shadowed-provider-key",
         "key-sent-in-the-clear", "key-in-the-address", "literal-provider-key", "upstream-that-is-not-a-host",
         "budget-that-litellm-takes-for-no-limit", "period-that-litellm-cannot-read"])
@@ -581,6 +585,43 @@ def test_only_migrate_changes_the_key_store_and_it_reports_a_failure(
     # true: litellm's other resolver drops the tables that other products keep in the same schema.
     assert calls.read_text() == f"litellm --skip_server_startup {tmp_path / 'prisma' / 'binaries'}dsn-valuetrue\n"
     assert "dsn-value" not in capfd.readouterr().err
+
+
+def test_a_local_database_is_checked_migrated_and_served_without_a_secret(
+    tmp_path: Path, programs: Callable[..., Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Left out of one of these steps, the router would run without its keys, or on a store that was never migrated."""
+    def fetch(name: str) -> str:
+        assert name == "/example/router/master-key"
+        return MASTER_KEY
+
+    monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
+    calls = programs(litellm=0, python=0, prisma=0)
+    router, folder = loaded(release(tmp_path, _set("router", local_database=LOCAL_DATABASE)))
+    host.qualify(router, folder, fetch=fetch)
+    assert "prisma --version" in calls.read_text()
+    host.migrate(router, fetch=fetch)
+    assert f"{LOCAL_DSN}true\n" in calls.read_text()
+    served: Calls = []
+    with pytest.raises(Exec):
+        host.serve(router, folder, fetch=fetch, execve=capture_exec(served))
+    assert served[0][2]["DATABASE_URL"] == LOCAL_DSN
+
+
+def test_the_router_starts_after_its_local_database(tmp_path: Path) -> None:
+    """After a reboot nothing else starts that server, and without it the router has no keys."""
+    config = release(tmp_path, _set("router", local_database=LOCAL_DATABASE))
+    assert main(["deploy", "--config", str(config), "--render", str(tmp_path / "units")]) == 0
+    unit = (tmp_path / "units" / "litellm-proxy.service").read_text().splitlines()
+    assert {f"{name}=network-online.target example-db.service" for name in ("After", "Wants")} < set(unit)
+
+
+def test_a_router_with_two_key_stores_is_refused(tmp_path: Path) -> None:
+    """Which of the two holds the keys would not be known."""
+    doc = _set("router.secrets", database_url="/example/router/dsn")
+    cast("dict[str, object]", doc["router"])["local_database"] = LOCAL_DATABASE
+    with pytest.raises(SystemExit):
+        _ = main(["config", "check", "--config", str(release(tmp_path, doc))])
 
 
 def test_a_router_without_a_key_store_has_nothing_to_migrate(tmp_path: Path, programs: Callable[..., Path]) -> None:

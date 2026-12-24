@@ -15,7 +15,7 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
-from krepis.agent_slot.settings import StrictModel, UnitPath
+from krepis.agent_slot.settings import LocalDsn, StrictModel, UnitPath
 from krepis.host_units import Deploy
 from krepis.model_registry import Host
 from krepis.strict_config import yaml_document
@@ -57,8 +57,16 @@ Filled = BeforeValidator(_filled)
 class Secrets(StrictModel):
     master_key: ParameterName = Field(description="SSM name of LITELLM_MASTER_KEY.")
     database_url: Annotated[ParameterName | None, Filled] = Field(
-        default=None, description="SSM name of the virtual-key store DSN; unset runs keyless."
+        default=None, description="SSM name of the virtual-key store DSN; without it or local_database it runs keyless."
     )
+
+
+class LocalDatabase(StrictModel):
+    """The virtual-key store in a PostgreSQL server on this host."""
+
+    dsn: LocalDsn
+    unit: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.service$")] = Field(
+        description="The server's systemd unit, which the router's unit starts first.")
 
 
 class Budget(StrictModel):
@@ -101,6 +109,8 @@ class Router(StrictModel):
     region: Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]+$")]
     listen: Listen
     secrets: Secrets
+    local_database: Annotated[LocalDatabase | None, Filled] = Field(
+        default=None, description="In place of secrets.database_url.")
     inputs: Inputs
     scan_requests: Annotated[bool, Field(strict=True)] = Field(
         default=False, description="Redact secrets from each request, and serve only routes that can be scanned."
@@ -116,6 +126,16 @@ class Router(StrictModel):
         if shadowed:
             raise ValueError(f"environment may not set {', '.join(shadowed)}; serve sets them")
         return value
+
+    @property
+    def has_key_store(self) -> bool:
+        return self.local_database is not None or self.secrets.database_url is not None
+
+    @model_validator(mode="after")
+    def _one_key_store(self) -> Router:
+        if self.local_database and self.secrets.database_url:
+            raise PydanticCustomError("two_key_stores", "set secrets.database_url or local_database, not both")
+        return self
 
     @model_validator(mode="after")
     def _upstreams_are_scanned(self) -> Router:
