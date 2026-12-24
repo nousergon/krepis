@@ -3,11 +3,14 @@
 Call :func:`setup_logging` once at process start. It writes text lines, or one JSON
 object per record with ``ALPHA_ENGINE_JSON_LOGS=1``.
 
-flow-doctor turns ERROR records into alerts. It needs the ``flow_doctor`` extra and
-a yaml path passed to :func:`setup_logging`, and it is active by default only in a
-deployed runtime; see :func:`_flow_doctor_should_activate`. Wrap entry points in
+``setup_logging(name, alert_source="my-job")`` also sends each ERROR record through
+:func:`krepis.alerts.publish` in a deployed runtime. Wrap entry points in
 :func:`guard_entrypoint` or :func:`monitor_handler`, so that an uncaught exception
-is reported as well.
+is sent as well.
+
+flow-doctor is the older way: it turns ERROR records into alerts. It needs the ``flow_doctor`` extra and
+a yaml path passed to :func:`setup_logging`, and it is active by default only in a
+deployed runtime; see :func:`_flow_doctor_should_activate`.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from collections.abc import Generator
 from datetime import datetime, timezone
 from typing import Callable, Optional, Protocol, TypedDict, TypeVar, cast
@@ -39,6 +43,28 @@ class _FlowDoctorLike(Protocol):
     def guard(self) -> contextlib.AbstractContextManager[object]: ...
 
     def report(self, error: BaseException, /) -> object: ...
+
+
+class _FlowDoctorFactory(Protocol):
+    def from_config(
+        self, *, config_path: str, strict: bool, flow_name: str | None
+    ) -> _FlowDoctorLike: ...
+
+
+class _FlowDoctorModule(Protocol):
+    """The two ``flow_doctor`` names this module uses."""
+
+    @property
+    def FlowDoctor(self) -> _FlowDoctorFactory: ...
+
+    def FlowDoctorHandler(
+        self,
+        fd: object,
+        /,
+        *,
+        level: int = ...,
+        exclude_patterns: list[str] = ...,
+    ) -> logging.Handler: ...
 
 
 class _HandlerKwargs(TypedDict, total=False):
@@ -143,6 +169,68 @@ class SecretsRedactingFilter(logging.Filter):
         return True
 
 
+_TRACEBACK_CHARS = 2000
+
+
+class _AlertHandler(logging.Handler):
+    """Send each ERROR record to :func:`krepis.alerts.publish`."""
+
+    def __init__(self, source: str, exclude_patterns: list[str]) -> None:
+        super().__init__(logging.ERROR)
+        self._source = source
+        self._exclude = [re.compile(pattern) for pattern in exclude_patterns]
+        self._sending = threading.local()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # Publishing logs too, and a publish that fails must not cause the next one.
+        if record.name.partition(".")[0] == "krepis" or getattr(self._sending, "now", False):
+            return
+        self._sending.now = True
+        try:
+            text = record.getMessage()
+            if any(pattern.search(text) for pattern in self._exclude):
+                return
+            text, kind = redact_secrets(text), ""
+            if record.exc_info and record.exc_info[0] is not None:
+                kind = record.exc_info[0].__name__
+                # Redact first: a cut through a secret would hide it from the patterns.
+                trace = redact_secrets(logging.Formatter().formatException(record.exc_info))
+                text = f"{text}\n{trace[-_TRACEBACK_CHARS:]}"
+                with contextlib.suppress(Exception):  # so that `uncaught` does not send it again
+                    setattr(record.exc_info[1], "_krepis_alerted", True)
+
+            from krepis.alerts import publish
+
+            _ = publish(
+                text,
+                severity="critical" if record.levelno >= logging.CRITICAL else "error",
+                source=self._source,
+                dedup_key=f"log:{self._source}:{record.name}:{record.lineno}:{kind}",
+                parse_mode=None,  # nearly every traceback holds `<module>`, which the default markup refuses
+                raise_on_total_failure=False,  # the record itself is in the process's log
+            )
+        except Exception:  # noqa: BLE001 - handleError prints it; logging must not break its caller
+            self.handleError(record)
+        finally:
+            self._sending.now = False
+
+    def uncaught(self, exc: Exception) -> None:
+        """Send *exc*, unless a log line has sent it on its way up."""
+        if getattr(exc, "_krepis_alerted", False):
+            return
+        trace = exc.__traceback__
+        while trace is not None and trace.tb_next is not None:
+            trace = trace.tb_next
+        path, line = (trace.tb_frame.f_code.co_filename, trace.tb_lineno) if trace else ("", 0)
+        # Named after the file, not its module: an exception from inside krepis counts as well.
+        _ = self.handle(logging.LogRecord(path, logging.ERROR, path, line, f"Uncaught {type(exc).__name__}: {exc}", (),
+                                          (type(exc), exc, exc.__traceback__)))
+
+
+# Set by setup_logging().
+_alert_handler: _AlertHandler | None = None
+
+
 def get_flow_doctor() -> Optional[object]:
     """Return the shared flow-doctor instance, or None if it is not active."""
     return _fd_instance
@@ -150,16 +238,23 @@ def get_flow_doctor() -> Optional[object]:
 
 @contextlib.contextmanager
 def guard_entrypoint() -> Generator[None, None, None]:
-    """Report an uncaught exception to flow-doctor and re-raise it.
+    """Report an uncaught exception as an alert and re-raise it.
 
     The log handler sees only ``logger.error()`` and ``logger.exception()``, so a
     plain ``raise`` that ends the process is not reported without this. Does
-    nothing when flow-doctor is not active::
+    nothing when neither ``alert_source`` nor flow-doctor is active::
 
         def main():
             with guard_entrypoint():
                 run_pipeline()
     """
+    if _alert_handler is not None:
+        try:
+            yield
+        except Exception as exc:
+            _alert_handler.uncaught(exc)
+            raise
+        return
     fd = cast("Optional[_FlowDoctorLike]", _fd_instance)
     if fd is None:
         yield
@@ -171,11 +266,14 @@ def guard_entrypoint() -> Generator[None, None, None]:
 def monitor_handler(func: Callable[..., _R]) -> Callable[..., _R]:
     """Decorator form of :func:`guard_entrypoint` for Lambda handlers.
 
-    It looks up flow-doctor on each call, so a handler can be decorated before
+    It looks up the alert path on each call, so a handler can be decorated before
     :func:`setup_logging` runs.
     """
     @functools.wraps(func)
     def wrapper(*args: object, **kwargs: object) -> _R:
+        if _alert_handler is not None:
+            with guard_entrypoint():
+                return func(*args, **kwargs)
         fd = cast("Optional[_FlowDoctorLike]", _fd_instance)  # see guard_entrypoint
         if fd is None:
             return func(*args, **kwargs)
@@ -307,9 +405,10 @@ def _attach_flow_doctor(
         _log.warning("flow-doctor inactive (dev): %s", msg)
         return
 
+    module = cast("_FlowDoctorModule", flow_doctor)
     _seed_flow_doctor_secrets(yaml_path)
     try:
-        _fd_instance = flow_doctor.FlowDoctor.from_config(
+        _fd_instance = module.FlowDoctor.from_config(
             config_path=yaml_path, strict=strict, flow_name=flow_name
         )
     except Exception as exc:  # noqa: BLE001 - strict re-raise below
@@ -321,7 +420,7 @@ def _attach_flow_doctor(
     handler_kwargs: _HandlerKwargs = {"level": logging.ERROR}
     if exclude_patterns:
         handler_kwargs["exclude_patterns"] = exclude_patterns
-    handler = flow_doctor.FlowDoctorHandler(_fd_instance, **handler_kwargs)
+    handler = module.FlowDoctorHandler(_fd_instance, **handler_kwargs)
     logging.getLogger().addHandler(handler)
 
 
@@ -330,6 +429,7 @@ def setup_logging(
     flow_doctor_yaml: str | None = None,
     exclude_patterns: list[str] | None = None,
     flow_name: str | None = None,
+    alert_source: str | None = None,
 ) -> None:
     """Configure the root logger. Existing root handlers are removed.
 
@@ -337,15 +437,22 @@ def setup_logging(
     :param flow_doctor_yaml: Path of the flow-doctor yaml. See
         :func:`_flow_doctor_should_activate` for when it is used.
     :param exclude_patterns: Regular expressions. A matching ERROR record does
-        not go to flow-doctor but stays in the log.
+        not become an alert but stays in the log.
     :param flow_name: Replaces the yaml's ``flow_name`` in this process. Use it
         when several entry points share one yaml, so that an alert names the
         component it came from.
+    :param alert_source: The name this process has in its alerts. In a deployed
+        runtime, ERROR records and guarded uncaught exceptions are published under
+        it. Not together with ``flow_doctor_yaml``.
 
-    Raises ``RuntimeError`` if ``FLOW_DOCTOR_ENABLED=1`` is set without a yaml
-    path, or if flow-doctor is active in a deployed runtime or by that variable
-    and its package or yaml is missing.
+    Raises ``ValueError`` if both alert paths are given, and ``RuntimeError`` if
+    ``FLOW_DOCTOR_ENABLED=1`` is set without a yaml path, or if flow-doctor is
+    active in a deployed runtime or by that variable and its package or yaml is
+    missing.
     """
+    global _alert_handler
+    if alert_source and flow_doctor_yaml:
+        raise ValueError("pass alert_source or flow_doctor_yaml, not both")
     json_mode = os.environ.get("ALPHA_ENGINE_JSON_LOGS", "0") == "1"
 
     handler = logging.StreamHandler()
@@ -363,6 +470,11 @@ def setup_logging(
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(logging.INFO)
+
+    _alert_handler = None
+    if alert_source and _is_deployed():
+        _alert_handler = _AlertHandler(alert_source, exclude_patterns or [])
+        root.addHandler(_alert_handler)
 
     if os.environ.get("FLOW_DOCTOR_ENABLED") == "1" and not flow_doctor_yaml:
         raise RuntimeError(
