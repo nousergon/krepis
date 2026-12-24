@@ -1036,6 +1036,10 @@ def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_rele
     assert calls[-1] == ["systemctl", "enable", "--now", "agent-job-assistant@report.timer"]
     runtime.activate(None)
     assert not timer.exists() and calls[-1][-1] == deployment.unit
+    # The bench runs bash in its own run directory: its root filesystem is read-only.
+    bench = slot.slot_config({"bash": {"workdir": "/var/lib/agent/work", "timeout_s": 5}, "jobs": {"report": {}}},
+                             folder / "role")
+    assert bench["bash"] == {"workdir": f"{slot.SLOT_MOUNT}/work", "timeout_s": 5}
     # A config job with no pinned prompt, or a prompt with no config job, is refused.
     with pytest.raises(ValueError, match="config jobs must match"):
         slot.pin_role({"jobs": {"other": {"channel": "C1"}}}, folder / "role")

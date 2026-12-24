@@ -171,8 +171,13 @@ def pin_role(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
 
 
 def slot_config(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
-    """Enable the committed config for the bench with fresh state and pinned role files."""
-    return {**pin_role(committed, role_dir), "enabled": True, "state_path": f"{SLOT_MOUNT}/state/state.db"}
+    """Enable the committed config for the bench with fresh state and pinned role files. The bash
+    tool's workdir moves into the run directory too: the bench's root filesystem is read-only, and
+    a bench must not see the live agent's files."""
+    config = {**pin_role(committed, role_dir), "enabled": True, "state_path": f"{SLOT_MOUNT}/state/state.db"}
+    if "bash" in config:
+        config["bash"] = {**ctx.mapping(config["bash"], "config bash"), "workdir": f"{SLOT_MOUNT}/work"}
+    return config
 
 
 def script_events(sha: str, prompts: Sequence[object]) -> list[dict[str, str]]:
