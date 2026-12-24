@@ -139,6 +139,28 @@ def edited(old: str, new: str) -> str:
     return REGISTRY.replace(old, new)
 
 
+def test_a_registry_whose_first_model_has_no_price_is_refused(world, capfd):
+    """A promotion of an unpriced model to a live group's first choice stops at the publish."""
+    assert world.run() == 0
+    assert world.get() == PUBLIC.encode()
+    # The group's first model, while the exemption that names the priced one stays as it was.
+    world.source.write_text(edited(
+        "# A name with a price card in krepis/model_pricing.yaml: the publisher refuses a live group's\n"
+        "    # first model without one, so the live first choice here stays publishable, byte for byte.\n"
+        "    model: claude-opus-4-7\n",
+        "# A promotion the publisher must refuse: it was not brought along with a price card.\n"
+        "    model: deliberately-unpriced-model-xyz\n"), encoding="utf-8")
+    assert world.run() == 2
+    # The earlier published copy stays: the unpriced promotion never reaches the object.
+    assert world.get() == PUBLIC.encode()
+    assert world.check()["status"] == "error"
+    assert "left as it was" in world.check()["summary"]
+    assert "has no active price card" not in json.dumps(world.check())  # the ValueError is reported by type only
+    printed = json.dumps(world.check()) + "".join(capfd.readouterr())
+    assert "deliberately-unpriced-model-xyz" not in printed
+    assert "alpha" not in printed
+
+
 def with_row(row: str) -> str:
     return edited("  - id: old\n", f"  - {row}\n  - id: old\n")
 
@@ -235,7 +257,7 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
     "native row with a misspelled contract field": (
         edited("served_models: [native-model]", "served_model: [native-model]"), "native.served_models: missing"),
     "no live model": (
-        edited("alpha-model\n    status: active", "alpha-model\n    status: unavailable")
+        edited("claude-opus-4-7\n    status: active", "claude-opus-4-7\n    status: unavailable")
         .replace("group_visibility:\n  high: {public: alpha, private: outside}\n", ""), "ValueError"),
     "two native rows with one id": (
         edited("native_registry:  # LEAKED\n", "native_registry:\n").replace("    - id: native-one", "    - &n\n      id: native-one")

@@ -6,7 +6,9 @@ models:
     name: Alpha
     provider: example-one
     route: direct
-    model: alpha-model
+    # A name with a price card in krepis/model_pricing.yaml: the publisher refuses a live group's
+    # first model without one, so the live first choice here stays publishable, byte for byte.
+    model: claude-opus-4-7
     status: active
     reachable_from: [ec2]
     endpoints: {openai: "https://example.com/api"}
@@ -39,7 +41,7 @@ group_visibility:
 group_disjointness_exemptions:
   - groups: [high, high]
     provider: example-one
-    model: alpha-model
+    model: claude-opus-4-7
     ruled_by: Owner
     ruled: 2026-01-01
     expires: 2099-01-01
