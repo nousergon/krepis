@@ -337,7 +337,6 @@ _SOURCE = Path(g.__file__).parent
 _CONFIG_PRODUCERS = (
     "generate_litellm_proxy_config.py",
     "sync_opencode_provider.py",
-    "reconcile_litellm_config.py",
 )
 
 
