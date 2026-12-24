@@ -268,7 +268,7 @@ def _compare(cases: list[dict[str, object]], replies: Sequence[str | None], comp
         if j == i or first is None or second is None or reply_check.consistent(first, second):
             continue
         for k in (j, i):
-            cases[k]["failed"] = [*cast(list[str], cases[k]["failed"]), reply_check.CONSISTENT]
+            cases[k]["failed"] = [*cast(list[str], cases[k]["failed"]), reply_check.PAIR_CHECK]
             cases[k]["passed"] = False
 
 

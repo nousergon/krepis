@@ -120,7 +120,7 @@ STYLE = ("footnotes_on_facts", "self_uncited", "prose", "short")
 
 #: The check a pair of replies to one data question fails when the two audiences were told different
 #: numbers. It blocks: one of the two is a wrong fact.
-CONSISTENT = "consistent"
+PAIR_CHECK = "consistent"
 _NUMBER = re.compile(r"(?<![0-9.,])[0-9][0-9,]*(?:\.[0-9]+)?")
 #: Dates, times, years and links say when or where, not how many: two right answers may phrase the
 #: window differently ("since 12-21", "this week"), so they are not compared.
