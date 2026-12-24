@@ -213,6 +213,7 @@ jobs:
         env:
           FLEET_DIR: ${{ github.workspace }}/.fleet
           KREPIS_TEST_DSN: postgresql://postgres:test@localhost:5432/postgres
+          COVERAGE_CORE: sysmon  # Python 3.12's own line events: the same lines for a third less time
         run: python -m pytest -q -n auto --cov=krepis --cov-report=term-missing --cov-fail-under=90
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
