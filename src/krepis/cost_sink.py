@@ -58,13 +58,13 @@ from collections.abc import Callable
 from typing import Optional
 
 from krepis import s3_surface
+from krepis._process_default import ProcessDefault
 from krepis._s3_sink import (
     DEFAULT_FLUSH_THRESHOLD,
     MAX_RETAINED_MULTIPLE,
     BufferedS3Sink,
     Group,
     P,
-    ProcessDefault,
     R,
     Record,
     S3Client,
@@ -211,9 +211,10 @@ class S3JsonlCostSink(BufferedS3Sink):
         self._client().put_object(Bucket=self.bucket, Key=key, Body=body, ContentType="application/x-ndjson")
 
 
-_DEFAULT: ProcessDefault[S3JsonlCostSink] = ProcessDefault(
+_DEFAULT: "ProcessDefault[S3JsonlCostSink]" = ProcessDefault(
     label="cost sink", bucket_var=BUCKET_ENV_VAR, prefix_var=PREFIX_ENV_VAR, error=CostSinkConfigError,
-    without="emit", disable="cost emission", logger=logger)
+    without="emit", disable="cost emission", logger=logger,
+    counter=lambda sink: f"flush_errors={sink.flush_errors}, records_dropped={sink.records_dropped}")
 
 
 def default_sink_from_env(*, s3_client: Optional[S3Client] = None) -> "Optional[S3JsonlCostSink]":
@@ -224,7 +225,8 @@ def default_sink_from_env(*, s3_client: Optional[S3Client] = None) -> "Optional[
     raises :exc:`CostSinkConfigError` at client construction, before the first billable call. The run id comes from
     :func:`resolve_run_id`.
     """
-    return _DEFAULT.get(lambda bucket, prefix: S3JsonlCostSink(bucket=bucket, prefix=prefix, s3_client=s3_client))
+    return _DEFAULT.get(
+        lambda bucket, prefix: S3JsonlCostSink(bucket=bucket, prefix=prefix, s3_client=s3_client))
 
 
 def flush_default_sink() -> int:
@@ -250,8 +252,7 @@ def flush_cost_on_exit(func: Callable[P, R]) -> Callable[P, R]:
         def handler(event, context):
             ...
     """
-    return _DEFAULT.flush_on_exit(
-        func, lambda sink: f"flush_errors={sink.flush_errors}, records_dropped={sink.records_dropped}")
+    return _DEFAULT.flush_on_exit(func)
 
 
 def reset_default_sink_for_tests() -> None:

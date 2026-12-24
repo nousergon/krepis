@@ -64,13 +64,13 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 from krepis import s3_surface
+from krepis._process_default import ProcessDefault
 from krepis._s3_sink import (
     DEFAULT_FLUSH_THRESHOLD,
     MAX_RETAINED_MULTIPLE,
     BufferedS3Sink,
     Group,
     P,
-    ProcessDefault,
     R,
     Record,
     S3Client,
@@ -459,9 +459,11 @@ class S3JsonlTraceSink(BufferedS3Sink):
 # ── process-default sink ──────────────────────────────────────────────
 
 
-_DEFAULT: ProcessDefault[S3JsonlTraceSink] = ProcessDefault(
+_DEFAULT: "ProcessDefault[S3JsonlTraceSink]" = ProcessDefault(
     label="trace sink", bucket_var=BUCKET_ENV_VAR, prefix_var=PREFIX_ENV_VAR, error=TraceSinkConfigError,
-    without="trace", disable="tracing", logger=logger)
+    without="trace", disable="tracing", logger=logger,
+    counter=lambda sink: f"flush_errors={sink.flush_errors}, blob_errors={sink.blob_errors}, "
+                         f"rows_dropped={sink.rows_dropped}")
 
 
 def default_trace_sink_from_env(*, s3_client: Optional[S3Client] = None) -> "Optional[S3JsonlTraceSink]":
@@ -477,7 +479,7 @@ def default_trace_sink_from_env(*, s3_client: Optional[S3Client] = None) -> "Opt
     return _DEFAULT.get(
         lambda bucket, prefix: S3JsonlTraceSink(
             bucket=bucket, prefix=prefix, s3_client=s3_client, status_name=status_name or None),
-        status_name)
+        status_name=status_name or None)
 
 
 def flush_default_trace_sink() -> int:
@@ -495,9 +497,7 @@ def flush_traces_on_exit(func: Callable[P, R]) -> Callable[P, R]:
     """Decorator: flush the process-default trace sink when ``func`` returns,
     including on the exception path. The Lambda-handler form of
     :func:`flush_default_trace_sink`; never raises."""
-    return _DEFAULT.flush_on_exit(
-        func, lambda sink: f"flush_errors={sink.flush_errors}, blob_errors={sink.blob_errors}, "
-                           f"rows_dropped={sink.rows_dropped}")
+    return _DEFAULT.flush_on_exit(func)
 
 
 def reset_default_trace_sink_for_tests() -> None:
