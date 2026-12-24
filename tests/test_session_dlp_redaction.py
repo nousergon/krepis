@@ -8,7 +8,8 @@ import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -98,9 +99,11 @@ def test_requests_at_once_share_a_scan_and_none_gets_the_finding_of_another(monk
     scanner, run, runs = dlp._Scanner(), subprocess.run, []
 
     def counted(*args: Any, **options: Any) -> Any:
-        while not runs and len(scanner._waiting) < 11:  # the others arrive during the first scan
-            time.sleep(0.01)
         runs.append(args)
+        for _ in range(500):  # the others arrive during the first two scans
+            if len(runs) > 2 or len(scanner._waiting) >= 10:
+                break
+            time.sleep(0.01)
         return run(*args, **options)
 
     monkeypatch.setattr(dlp, "_scanner", scanner)
@@ -110,27 +113,56 @@ def test_requests_at_once_share_a_scan_and_none_gets_the_finding_of_another(monk
     payloads: list[dict[str, object]] = [{"content": text} for text in texts]
     with ThreadPoolExecutor(12) as pool:
         verdicts = list(pool.map(dlp.redact_request, payloads))
-    assert len(runs) <= 4  # not one for each request: a first scan, the others together, and the redacted ones once more
+    assert len(runs) <= 8  # 16 when each request has its own: 12, and 4 again after the redaction
     assert all(verdict.ok for verdict in verdicts)
     assert payloads == [{"content": text.replace(KEY, MARK)} for text in texts]
 
 
-@pytest.mark.parametrize("problem", [subprocess.TimeoutExpired("gitleaks", 1), OSError("disk full")])
-def test_a_scan_that_fails_lets_none_of_its_requests_pass(monkeypatch: pytest.MonkeyPatch, problem: Exception) -> None:
+def gitleaks_says(monkeypatch: pytest.MonkeyPatch, code: int, report: str, unread: int = 0, slow: bytes = b"\0") -> None:
+    """Replace gitleaks by one that reports this. A process that is given the text *slow* runs out of time."""
+    def run(argv: list[str], **_: object) -> SimpleNamespace:
+        texts = [file.read_bytes() for file in Path(argv[argv.index("--source") + 1]).iterdir()]
+        if any(slow in text for text in texts):
+            raise subprocess.TimeoutExpired("gitleaks", 1)
+        _ = Path(argv[argv.index("--report-path") + 1]).write_text(report)
+        return SimpleNamespace(returncode=code, stdout="", stderr=f"scanned ~{sum(map(len, texts)) - unread} bytes")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@pytest.mark.parametrize(("code", "report", "unread"), [
+    (1, "[]", 0), (1, '[{"File": "x/7.txt"}]', 0), (0, '[{"File": "x/0.txt"}]', 0), (0, "", 0), (2, "[]", 0), (0, "[]", 1),
+], ids=["found-nothing", "unknown-request", "found-and-clean", "no-report", "error", "text-not-read"])
+def test_an_answer_that_does_not_cover_every_request_lets_none_pass(
+        monkeypatch: pytest.MonkeyPatch, code: int, report: str, unread: int) -> None:
+    gitleaks_says(monkeypatch, code, report, unread)
+    batch = [dlp._Turn(b"one"), dlp._Turn(b"two")]
+    dlp._Scanner._run(batch)
+    assert all(turn.error for turn in batch)
+
+
+def test_a_slow_request_does_not_take_the_others_with_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    gitleaks_says(monkeypatch, 0, "[]", slow=b"slow")
+    batch = [dlp._Turn(b"one"), dlp._Turn(b"slow"), dlp._Turn(b"two")]
+    dlp._Scanner._run(batch)
+    assert [turn.error for turn in batch] == ["", "gitleaks scan timed out", ""]
+
+
+def test_a_scan_that_breaks_refuses_its_requests_and_leaves_none_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
     def fails(*_: object, **__: object) -> None:
-        raise problem
+        raise OSError("disk full")
 
     scanner = dlp._Scanner()
     monkeypatch.setattr(subprocess, "run", fails)
     other = dlp._Turn(b"other")
     scanner._waiting.append(other)
-    with suppress(OSError):
-        assert scanner.scan(b"mine").error
-    assert other.taken and other.error
+    with pytest.raises(OSError):
+        _ = scanner.scan(b"mine")
+    assert other.done.is_set() and other.error
 
 
-def test_a_very_long_request_is_scanned_alone() -> None:
-    """It could make the short ones run out of time with it."""
+def test_a_long_request_is_scanned_alone() -> None:
+    """The short ones would wait for it."""
     scanner = dlp._Scanner()
     short, long = [dlp._Turn(b"x") for _ in range(3)], dlp._Turn(b"x" * (scanner.BATCH_BYTES + 1))
     scanner._waiting.extend([*short, long, *short])

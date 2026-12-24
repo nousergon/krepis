@@ -447,55 +447,70 @@ class _Scan(NamedTuple):
     hits: Tuple[_Hit, ...] = ()
 
 
+_SCANNED_RE = re.compile(r"scanned ~(\d+) bytes")
+
+
 class _Turn:
     """One request's text, waiting for a scan. It has an error until a scan has read it."""
 
-    __slots__ = ("text", "taken", "findings", "error")
+    __slots__ = ("text", "taken", "done", "findings", "error")
 
     def __init__(self, text: bytes) -> None:
         self.text = text
         self.taken = False
+        self.done = threading.Event()
         self.findings: List[Dict[str, object]] = []
         self.error = "the gitleaks scan did not finish"
 
 
 class _Scanner:
-    """Runs one gitleaks process at a time, for every request that waits by then (a group commit).
+    """Gives every request that waits to the next gitleaks process (a group commit).
 
     gitleaks compiles its rules at each start: 0.6 s of CPU whatever it scans, and it has no server mode. One process
     for each request made ten requests at once cost ten starts, and on a busy host some ran out of time.
     """
 
-    #: Text of one process, so that a very long request can only delay itself.
-    BATCH_BYTES = 4 * 1024 * 1024
+    #: Processes at once: a request that scans slowly holds up one, and the others go on.
+    PROCESSES = 2
+    #: Text of one process that scans more than one request. The slowest text we know, one line full of
+    #: near-matches, takes about 5 s for this much.
+    BATCH_BYTES = 256 * 1024
 
     def __init__(self) -> None:
-        self._running = threading.Lock()
-        self._waiting: List[_Turn] = []  # append and slice deletion are atomic, and only the running thread deletes
+        self._slots = threading.Semaphore(self.PROCESSES)
+        self._lock = threading.Lock()
+        self._waiting: List[_Turn] = []
 
     def scan(self, text: bytes) -> _Turn:
         turn = _Turn(text)
-        self._waiting.append(turn)
-        with self._running:
+        with self._lock:
+            self._waiting.append(turn)
+        with self._slots:
             while not turn.taken:
-                self._run(self._take())
+                batch = self._take()
+                try:
+                    self._run(batch)
+                finally:
+                    for each in batch:
+                        each.done.set()
+        _ = turn.done.wait()  # another thread may be scanning it
         return turn
 
     def _take(self) -> List[_Turn]:
-        size, count = 0, 0
-        for turn in list(self._waiting):
-            size += len(turn.text)
-            if count and size > self.BATCH_BYTES:
-                break
-            count += 1
-        batch = self._waiting[:count]
-        del self._waiting[:count]
-        for turn in batch:
-            turn.taken = True
+        with self._lock:
+            size, count = 0, 0
+            for turn in self._waiting:
+                size += len(turn.text)
+                if count and size > self.BATCH_BYTES:
+                    break
+                count += 1
+            batch, self._waiting = self._waiting[:count], self._waiting[count:]
+            for turn in batch:
+                turn.taken = True
         return batch
 
-    @staticmethod
-    def _run(batch: List[_Turn]) -> None:
+    @classmethod
+    def _run(cls, batch: List[_Turn]) -> None:
         def failed(error: str) -> None:
             for turn in batch:
                 turn.error = error
@@ -530,9 +545,15 @@ class _Scanner:
                     cwd=GITLEAKS_DIR,
                 )
             except subprocess.TimeoutExpired:
-                return failed("gitleaks scan timed out")
+                if len(batch) == 1:
+                    return failed("gitleaks scan timed out")
+                result = None
             except FileNotFoundError:
                 return failed("gitleaks binary not found on PATH")
+            if result is None:  # one of them may be the cause, so each gets the time for itself
+                for turn in batch:
+                    cls._run([turn])
+                return
             if result.returncode not in (0, 1):
                 return failed(f"gitleaks scan errored (exit {result.returncode})")
             try:
@@ -544,6 +565,10 @@ class _Scanner:
                     f"gitleaks exited {result.returncode} but wrote no readable report — the scan did "
                     "NOT run (this is a scanner/config failure, NOT a secret finding). "
                     f"report_error={type(exc).__name__} gitleaks_stderr={stderr_tail!r}")
+        # gitleaks skips a file that it can't open or takes for a binary one, and says so only in this count.
+        read = _SCANNED_RE.search(result.stderr or "")
+        if read is None or int(read[1]) != sum(len(turn.text) for turn in batch):
+            return failed("gitleaks did not read the whole text")
         by_file: Dict[str, List[Dict[str, object]]] = {f"{i}.txt": [] for i in range(len(batch))}
         placed = [by_file[name].append(f) for f in findings
                   if (name := os.path.basename(str(f.get("File")))) in by_file]
@@ -554,6 +579,15 @@ class _Scanner:
 
 
 _scanner = _Scanner()
+
+
+def _new_scanner() -> None:
+    """For a forked child: a lock that another thread held at the fork stays locked there."""
+    global _scanner
+    _scanner = _Scanner()
+
+
+os.register_at_fork(after_in_child=_new_scanner)
 
 
 def _scan(leaves: List[str]) -> _Scan:
@@ -581,7 +615,7 @@ def _scan(leaves: List[str]) -> _Scan:
 
     # Flatten only the NEW leaves, tracking each leaf's line range so a
     # finding's line numbers map back to the leaf that must not be cached.
-    scan_lines: List[str] = []
+    scan_lines: List[str] = ["request"]  # gitleaks skips a text that starts like a binary file
     leaf_line_ranges: List[Tuple[int, int]] = []  # (first_line_1based, last_line_1based) per new leaf
     for leaf in new_leaves:
         substituted = _BASE64_BLOB_RE.sub(
