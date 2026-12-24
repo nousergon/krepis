@@ -1,4 +1,4 @@
-"""Contract tests for the spot-teardown evidence chokepoint (I7442).
+"""Contract tests for the spot-teardown evidence chokepoint.
 
 The load-bearing property: a failure's staging prefix — which holds SSM's own
 upload of the full remote stdout/stderr — is never deleted while handling that
@@ -298,7 +298,7 @@ NOW = datetime(2026, 8, 15, tzinfo=timezone.utc)
 
 
 class TestRetentionSweep:
-    """Retires crucible-backtester#675's per-repo bash prune (config-I7396)."""
+    """Retires the per-repo bash prune."""
 
     def _objects_with_history(self):
         objects = _objects()

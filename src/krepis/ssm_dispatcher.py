@@ -874,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
             "Free-text description of the resource bound the launcher knows "
             "and this module cannot see — in practice the spot instance type, "
             "e.g. 'instance-type=c5.4xlarge'. Rendered into the limit= field "
-            "of a classified OOM/TIMEOUT cause (sf-pipeline-policy §3)."
+            "of a classified OOM/TIMEOUT cause."
         ),
     )
     script_grp = run_p.add_mutually_exclusive_group(required=True)
