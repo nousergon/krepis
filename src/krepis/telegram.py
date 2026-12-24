@@ -1,13 +1,11 @@
 """
-Telegram push-notification client for Alpha Engine modules.
+Telegram push-notification client for fleet modules.
 
-Consolidation substrate for Telegram sends across consumer repos. Before this
-module, ``alpha-engine/executor/notifier.py`` was the only Telegram producer
-and duplicated token/chat_id resolution, markdown escaping, and the
-fire-and-forget request shape inline. With the executor surveillance Lambda
-arc (ROADMAP L1067, 2026-05-13), a second producer (``alpha-engine-research``)
-needs the same send path — consolidating here prevents the
-"two writers diverged silently" antipattern.
+Consolidation substrate for Telegram sends across consumer repos. When a
+second producer needed the same send path, this module became the single
+implementation of token/chat_id resolution, markdown escaping, and the
+fire-and-forget request shape — so the same logic is never written twice and
+never drifts silently.
 
 **Public API:**
 
@@ -32,8 +30,8 @@ omitting it keeps the one-release fallback derived from
 **Secret resolution.** Both ``TELEGRAM_BOT_TOKEN`` and ``TELEGRAM_CHAT_ID``
 are loaded via :func:`krepis.secrets.get_secret` with
 ``required=False``. If either is absent, the call logs a warning and returns
-``False`` — matches the legacy ``notifier.py`` behavior so callers can be
-configured-or-no-op without conditional branching.
+``False``, so callers can be configured-or-no-op without conditional
+branching.
 
 **Failure behavior.** Network errors, HTTP non-200 responses, and timeouts
 are logged at WARNING and returned as ``False``. No exceptions propagate.
@@ -41,14 +39,10 @@ This is by design — a failed Telegram notification must never block trade
 execution or surveillance Lambda completion.
 
 **Message length.** ``text`` over ``TELEGRAM_MESSAGE_MAX_CHARS`` (4096, the
-Bot API's hard limit) is truncated rather than sent as-is and rejected —
-config-I3301: an oversized message used to fail Telegram silently (HTTP 400)
-while a parallel SNS publish in the same ``krepis.alerts.publish`` call
-succeeded, masking the failure entirely from the caller.
-
-**Migration arc**: ``alpha-engine-config/private-docs/ROADMAP.md`` L1067
-("Intraday data store → executor surveillance Lambda"), PR 1 of the 3-PR
-sequence.
+Bot API's hard limit) is truncated rather than sent as-is and rejected: an
+oversized message fails Telegram with HTTP 400 and no partial delivery, and
+that failure stays invisible whenever a parallel channel in the same publish
+succeeds and the caller therefore sees a success.
 """
 
 from __future__ import annotations
@@ -77,14 +71,13 @@ TELEGRAM_API_URL: Final[str] = "https://api.telegram.org/bot{token}/sendMessage"
 TELEGRAM_TIMEOUT_SEC: Final[int] = 5
 PARSE_MODE: Final[str] = "Markdown"
 # Telegram's hard per-message limit (Bot API `sendMessage.text`). A message
-# over this returns HTTP 400 with no partial delivery — and until
-# config-I3301, that failure was silent from the caller's perspective
-# whenever a parallel channel (e.g. `krepis.alerts.publish`'s SNS leg)
-# succeeded, masking it. First observed live 2026-07-22:
-# `alpha-engine-dashboard/infrastructure/alert_on_failure.sh` builds its
-# message from up to 30 raw `journalctl` lines with no length guard.
+# over this returns HTTP 400 with no partial delivery, and that failure is
+# invisible to a caller whose parallel channel in the same publish succeeded.
+# A sender that builds its message from raw command output has no natural
+# length guard, so the transport truncates instead of letting the API reject
+# the whole body.
 TELEGRAM_MESSAGE_MAX_CHARS: Final[int] = 4096
-#: The parse modes a caller may ask for (alpha-engine-config-I9925). ``None``
+#: The parse modes a caller may ask for. ``None``
 #: is also accepted and means "send with NO ``parse_mode`` key" — plain text —
 #: which is distinct from the default: the payload omits the key rather than
 #: sending ``null``, because Telegram rejects an explicit null.
@@ -108,25 +101,24 @@ _HTML_TAGS: Final[frozenset[str]] = frozenset({
 })
 
 
-#: The label every Telegram alert body carries (Brian, 2026-10-23: "when we
-#: post any alert or error in telegram i want a description of what solution
-#: is being automatically implemented"). Rule: observability-policy.md
-#: § Notification — auto-fix line. :func:`send_message` guarantees it: a body
-#: without the line gets one appended, so no sender can skip it.
+#: The label every Telegram alert body carries. Every alert or error posted
+#: says what solution is being implemented automatically, so a reader can tell
+#: whether anyone is already fixing it. :func:`send_message` guarantees the
+#: line: a body without it gets one appended, so no sender can skip it.
 AUTO_FIX_LABEL: Final[str] = "Auto-fix:"
 #: Appended when the sender declared nothing. Honest about what happens by
-#: default: every send lands on the overseer alert intake, and the nightly
-#: sweep owns failures nobody else owns. A sender that has a real automatic
-#: fix (a retry, a self-heal, a filed issue with an owner) passes
-#: ``auto_fix=`` to say so; this default is the fallback, not the target.
+#: default: every send lands on the fleet alert intake, and the nightly sweep
+#: owns failures nobody else owns. A sender that has a real automatic fix (a
+#: retry, a self-heal, a filed issue with an owner) passes ``auto_fix=`` to
+#: say so; this default is the fallback, not the target.
 DEFAULT_AUTO_FIX: Final[str] = (
     "none declared; tonight's sweep (7pm PT) root-causes it and files the fix."
 )
 #: What an informational message (a report, a recovery, a digest) passes as
 #: ``auto_fix``. It is a SENTINEL, not text: an informational message carries
-#: NO footer at all (Brian, 2026-11-04: "Any error or alert that is not
-#: including this information is just causing noise" -- two "none needed"
-#: lines under a report are exactly that noise).
+#: NO footer at all, because an error or alert that does not carry this
+#: information is only noise, and two "none needed" lines under a report are
+#: exactly that noise.
 AUTO_FIX_NOT_NEEDED: Final[str] = "none needed (informational, nothing is broken)."
 #: Alias that reads as what it is at a call site.
 INFORMATIONAL: Final[str] = AUTO_FIX_NOT_NEEDED
@@ -153,10 +145,10 @@ def is_informational(auto_fix: str | None) -> bool:
     return (auto_fix or "").strip() == AUTO_FIX_NOT_NEEDED or _INFORMATIONAL_SCOPE.get()
 
 
-#: Brian, 2026-11-04: every alert says what the issue is, WHY he should care,
-#: and whether it is fixed automatically or what he must do. ``Impact:`` is
-#: the why; ``You:`` is the operator action ("nothing." when the auto-fix
-#: covers it). Rule: observability-policy.md § Notification — auto-fix line.
+#: Every alert says what the issue is, why the reader should care, and whether
+#: it is fixed automatically or what the reader must do. ``Impact:`` is the
+#: why; ``You:`` is the operator action ("nothing." when the auto-fix covers
+#: it).
 IMPACT_LABEL: Final[str] = "Impact:"
 ACTION_LABEL: Final[str] = "You:"
 #: Rendered when the sender declared no operator action.
@@ -205,17 +197,16 @@ def with_auto_fix(
     return f"{text}\n\n{auto_fix_line(auto_fix, parse_mode)}"
 
 
-#: The second footer label (Brian, 2026-10-24: "All errors and alerts from
-#: now on should be paired with an issue/method for resolution"). Rule:
-#: observability-policy.md § Notification — auto-fix line (§7.4b, the
-#: resolution half). ``Auto-fix:`` says what runs by itself; ``Resolution:``
-#: names the tracked issue or in-flight PR that will END the problem, or says
-#: none is tracked and who files one with the options and a recommendation.
-#: :func:`send_message` guarantees it exactly as it guarantees ``Auto-fix:``.
+#: The second footer label. All errors and alerts must be paired with an
+#: issue or a method for resolution. ``Auto-fix:`` says what runs by itself;
+#: ``Resolution:`` names the tracked issue or in-flight PR that will END the
+#: problem, or says none is tracked and who files one with the options and a
+#: recommendation. :func:`send_message` guarantees it exactly as it guarantees
+#: ``Auto-fix:``.
 RESOLUTION_LABEL: Final[str] = "Resolution:"
 #: Kept for callers that render it themselves. The transport no longer
 #: appends it: a default Resolution line under a default Auto-fix line said
-#: the same thing twice (Brian, 2026-11-04). It never invents an issue number.
+#: the same thing twice, which is noise. It never invents an issue number.
 DEFAULT_RESOLUTION: Final[str] = (
     "none tracked yet; tonight's sweep (7pm PT) files one with options."
 )
@@ -318,9 +309,10 @@ def _footer_plan(
     Informational messages (``auto_fix`` is :data:`INFORMATIONAL`) get none.
     A body whose sender wrote its own ``Auto-fix:`` line owns its footer: only
     fields the sender ALSO passed explicitly are added, never a default — a
-    default ``You: nothing.`` under a hand-written "this is Brian's call" line
-    would contradict it. Otherwise ``Auto-fix:`` and ``You:`` always render
-    (with defaults), ``Impact:`` and ``Resolution:`` only when declared.
+    default ``You: nothing.`` under a hand-written "this is the operator's
+    call" line would contradict it. Otherwise ``Auto-fix:`` and ``You:``
+    always render (with defaults), ``Impact:`` and ``Resolution:`` only when
+    declared.
     """
     if is_informational(auto_fix):
         return {}
@@ -349,8 +341,8 @@ def _footer_plan(
     return plan
 
 
-#: Brian, 2026-11-04: a Telegram alert is two or three sentences plus a link to
-#: the console page that holds the details, never the details themselves.
+#: A Telegram alert is two or three sentences plus a link to the console page
+#: that holds the details, never the details themselves.
 BRIEF_MAX_SENTENCES: Final[int] = 3
 BRIEF_MAX_CHARS: Final[int] = 320
 DETAILS_TEXT: Final[str] = "Details on console"
@@ -557,7 +549,7 @@ def _truncate_html(text: str, limit: int = TELEGRAM_MESSAGE_MAX_CHARS) -> str:
     start tag"), inside ``<a href="…`` (attribute never closed), or after a
     ``<pre>`` whose ``</pre>`` was in the discarded tail ("Unclosed start
     tag") — each of which rejects the WHOLE message, which is the outcome the
-    truncation existed to prevent (alpha-engine-config-I9925, gotcha 3). So:
+    truncation existed to prevent. So:
 
     1. cut at the same character budget as plain truncation;
     2. drop a trailing partial tag (a ``<`` with no ``>`` after it);
@@ -656,24 +648,18 @@ def _escape_markdown(text: str) -> str:
     Preserves ``*`` for bold markers which callers control via message
     templates.
 
-    **This SUBSTITUTED rather than escaped until 2026-08-13, and a substitution
-    emits a fact that is false** (`alpha-engine-config-I7168`). ``_`` became
-    ``-``, ``[`` became ``(``, and a backtick became an apostrophe — so every
-    identifier in every fleet alert was rewritten on the way to the operator.
+    **A substitution emits a fact that is false, so this function ESCAPES
+    rather than SUBSTITUTES.** ``_`` must not become ``-``, ``[`` must not
+    become ``(``, and a backtick must not become an apostrophe, or every
+    identifier in every fleet alert is rewritten on the way to the operator.
 
-    Live instance: a box-health WARNING named an undeclared database as
-    ``/home/ec2-user/flow-doctor/flow-doctor.db``. That path does not exist. The
-    real file is ``flow_doctor.db``, and the box carries two OTHER files
-    genuinely named ``flow-doctor.db`` under ``morning-signal/``, already
-    declared, with different dispositions. So the alert did not merely look
-    wrong — it named a real, different file than the one it had found. The
-    detector's own output was correct throughout.
-
-    A path, a unit name, an S3 key and an ArcticDB symbol are identifiers: the
-    reader is expected to copy them into a command. Escaping preserves them;
-    substitution silently hands over something else. ``\\_`` renders as a
-    literal underscore under Markdown v1, so nothing about the original reason
-    for this function is given up.
+    A path, a unit name, an S3 key and a database symbol are identifiers: the
+    reader is expected to copy them into a command. Substituting them rewrites
+    an alert into a claim about a different object the detector never
+    examined — and that object can exist, so the alert names something real
+    and wrong rather than merely looking odd. Escaping preserves the
+    identifier; ``\\_`` renders as a literal underscore under Markdown v1, so
+    nothing about the original reason for this function is given up.
 
     The residual risk is a v1 parse error from an escape sequence Telegram
     dislikes, and it is already covered: :func:`send_message` retries once
@@ -683,13 +669,10 @@ def _escape_markdown(text: str) -> str:
     **``*`` is knowingly left unescaped, and that is not sufficient on its
     own.** The premise — that callers control every asterisk — holds for a
     literal template and fails the moment arbitrary text is interpolated into
-    one. Live instance (2026-08-01, `alpha-engine-config-I5995` arc): the
-    Fleet-SF Watch receipt embeds a Step Functions failure cause, that cause
-    embedded git's ``* branch main -> FETCH_HEAD`` line, and the resulting odd
-    asterisk count left a bold entity open. Telegram returned
-    ``can't parse entities`` at byte offset 355 — the unpaired ``*`` — and the
-    receipt was dropped. Six such drops in 21 days across two dates, each one
-    an alert the operator never saw.
+    one: a failing command's output, a traceback or a git summary brings its
+    own asterisks, an odd count leaves a bold entity open, Telegram answers
+    ``can't parse entities``, and the message is dropped with only a logged
+    WARNING to show for it.
 
     Escaping ``*`` here would fix that and break every intentional ``*bold*``
     in the fleet, so the residual is handled at the transport instead:
@@ -771,8 +754,8 @@ def send_message(
 ) -> bool:
     """Send a single Telegram message to the channel resolved from secrets.
 
-    ``parse_mode`` (alpha-engine-config-I9925) selects how the body is
-    interpreted, and with it how this function prepares the body:
+    ``parse_mode`` selects how the body is interpreted, and with it how this
+    function prepares the body:
 
     - ``"Markdown"`` (the default, unchanged for every existing caller): v1
       escaping via :func:`_escape_markdown`; ``*bold*`` is the caller's.
@@ -788,14 +771,14 @@ def send_message(
     Loads ``TELEGRAM_BOT_TOKEN`` + ``TELEGRAM_CHAT_ID`` via
     :func:`krepis.secrets.get_secret` (required=False) when ``bot_token`` /
     ``chat_id`` are not passed explicitly. Truncates ``text`` to
-    ``TELEGRAM_MESSAGE_MAX_CHARS`` (config-I3301 — see
+    ``TELEGRAM_MESSAGE_MAX_CHARS`` (see
     :func:`_truncate_for_telegram`), applies Markdown v1 escaping, ``POST``s
     with a 5-second timeout. Returns ``True`` on HTTP 200, ``False`` on any
     other outcome (logged at WARNING). Never raises.
 
-    Explicit ``bot_token`` / ``chat_id`` overrides allow flow-doctor (and other
-    multi-bot consumers) to route through this transport without clobbering the
-    process-global secret resolution path.
+    Explicit ``bot_token`` / ``chat_id`` overrides let a multi-bot consumer
+    route through this transport without clobbering the process-global secret
+    resolution path.
 
     :param text: The message body. Markdown v1 formatting (``*bold*``) is
         respected; other special characters are escaped automatically. Bodies
@@ -838,7 +821,7 @@ def send_message(
         exact command — or ``None`` when nothing (renders ``You: nothing.``).
 
     Pass ``auto_fix=INFORMATIONAL`` for a report/recovery/digest: it then
-    carries no footer at all (Brian, 2026-11-04).
+    carries no footer at all.
     """
     _validate_parse_mode(parse_mode)
     _validate_severity(severity)
@@ -884,15 +867,15 @@ def send_message(
     # sequences the transport adds are never what pushes a body over the
     # limit, and never what gets cut in half). HTML is the one mode where the
     # cut itself must respect structure — see `_truncate_html`.
-    # ── Auto-fix line (observability-policy § Notification — auto-fix line)
+    # ── Auto-fix line
     # Every message says what is being fixed automatically. The line is kept
     # OUT of the truncation budget and appended after the cut, so a long body
     # (journal excerpts, tracebacks) can never push it off the tail.
-    # ── Resolution line (same section, Brian 2026-10-24) — kept with the
-    # Auto-fix line in one footer that sits outside the truncation budget.
+    # ── Resolution line — kept with the Auto-fix line in one footer that sits
+    # outside the truncation budget.
     # Alert text leaves the process, so it gets the log filter's redaction
-    # too: an exception string naming a URL with ?apiKey= went to Telegram
-    # verbatim on 2026-10-02 (nous-ergon-ops-I2002).
+    # too: an exception string can name a URL with ?apiKey=, and without this
+    # the credential goes to Telegram verbatim.
     # The footer arguments leave the process too, so they get the same rule.
     # Under HTML the markers `<REDACTED>` are not a Telegram tag: escape them,
     # or the send is refused and falls back to plain text with visible markup.
@@ -948,7 +931,7 @@ def send_message(
         if fix_line is not None:
             body_text = f"{body_text}\n\n{fix_line}"
 
-    # Key ORDER is preserved from before I9925 (chat_id, text, parse_mode,
+    # Key ORDER is preserved deliberately (chat_id, text, parse_mode,
     # disable_notification) so the default call is byte-identical on the
     # wire, not merely dict-equal; a reordered JSON body is a diff in every
     # transport log and fixture that compares serialised payloads.
@@ -1006,27 +989,26 @@ def send_message(
 
     ok, description = _post(payload)
 
-    # ── Plain-text fallback (alpha-engine-config-I5995 arc) ───────────────
+    # ── Plain-text fallback ────────────────────────────────────────────────
     # A Markdown parse failure is the one 400 whose cause is the FORMATTING
     # rather than the message, the recipient or the bot — so it is the one
     # that a retry can fix rather than merely repeat.
     #
     # `_escape_markdown` neutralises every v1 delimiter except `*`, which it
     # must preserve for intentional bold. Any caller interpolating arbitrary
-    # text — a Step Functions cause, a traceback, journalctl output — can
-    # therefore emit an odd asterisk count and lose the whole message. That is
-    # not a hypothetical: six Fleet-SF Watch dispatch receipts were dropped
-    # this way over 21 days, and because the failure is a logged WARNING on a
-    # best-effort path, nothing downstream noticed.
+    # text — a failing command's output, a traceback, journalctl output — can
+    # therefore emit an odd asterisk count and lose the whole message. Because
+    # the failure is a logged WARNING on a best-effort path, nothing
+    # downstream notices on its own.
     #
     # Retrying WITHOUT `parse_mode` sends the identical body as plain text.
     # The operator loses bold; they do not lose the alert. Degrading the
     # presentation to preserve the delivery is the correct direction for an
-    # alerting transport — the inverse, which is what shipped, silently
-    # converts a formatting defect into a missed incident.
+    # alerting transport — the inverse silently converts a formatting defect
+    # into a missed incident.
     #
-    # The same retry covers HTML mode (I9925): an unbalanced or unsupported
-    # tag in caller-owned markup is the HTML analogue of the unpaired `*`, and
+    # The same retry covers HTML mode: an unbalanced or unsupported tag in
+    # caller-owned markup is the HTML analogue of the unpaired `*`, and
     # Telegram names it with the same `can't parse entities` marker. A
     # plain-text body was never sent with `parse_mode`, so it has nothing to
     # retry — `parse_mode` is not in its payload and the branch is inert.
@@ -1047,8 +1029,8 @@ def send_message(
             "redelivered" if ok else "plain-text retry ALSO failed",
         )
 
-    # ── Overseer intake event (side-channel; best-effort, never raises) ──
-    # Direct sends (Lambdas, flow-doctor notifiers) get structured intake
+    # ── Fleet intake event (side-channel; best-effort, never raises) ──
+    # Direct sends (Lambdas, standalone notifiers) get structured intake
     # coverage here; alerts.publish suppresses this hook and emits its own
     # richer event. The not-configured early return above deliberately does
     # NOT emit — no Telegram config means a non-production context.
