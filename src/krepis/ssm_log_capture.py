@@ -466,7 +466,7 @@ def run(
                         "ssm_log_capture: the inner command exited but left a "
                         "process holding its output pipe; capture ended after "
                         "{:.0f}s of silence rather than waiting for an EOF that "
-                        "cannot arrive (alpha-engine-config-I6948). A leaked "
+                        "cannot arrive. A leaked "
                         "background process in the launcher is a DEFECT — "
                         "unfixed it converts any early failure into a full-"
                         "budget timeout with no log shipped."
@@ -544,8 +544,7 @@ def main(argv: list[str] | None = None) -> int:
             "file + parent stdout, ship the log to S3 on exit, propagate "
             "the inner exit code. The institutional replacement for the "
             "inline `trap 'aws s3 cp ...' EXIT` pattern that broke under "
-            "ASL States.Array escape semantics (alpha-engine-data PR #244 "
-            "→ this lift)."
+            "ASL States.Array escape semantics, lifted here."
         ),
     )
     subparsers = parser.add_subparsers(dest="cmd", required=True)
@@ -587,8 +586,7 @@ def main(argv: list[str] | None = None) -> int:
             "Run/execution correlation id embedded in the log file header "
             "and S3 key for traceability. Falls back to $RUN_TOKEN env var, "
             "then to an auto-generated id ($SSM_COMMAND_ID or uuid4) with a "
-            "WARNING — the fleet §116 rule 6 chokepoint (config#4223): "
-            "absence degrades gracefully, never hard-fails."
+            "WARNING — absence degrades gracefully, never hard-fails."
         ),
     )
     run_p.add_argument(
@@ -596,7 +594,7 @@ def main(argv: list[str] | None = None) -> int:
         nargs=argparse.REMAINDER,
         help=(
             "Inner command after `--`, e.g., "
-            "`-- bash infrastructure/spot_data_weekly.sh --morning-enrich-only`."
+            "`-- bash path/to/launcher.sh --some-flag`."
         ),
     )
 

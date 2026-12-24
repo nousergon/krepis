@@ -2,8 +2,7 @@
 
 Consolidation substrate for the **"invoke a Lambda with bounded retry on the
 throttle / reserved-concurrency-limit class, then fail loud"** idiom that was
-mirrored across four alpha-engine ``deploy.sh`` canary blocks (crucible-research,
-nousergon-data, crucible-predictor, crucible-evaluator — config#1494).
+mirrored across several deploy ``deploy.sh`` canary blocks.
 
 A canary ``aws lambda invoke`` can hit ``TooManyRequestsException`` /
 ``ReservedFunctionConcurrentInvocationLimitExceeded`` when the function's
@@ -12,10 +11,10 @@ concurrency slot is momentarily occupied — an overlapping deploy's canary
 dispatched) or an in-flight scheduled invocation. The AWS CLI's own retry
 (max 2, seconds-scale) can't outwait an in-flight execution, and under
 ``set -euo pipefail`` the invoke's non-zero exit aborted the whole deploy on a
-transient smoke-test throttle (bit crucible-research CI 2026-07-01, config#1493).
-Each ``deploy.sh`` grew its own Bash copy of "retry ONLY on the throttle signal,
-bounded exp backoff + jitter, fail loud on exhaustion." This module is the
-single source of truth for that policy so the four callsites stop drifting.
+transient smoke-test throttle. Each ``deploy.sh`` grew its own Bash copy of
+"retry ONLY on the throttle signal, bounded exp backoff + jitter, fail loud on
+exhaustion." This module is the single source of truth for that policy so the
+callsites stop drifting.
 
 Two layers are exported, mirroring :mod:`krepis.http_retry`:
 
@@ -35,7 +34,7 @@ Two layers are exported, mirroring :mod:`krepis.http_retry`:
     non-throttle boto error or exhausted retries.
 
 Design note (anti-over-engineering, per :mod:`krepis.http_retry`): this
-captures the one invariant the four deploy canaries share — throttle-only
+captures the one invariant the shared deploy canaries hold — throttle-only
 retry with fail-loud exhaustion. It is NOT a general Lambda-management wrapper.
 The throttle timing reuses :func:`krepis.http_retry.backoff_delay` rather than
 re-deriving the full-jitter math.
@@ -118,7 +117,7 @@ class InvokeResult:
 
     ``status_code`` / ``function_error`` / ``executed_version`` are the invoke
     API metadata (``FunctionError`` lives here, NOT in the payload — the field
-    predictor's canary parses). ``payload`` is the raw response body bytes (the
+    canary callers parse). ``payload`` is the raw response body bytes (the
     function's own ``{"status": ...}`` / ``{"statusCode": ...}`` JSON).
     """
 
@@ -161,8 +160,8 @@ def invoke_lambda_with_retry(
     sleep: Callable[[float], None] = _time.sleep,
 ) -> InvokeResult:
     """Invoke ``function_name`` (a name, ``name:alias``, or ``name:version``)
-    with a JSON ``payload``, retrying ONLY on the throttle/concurrency class
-    with bounded full-jitter backoff.
+    with a JSON ``payload``, retrying a throttled call only and backing off
+    with bounded full-jitter delay.
 
     Retries a ``ClientError`` whose code is in ``retryable_codes`` (default:
     ``TooManyRequestsException``) up to ``max_attempts``. Any other
@@ -251,22 +250,21 @@ def merge_lambda_environment(
     """Merge *updates* into a Lambda's environment. Returns the total var count.
 
     **Read-modify-write, never replace.** ``update-function-configuration
-    --environment`` replaces the WHOLE variable map, and the fleet's
-    functions carry provider keys, database URLs and operator-set flags
-    that exist only on the live function and are codified nowhere. A
-    deploy script that writes a fresh map deletes every one of them.
+    --environment`` replaces the WHOLE variable map, and a live function
+    carries provider keys, database URLs and operator-set flags that exist
+    only on the function itself and are codified nowhere. A deploy script
+    that writes a fresh map deletes every one of them.
 
     **Nothing is echoed.** The current map is read into memory and merged
     in-process; only the resulting variable COUNT and the merged KEY names
     are printed. The values never reach stdout, a command line, or a shell
     trace.
 
-    Why this lives in krepis rather than in each ``deploy.sh``: three
-    alpha-engine repos need the same merge to turn on cost telemetry
-    (``alpha-engine-config-I7179``), and the Bash+heredoc form of it had
-    already been written once in crucible-research. A second and third copy
-    is the drift mechanism ``shared-code-policy`` names, and this one is
-    re-expressible as a Python CLI entry, which is where the fleet rule
+    Why this lives in krepis rather than in each ``deploy.sh``: several
+    deploy scripts need the same merge to turn on cost telemetry, and the
+    Bash+heredoc form of it had already been written once by hand. A second
+    and third copy is the drift a shared-code policy names, and this one is
+    re-expressible as a Python CLI entry, which is where a fleet rule
     stops permitting a mirrored Bash primitive.
     """
     if not updates:
@@ -332,10 +330,10 @@ class LambdaAliasPinnedError(LambdaEnvMergeError):
     ``update-function-configuration`` mutates ``$LATEST`` only. A function
     invoked through an alias pinned to a PUBLISHED version keeps serving the
     frozen environment of that version, so the edit appears to succeed and
-    changes nothing — the L4497 footgun, documented at length in
-    ``crucible-predictor/config.py`` after an env flip silently did nothing.
-    An edit that cannot take effect is a failure, not a success, so this is
-    raised rather than logged (fleet rule: fail loud, no silent swallows).
+    changes nothing — a footgun after an environment flip silently did
+    nothing. An edit that cannot take effect is a failure, not a success, so
+    this is raised rather than logged (fleet rule: fail loud, no silent
+    swallows).
     """
 
 
@@ -452,22 +450,19 @@ def remove_lambda_environment_keys(
             "can be true, so stating two is a caller bug, not a preference"
         )
     # `defer_publish` is a statement about what the CALLER does next, so the
-    # alias state cannot change the outcome — and enumerating it anyway cost
-    # the crucible-predictor deploy a PARTIAL run on 2026-08-21 (run
-    # 32509752554): `github-actions-lambda-deploy` holds no `lambda:ListAliases`,
-    # so this raised, `publish-version` and the alias move never happened, and
-    # the live alias served a stale image while main had moved on. Asking for
-    # an IAM action to answer a question the caller already answered is the
-    # wrong trade (alpha-engine-config-I7925).
+    # alias state cannot change the outcome — and enumerating it anyway cost a
+    # deploy a PARTIAL run: the deploy role holds no `lambda:ListAliases`, so
+    # this raised, `publish-version` and the alias move never happened, and the
+    # live alias served a stale image while main had moved on. Asking for an
+    # IAM action to answer a question the caller already answered is the wrong
+    # trade.
     # `assert_unaliased` is the same trade for the other true case, added for
-    # alpha-engine-config-I8037. `crucible-research`'s alerts Lambda has NO
-    # alias and no version promotion, so its deploy deliberately does not pass
-    # `--defer-publish` — its own comment says why: there is no later publish
-    # step to carry a deferred edit. 0.59.24 therefore did not help it, and
-    # two deploys failed on the same AccessDenied with 0.59.24 installed (runs
-    # 32512239555 and 32514368875). A caller that is correct had no
-    # expressible path: it cannot claim a publish it does not perform, and it
-    # cannot enumerate aliases it is not permitted to read.
+    # a deploy whose alerting Lambda has NO alias and no version promotion, so
+    # its deploy deliberately does not pass `--defer-publish` — its own comment
+    # says why: there is no later publish step to carry a deferred edit. A
+    # caller that is correct had no expressible path: it cannot claim a
+    # publish it does not perform, and it cannot enumerate aliases it is not
+    # permitted to read.
     #
     # `_pinned_aliases` still raises for anyone who claims NEITHER — guessing
     # "no aliases" on an enumeration failure is the silent no-op this whole

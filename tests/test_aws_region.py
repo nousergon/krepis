@@ -63,7 +63,7 @@ def test_no_bare_boto3_client_for_a_regional_service() -> None:
                 violations.append(f"{path.name}: boto3.client({call_args!r})")
     assert not violations, (
         "bare boto3.client(...) for a regional service with no region_name= "
-        "— this is the alpha-engine-config-I7428 defect class:\n"
+        "— it raises NoRegionError in a live SSM run:\n"
         + "\n".join(violations)
     )
 
