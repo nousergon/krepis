@@ -13,7 +13,7 @@ models:
     reachable_from: [ec2]
     endpoints: {openai: "https://example.com/api"}
     upstream_host: example.com
-    params: {max_tokens: 1000}
+    params: {max_tokens: 1000, reasoning: {enabled: false}}
     capabilities: &capabilities
       {web_search: false, tool_choice: true, prompt_caching: false, automatic_prefix_caching: false, batches: false}
     group: high
