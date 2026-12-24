@@ -551,6 +551,24 @@ def test_the_scan_switch_adds_the_scan_and_nothing_else_and_a_broken_scanner_is_
     assert [main(["qualify", "--config", str(config)]) for config in (off, on)] == [0, 1]
 
 
+def test_the_router_with_a_key_store_flushes_its_spend(tmp_path: Path) -> None:
+    """litellm writes its spend on an interval: without this callback a stop drops what waits between two."""
+    scan = "krepis.router_host.request_scan.scan"
+    flush = "krepis.router_host.spend_flush.flush"
+    scanned = _set("router", scan_requests=True)
+
+    def callbacks(doc: dict[str, object], name: str) -> object:
+        router, folder = loaded(release(tmp_path / name, doc))
+        return yaml.safe_load(host.proxy_config(router, folder)).get("litellm_settings", {}).get("callbacks")
+
+    assert callbacks(document(), "plain") is None  # no key store: nothing waits to be written
+    assert callbacks(scanned, "scanned") == [scan]
+    assert callbacks(KEY_STORE, "stored") == [flush]
+    both = _set("router", scan_requests=True,
+                secrets={"master_key": "/example/router/master-key", "database_url": "/example/router/dsn"})
+    assert callbacks(both, "both") == [scan, flush]  # the scan first, as before
+
+
 @pytest.mark.parametrize("exit_code", [0, 1])
 def test_prepare_generates_the_client_inside_the_environment_and_reports_a_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, programs: Callable[..., Path], exit_code: int,
