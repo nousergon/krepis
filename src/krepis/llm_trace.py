@@ -28,7 +28,18 @@ import re
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 
 from krepis.llm_config import ROUTER_EDGE_PROVIDER
 
@@ -113,16 +124,16 @@ _TRACEPARENT_RE = re.compile(
 
 # ── emission-failure counter ───────────────────────────────────────────────
 
-_FAILURES = 0
+_failures = 0
 _FAILURES_LOCK = threading.Lock()
 
 
 def record_emission_failure() -> int:
     """Count one trace-emission failure. Returns the new process total."""
-    global _FAILURES
+    global _failures
     with _FAILURES_LOCK:
-        _FAILURES += 1
-        return _FAILURES
+        _failures += 1
+        return _failures
 
 
 def emission_failures() -> int:
@@ -132,7 +143,7 @@ def emission_failures() -> int:
     line and in ``LLMResult.trace_emission_error``.
     """
     with _FAILURES_LOCK:
-        return _FAILURES
+        return _failures
 
 
 # ── hashing and ids ────────────────────────────────────────────────────────
@@ -146,7 +157,7 @@ class TraceBlob:
     media_type: str
 
 
-def canonical_json_bytes(obj: Any) -> bytes:
+def canonical_json_bytes(obj: object) -> bytes:
     """Return the serialization that every content hash is taken over.
 
     Sorted keys, no extra whitespace, UTF-8. Values that JSON cannot represent
@@ -161,14 +172,14 @@ def canonical_json_bytes(obj: Any) -> bytes:
     ).encode("utf-8")
 
 
-def sha256_hex(data: Any) -> str:
+def sha256_hex(data: Union[str, bytes, bytearray, memoryview]) -> str:
     """sha256 of ``data`` (``str`` is UTF-8 encoded), as lowercase hex."""
     if isinstance(data, str):
         data = data.encode("utf-8")
     return hashlib.sha256(data).hexdigest()
 
 
-def new_span_id(rand: Any = os.urandom) -> str:
+def new_span_id(rand: Callable[[int], bytes] = os.urandom) -> str:
     """A fresh W3C span id: 16 lowercase hex, never all zeros."""
     while True:
         value = rand(8).hex()
@@ -200,7 +211,7 @@ def resolve_trace_context(
     run_id: Optional[str] = None,
     *,
     environ: Optional[Mapping[str, str]] = None,
-    rand: Any = os.urandom,
+    rand: Callable[[int], bytes] = os.urandom,
 ) -> TraceContext:
     """Return the trace context for one call.
 
@@ -274,6 +285,11 @@ def isoformat_utc(moment: datetime) -> str:
 # ── sources ────────────────────────────────────────────────────────────────
 
 
+def _is_text(value: object) -> bool:
+    """``isinstance(value, str)``, for a field that an untyped caller can fill."""
+    return isinstance(value, str)
+
+
 @dataclass(frozen=True)
 class SourceBlock:
     """One source that a caller puts into a prompt.
@@ -300,11 +316,11 @@ class SourceBlock:
     document_id: Optional[str] = None
     uri: Optional[str] = None
     version: Optional[str] = None
-    retrieval: Optional[Mapping[str, Any]] = None
-    meta: Optional[Mapping[str, Any]] = None
+    retrieval: Optional[Mapping[str, object]] = None
+    meta: Optional[Mapping[str, object]] = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.cid, str) or not _CID_RE.match(self.cid):
+        if not _is_text(self.cid) or not _CID_RE.match(self.cid):
             raise ValueError(
                 f"SourceBlock.cid must match {_CID_RE.pattern}; got {self.cid!r}"
             )
@@ -313,13 +329,13 @@ class SourceBlock:
                 f"SourceBlock.kind must be one of {sorted(SOURCE_KINDS)}; "
                 f"got {self.kind!r}"
             )
-        if not isinstance(self.source_id, str) or not self.source_id.strip():
+        if not _is_text(self.source_id) or not self.source_id.strip():
             raise ValueError("SourceBlock.source_id must be a non-empty string")
-        if not isinstance(self.text, str):
+        if not _is_text(self.text):
             raise ValueError("SourceBlock.text must be a string")
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> "SourceBlock":
+    def from_mapping(cls, value: Mapping[str, object]) -> "SourceBlock":
         """Build a block from a mapping; raises ``ValueError`` for an unknown key."""
         known = {
             "cid", "kind", "source_id", "text", "document_id", "uri",
@@ -328,7 +344,7 @@ class SourceBlock:
         unknown = sorted(set(value) - known)
         if unknown:
             raise ValueError(f"SourceBlock.from_mapping: unknown keys {unknown}")
-        return cls(**dict(value))
+        return cls(**value)  # pyright: ignore[reportArgumentType]  # __post_init__ checks the values
 
 
 @dataclass(frozen=True)
@@ -357,7 +373,7 @@ _CLOSE_TAG = "\n</source>"
 
 
 def render_sources(
-    blocks: Iterable[Any], *, separator: str = "\n\n"
+    blocks: Iterable[Union[SourceBlock, Mapping[str, object]]], *, separator: str = "\n\n"
 ) -> RenderedSources:
     """Render sources into one prompt section, with hashes and offsets.
 
@@ -370,7 +386,7 @@ def render_sources(
     """
     parts: List[str] = []
     rendered: List[RenderedSource] = []
-    seen: set = set()
+    seen: set[str] = set()
     cursor = 0
     for index, raw in enumerate(blocks):
         block = raw if isinstance(raw, SourceBlock) else SourceBlock.from_mapping(raw)
@@ -396,8 +412,13 @@ def render_sources(
     return RenderedSources(text="".join(parts), sources=tuple(rendered))
 
 
+def _is_plain_sequence(value: object) -> bool:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
 def bind_sources(
-    user_content: str, sources: Any
+    user_content: str,
+    sources: Union[None, RenderedSources, Sequence[Union[SourceBlock, Mapping[str, object]]]],
 ) -> Tuple[str, Tuple[RenderedSource, ...]]:
     """Put ``sources`` into ``user_content``; return the text and its sources.
 
@@ -432,7 +453,7 @@ def bind_sources(
             )
             for s in sources.sources
         )
-    if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
+    if not _is_plain_sequence(sources):
         raise TypeError(
             "sources must be None, a sequence of SourceBlock, or RenderedSources"
         )
@@ -481,7 +502,7 @@ def usage_unreported(usage: object) -> bool:
     )
 
 
-def _usage_fields(usage: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def _usage_fields(usage: object) -> Tuple[Dict[str, int], Dict[str, object]]:
     def _get(name: str) -> int:
         try:
             return int(getattr(usage, name, 0) or 0)
@@ -494,7 +515,7 @@ def _usage_fields(usage: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         "usage.cache_read.input_tokens": _get("cache_read_tokens"),
         "usage.cache_creation.input_tokens": _get("cache_create_tokens"),
     }
-    extension = {
+    extension: Dict[str, object] = {
         "reasoning_tokens": _get("reasoning_tokens"),
         "attempts": _get("attempts"),
         "budget_escalations": _get("budget_escalations"),
@@ -504,8 +525,8 @@ def _usage_fields(usage: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     return gen_ai, extension
 
 
-def _output_body(result: Any) -> Dict[str, Any]:
-    body: Dict[str, Any] = {"text": getattr(result, "text", "")}
+def _output_body(result: object) -> Dict[str, object]:
+    body: Dict[str, object] = {"text": getattr(result, "text", "")}
     data = getattr(result, "data", None)
     if data is not None and hasattr(result, "structured_output_rung"):
         body["data"] = data
@@ -517,7 +538,7 @@ def _output_body(result: Any) -> Dict[str, Any]:
 
 def _source_entry(
     rendered: RenderedSource, cited: Iterable[str]
-) -> Dict[str, Any]:
+) -> Dict[str, object]:
     block = rendered.block
     return {
         "cid": block.cid,
@@ -539,7 +560,7 @@ def _source_entry(
 
 
 def build_trace_record(
-    result: Any,
+    result: object,
     *,
     callsite_id: str,
     context: TraceContext,
@@ -550,14 +571,14 @@ def build_trace_record(
     request_model: str,
     sources: Sequence[RenderedSource] = (),
     system: Optional[str] = None,
-    subject: Optional[Mapping[str, Any]] = None,
+    subject: Optional[Mapping[str, object]] = None,
     prompt_id: Optional[str] = None,
     prompt_version: Optional[str] = None,
     capture: str = CAPTURE_FULL,
     capture_reason: Optional[str] = None,
     library_version: Optional[str] = None,
     error: Optional[BaseException] = None,
-) -> Tuple[Dict[str, Any], Dict[str, TraceBlob]]:
+) -> Tuple[Dict[str, object], Dict[str, TraceBlob]]:
     """Build one ``llm_trace.v1`` row and the blobs it refers to.
 
     Returns ``(row, blobs)``; ``blobs`` maps sha256 to :class:`TraceBlob` and is
@@ -591,7 +612,7 @@ def build_trace_record(
     elif capture == CAPTURE_HASH_ONLY and not capture_reason:
         capture_reason = "configured"
 
-    raw_request = getattr(result, "raw_request", None) or {}
+    raw_request: Mapping[str, object] = getattr(result, "raw_request", None) or {}
     request_bytes = canonical_json_bytes(raw_request)
     # A call that failed before the transport sent nothing.
     input_sha = sha256_hex(request_bytes) if (raw_request or error is None) else None
@@ -616,12 +637,16 @@ def build_trace_record(
     if data:
         scan_text += "\n" + canonical_json_bytes(data).decode("utf-8")
     cited = cited_cids(scan_text, known)
-    citations: List[Dict[str, Any]] = [_source_entry(s, cited) for s in sources]
+    citations: List[Dict[str, object]] = [_source_entry(s, cited) for s in sources]
 
     # Web citations come from the answer, not from the prompt, so they have no span.
-    for index, web in enumerate(getattr(result, "citations", None) or [], start=1):
-        url = (web or {}).get("url") or ""
-        snippet = (web or {}).get("snippet")
+    web_citations: Iterable[Optional[Mapping[str, object]]] = (
+        getattr(result, "citations", None) or []
+    )
+    for index, entry in enumerate(web_citations, start=1):
+        web: Mapping[str, object] = entry or {}
+        url = web.get("url") or ""
+        snippet = web.get("snippet")
         snippet_sha = sha256_hex(snippet) if isinstance(snippet, str) else None
         if isinstance(snippet, str) and snippet_sha and capture == CAPTURE_FULL:
             blobs[snippet_sha] = TraceBlob(
@@ -638,7 +663,7 @@ def build_trace_record(
                 "content_sha256": snippet_sha,
                 "span": None,
                 "retrieval": {"method": "web_search"},
-                "meta": {"title": (web or {}).get("title")},
+                "meta": {"title": web.get("title")},
                 "cited_in_output": True,
             }
         )
@@ -650,7 +675,7 @@ def build_trace_record(
     max_tokens = raw_request.get("max_tokens") if isinstance(raw_request, dict) else None
     response_id = getattr(result, "response_id", None)
     provider = getattr(result, "provider", None)
-    gen_ai: Dict[str, Any] = {
+    gen_ai: Dict[str, object] = {
         "operation.name": "chat",
         "provider.name": provider,
         "request.model": request_model,
@@ -671,7 +696,7 @@ def build_trace_record(
             message = None
         error_entry = {"type": type(error).__name__, "message": message}
 
-    extension: Dict[str, Any] = {
+    extension: Dict[str, object] = {
         "callsite_id": callsite_id,
         "run_id": context.run_id,
         "trace_id_source": context.source,
@@ -713,7 +738,7 @@ def build_trace_record(
         },
         "code": {"krepis": library_version},
     }
-    row: Dict[str, Any] = {
+    row: Dict[str, object] = {
         "schema_version": TRACE_SCHEMA_VERSION,
         "trace_id": context.trace_id,
         "span_id": span_id,
@@ -728,7 +753,8 @@ def build_trace_record(
     return row, blobs
 
 
-def row_extension(row: Mapping[str, Any]) -> Mapping[str, Any]:
+def row_extension(row: Mapping[str, object]) -> Mapping[str, object]:
     """The ``krepis`` extension object of a row (empty if absent)."""
     ext = row.get(EXTENSION_NAMESPACE)
-    return ext if isinstance(ext, Mapping) else {}
+    # A row is a JSON object, so the keys of an object in it are strings.
+    return cast("Mapping[str, object]", ext) if isinstance(ext, Mapping) else {}
