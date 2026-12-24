@@ -4,15 +4,14 @@
 The egress proxy is a **localhost** HTTP gateway (``127.0.0.1:8990``) that
 scans outbound LLM request bodies before forwarding them upstream. It covers
 the laptop and dashboard-box paths, but Lambda cannot reach ``127.0.0.1``,
-and no Lambda is configured to reach a proxy anywhere else
-(``alpha-engine-config-I4927``).
+and no Lambda is configured to reach a proxy anywhere else.
 
 This module extracts the scan logic into a **caller-side hook** that runs
 inside the same process — no network hop, no separate service, works on
 Lambda without a VPC. It is the *in-process* tier of DLP enforcement
 (``llm-egress-proxy-policy`` §2a: voluntary tier — the caller hooks itself
 rather than being network-compelled) and pairs with the existing CI guard
-tests that catch call-sites bypassing the shared client (config#4459).
+tests that catch call-sites bypassing the shared client.
 
 **Coverage:** this module scans request bodies that pass through
 :class:`krepis.llm.LLMClient`, which refuses one that holds a secret, and those that
@@ -32,16 +31,10 @@ runner, a laptop, a container. An operator-managed directory still wins
 when one exists: ``$KREPIS_GITLEAKS_DIR``, then
 ``/opt/{llm,groom,drain}-llm-routing``, then the packaged copy.
 
-Until 2026-09-09 there was no packaged copy, so the resolver's last resort
-was the string ``/opt/llm-routing`` whether or not anything was there, and
-any context without that directory failed CLOSED on **every** outbound LLM
-call. That was filed four times against four substrates
-(``alpha-engine-config-I7913`` laptop, ``-I7719`` CI runner, ``-I9972``
-crucible-v2 spot box, ``-I9407`` backtester tests), fixed on none, and ran
-for 27 days undetected on the data-collector flow-doctor diagnosis path.
-Provisioning a directory per substrate is a control that has to be
-re-installed everywhere the code can run; packaging it is a control that
-cannot be missing.
+A packaged copy is a control that cannot be missing. A directory provisioned
+per substrate has to be re-installed everywhere the code can run, and when it
+was missing every outbound LLM call failed CLOSED, on every substrate, for 27
+days on the data-collector flow-doctor diagnosis path.
 
 The gitleaks **binary** is still an environment dependency — a Go binary
 krepis cannot ship in a wheel. Call :func:`preflight` at startup (or
@@ -284,29 +277,17 @@ class _LeafScanCache:
             pass
         # Resolve every extend target against GITLEAKS_DIR before stat-ing it.
         #
-        # THE SECOND INSTANCE OF I8267's CLASS, IN THE SAME FILE, AND SILENT.
         # `[extend].path` is relative BY CONTRACT (see the toml's header), and
-        # `os.stat` resolves a relative path against the process cwd exactly
-        # as gitleaks does. PR183 gave the SCAN its `cwd=GITLEAKS_DIR`; this
-        # read never got one, so off the routing directory every extend target
-        # fell into the `except OSError` below and was recorded as
-        # `(path, None, None)`.
+        # `os.stat` resolves a relative path against the process cwd. Only the
+        # scan is given `cwd=GITLEAKS_DIR`; this read is not, so off the routing
+        # directory every extend target falls into the `except OSError` below
+        # and is recorded as `(path, None, None)`.
         #
-        # Measured 2026-08-25 from `/tmp` at v0.59.35, with the scan itself
-        # healthy: `('./gitleaks-custom.toml', None, None)`.
-        #
-        # It degrades in the one direction this cache must never degrade. The
-        # signature then cannot change when `gitleaks-custom.toml` does — and
-        # that is the file holding every fleet-specific secret shape — so
-        # TIGHTENING A RULE would not invalidate the leaf cache, and content
-        # already scanned clean under the looser ruleset would keep passing on
-        # a cached verdict. A stale ALLOW, reported by nothing: the scan goes
-        # on returning `ok`, quickly, which is exactly what a healthy cache
-        # looks like.
-        #
-        # The loud half of this class was fixed and the quiet half was left,
-        # which is the ordinary shape of a partial fix — the instance that
-        # announces itself gets the patch.
+        # That degrades in the one direction this cache must never degrade: the
+        # signature then cannot change when the extend target — the file holding
+        # every fleet-specific secret shape — does, so tightening a rule would
+        # not invalidate a leaf already scanned clean under the looser ruleset.
+        # The scan would keep returning `ok`, quickly, on a stale allow.
         paths = [
             path if os.path.isabs(path)
             else os.path.normpath(os.path.join(GITLEAKS_DIR, path))
@@ -539,9 +520,8 @@ class _Scanner:
                     # resolved against the process CWD — not against the config
                     # file's own directory. Every consumer must run gitleaks from
                     # the config's directory or the extend chain silently fails
-                    # to load (alpha-engine-config-I8267; the exact condition
-                    # that blocked 100% of outbound traffic on the dashboard box
-                    # in alpha-engine-config-I4451 / -I4511).
+                    # to load, and a scan that loads no rules blocks 100% of
+                    # outbound traffic.
                     cwd=GITLEAKS_DIR,
                 )
             except subprocess.TimeoutExpired:
@@ -806,13 +786,9 @@ class DLPBlockError(RuntimeError):
 class DLPPreflight:
     """The readiness of the in-process DLP control, as a value.
 
-    Every field here was previously discoverable only by making a real
-    outbound LLM call and reading the exception — which is why a missing
-    ruleset ran for 27 days on the data-collector diagnosis path before a
-    human happened to read the failure text inside an alert body
-    (2026-08-13 last success .. 2026-09-09; the DLP cause from 2026-09-01).
-    A control whose readiness can only be learned by tripping it is a
-    control nothing can monitor.
+    Without it, readiness is discoverable only by making a real outbound LLM
+    call and reading the exception. A control whose readiness can only be
+    learned by tripping it is a control nothing can monitor.
     """
 
     __slots__ = (
@@ -851,8 +827,8 @@ class DLPPreflight:
         Administratively disabled is NOT ready. ``KREPIS_DLP_DISABLED`` is one
         environment entry away from turning the fleet's only Lambda-path DLP
         control off, and a process running with it off is otherwise
-        indistinguishable from one scanning cleanly (alpha-engine-config-I10001).
-        Reporting that state as ready would preserve exactly that blindness.
+        indistinguishable from one scanning cleanly. Reporting that state as
+        ready would preserve exactly that blindness.
         """
         return self.enabled and self.config_error is None and self.binary_error is None
 
@@ -862,8 +838,8 @@ class DLPPreflight:
 
         ``None`` when either side could not be hashed. A ``False`` here is the
         observable form of ruleset divergence between the operator directory
-        and the shipped copy (alpha-engine-config-I9712), which until now
-        changed detection strength with nothing reporting it.
+        and the shipped copy, which otherwise changes detection strength with
+        nothing reporting it.
         """
         if self.ruleset_sha256 is None or self.packaged_sha256 is None:
             return None

@@ -108,13 +108,10 @@ class ResolveContract(BaseModel):
     """The routing decision returned by ``krepis.router.resolve_group_structured()``
     and printed by ``python3 -m krepis.router resolve <group> --json``.
 
-    This is a CROSS-REPO CONTRACT: consumers live in alpha-engine-config (groom
-    driver, groom_run.sh, disposition audit, reviewed-merge sweep) and
-    claude-code-config (the clauder wrapper). Evolve it ADDITIVELY -- emit a new
-    field alongside the old for one release, migrate consumers, then remove. A
-    same-commit rename has broken every consumer twice
-    (alpha-engine-config-I4453, and the resolve-group->resolve CLI rename before
-    it).
+    This is a CROSS-REPO CONTRACT: consumers in other repositories read it.
+    Evolve it ADDITIVELY -- emit a new field alongside the old for one release,
+    migrate consumers, then remove. A same-commit rename breaks every consumer
+    at once, both a field rename and a rename of the CLI command that prints it.
     """
 
     # Open on purpose: a consumer with an older copy must accept fields that a newer
@@ -141,9 +138,8 @@ class ResolveContract(BaseModel):
             "from resolve_group_structured() this is a MODEL GROUP -- the bare "
             "group name, or '{group}-cap-{sorted capabilities}' when the caller "
             "declared `requires` -- because a fallback chain is declared on a "
-            "group and addressing a concrete deployment silently opts out of it "
-            "(alpha-engine-config-I10399, reversing config-I6727). From "
-            "resolve_model_structured() it is the registry entry id, which is a "
+            "group and addressing a concrete deployment silently opts out of it. "
+            "From resolve_model_structured() it is the registry entry id, which is a "
             "deliberate pin with no chain. Otherwise the concrete registry model "
             "string."
         ),
@@ -195,8 +191,7 @@ class ResolveContract(BaseModel):
             "'capability_group' are names LiteLLM applies a fallback chain to; "
             "'deployment' addresses one concrete entry and has no chain. A "
             "consumer or auditor can tell the two apart without pattern-matching "
-            "the string (alpha-engine-config-I10399). Absent from producers "
-            "older than that fix."
+            "the string. Absent from older producers."
         ),
     )
     auth_token_type: AuthTokenType = Field(

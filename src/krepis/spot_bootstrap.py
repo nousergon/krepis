@@ -870,7 +870,7 @@ def _privilege_drop_block(spec: SpotBootstrapSpec) -> str:
         lines += [
             "# Secrets reach the child through a 0600 file it sources and unlinks,",
             "# NOT through argv — `runuser -- env NAME=VALUE` is world-readable in",
-            "# /proc for the life of the process (alpha-engine-config-I4949/I4956).",
+            "# /proc for the life of the process.",
             "umask 077",
             f'_secret_env_file="$(mktemp /tmp/{drop.secret_file_prefix}-XXXXXXXX)"',
             'chmod 600 "$_secret_env_file"',
@@ -978,7 +978,7 @@ grep -E "^Successfully installed" "$_pip_log" || true
 # A dropped extra is a BROKEN ENVIRONMENT, not a note. pip reports it as a
 # WARNING on a SUCCESSFUL exit, so nothing downstream fails until an import
 # does — in another process, minutes later, with the install log long gone.
-# That is how config#6963 reached production: the training smoke died on
+# A silent drop has reached production that way: the workload died on
 # `ModuleNotFoundError: No module named 'flow_doctor'` out of
 # krepis.logging.setup_logging, from an install pip had called a success.
 # AL2023 ships pip 23.2.1, which predates PEP 685 extras normalisation
@@ -1167,8 +1167,8 @@ def render_self_starting_user_data(
     body = job_script if job_script.endswith("\n") else job_script + "\n"
     rendered = (
         "#!/bin/bash\n"
-        "# Rendered by krepis.spot_bootstrap.render_self_starting_user_data\n"
-        "# (alpha-engine-config-I11597). Runs once, at first boot.\n"
+        "# Rendered by krepis.spot_bootstrap.render_self_starting_user_data.\n"
+        "# Runs once, at first boot.\n"
         "set -euo pipefail\n"
         f"trap 'echo \"krepis self-start: user-data failed before {unit} started "
         f"- powering off\" >&2; /sbin/shutdown -h now' ERR\n"
@@ -1401,7 +1401,7 @@ def load_workloads(source: "Path | str") -> "dict[str, SpotBootstrapSpec]":
           deadman_seconds: 28800
         workloads:
           ci-watch:
-                    checkout: /home/ec2-user/my-repo
+            checkout: /path/to/checkout
             clone: false
             max_runtime_seconds: 19200
 
@@ -1521,10 +1521,9 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m krepis.spot_bootstrap",
         description=(
             "Render the remote bootstrap script for an EC2 spot workload — "
-            "watchdog, interpreter, clone, staged config. The institutional "
-            "replacement for the Bash heredoc copied into every spot "
-            "launcher repo, which diverged and cost three hand-carried "
-            "fixes in two days (alpha-engine-config-I6922)."
+            "watchdog, interpreter, clone, staged config. One shared renderer "
+            "replaces the Bash heredoc that every spot launcher repo used to "
+            "copy and then fix by hand."
         ),
     )
     subparsers = parser.add_subparsers(dest="cmd", required=True)
@@ -1650,8 +1649,7 @@ def main(argv: list[str] | None = None) -> int:
     script = render_bootstrap(spec) if args.cmd == "render" else render_install_deps(spec)
     # CodeQL taints `script` because the spec has a field called `secrets`.
     # `SsmSecret` carries only a parameter path and an env-var name; the script
-    # fetches the value on the box. `test_a_secret_value_can_never_reach_the_rendered_script`
-    # keeps that true. See krepis-PR113.
+    # fetches the value on the box, so no secret value reaches this output.
     if args.json:
         print(json.dumps({"script": script}))  # codeql[py/clear-text-logging-sensitive-data]
     else:

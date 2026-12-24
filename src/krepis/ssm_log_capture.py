@@ -212,7 +212,8 @@ _CAUSE_RE = re.compile(
 #: A resource kill (OOM or timeout) is tracked apart from :data:`_CAUSE_RE` and
 #: takes priority over it. Bash's own message ("line N: <pid> Killed <command>")
 #: has no ERROR or FAILED in it, so a later generic error line would otherwise
-#: replace it. The private names are used by consumers' contract tests.
+#: replace it. The underscore-prefixed names below are public enough that
+#: consumers' tests import them.
 _RESOURCE_KILL_RE = resource_kill.KILL_LINE_RE
 _OOM_RETURNCODES = resource_kill.OOM_RETURNCODES
 _TIMEOUT_RETURNCODES = resource_kill.TIMEOUT_RETURNCODES
@@ -466,10 +467,10 @@ def run(
                         "ssm_log_capture: the inner command exited but left a "
                         "process holding its output pipe; capture ended after "
                         "{:.0f}s of silence rather than waiting for an EOF that "
-                        "cannot arrive (alpha-engine-config-I6948). A leaked "
-                        "background process in the launcher is a DEFECT — "
-                        "unfixed it converts any early failure into a full-"
-                        "budget timeout with no log shipped."
+                        "cannot arrive. A leaked background process in the "
+                        "launcher is a DEFECT (alpha-engine-config-I6948) — "
+                        "unfixed it converts any early failure into a "
+                        "full-budget timeout with no log shipped."
                     ).format(drain_budget)
                     break
             proc.wait()
@@ -542,10 +543,9 @@ def main(argv: list[str] | None = None) -> int:
         description=(
             "Run an inner command with stdout/stderr tee'd to a local log "
             "file + parent stdout, ship the log to S3 on exit, propagate "
-            "the inner exit code. The institutional replacement for the "
-            "inline `trap 'aws s3 cp ...' EXIT` pattern that broke under "
-            "ASL States.Array escape semantics (alpha-engine-data PR #244 "
-            "→ this lift)."
+            "the inner exit code. Replaces the inline `trap 'aws s3 cp ...' "
+            "EXIT` pattern, whose escaping broke inside Step Functions "
+            "states."
         ),
     )
     subparsers = parser.add_subparsers(dest="cmd", required=True)
@@ -587,8 +587,8 @@ def main(argv: list[str] | None = None) -> int:
             "Run/execution correlation id embedded in the log file header "
             "and S3 key for traceability. Falls back to $RUN_TOKEN env var, "
             "then to an auto-generated id ($SSM_COMMAND_ID or uuid4) with a "
-            "WARNING — the fleet §116 rule 6 chokepoint (config#4223): "
-            "absence degrades gracefully, never hard-fails."
+            "WARNING — a missing id degrades traceability, it never fails "
+            "the run."
         ),
     )
     run_p.add_argument(
