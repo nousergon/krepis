@@ -189,6 +189,18 @@ constraint-dependencies = ["filelock>=4.2.1", "litellm>=1.88.6"]
 testpaths = ["tests"]
 markers = ["real_stream_transport: exercises the probe's incremental HTTP response handling"]
 
+[tool.ruff]
+extend-exclude = [".fleet"]  # other repositories' files that CI checks out
+
+[tool.ruff.lint]
+# The one home of the lint rules: CI and every other caller run plain `ruff check`.
+# ANN is here because a missing return annotation is not a type error to basedpyright.
+select = ["E4", "E7", "E9", "F", "ANN"]
+ignore = ["ANN401", "E731"]  # basedpyright's reportExplicitAny owns `Any`; a named lambda is fine
+
+[tool.ruff.lint.per-file-ignores]
+"!src/**" = ["ANN"]
+
 [tool.basedpyright]
 # Strict typing gate (fleet strict-typing rollout, alpha-engine-config-I12607).
 # CI runs it as a BLOCKING step in the existing test job.

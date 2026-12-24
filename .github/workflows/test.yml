@@ -147,14 +147,14 @@ jobs:
       # `.basedpyright/baseline.json` are tolerated; any new one fails. On a PR the
       # baseline may only shrink: a count that grew for any (file, rule) pair means the baseline was
       # regenerated to absorb new errors, which is refused.
-      # Missing RETURN annotations are not a pyright rule, so ruff's ANN rules run
-      # over every source file the PR adds or changes: touch a file, annotate it.
+      # The lint rules, which add missing annotations, are in pyproject.toml.
       - name: Type check (basedpyright strict, baseline may only shrink)
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           pip install --quiet basedpyright==1.40.2 ruff==0.17.1
+          ruff check
           basedpyright
           if ! git diff --quiet -- .basedpyright/baseline.json; then
             echo "::warning::type errors were fixed but .basedpyright/baseline.json was not shrunk; run basedpyright locally and commit the smaller baseline."
@@ -169,10 +169,6 @@ jobs:
             if [ "${fetched}" -ne 1 ]; then
               echo "::error::could not fetch the PR base ${BASE_REF} after 3 tries; the shrink-only baseline check cannot run, so this step fails."
               exit 1
-            fi
-            mapfile -t changed < <(git diff --name-only --diff-filter=AMR FETCH_HEAD HEAD -- 'src/*.py')
-            if [ "${#changed[@]}" -gt 0 ]; then
-              ruff check --select ANN --ignore ANN401 "${changed[@]}"
             fi
             if git cat-file -e "FETCH_HEAD:.basedpyright/baseline.json" 2>/dev/null; then
               git show "FETCH_HEAD:.basedpyright/baseline.json" > /tmp/baseline-base.json
