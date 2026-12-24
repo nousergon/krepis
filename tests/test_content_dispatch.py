@@ -65,9 +65,9 @@ def test_completed_request_never_replays(tmp_path):
 
 @pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt, TimeoutError])
 def test_capacity_unavailable_is_not_raised_by_an_uncertain_attempt_which_still_refuses_its_replay(tmp_path, failure):
-    """With max_inflight=1, one failed send used to refuse every later request with
-    CapacityUnavailable forever: an uncertain attempt is never released, and it held the
-    only slot. It now holds no slot, and its own request still can never be replayed."""
+    """With max_inflight=1, one failed send must not refuse every later request with
+    CapacityUnavailable: an uncertain attempt is never released, so it holds no
+    slot, and its own request still can never be replayed."""
     m, _, j, p, r, c = fixture(tmp_path)
     def adapter(*args):
         raise failure("sensitive provider detail")

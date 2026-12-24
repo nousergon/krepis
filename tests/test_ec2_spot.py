@@ -1,10 +1,6 @@
 """
 Unit tests for ``krepis.ec2_spot``.
 
-Pins the capacity-resilience contract that the 3 spot launchers will
-rely on after the 2026-05-22 lift from inline-bash-run-instances to
-lib CLI:
-
 * first success short-circuits — no further attempts
 * InsufficientInstanceCapacity rotates (type, subnet) iteration order
 * exhaustion raises SpotCapacityExhausted listing every attempt
@@ -116,9 +112,8 @@ class TestLaunchHappyPath:
         ]
 
     def test_extra_tags_merge_into_same_tag_specifications_entry(self, fake_boto3):
-        """Root fix for alpha-engine-config#2292: extra_tags must ride the
-        SAME TagSpecifications entry as Name — one atomic RunInstances call,
-        never a second create_tags round-trip."""
+        """extra_tags must ride the SAME TagSpecifications entry as Name: one
+        atomic RunInstances call, never a second create_tags round-trip."""
         fake, ec2 = fake_boto3
         ec2.run_instances.return_value = {"Instances": [{"InstanceId": "i-extra"}]}
         with patch.dict("sys.modules", {"boto3": fake}):
@@ -140,13 +135,11 @@ class TestLaunchHappyPath:
         ]
 
     def test_ebs_volume_tagged_identically_to_instance(self, fake_boto3):
-        """alpha-engine-config-I11273: the EBS volume created via
-        BlockDeviceMappings on the SAME RunInstances call must carry a
-        second TagSpecifications entry (ResourceType: volume) with the
-        identical merged tag set, or its cost is invisible to every
-        cost-allocation-tag CUR query forever. Must stay in the same
-        RunInstances call — a post-launch create_tags reintroduces the
-        untagged-resource race."""
+        """The EBS volume created via BlockDeviceMappings must carry a second
+        TagSpecifications entry (ResourceType: volume) with the identical merged
+        tag set, or its cost is invisible to every cost-allocation-tag query. It
+        must stay in the same RunInstances call: a post-launch create_tags has
+        an untagged-resource race."""
         fake, ec2 = fake_boto3
         ec2.run_instances.return_value = {"Instances": [{"InstanceId": "i-vol"}]}
         with patch.dict("sys.modules", {"boto3": fake}):
@@ -319,9 +312,9 @@ class TestFailureModes:
     def test_quota_error_raises_spot_quota_exceeded_immediately_no_rotation(
         self, fake_boto3, code
     ):
-        """config#2698: a quota error is account-wide — rotating to the next
-        (type, subnet) combination can never clear it, so the FIRST quota
-        error must raise immediately, before trying any remaining combos."""
+        """A quota error is account-wide: rotating to the next (type, subnet)
+        combination can never clear it, so the FIRST quota error must raise
+        immediately, before trying any remaining combos."""
         fake, ec2 = fake_boto3
         ec2.run_instances.side_effect = [_other_error(code)]
         with patch.dict("sys.modules", {"boto3": fake}):
@@ -337,9 +330,9 @@ class TestFailureModes:
         assert ec2.run_instances.call_count == 1
 
     def test_quota_error_is_a_spot_launch_error_not_a_capacity_exhausted(self):
-        """Quota and capacity are deliberately distinct branches (config#2698)
-        — quota must NOT be folded into SpotCapacityExhausted, since the
-        caller-visible semantics differ (rotate-exhausted vs. account-closed)."""
+        """Quota and capacity are deliberately distinct branches: quota must NOT
+        be folded into SpotCapacityExhausted, since the caller-visible semantics
+        differ (rotate-exhausted vs. account-closed)."""
         assert issubclass(ec2_spot.SpotQuotaExceededError, ec2_spot.SpotLaunchError)
         assert not issubclass(
             ec2_spot.SpotQuotaExceededError, ec2_spot.SpotCapacityExhausted
@@ -656,9 +649,8 @@ def _describe_resp(state, *, reason_code=None, transition_reason=""):
 
 
 class TestClassifyTermination:
-    """Pins the spot-reclaim classifier lifted from spot_backtest.sh (the
-    2026-06-06 field-mismatch fix: classify on StateReason.Code, not the
-    StateTransitionReason-only string)."""
+    """The spot-reclaim classifier reads StateReason.Code, not only the
+    StateTransitionReason string."""
 
     def _run(self, fake_boto3, resp=None, raise_exc=None, sir_code=None):
         fake, ec2 = fake_boto3
@@ -704,8 +696,8 @@ class TestClassifyTermination:
         assert r["classification"] == "reclaim"
 
     def test_service_initiated_shutting_down_is_reclaim(self, fake_boto3):
-        # The exact 2026-06-06 signature: no StateReason.Code, only the
-        # "Service initiated" transition reason on a shutting-down worker.
+        # No StateReason.Code, only the "Service initiated" transition reason
+        # on a shutting-down worker: also a reclaim.
         r = self._run(fake_boto3, _describe_resp("shutting-down", transition_reason="Service initiated (2026-06-06 16:04:58 GMT)"))
         assert r["classification"] == "reclaim"
 
@@ -753,9 +745,7 @@ class TestClassifyTermination:
 
 
 class TestRelaunchDecision:
-    """Pins the bounded mid-run relaunch DECISION lifted from the divergent
-    inline copies in spot_data_weekly.sh (#349) and spot_backtest.sh
-    (#283/#289), and supplied to the missing predictor adopter (#883)."""
+    """The bounded relaunch DECISION after a mid-run loss."""
 
     def test_reclaim_with_budget_relaunches(self):
         d = ec2_spot.relaunch_decision(classification="reclaim", attempt=1, max_attempts=2)
@@ -783,7 +773,7 @@ class TestRelaunchDecision:
         assert d["attempts_remaining"] == 0
 
     def test_default_max_attempts_is_two(self):
-        # Default budget = 2 (one relaunch), matching #349.
+        # Default budget = 2 (one relaunch).
         assert ec2_spot.DEFAULT_MAX_SPOT_ATTEMPTS == 2
         d = ec2_spot.relaunch_decision(classification="reclaim", attempt=1)
         assert d["relaunch"] is True
@@ -819,14 +809,13 @@ class TestRelaunchDecision:
         assert d["relaunch"] is True
 
     def test_known_fleet_sf_timeouts_present(self):
-        # The issue names DataPhase1/MorningEnrich=5400s, RAGIngestion=3600s.
         assert ec2_spot.SF_EXECUTION_TIMEOUTS["DataPhase1"] == 5400
         assert ec2_spot.SF_EXECUTION_TIMEOUTS["MorningEnrich"] == 5400
         assert ec2_spot.SF_EXECUTION_TIMEOUTS["RAGIngestion"] == 3600
 
 
 class TestRelaunchDecisionCLI:
-    """The bash-facing chokepoint: classify + decide in one call, decision in
+    """The bash-facing command: classify + decide in one call, decision in
     the exit code (0=relaunch, 75=hold) so launchers branch on $?."""
 
     def _classified_reclaim(self, fake_boto3):
@@ -890,26 +879,13 @@ class TestRelaunchDecisionCLI:
 class TestRelaunchDecisionJsonContract:
     """``--json``: the verdict is a FIELD, the exit status is only "could I answer".
 
-    WHY THIS CONTRACT EXISTS
+    Without it, "hold" is the exit status ``NO_RELAUNCH_EXIT_CODE`` (75). That is
+    the normal answer for every failure that is not an AWS reclaim, and under
+    ``set -e`` the natural ``VAR="$(cmd)"`` then ends the caller, for example
+    inside the EXIT trap that still has to terminate the instance.
 
-    The legacy shape signals "hold" — the ordinary verdict for every failure
-    that is not an AWS reclaim, i.e. the large majority of calls — by exiting
-    ``NO_RELAUNCH_EXIT_CODE`` (75). That puts the API's NORMAL ANSWER into the
-    one channel ``set -e`` treats as fatal, and every bash adopter wrote the
-    natural ``VAR="$(cmd)"``, a simple command whose status IS the
-    substitution's. Errexit therefore fired on the normal answer, inside the
-    EXIT trap doing the asking, and ``terminate-instances`` was never reached.
-
-    Measured 2026-08-12: six call sites across five repos, all written the same
-    way, none guarded. Three were live spot-instance leaks (crucible-predictor,
-    crucible-backtester — whose copy is reached by ten per-stage launchers —
-    and crucible-dashboard); two more escaped only because their single caller
-    happened to write ``|| reason=""``. Six of six adopters is an API defect,
-    not six user errors.
-
-    ``--json`` is the fix at the API layer rather than at each call site. The
-    legacy shape is retained unchanged, and pinned below, because callers that
-    already branch on 75 would break silently otherwise.
+    The exit-code shape stays unchanged, and is pinned below, for callers that
+    branch on 75.
     """
 
     @staticmethod

@@ -1,7 +1,7 @@
-"""Environment alert routing (S-20, alpha-engine-config-I12508).
+"""Environment alert routing.
 
 Staging alerts are digest records, never pages; everything that is not an
-explicit registry ``digest`` keeps the unchanged page path (fails upward).
+explicit registry ``digest`` keeps the page path (fails upward).
 """
 
 from __future__ import annotations

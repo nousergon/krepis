@@ -1,14 +1,11 @@
 """``.github/consumers.yaml`` is held to krepis's own source.
 
-alpha-engine-config-I7487 / nous-ergon-ops-I710 / nous-ergon-ops-I738.
-
 The consumer-suite workflow runs each declared consumer's suite against the
 krepis candidate, with only the runtime prerequisites that consumer declares it
 ``provides``. That only protects anyone if the manifest is TRUE about krepis:
 
-* every program krepis executes by name is declared — a new one is a change
-  to krepis's runtime contract (krepis-PR95 added gitleaks as a test-job
-  install and never declared it anywhere a consumer would see, I738);
+* every program krepis executes by name is declared, because a new one is a
+  change to krepis's runtime contract;
 * every consumer has answered for every declared prerequisite, so adding one
   fails here until somebody has checked each consumer's test job and image;
 * the gitleaks pin is the one krepis's own CI installs, not a second copy.
@@ -144,8 +141,7 @@ def test_the_workflow_builds_its_matrix_from_the_manifest():
 
 def test_declared_siblings_are_well_formed_and_cloned_by_the_workflow():
     """``siblings`` lets a consumer whose suite reads other public repositories
-    (crucible-backtester: crucible-executor and nousergon-data) run here the
-    way its own CI runs it, instead of being left uncovered (nous-ergon-ops-I710).
+    run here the way its own CI runs it, instead of being left uncovered.
     """
     for consumer in _manifest()["consumers"]:
         for sib in consumer.get("siblings") or []:

@@ -1,18 +1,10 @@
 """
 Unit tests for ``krepis.judge``.
 
-Pins the LLM-as-judge transport core lifted from
-``crucible-research/evals/judge.py`` + ``evals/judge_models.py``
-(nousergon/alpha-engine-config#1675, #2575).
-
-The contract-test block (``TestByteIdenticalContract``) is the bar the
-lift issue set: reproduce the pre-lift ``crucible-research`` behavior
-for each lifted function against fixed inputs and assert field-identical
-output. These pin the exact pre-refactor implementations inline (not
-imported — crucible-research is a separate repo/dependency direction)
-so a future edit to ``krepis.judge`` that silently changes wire-format
-behavior (custom_id shape, tool spec shape, rubric rendering) fails
-here first, before it reaches the consumer PR.
+The contract-test block (``TestByteIdenticalContract``) pins the wire format
+(custom_id shape, tool spec shape, rubric rendering) against inline reference
+implementations, so an edit to ``krepis.judge`` that silently changes it fails
+here before it reaches a consumer.
 """
 
 from __future__ import annotations
@@ -40,7 +32,7 @@ from krepis.judge import (
 )
 
 
-# ── Fixture registry (mirrors crucible-research's judge_models.py HAIKU/SONNET) ──
+# ── Fixture registry ──
 
 HAIKU = JudgeModelSpec(
     logical_key="claude-haiku-4-5",
@@ -234,14 +226,11 @@ def test_parse_batch_tool_result_propagates_validation_error_distinctly():
 # ── check_openai_tool_response_for_leak ──────────────────────────────────
 #
 # Fixture shapes below are trimmed reproductions of REAL OpenRouter
-# responses captured live against ``moonshotai/kimi-k2.6`` and
-# ``deepseek/deepseek-v4-flash`` while building this guard
-# (alpha-engine-config#2575, 2026-07-18) — not hand-invented shapes. The
-# truncation fixture reproduces a live ``finish_reason="length"`` response
-# with ``content=None`` and no ``tool_calls`` (the model spent its entire
-# budget on chain-of-thought reasoning before the forced tool call); the
-# control-token-leak shape mirrors the documented 2026-07-14 incident
-# already guarded in ``krepis.llm.complete_grounded``.
+# responses, not hand-invented shapes. The truncation fixture reproduces a
+# ``finish_reason="length"`` response with ``content=None`` and no
+# ``tool_calls`` (the model spent its entire budget on reasoning before the
+# forced tool call); the control-token-leak shape is the one that
+# ``krepis.llm.complete_grounded`` also guards against.
 
 
 def _openai_choice_dict(*, finish_reason, content=None, tool_calls=None):
@@ -264,9 +253,8 @@ class _FakeChoice:
 
 
 def test_check_leak_passes_clean_tool_call():
-    # Live-shape: deepseek/deepseek-v4-flash clean structured tool call
-    # (finish_reason="tool_calls", content=None, one well-formed tool_calls
-    # entry) — captured live 2026-07-18. Must NOT raise.
+    # A clean structured tool call (finish_reason="tool_calls", content=None,
+    # one well-formed tool_calls entry). Must NOT raise.
     choice = _openai_choice_dict(
         finish_reason="tool_calls",
         content=None,
@@ -282,9 +270,8 @@ def test_check_leak_passes_when_no_signature_present():
 
 
 def test_check_leak_raises_on_truncation_before_tool_call_dict_shape():
-    # Live-shape: moonshotai/kimi-k2.6 with max_tokens=200, no reasoning
-    # exclusion — finish_reason="length", content=None, no tool_calls.
-    # Captured live 2026-07-18 (config#2575 item 3 validation).
+    # A small max_tokens without reasoning exclusion: finish_reason="length",
+    # content=None, no tool_calls.
     choice = _openai_choice_dict(finish_reason="length", content=None, tool_calls=None)
     with pytest.raises(JudgeToolCallLeakError) as exc_info:
         check_openai_tool_response_for_leak(choice, tool_name="RubricEvalLLMOutput")
@@ -321,8 +308,7 @@ def test_check_leak_does_not_flag_truncation_when_tool_calls_present():
 
 
 def test_check_leak_raises_on_control_token_leak_in_content():
-    # Mirrors the krepis.llm.complete_grounded live incident (2026-07-14):
-    # native tool-call dialect leaked into content as prose.
+    # Native tool-call dialect leaked into content as prose.
     choice = _openai_choice_dict(
         finish_reason="stop",
         content="<|tool_calls_section_begin|>some leaked garbage<|tool_call_end|>",
@@ -427,16 +413,10 @@ def test_encode_custom_id_sanitizes_disallowed_chars_in_caller_supplied_tag():
     assert cid == "a__b__bad-tag-"
 
 
-# ── Contract test: byte/field-identical vs pre-lift crucible-research ────
+# ── Contract test: field-identical with the reference implementations ────
 #
-# Reproduces the exact pre-refactor crucible-research implementations
-# inline (evals/judge.py as of alpha-engine-config#2575's anchor commit)
-# and asserts the new krepis.judge functions produce identical output for
-# fixed inputs. This is the "byte-identical contract test" the lift issue
-# requires — it cannot import crucible-research directly (separate repo,
-# and the whole point of the lift is that crucible-research will import
-# FROM here after the consumer PR, not the reverse), so the pre-lift
-# behavior is pinned inline as a golden reference.
+# The reference implementations are pinned inline: consumers depend on this
+# package, so it cannot import theirs.
 
 
 class TestByteIdenticalContract:
@@ -444,8 +424,7 @@ class TestByteIdenticalContract:
     def _legacy_encode_custom_id(
         *, judged_agent_id: str, run_id: str, judge_model: str, tag_by_logical: dict,
     ) -> str:
-        """Verbatim copy of crucible-research evals/judge.py::encode_custom_id
-        (pre-lift, as of the anchor commit) for byte-identical comparison."""
+        """Reference implementation of encode_custom_id."""
         tag = tag_by_logical.get(judge_model)
         if tag is None:
             tag = f"x{abs(hash(judge_model)) % 10_000:04d}"
@@ -462,9 +441,7 @@ class TestByteIdenticalContract:
 
     @staticmethod
     def _legacy_render_rubric(template: str, agent_input, agent_output) -> str:
-        """Verbatim copy of crucible-research evals/judge.py::_render_rubric
-        (modulo the DecisionArtifact→plain-value indirection, which is the
-        exact seam the lift moves)."""
+        """Reference implementation of the rubric rendering."""
         return template.format(
             agent_input=json.dumps(agent_input, indent=2, default=str),
             agent_output=json.dumps(agent_output, indent=2, default=str),
@@ -507,10 +484,8 @@ class TestByteIdenticalContract:
         assert lifted == legacy
 
     def test_build_structured_tool_spec_matches_legacy_shape(self):
-        """crucible-research's _build_rubric_tool_spec() builds
-        {"name", "description", "input_schema"} from
-        RubricEvalLLMOutput.model_json_schema() — same three keys, same
-        schema-source contract, generalized to any Pydantic model."""
+        """The tool spec has exactly {"name", "description", "input_schema"}, with
+        the schema from model_json_schema(), for any Pydantic model."""
         spec = build_structured_tool_spec(
             _JudgeOutput,
             tool_name="RubricEvalLLMOutput",

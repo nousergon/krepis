@@ -1,8 +1,8 @@
-"""Tests for the ``krepis.console`` deep-link chokepoint (config#1300).
+"""Tests for the ``krepis.console`` deep links.
 
-Covers the four behaviors the three lifted producers relied on: bare slug,
-``?date=`` variant, explicit ``base=`` override (with trailing-slash
-tolerance), and the ``CONSOLE_BASE_URL`` env override + its precedence.
+Covers bare slug, ``?date=`` variant, explicit ``base=`` override (with
+trailing-slash tolerance), and the ``CONSOLE_BASE_URL`` env override + its
+precedence.
 """
 
 from __future__ import annotations
@@ -83,21 +83,12 @@ def test_module_namespace_callable() -> None:
     assert console.console_url("x") == "https://dashboard.nousergon.ai/x"
 
 
-# --- regression guard: alpha-engine-config#6140 -------------------------
+# --- the default base can serve the page slugs --------------------------
 #
-# On 2026-08-12 every digest deep-link in the fleet 404'd. Cause: the
-# ``console.nousergon.ai`` hostname was cut over to nousergon-console v2
-# (a fleet entity index serving only ``/``, ``/search``, ``/registry/<name>``
-# and ``/component/<id>``), while every slug built here is a Streamlit page
-# ``url_path`` served at ``dashboard.nousergon.ai``. The default was never
-# moved, so the links pointed at a host that has none of these routes.
-#
-# These tests pin the failure mode, not just the current value: they fail if
-# the default is ever moved back to a host that cannot serve a page slug.
+# Every slug built here is a Streamlit page ``url_path``. The console host has
+# none of these routes, so a default that points there gives only 404s.
 
-#: Streamlit ``url_path`` values registered in alpha-engine-dashboard/app.py
-#: that producers reach through this module. Measured 404 on console v2 and
-#: registered on the Streamlit app, 2026-08-12.
+#: Streamlit ``url_path`` values that producers reach through this module.
 _STREAMLIT_PAGE_SLUGS = (
     "eod-report",
     "director",

@@ -81,10 +81,8 @@ class TestVariantSuffixStrip:
         card = table.get("deepseek/deepseek-v4-flash:floor", AT)
         # The behaviour under test is the ``:floor`` suffix strip, which the
         # resolved model_name proves.  Deliberately NOT asserting a literal
-        # rate: shipped prices are provider facts reconciled against upstream,
-        # so pinning one here makes a legitimate price correction look like a
-        # code regression (it did — this assertion failed on the 2026-07-27
-        # correction of a 10x-wrong cache-read rate).
+        # rate: shipped prices are provider facts, so pinning one here makes a
+        # legitimate price correction look like a code regression.
         assert card.model_name == "deepseek/deepseek-v4-flash"
         assert card.input_per_1m > 0
 
@@ -150,10 +148,9 @@ class TestRecordLlmCall:
 
     def test_unknown_model_no_price_card_degrades_to_unpriced(self):
         # A served model with no active price card must degrade the row,
-        # not drop it (alpha-engine-config-I11100) — the caller (e.g.
+        # not drop it: the caller (e.g.
         # ``krepis.llm.LLMClient._emit_cost_record``) still gets a record
-        # to write to S3, so fan-in coverage sees an object rather than a
-        # silent hole in the ledger.
+        # to write, instead of a silent hole in the ledger.
         result = LLMResult(
             text="x", model="unknown/model", provider="openrouter",
             usage=LLMUsage(input_tokens=10, output_tokens=10),

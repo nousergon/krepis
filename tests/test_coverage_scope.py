@@ -1,24 +1,19 @@
 """The coverage gate's *scope* is asserted here, not only its number.
 
-repository-baseline-policy.md §4.2 C5: the way a coverage gate stops being
-honest is by narrowing what it measures rather than by lowering the number —
-which reads as an improvement in every report. Measured on symposion, removing
-one flag moved the reported figure from 34.76% to 92.36% with no new test
-code.
+A coverage gate also stops being honest when what it measures is narrowed, and
+that reads as an improvement in every report.
 
-krepis carries no `[tool.coverage]` section in `pyproject.toml` at all — the
-whole gate is the single `--cov=krepis --cov-fail-under=90` invocation in
-`.github/workflows/test.yml`, run once. So these tests read that workflow file and assert what a passing suite cannot otherwise notice:
+krepis has no `[tool.coverage]` section in `pyproject.toml`: the whole gate is
+the single `--cov=krepis --cov-fail-under=90` invocation in
+`.github/workflows/test.yml`. These tests read that workflow file and assert:
 
-* the measured source is the WHOLE ``krepis`` package (C1), never a path or
+* the measured source is the WHOLE ``krepis`` package, never a path or
   submodule narrower than that;
-* the floor is enforced by a non-zero exit (C2), appears exactly once, and is a ratchet that may be
-  raised and never lowered (C3);
-* no coverage config anywhere in the repo sets an ``omit`` — krepis has none
-  today, and this test forces a future one into review rather than letting it
-  shrink the denominator silently;
-* every source module under ``src/krepis`` is inside the measured package —
-  nothing is invisible to the gate by living outside ``src/krepis``.
+* the floor is enforced by a non-zero exit, appears exactly once, and may be
+  raised but never lowered;
+* no coverage config anywhere in the repo sets an ``omit``, which would shrink
+  the denominator silently;
+* every source module under ``src/krepis`` is inside the measured package.
 """
 
 from __future__ import annotations
@@ -30,8 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 TEST_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "test.yml"
 PACKAGE_ROOT = REPO_ROOT / "src" / "krepis"
 
-#: The floor may be RAISED here as coverage improves. Lowering it is a policy
-#: amendment (repository-baseline-policy.md §4.2 C3), not a code change.
+#: The floor may be RAISED here as coverage improves, never lowered.
 MINIMUM_FLOOR = 90
 
 #: krepis pins no justified omissions today. Widening this set is a scope

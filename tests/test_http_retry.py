@@ -1,5 +1,5 @@
-"""Tests for ``krepis.http_retry`` — the consolidated transient
-external-API retry primitive (L4499)."""
+"""Tests for ``krepis.http_retry``, the retry primitive for transient
+failures of external APIs."""
 
 from __future__ import annotations
 

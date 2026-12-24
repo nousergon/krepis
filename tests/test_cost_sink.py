@@ -188,10 +188,9 @@ class TestFailureHandling:
 
 
 class TestFailedFlushRecovery:
-    """alpha-engine-config-I10000: the pre-fix implementation cleared
-    _buffers before the PUT, so a failed flush permanently discarded the
-    records it held. A subsequent successful flush against a healthy
-    client must recover them."""
+    """A failed flush keeps the records it held: ``_buffers`` is cleared only
+    after the PUT succeeded, and a later flush against a healthy client writes
+    them."""
 
     def test_failed_flush_recovers_on_retry(self):
         s3 = FakeS3(fail=True)
@@ -293,9 +292,8 @@ class TestRunId:
         assert resolve_run_id().startswith("krepis-")
 
     def test_no_format_is_imposed_on_run_id(self):
-        """alpha-engine-config-I5206: an aggregator requiring ISO-date run
-        ids discarded 100% of production rows for 17 days when a producer's
-        format changed. Run ids are opaque here, deliberately."""
+        """Run ids are opaque here, deliberately. An aggregator that requires
+        one format discards every row when a producer changes it."""
         s3 = FakeS3()
         sink = _sink(s3, run_id="276a5be44c7c-EXEL-v5")
         sink(_record())
@@ -304,13 +302,9 @@ class TestRunId:
 
 
 class TestDefaultSinkFromEnv:
-    """The default sink is what makes emission a property of the ENVIRONMENT
-    rather than of whoever wrote the call site.
-
-    alpha-engine-config-I7179: with the sink an opt-in constructor argument,
-    coverage equalled the set of authors who remembered to pass one — which
-    on 2026-08-13 was a single process, while every LLM-calling stage of the
-    weekly pipeline emitted nothing.
+    """The default sink makes emission a property of the ENVIRONMENT rather than
+    of whoever wrote the call site: a sink that each author has to pass covers
+    only the authors who remembered it.
     """
 
     @pytest.fixture(autouse=True)
@@ -425,18 +419,13 @@ class TestLLMClientDefaultsToTheEnvironmentSink:
             LLMClient(self._spec(), callsite_id="c")
 
 
-# ── flush_default_sink (alpha-engine-config-I7423) ──────────────────────────
+# ── flush_default_sink ──────────────────────────────────────────────────────
 
 
 class TestFlushDefaultSink:
     """A Lambda container is FROZEN between invocations, not exited, so the
     atexit hook never runs. A handler finishing below the flush threshold
-    writes nothing at all.
-
-    Measured 2026-08-15 on weekly-SF execution watch-rerun-2026-08-15-2:
-    ReplayConcordance ran 812s of DeepSeek calls over 119 artifacts — under
-    the 200-record threshold — and the fan-in coverage check reported
-    "2 stage(s) ran and emitted no cost record ... Observed producers: (none)".
+    writes nothing at all without this decorator.
     """
 
     def test_returns_zero_and_does_not_raise_when_no_sink_is_configured(
@@ -573,9 +562,9 @@ class TestFlushCostOnExit:
     def test_logs_unconditionally_when_flush_writes_zero_objects(
         self, monkeypatch, caplog
     ):
-        """alpha-engine-config-I10000: a run whose every PUT failed must
-        produce a log line from this decorator, not silence — silence is
-        indistinguishable from no sink being configured at all."""
+        """A run whose every PUT failed must produce a log line from this
+        decorator: silence is indistinguishable from no sink being configured at
+        all."""
         import logging
         caplog.set_level(logging.INFO, logger="krepis.cost_sink")
         monkeypatch.setenv(BUCKET_ENV_VAR, "b")

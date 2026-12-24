@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """Merge-time patch-version bump.
 
-Adopted for krepis 2026-08-13 (alpha-engine-config-I7197), mirroring
-nousergon-lib where it has run since config-I2716 (2026-07-16).
-
-PRs no longer touch the version line — version-bump-check.yml forbids it
-(except under the release:manual label). This script is the single writer:
-auto-version-bump.yml runs it on push to main and pushes the bump commit
-directly via the AUTOBUMP_DEPLOY_KEY ruleset bypass.
+The only writer of the version line: pull requests don't touch it
+(version-bump-check.yml forbids it, except with the release:manual label), and
+auto-version-bump.yml runs this script on push to main and pushes the bump
+commit directly.
 
 Reads pyproject.toml [project].version and src/krepis/__init__.py
-__version__, asserts they are in lockstep (same invariant as
-tests/test_version_pin.py), bumps the patch component in BOTH files, and
-prints the new version to stdout. Fails loud on any mismatch or parse
-failure — a wrong version string published to PyPI is unrecoverable
-(PyPI forbids re-upload of a yanked version number).
+__version__, asserts that they are equal, bumps the patch component in BOTH
+files, and prints the new version to stdout. Fails on any mismatch or parse
+error, because PyPI never accepts the same version number twice.
 """
 
 from __future__ import annotations

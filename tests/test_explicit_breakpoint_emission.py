@@ -1,21 +1,10 @@
 """Marker emission is keyed on the DECLARED capability, never on the transport.
 
-``prompt-caching-policy.md`` §3.6: explicit ``cache_control`` markers are
-emitted only when the SERVED model's registry block declares mechanism M1, and
-that check is "keyed on the registry capability, never on the transport or the
-provider name. Transport is a proxy for mechanism that is wrong in exactly the
-case that costs the most." ``model-portability-policy.md`` §2 classifies the
-transport form as a Selection -> Transport plane leak.
-
-krepis had the leak. ``LLMClient.complete`` / ``.structured`` /
-``.complete_grounded`` constructed a ``cache_control`` block if and only if
-``spec.transport == TRANSPORT_ANTHROPIC``. Every other route — the router edge,
-OpenRouter, any OpenAI-compatible endpoint — emitted no marker at all, whatever
-the model declared. An Anthropic (M1) model reached over an OpenAI-shaped route
-therefore got **zero caching, at roughly 10x the cached input rate, silently**:
-nothing errors, the output is identical, and the only signal is the invoice.
-
-``krepis-I67``. The tests below pin the four cases the issue names.
+Explicit ``cache_control`` markers are emitted when the SERVED model declares
+that it needs them. The transport says nothing about that: an Anthropic model
+reached over an OpenAI-shaped route needs markers too, and without them it gets
+zero caching silently. Nothing errors and the output is identical; the only
+signal is the invoice.
 """
 
 from __future__ import annotations
@@ -38,10 +27,10 @@ from tests.test_router import registry_file  # noqa: F401
 
 
 def _edge_spec(**kw) -> ModelSpec:
-    """A spec on the ROUTER EDGE — OpenAI-shaped wire, arbitrary served model.
+    """A spec on the ROUTER EDGE: OpenAI-shaped wire, arbitrary served model.
 
-    This is the shape the bug is about: the transport says nothing at all
-    about the caching mechanism of whatever the proxy routes to.
+    The transport says nothing about the caching mechanism of whatever the
+    proxy routes to.
     """
     base = dict(
         provider="litellm_proxy",
@@ -96,9 +85,8 @@ class TestOpenAIWireEmitsMarkersWhenDeclared:
         assert markers[0]["type"] == "text"
 
     def test_the_marker_ends_the_stable_segment_not_the_volatile_turn(self):
-        """Volatility ordering (prompt-caching-policy §3.1): a breakpoint ends
-        a STABLE segment. One on the per-turn content caches nothing and burns
-        one of four slots."""
+        """A breakpoint ends a STABLE segment. One on the per-turn content caches
+        nothing and burns one of four slots."""
         fake = FakeOpenAI([_openai_resp("ok")])
         _client(_edge_spec(supports_prompt_caching=True), fake).complete(
             system="STATIC PREFIX", user_content="volatile turn"
@@ -141,9 +129,8 @@ class TestNoMarkersWhenNotDeclared:
         assert "cache_system" in result.dropped_params
 
     def test_no_declared_mechanism_emits_none_and_records_the_strip(self):
-        """M4. A model declaring neither mechanism is treated as uncached by
-        every consumer — the fail-safe direction for correctness and the
-        fail-LOUD direction for cost (prompt-caching-policy §2 rule 2)."""
+        """A model declaring neither mechanism is treated as uncached by every
+        consumer: safe for correctness, and visible in the cost."""
         fake = FakeOpenAI([_openai_resp("ok")])
         result = _client(_edge_spec(supports_prompt_caching=False), fake).complete(
             system="STATIC PREFIX", user_content="turn", cache_system=True
@@ -268,13 +255,9 @@ class TestNoTransportBranchDecidesEmission:
 
 
 class TestRouterCarriesTheCapabilityOntoTheSpec:
-    """The gate is only as good as what reaches it.
-
-    ``_route_to_spec`` dropped BOTH caching flags on the floor: the resolve
-    contract has carried ``supports_prompt_caching`` and
-    ``automatic_prefix_caching`` since PR69 made them primary-derived, and the
-    adapter read neither. So every router-resolved spec arrived at the client
-    declaring no mechanism at all.
+    """The gate is only as good as what reaches it: ``_route_to_spec`` must carry
+    both caching flags of the resolve contract, ``supports_prompt_caching`` and
+    ``automatic_prefix_caching``, into the spec.
     """
 
     @pytest.mark.parametrize("group", ["low", "med", "high", "ultra"])

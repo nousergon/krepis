@@ -73,7 +73,7 @@ def _run_generator(repo: Path, *args: str) -> subprocess.CompletedProcess:
 def test_default_generation_survives_an_invalid_uncommitted_edit(
     repo_with_dirty_registry,
 ):
-    """THE regression. Pre-fix this exits 1 on a ScannerError."""
+    """The generator never parses the uncommitted bytes, so no ScannerError."""
     result = _run_generator(repo_with_dirty_registry)
     assert result.returncode == 0, (
         "default generation must consume the committed blob and ignore the "

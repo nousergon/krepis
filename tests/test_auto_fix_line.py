@@ -1,8 +1,6 @@
-"""Every Telegram alert carries an ``Auto-fix:`` line (Brian, 2026-10-23).
+"""Every Telegram alert carries an ``Auto-fix:`` line.
 
-Rule: nous-ergon-ops observability-policy.md § Notification — auto-fix line.
-The transport guarantees the line, so a sender cannot leave it out; these
-tests are the guard that keeps it that way.
+The transport guarantees the line, so a sender cannot leave it out.
 """
 
 from __future__ import annotations
@@ -163,7 +161,7 @@ class TestPublish:
         assert tg_text.endswith(tg.DEFAULT_AUTO_FIX)
 
     def test_info_has_no_footer(self, publish_env):
-        """Brian 2026-11-04: boilerplate under a report is noise."""
+        """A report carries no boilerplate lines."""
         sns_text, tg_text = _publish(message="report", source="x", severity="info")
         assert tg_text == "[INFO] x: report"
         assert sns_text == "[INFO] x: report"
@@ -214,7 +212,7 @@ class TestPublish:
 
 
 class TestBriefWithDetailsUrl:
-    """Brian, 2026-11-04: Telegram gets 2-3 sentences plus a console link."""
+    """Telegram gets 2-3 sentences plus a console link."""
 
     LONG = (
         "Budget at 112% of the month. AWS is the driver. Spend jumped on 11-03. "
