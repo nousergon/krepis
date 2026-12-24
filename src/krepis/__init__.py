@@ -12,4 +12,9 @@ rendering, structured-output tool spec, batch custom_id codec, and the
 judge-model pin/re-anchor registry).
 """
 
-__version__ = "0.59.250"
+from importlib import metadata as _metadata
+
+try:
+    __version__ = _metadata.version("krepis")
+except _metadata.PackageNotFoundError:  # the source tree on the path, without an installed package
+    __version__ = "0.0.0"
