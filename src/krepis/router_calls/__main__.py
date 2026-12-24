@@ -1,7 +1,8 @@
 """Copy the router's calls into our table. Install the agent-slot-host extra.
 
-With clear_after_days it then deletes older calls from the router's, if our table holds them. Each run publishes a check record with its cadence, so a failed or stopped timer turns red.
-Exit status: 0 when our table holds every call that the router does, else 2.
+With clear_after_days it then deletes older calls from the router's table, if ours holds them.
+Each run publishes a check record with its cadence, so a failed or stopped timer turns red.
+Exit status: 0 when our table holds every call that the router does and no deletion failed, else 2.
 """
 from __future__ import annotations
 
