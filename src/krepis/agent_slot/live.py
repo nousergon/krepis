@@ -1,7 +1,6 @@
 """Podman and systemd adapter for health-gated promotion of the pinned, signed agent image."""
 from __future__ import annotations
 
-import hashlib
 import os
 import pwd
 import re
@@ -16,7 +15,7 @@ from typing import cast
 
 from krepis.strict_config import json_document
 
-from . import context, network, secret_files, slot, swap
+from . import context, job, network, secret_files, slot, swap
 from . import image as signed
 from .image import Release, present
 from .settings import ImagePin, Settings
@@ -235,13 +234,20 @@ class BoxRuntime:
         self.health_path = Path(cast(str, config["health_path"]))
         jobs = cast(dict[str, object], object_file(self.health_path).get("jobs") or {})
         self.failed_before = int(cast(int, jobs.get("failed") or 0))
-        config.update(context_path=f"{slot.ROLE_DIR}/CONTEXT.md",
-                      context_sha256=hashlib.sha256((role / "CONTEXT.md").read_bytes()).hexdigest())
-        policies = role / "pinned-policies.md"
-        if policies.is_file():
-            config.update(policy_context_path=f"{slot.ROLE_DIR}/pinned-policies.md",
-                          policy_context_sha256=hashlib.sha256(policies.read_bytes()).hexdigest())
+        try:
+            config = slot.pin_role(config, role)
+        except ValueError as error:
+            raise swap.Refused(str(error)) from None
         swap.atomic_json(image_dir / "config.json", config)
+        timers = image_dir / "jobs"
+        if timers.exists():
+            shutil.rmtree(timers)
+        timers.mkdir()
+        for name, calendar in manifest.jobs.items():
+            # Checked here, before the live unit stops: activation's `enable` would refuse it after.
+            if refusal := job.calendar_refusal(self.run, calendar):
+                raise swap.Refused(refusal)
+            atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, calendar))
         # The bind-mounted config has no secrets. The mapped user must be able to read it.
         (image_dir / "config.json").chmod(0o644)
         caps = _checked(self.run, ["systemctl", "show", self.deployment.unit,
@@ -275,6 +281,15 @@ class BoxRuntime:
             unit = source.read_text()
         except FileNotFoundError:
             raise swap.UnitMissing(f"no unit file {source.name} for {release or 'the retained bundle'}") from None
+        # The retained bundle has no jobs; a release's timers are those it staged.
+        timers = {} if release is None else {
+            path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
+        installed = Path(self.deployment.job_timer_dir)
+        stale = sorted(path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers)
+        if stale:
+            _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in stale)])
+        for path in stale:
+            path.unlink()
         _checked(self.run, ["systemctl", "stop", self.deployment.unit], timeout=30)
         if release is None:
             atomic_text(Path(self.deployment.bundle_unit), unit)
@@ -282,8 +297,12 @@ class BoxRuntime:
         else:
             atomic_text(Path(self.deployment.quadlet_path), unit)
             Path(self.deployment.bundle_unit).unlink(missing_ok=True)
+        for name, text in timers.items():
+            atomic_text(installed / name, text)
         _checked(self.run, ["systemctl", "daemon-reload"])
         self._start()
+        if timers:
+            _checked(self.run, ["systemctl", "enable", "--now", *sorted(timers)])
 
     def _start(self) -> None:
         # daemon-reload can unload the stopped unit. ResetFailedUnit deliberately

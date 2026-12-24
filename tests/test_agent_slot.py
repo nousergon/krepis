@@ -1005,3 +1005,145 @@ def test_proc_unmask_reaches_the_bench_and_the_live_unit_and_admits_only_podmans
         git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", bad)
         with pytest.raises(ValueError, match="proc_unmask"):
             slot.slot_manifest(repo, git(repo, "rev-parse", "HEAD"), AGENT, settings.layout)
+
+
+#: `systemd-analyze calendar --iterations=8 'Mon..Fri 13:00 UTC'` under TZ=UTC, as systemd 255 prints it.
+ANALYZED = ("  Original form: Mon..Fri 13:00 UTC\nNormalized form: Mon..Fri *-*-* 13:00:00 UTC\n"
+            "    Next elapse: Thu 2026-12-24 13:00:00 UTC\n       From now: 11h left\n"
+            + "".join(f"   Iteration #{n}: Mon 2027-01-{n:02d} 13:00:00 UTC\n       From now: {n} days left\n"
+                      for n in range(2, 9)))
+
+
+def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_release(
+        candidate, tmp_path, settings, deployment, monkeypatch):
+    """A job's prompt is a release input (bench and live), its config entry points at it by hash, and
+    its timer is installed with the release and removed when another release, or the bundle, runs."""
+    from types import SimpleNamespace
+
+    repo, _ = candidate
+    files = {"prompts/report.md": "Write the report.",
+             "images/assistant/settings.json": json.dumps({"health_path": "/run/example/health.json",
+                                                           "jobs": {"report": {"channel": "C1"}}}),
+             "images/assistant/agent.yaml": (
+                 "name: assistant\nimage: {}\n"
+                 "slot:\n  config: images/assistant/settings.json\n  prompts:\n"
+                 "  - {case: hello, kind: talk, text: Hello}\n"
+                 "live:\n  jobs:\n    report: {prompt: prompts/report.md, calendar: 'Mon..Fri 13:00 UTC'}\n")}
+    for rel, body in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(body)
+    git(repo, "add", ".")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "job")
+    sha = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", settings.ref, sha)
+    release = image.Release(id=git(repo, "rev-parse", f"{sha}:{settings.config_folder}"), pin=PIN, role=ROLE)
+    timers = tmp_path / "systemd"
+    timers.mkdir()
+    (timers / "agent-job-assistant@retired.timer").write_text("[Timer]\n")
+    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
+    Path(deployment.generator).touch()
+    Path(deployment.bundle_unit).write_text("[Service]\nExecStart=/usr/bin/python3\n")
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    monkeypatch.setattr(live, "ensure_image", lambda *args, **kwargs: None)
+    monkeypatch.setattr(live, "backup_state", lambda *args: None)
+    monkeypatch.setattr(live.signed, "ensure_spec", lambda *args, **kwargs: {})
+    calls = []
+
+    def run(argv, *, timeout):
+        calls.append(argv)
+        if "systemd-analyze" in argv:
+            return subprocess.CompletedProcess(argv, 0, ANALYZED, "")
+        output = "MemoryMax=268435456\nTasksMax=40" if argv[-1] == "--property=MemoryMax,TasksMax" else ""
+        return subprocess.CompletedProcess(argv, 1 if "is-failed" in argv else 0, output, "")
+
+    root = Path(deployment.root)
+    root.mkdir()
+    runtime = live.BoxRuntime(root, repo, agent=AGENT, settings=settings, deployment=deployment, run=run)
+    staged = context.stage(repo, sha, AGENT, tmp_path / "reference", settings.layout, role=ROLE, digest=DIGEST)
+    record = {"ops_sha": sha, "image": PIN.reference, "image_digest": DIGEST,
+              "inputs_sha256": staged["agent_inputs_sha256"]}
+    runtime.prepare(record, release)
+    key = "rel:" + staged["agent_inputs_sha256"]
+    folder = root / key.replace(":", "-")
+    assert (folder / "role/jobs/report.md").read_text() == "Write the report."
+    config = json.loads((folder / "config.json").read_text())
+    assert config["jobs"] == {"report": {"channel": "C1", "prompt_path": f"{slot.ROLE_DIR}/jobs/report.md",
+                                         "prompt_sha256": hashlib.sha256(b"Write the report.").hexdigest()}}
+    runtime.activate(key)
+    timer = timers / "agent-job-assistant@report.timer"
+    assert "OnCalendar=Mon..Fri 13:00 UTC\n" in timer.read_text()
+    assert not (timers / "agent-job-assistant@retired.timer").exists()
+    assert ["systemctl", "disable", "--now", "agent-job-assistant@retired.timer"] in calls
+    assert calls[-1] == ["systemctl", "enable", "--now", "agent-job-assistant@report.timer"]
+    runtime.activate(None)
+    assert not timer.exists() and calls[-1][-1] == deployment.unit
+    # The bench runs bash in its own run directory: its root filesystem is read-only.
+    bench = slot.slot_config({"bash": {"workdir": "/var/lib/agent/work", "timeout_s": 5}, "jobs": {"report": {}}},
+                             folder / "role")
+    assert bench["bash"] == {"workdir": f"{slot.SLOT_MOUNT}/work", "timeout_s": 5}
+    # A config job with no pinned prompt, or a prompt with no config job, is refused.
+    with pytest.raises(ValueError, match="config jobs must match"):
+        slot.pin_role({"jobs": {"other": {"channel": "C1"}}}, folder / "role")
+    with pytest.raises(ValueError, match="live.jobs calendar refused"):
+        context.live_jobs({"live": {"jobs": {"report": {"prompt": "p.md", "calendar": "daily\nExecStart=x"}}}})
+
+
+def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start(tmp_path, settings, deployment):
+    """No installed timer: nothing runs. A run uses the image entrypoint and the UTC date as run id; its
+    envelope's cadence reaches the timer's next start; a failed exec publishes nothing."""
+    from datetime import datetime, timezone
+
+    from krepis.agent_slot import job
+
+    now = datetime(2026, 12, 24, 13, 0, tzinfo=timezone.utc)
+    published = []
+
+    class Store:
+        def put_object(self, **kwargs):
+            published.append(json.loads(kwargs["Body"]))
+
+    def build(**kwargs):
+        return {"cadence_minutes": kwargs["cadence_minutes"], "status": kwargs["status"]}
+
+    def command_for(analyzed, exit_code=0):
+        calls = []
+
+        def command(argv, *, timeout):
+            calls.append(argv)
+            if "systemd-analyze" in argv:
+                return subprocess.CompletedProcess(argv, 0 if analyzed else 1, analyzed, "")
+            if "inspect" in argv:
+                return subprocess.CompletedProcess(argv, 0, '["node", "cli.js"]', "")
+            return subprocess.CompletedProcess(argv, exit_code, '{"outcome": "failed", "reason": "model"}\n', "")
+        return calls, command
+
+    timers = tmp_path / "systemd"
+    timers.mkdir()
+    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
+
+    def run(command):
+        return job.run(settings=settings, agent=AGENT, job="report", deployment=deployment, command=command,
+                       s3=Store(), build=build, now=now)
+
+    calls, command = command_for(ANALYZED)
+    assert run(command)[1]["reason"] == "job_timer_missing" and calls == []
+    (timers / job.timer_name(AGENT, "report")).write_text(job.timer(AGENT, "report", "Mon..Fri 13:00 UTC"))
+    next_day = ANALYZED.replace("Thu 2026-12-24", "Fri 2026-12-25")
+    calls, command = command_for(next_day, exit_code=3)
+    status, line = run(command)
+    assert (status, line["reason"], line["exit_code"], published) == (1, "job_failed", 3, [])
+    assert line["agens"] == {"outcome": "failed", "reason": "model"}
+    calls, command = command_for(next_day)
+    status, line = run(command)
+    assert status == 0 and line["run_id"] == "report-2026-12-24"
+    assert calls[0][-1] == "Mon..Fri 13:00 UTC"
+    assert calls[-1] == ["podman", "exec", deployment.container_name, "node", "cli.js", "job",
+                         "--config", deployment.config_target, "--job", "report", "--run-id", "report-2026-12-24"]
+    assert published == [{"cadence_minutes": 1440, "status": "ok"}]
+    # Release staging refuses what systemd refuses, and two starts on one UTC date (one run id).
+    assert job.calendar_refusal(command_for("")[1], "9am") == "job calendar refused by systemd"
+    twice = ANALYZED.replace("Iteration #2: Mon 2027-01-02", "Iteration #2: Thu 2026-12-24")
+    assert job.calendar_refusal(command_for(twice)[1], "x") == "job calendar starts more than once on one UTC date"
+    # A failed or killed run pages and publishes under the same check.
+    from krepis.agent_slot import failure_page
+    assert failure_page.identity(settings, {}, AGENT, "job", "report")[0] == job.check_id(AGENT, "report")
