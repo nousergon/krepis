@@ -1,4 +1,4 @@
-"""Contract tests for the single registry derivation (model-router-policy R6/R6a).
+"""Contract tests for the single registry derivation (R6/R6a).
 
 These are contract tests, not value tests: each asserts a rule the derivation
 must obey for ANY registry, using a fixture that carries the shapes which have
@@ -91,7 +91,7 @@ FIXTURE = textwrap.dedent(
         status: active
         openrouter_provider_pinning:
           order: [anthropic]
-      # R25/R26-conformant shape (alpha-engine-config-I6286): OpenRouter
+      # R25/R26-conformant shape: OpenRouter
       # reached via the egress proxy, not a direct route. Pinning must still
       # apply — it is keyed on the actual upstream, not on `route` alone.
       - id: openrouter-pinned-via-proxy
@@ -133,10 +133,9 @@ def test_both_excluded_statuses_are_filtered_not_just_deprecated(registry):
     """`unavailable` is excluded alongside `deprecated`.
 
     The forked derivations disagreed on exactly this: the proxy generator
-    excluded both, the in-process router excluded neither. Measured against the
-    live registry 2026-08-12, that made five `unavailable` deployments
-    reachable in-process — an R4 violation on one path only, which is the
-    failure R6 predicts.
+    excluded both, the in-process router excluded neither. That made every
+    `unavailable` deployment reachable in-process — an R4 violation on one
+    path only, which is the failure R6 predicts.
     """
     live = registry.live_models
     assert "dead-deprecated" not in live
@@ -176,8 +175,8 @@ def test_route_decides_the_prefix_not_the_provider(registry):
     """provider: anthropic + route: openrouter must NOT double the prefix.
 
     Branching on provider produced `anthropic/anthropic/claude-opus-5` — a
-    doubled prefix on a model the picker offers. Caught 2026-07-29 in one
-    derivation and never carried to the other.
+    doubled prefix on a model the picker offers. Fixed in one derivation and
+    never carried to the other.
     """
     entry = registry.models["anthropic-via-openrouter"]
     assert mr.litellm_model(entry) == "openrouter/anthropic/claude-opus-5"
@@ -266,8 +265,8 @@ def test_openrouter_provider_pinning_is_ignored_off_the_openrouter_route(registr
 
 
 def test_openrouter_provider_pinning_is_injected_when_proxied_to_openrouter(registry):
-    # alpha-engine-config-I6286: route: egress_proxy with upstream_host:
-    # openrouter.ai is the R25/R26-conformant shape. Pinning must still
+    # route: egress_proxy with upstream_host: openrouter.ai is the
+    # R25/R26-conformant shape. Pinning must still
     # apply — the discriminator is the actual upstream, not `route == "openrouter"`.
     entry = registry.models["openrouter-pinned-via-proxy"]
     assert mr.extra_body(entry) == {
@@ -368,25 +367,25 @@ def test_a_registry_that_is_not_a_mapping_raises(tmp_path):
 def test_router_does_not_parse_the_registry_itself():
     """`krepis.router` renders; it must not load YAML.
 
-    The fleet-wide half of this check lives in alpha-engine-config, which is
-    the only repo that can see both producers. This half keeps krepis honest
+    The fleet-wide half of this check lives in a repository that can see both
+    producers; this one cannot. This half keeps krepis honest
     about its own module boundary.
     """
     source = (Path(mr.__file__).parent / "router.py").read_text()
     assert "safe_load" not in source, (
         "krepis.router parses YAML again — the derivation belongs in "
-        "krepis.model_registry (model-router-policy R6)"
+        "krepis.model_registry (R6)"
     )
 
 
-# ── entry_reachable_from (R28) — the public predicate, alpha-engine-config-I10349 ──
+# ── entry_reachable_from (R28) — the public predicate ────────────────────
 
 
 class TestEntryReachableFromIsPublic:
     """`entry_reachable_from` is the single implementation of R28.
 
-    Public since `alpha-engine-config-I10349` so a second package (crucible's
-    `registry_preflight`) can import it by name instead of reaching for the
+    Public so a second package's preflight check can import it by name instead
+    of reaching for the
     private `krepis.router._entry_reachable_from`, or worse, re-deriving the
     rule. `krepis.router._entry_reachable_from` stays as a thin alias for
     existing in-module callers; its own tests (`test_router.py`) cover the
@@ -404,11 +403,11 @@ class TestEntryReachableFromIsPublic:
     def test_missing_field_is_unreachable_from_everywhere(self, caplog):
         """An absent declaration is not permission (R20, fail closed).
 
-        The load-bearing case: on 2026-08-03 a stale, hand-published S3 copy
+        The load-bearing case: a stale, hand-published S3 copy
         of the registry had no `reachable_from` on the `ultra` chain, and a
         permissive reading of that silence served `glm-5.2` at openrouter.ai
         from a Lambda, DLP-unscanned, while logging a healthy route
-        (alpha-engine-config-I6183, model-router-policy R26).
+        (R26).
         """
         entry = {"id": "legacy-row"}
         with caplog.at_level("ERROR"):
