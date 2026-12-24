@@ -47,7 +47,7 @@ import json as _json
 import logging as _logging
 import random as _random
 import time as _time
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Protocol, TypedDict, cast
 
 _DEFAULT_LOGGER = _logging.getLogger(__name__)
 
@@ -146,6 +146,21 @@ class InvokeResult:
         )
 
 
+class _Stream(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _InvokeResponse(TypedDict, total=False):
+    StatusCode: int
+    FunctionError: str
+    ExecutedVersion: str
+    Payload: _Stream
+
+
+class _LambdaClient(Protocol):
+    def invoke(self, *, FunctionName: str, Payload: bytes | str) -> _InvokeResponse: ...
+
+
 def invoke_lambda_with_retry(
     function_name: str,
     payload: "bytes | str",
@@ -155,7 +170,7 @@ def invoke_lambda_with_retry(
     backoff_base: float = _DEFAULT_BACKOFF_BASE,
     backoff_cap: float = _DEFAULT_BACKOFF_CAP,
     retryable_codes: Iterable[str] = DEFAULT_RETRYABLE_INVOKE_CODES,
-    client=None,
+    client: _LambdaClient | None = None,
     logger: "_logging.Logger | None" = None,
     label: str = "",
     sleep: Callable[[float], None] = _time.sleep,
@@ -189,7 +204,7 @@ def invoke_lambda_with_retry(
             from krepis.aws_region import resolve_region
 
             region = resolve_region()
-        client = boto3.client("lambda", region_name=region)
+        client = cast("_LambdaClient", boto3.client("lambda", region_name=region))  # pyright: ignore[reportUnknownMemberType]
     from botocore.exceptions import ClientError
 
     last_code = last_msg = ""
