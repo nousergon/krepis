@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,7 +36,10 @@ def router(monkeypatch):
         # One database for every pytest worker: a test waits here until the one before it has closed.
         conn.cursor().execute("SELECT pg_advisory_lock(1)")
         conn.cursor().execute("""
-            DROP SCHEMA IF EXISTS calls CASCADE; DROP TABLE IF EXISTS "LiteLLM_SpendLogs";
+            DROP SCHEMA IF EXISTS calls CASCADE; DROP TABLE IF EXISTS "LiteLLM_SpendLogs", "LiteLLM_SpendLogToolIndex",
+                "LiteLLM_SpendLogGuardrailIndex";
+            CREATE TABLE "LiteLLM_SpendLogToolIndex" (request_id text, tool_name text, PRIMARY KEY (request_id, tool_name));
+            CREATE TABLE "LiteLLM_SpendLogGuardrailIndex" (request_id text, guardrail_id text, PRIMARY KEY (request_id, guardrail_id));
             CREATE TABLE "LiteLLM_SpendLogs" (request_id text PRIMARY KEY, call_type text NOT NULL,
                 spend double precision NOT NULL, total_tokens int NOT NULL, prompt_tokens int NOT NULL,
                 completion_tokens int NOT NULL, "startTime" timestamp(3) NOT NULL, "endTime" timestamp(3) NOT NULL,
@@ -57,10 +61,10 @@ def serve(conn, request_id, kind="served", *, at=DAY, row=None, **metadata):
 def run(router, monkeypatch, tmp_path):
     """Run the command; its exit status and the one check record's error and summary."""
     path = tmp_path / "config.yaml"
-    path.write_text("router_calls: {region: region-1, source_dsn_parameter: example-router, dsn_parameter: example-store, "
-                    "table: calls.call}")
 
-    def once():
+    def once(**settings):
+        path.write_text(json.dumps({"router_calls": {"region": "region-1", "source_dsn_parameter": "example-router",
+                                                     "dsn_parameter": "example-store", "table": "calls.call", **settings}}))
         records = []
         monkeypatch.setattr(cli, "report", lambda _id, _label, error, summary, _cadence: records.append((error, summary)) or True)
         code = cli.main(["--config", str(path)])
@@ -103,6 +107,14 @@ def test_the_routers_purge_removes_our_calls_or_fails_the_check(router, run):
     assert ours(router) == [("new",), ("old",)]
 
 
+def lose(conn, request_id):
+    """Our table silently refuses this call."""
+    conn.cursor().execute(f"""
+        CREATE FUNCTION calls.lose() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+        CREATE TRIGGER lose BEFORE INSERT ON calls.call FOR EACH ROW WHEN (NEW.request_id = '{request_id}')
+            EXECUTE FUNCTION calls.lose()""")
+
+
 def test_a_call_that_reuses_the_id_of_a_cleared_one_is_never_sent(router, run):
     serve(router, "a", at=DAY - timedelta(days=8))
     run()
@@ -115,15 +127,14 @@ def test_a_call_that_reuses_the_id_of_a_cleared_one_is_never_sent(router, run):
 def test_a_call_that_the_insert_lost_leaves_the_check_healthy(router, run):
     serve(router, "a")
     run()
-    router.cursor().execute("""
-        CREATE FUNCTION calls.lose() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
-        CREATE TRIGGER lose BEFORE INSERT ON calls.call FOR EACH ROW WHEN (NEW.request_id = 'b') EXECUTE FUNCTION calls.lose()""")
+    lose(router, "b")
     serve(router, "b", at=DAY - timedelta(days=1))
     serve(router, "c")
     code, error, summary = run()
     assert (code, error) == (2, summary)
-    assert summary == ("1 call(s) missing from our table, the first of 2026-03-08; sent 1; calls of the last closed days, "
-                       "the router's and ours: 2026-03-08 1 and 0, 2026-03-09 2 and 2")
+    assert re.sub(r"[0-9]{3,} hours", "N hours", summary) == (
+        "1 call(s) missing from our table, the oldest from N hours ago; sent 1; calls of the last closed days, "
+        "the router's and ours: 2026-03-08 1 and 0, 2026-03-09 2 and 2")
 
 
 @pytest.mark.parametrize("sql", ['DELETE FROM "LiteLLM_SpendLogs"', 'DROP TABLE "LiteLLM_SpendLogs"'])
@@ -172,3 +183,117 @@ def test_text_that_a_caller_wrote_where_a_number_belongs_stops_the_copy_or_reach
     code, error, summary = run()
     assert (code, error, len(ours(router))) == (0, None, len(FIXTURE["caller_text"]))
     assert '"step": "sync"' in caplog.text and "SENTINEL" not in "".join([summary, caplog.text, *capsys.readouterr()])
+
+
+def ago(**since):
+    return (datetime.now(UTC) - timedelta(**since)).replace(tzinfo=None)
+
+
+def left(conn, table="LiteLLM_SpendLogs"):
+    cursor = conn.cursor()
+    cursor.execute(f'SELECT request_id FROM "{table}" ORDER BY request_id')
+    return "".join(name for name, in cursor.fetchall())
+
+
+def test_clearing_deletes_a_call_that_is_young_or_that_our_table_lacks(router, run):
+    serve(router, "a", at=ago(days=7, minutes=5))
+    serve(router, "b", at=ago(days=6, hours=23))
+    assert run()[0] == 0 and left(router) == "ab"  # Without the setting nothing is old enough.
+    lose(router, "c")
+    serve(router, "c", at=ago(days=30))
+    for table, column in (("Tool", "tool_name"), ("Guardrail", "guardrail_id")):
+        router.cursor().execute(f'INSERT INTO "LiteLLM_SpendLog{table}Index" (request_id, {column}) VALUES (\'a\', \'x\'), (\'b\', \'x\')')
+    code, error, _ = run(clear_after_days=7)
+    assert code == 2 and error.startswith("1 call(s) missing from our table, the oldest from 720 hours ago; ")
+    assert [left(router, f"LiteLLM_SpendLog{table}") for table in ("s", "ToolIndex", "GuardrailIndex")] == ["bc", "b", "b"]
+    assert ours(router) == [("a",), ("b",)]
+
+
+def test_clearing_deletes_a_later_call_that_took_the_id_of_a_cleared_one(router, run, monkeypatch):
+    serve(router, "a", at=DAY - timedelta(days=9))
+    run()
+    router.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"')
+    real = cli.clear
+
+    def replaced(*args):  # Another run clears the call, and LiteLLM stores a new one under its id.
+        router.cursor().execute('DELETE FROM "LiteLLM_SpendLogs"')
+        serve(router, "a", at=DAY - timedelta(days=7, hours=20))
+        router.cursor().execute("INSERT INTO \"LiteLLM_SpendLogToolIndex\" VALUES ('a', 'tool')")
+        real(*args)
+
+    serve(router, "a", at=DAY - timedelta(days=8))
+    serve(router, "now")
+    monkeypatch.setattr(cli, "clear", replaced)
+    assert run(clear_after_days=7)[0] == 0
+    cursor = router.cursor()
+    cursor.execute('SELECT "startTime" FROM "LiteLLM_SpendLogs" JOIN "LiteLLM_SpendLogToolIndex" USING (request_id)')
+    assert cursor.fetchall() == [(DAY - timedelta(days=7, hours=20),)]
+
+
+def test_a_run_killed_before_or_while_it_clears_loses_a_call(router, run, monkeypatch):
+    monkeypatch.setattr(sync_module, "CLEAR_BATCH", 1)
+    for name in "abc":
+        serve(router, name)
+    real, batches = cli.clear, []
+
+    def killed(source, calls, run_id):
+        class Dying:
+            def fetchall(self):
+                return [(1,)]
+
+            def execute(self, sql, params):
+                batches.append(params)
+                if len(batches) == 2:
+                    raise KeyboardInterrupt
+                source.cursor().execute(sql, params)
+
+        real(type("Source", (), {"cursor": lambda _: Dying()})(), calls, run_id)
+
+    monkeypatch.setattr(cli, "clear", killed)
+    with pytest.raises(KeyboardInterrupt):
+        run(clear_after_days=7)
+    assert (left(router), ours(router)) == ("bc", [("a",), ("b",), ("c",)])
+    monkeypatch.setattr(cli, "clear", real)
+    serve(router, "d", at=ago(days=1))
+    assert run(clear_after_days=7)[0] == 0
+    assert (left(router), len(ours(router))) == ("d", 4)
+
+
+def test_a_first_clean_up_of_a_large_table_never_ends_or_takes_more_than_its_share(router, run, monkeypatch, caplog):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(sync_module, "BATCH", 2)
+    monkeypatch.setattr(sync_module, "CLEAR_LIMIT", 3)
+    for day, name in enumerate("abcde"):
+        serve(router, name, at=DAY + timedelta(days=day))
+    serve(router, "f", at=ago(days=1))
+    assert [(run(clear_after_days=7)[0], left(router)) for _ in range(3)] == [(0, "def"), (0, "f"), (0, "f")]
+    assert [json.loads(m)["cleared"] for m in caplog.messages if '"step": "clear"' in m] == [3, 2]
+
+
+def test_a_refused_clean_up_leaves_the_check_healthy(router, run):
+    serve(router, "a")
+    router.cursor().execute('DROP TABLE "LiteLLM_SpendLogToolIndex"')
+    code, error, _ = run(clear_after_days=7)
+    assert code == 2 and error.startswith("clearing the router's table failed: UndefinedTable at sync.py:")
+    assert "SQLSTATE 42P01; sent 1; " in error and left(router) == "a"
+
+
+LOCAL = "postgresql://example@localhost/example?host=/run/example-db"
+
+
+def test_a_local_router_database_is_read_through_the_secret_store(router, run, monkeypatch):
+    addresses, connect = [], cli.connect_store
+    monkeypatch.setattr(cli, "connect_dsn", lambda dsn, **_: addresses.append(dsn) or connect())
+    serve(router, "a")
+    assert run(source_dsn_parameter=None, source_dsn=LOCAL)[0] == 0
+    assert addresses == [LOCAL]
+
+
+@pytest.mark.parametrize("settings", [
+    {"source_dsn_parameter": None}, {"source_dsn": LOCAL},
+    {"source_dsn_parameter": None, "source_dsn": LOCAL.replace("@", ":SECRET@")},
+    {"clear_after_days": 0}, {"clear_after_days": -1}])
+def test_a_config_that_names_no_or_two_routers_a_password_or_no_age_is_accepted(router, run, settings):
+    serve(router, "a")
+    code, error, _ = run(**settings)
+    assert code == 2 and error.startswith("config refused: ") and "SECRET" not in error and left(router) == "a"

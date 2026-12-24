@@ -156,6 +156,27 @@ cards:
     output_per_1m: 1.20
     cache_read_per_1m: 0.006
     cache_create_per_1m: 0.30
+  # ── DeepInfra ─────────────────────────────────────────────────────────
+  # Sources: the model pages, https://deepinfra.com/<model_name>. Writes to its cache have
+  # no extra charge. The date is the day of reading; the pages give none.
+  - model_name: deepseek-ai/DeepSeek-V4.1-Flash-1214
+    effective_from: 2026-12-24
+    input_per_1m: 0.098
+    output_per_1m: 0.294
+    cache_read_per_1m: 0.0029
+    cache_create_per_1m: 0.098
+  - model_name: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    effective_from: 2026-12-22   # a promotion, half of the list price
+    input_per_1m: 0.098
+    output_per_1m: 0.294
+    cache_read_per_1m: 0.003
+    cache_create_per_1m: 0.098
+  - model_name: deepseek-ai/DeepSeek-V4-Pro-0813
+    effective_from: 2026-12-24
+    input_per_1m: 1.30
+    output_per_1m: 2.60
+    cache_read_per_1m: 0.10
+    cache_create_per_1m: 1.30
   # ── Moonshot, direct ──────────────────────────────────────────────────
   - model_name: kimi-k3
     effective_from: 2026-07-26
