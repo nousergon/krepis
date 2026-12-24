@@ -52,7 +52,6 @@ write it, and would log a failure on every flush.
 from __future__ import annotations
 
 import atexit
-import functools
 import gzip
 import json
 import logging
@@ -64,6 +63,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from krepis import s3_surface
+from krepis._process_default import ProcessDefaultSink
 from krepis._sink_identity import new_writer_id
 from krepis.cost_sink import resolve_run_id
 from krepis.llm_trace import EXTENSION_NAMESPACE, TraceBlob
@@ -113,10 +113,6 @@ MAX_RETAINED_MULTIPLE = 10
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.\-]")
 
 TraceSinkCallable = Callable[[Dict[str, Any], Mapping[str, TraceBlob]], None]
-
-_DEFAULT_SINK: "Optional[S3JsonlTraceSink]" = None
-_DEFAULT_SINK_KEY: "Optional[Tuple[str, str, str, str]]" = None
-_DEFAULT_SINK_LOCK = threading.Lock()
 
 
 class TraceSinkConfigError(ValueError):
@@ -532,7 +528,70 @@ class S3JsonlTraceSink:
 # ── process-default sink ──────────────────────────────────────────────
 
 
-def default_trace_sink_from_env(*, s3_client: Any = None) -> "Optional[S3JsonlTraceSink]":
+class _TraceDefaultSink(ProcessDefaultSink["S3JsonlTraceSink"]):
+    """The process-default trace sink, on the machinery cost_sink shares."""
+
+    def _counters(self, sink: "S3JsonlTraceSink") -> str:
+        """The trace sink's counters, named the way its own log line has."""
+        return (
+            f"flush_errors={sink.flush_errors}, "
+            f"blob_errors={sink.blob_errors}, "
+            f"rows_dropped={sink.rows_dropped}"
+        )
+
+
+def _trace_sink_config_message(present: str, missing: str) -> str:
+    """The message :exc:`TraceSinkConfigError` carries when the env is half-set."""
+    return (
+        f"{present} is set but {missing} is not. The default trace sink "
+        f"needs both; a half-configured environment would trace nothing "
+        f"while looking exactly like one that was never configured. Set "
+        f"{missing}, or unset {present} to disable tracing deliberately."
+    )
+
+
+def _build_trace_sink(
+    s3_client: "Optional[object]", status_name: Optional[str]
+) -> "Callable[[str, str], S3JsonlTraceSink]":
+    """The builder :class:`_TraceDefaultSink` calls when its key changes.
+
+    ``status_name`` joins the memo key at the call site, so a builder is only
+    reached for a configuration it matches. The client is carried by the
+    caller of :func:`default_trace_sink_from_env`; the first configured call
+    in a process fixes it, as it did before the extraction.
+    """
+
+    def build(bucket: str, prefix: str) -> "S3JsonlTraceSink":
+        run_id = resolve_run_id()
+        sink = S3JsonlTraceSink(
+            bucket=bucket,
+            prefix=prefix,
+            run_id=run_id,
+            s3_client=s3_client,
+            register_atexit=True,
+            status_name=status_name,
+        )
+        logger.info(
+            "trace sink: process default active -> s3://%s/%s (run_id=%s)",
+            bucket, prefix, run_id,
+        )
+        return sink
+
+    return build
+
+
+_DEFAULT = _TraceDefaultSink(
+    name="trace sink",
+    logger=logger,
+    bucket_var=BUCKET_ENV_VAR,
+    prefix_var=PREFIX_ENV_VAR,
+    exc_type=TraceSinkConfigError,
+    exc_message=_trace_sink_config_message,
+    build=_build_trace_sink(None, None),
+)
+
+
+def default_trace_sink_from_env(*, s3_client: "Optional[object]" = None) -> "Optional[S3JsonlTraceSink]":
     """Return the process-scoped default trace sink, or ``None``.
 
     Reads :data:`BUCKET_ENV_VAR` and :data:`PREFIX_ENV_VAR`, and the optional
@@ -541,39 +600,17 @@ def default_trace_sink_from_env(*, s3_client: Any = None) -> "Optional[S3JsonlTr
     every :class:`krepis.llm.LLMClient` built in it. Exactly one set raises
     :exc:`TraceSinkConfigError` at client construction, before any spend.
     """
-    bucket = os.environ.get(BUCKET_ENV_VAR, "").strip()
-    prefix = os.environ.get(PREFIX_ENV_VAR, "").strip()
-    if not bucket and not prefix:
-        return None
-    if not bucket or not prefix:
-        missing = BUCKET_ENV_VAR if not bucket else PREFIX_ENV_VAR
-        present = PREFIX_ENV_VAR if not bucket else BUCKET_ENV_VAR
-        raise TraceSinkConfigError(
-            f"{present} is set but {missing} is not. The default trace sink "
-            f"needs both; a half-configured environment would trace nothing "
-            f"while looking exactly like one that was never configured. Set "
-            f"{missing}, or unset {present} to disable tracing deliberately."
-        )
     status_name = os.environ.get(STATUS_ENV_VAR, "").strip() or None
-    key = (bucket, prefix, os.environ.get("KREPIS_RUN_ID", "").strip(), status_name or "")
-    global _DEFAULT_SINK, _DEFAULT_SINK_KEY
-    with _DEFAULT_SINK_LOCK:
-        if _DEFAULT_SINK is None or _DEFAULT_SINK_KEY != key:
-            run_id = resolve_run_id()
-            _DEFAULT_SINK = S3JsonlTraceSink(
-                bucket=bucket,
-                prefix=prefix,
-                run_id=run_id,
-                s3_client=s3_client,
-                register_atexit=True,
-                status_name=status_name,
-            )
-            _DEFAULT_SINK_KEY = key
-            logger.info(
-                "trace sink: process default active -> s3://%s/%s (run_id=%s)",
-                bucket, prefix, run_id,
-            )
-        return _DEFAULT_SINK
+    _DEFAULT.use_builder(_build_trace_sink(s3_client, status_name))
+    # The declared run id, NOT the resolved one, for the reason
+    # krepis.cost_sink.default_sink_from_env gives: a fresh random id per call
+    # would rebuild the sink — and its buffer — per client.
+    sink = _DEFAULT.for_key(
+        (os.environ.get("KREPIS_RUN_ID", "").strip(), status_name or "")
+    )
+    if sink is None:
+        return None
+    return sink
 
 
 def flush_default_trace_sink() -> int:
@@ -584,44 +621,16 @@ def flush_default_trace_sink() -> int:
     frozen Lambda container never runs ``atexit``. Returns 0 when no default
     sink is configured; never raises.
     """
-    with _DEFAULT_SINK_LOCK:
-        sink = _DEFAULT_SINK
-    if sink is None:
-        return 0
-    return sink.flush()
+    return _DEFAULT.flush()
 
 
 def flush_traces_on_exit(func: Callable[..., Any]) -> Callable[..., Any]:
     """Decorator: flush the process-default trace sink when ``func`` returns,
     including on the exception path. The Lambda-handler form of
     :func:`flush_default_trace_sink`; never raises."""
-
-    @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return func(*args, **kwargs)
-        finally:
-            try:
-                with _DEFAULT_SINK_LOCK:
-                    sink = _DEFAULT_SINK
-                if sink is None:
-                    logger.debug("trace sink: no process-default sink configured")
-                else:
-                    n = sink.flush()
-                    logger.info(
-                        "trace sink: flushed %d row object(s) on handler exit "
-                        "(flush_errors=%d, blob_errors=%d, rows_dropped=%d)",
-                        n, sink.flush_errors, sink.blob_errors, sink.rows_dropped,
-                    )
-            except Exception:  # noqa: BLE001 — telemetry never fails the work
-                logger.exception("trace sink: flush on handler exit failed")
-
-    return wrapper
+    return _DEFAULT.flush_on_exit(func)
 
 
 def reset_default_trace_sink_for_tests() -> None:
     """Drop the memoized process default. Tests only."""
-    global _DEFAULT_SINK, _DEFAULT_SINK_KEY
-    with _DEFAULT_SINK_LOCK:
-        _DEFAULT_SINK = None
-        _DEFAULT_SINK_KEY = None
+    _DEFAULT.reset()
