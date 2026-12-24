@@ -1,49 +1,18 @@
-"""
-Per-key SSM-backed secret fetcher for Alpha Engine modules.
-
-This module is the consolidation point for secret resolution across all six
-alpha-engine repos. Before this, each repo duplicated some variant of the
-``ssm_secrets.py`` bulk-load-into-os.environ pattern (alpha-engine-data has
-the canonical one). Going forward, callers do::
+"""Fetch one secret from the SSM parameter store, with the environment as fallback.
 
     from krepis.secrets import get_secret
 
-    api_key = get_secret("ANTHROPIC_API_KEY")              # required → raises if absent
-    opt_key = get_secret("DEBUG_TRACE_KEY", required=False)  # optional → returns None
+    api_key = get_secret("ANTHROPIC_API_KEY")                # raises if absent
+    opt_key = get_secret("DEBUG_TRACE_KEY", required=False)  # None if absent
 
-**Resolution order** (first hit wins):
+Order: the per-process cache, SSM under :data:`SSM_PREFIX`, ``os.environ``,
+``default``. ``ALPHA_ENGINE_SECRETS_SOURCE`` changes it: ``env`` never asks SSM, and
+``ssm`` never reads the environment.
 
-1. Per-process cache (populated on first read; thread-safe).
-2. ``ALPHA_ENGINE_SECRETS_SOURCE`` env-var toggle:
-
-   - ``env`` → ``os.environ[name]`` only (local-dev escape hatch — never hit SSM)
-   - ``ssm`` → SSM only (production strictness — no silent env fallback)
-   - unset / ``auto`` / anything else → SSM first, ``os.environ`` fallback
-
-3. SSM at ``/alpha-engine/{name}`` (under :data:`SSM_PREFIX`).
-4. ``os.environ[name]`` (the fallback in ``auto`` mode).
-5. ``default`` arg if provided.
-6. :exc:`SecretNotFoundError` if ``required=True``; else ``None``.
-
-**Caching design.** Per-process dict keyed on secret name. The SSM round-trip
-happens at most once per name per process; subsequent calls hit the dict.
-Lambda cold-starts pay the round-trip once; warm invocations reuse the cache.
-:func:`clear_cache` is exposed for tests.
-
-**SSM-unavailable latch.** If an SSM call fails in a way that says SSM itself
-is unusable here (no boto3, no credentials, network/endpoint error), latch
-``_ssm_unavailable = True`` and skip SSM for the rest of the process. Avoids
-repeated multi-second timeouts in local dev. Reset via :func:`clear_cache` if a
-test needs to re-probe SSM.
-
-Errors that answer a question about ONE parameter -- ``ParameterNotFound``,
-``AccessDeniedException`` -- do NOT latch. On a least-privilege role "denied"
-is the normal answer for any parameter outside the grant, so latching on it
-turns one optional secret into a process-wide outage of every other one.
-
-**Migration arc**: ``alpha-engine-config/private-docs/ROADMAP.md`` line ~2780
-(Deprecate ``.env`` entirely). Plan doc:
-``alpha-engine-docs/private/env-to-ssm-260512.md``.
+When SSM itself cannot be used (no boto3, no credentials, no network), the process
+stops asking it, so that local work does not wait for repeated timeouts. A missing or
+denied parameter does not do that: a role with few permissions is denied most
+parameters, and the others must still resolve.
 """
 
 from __future__ import annotations
@@ -57,9 +26,7 @@ logger = logging.getLogger(__name__)
 
 SSM_PREFIX: Final[str] = "/alpha-engine/"
 
-#: ClientError codes that answer a question about ONE parameter and say nothing
-#: about whether SSM is reachable. They must never latch (see
-#: :func:`_fetch_from_ssm`).
+#: Error codes that say something about one parameter and not about SSM.
 _PER_PARAMETER_MISS_CODES: Final[frozenset[str]] = frozenset(
     {"ParameterNotFound", "AccessDeniedException", "ParameterVersionNotFound"}
 )
@@ -80,21 +47,13 @@ def get_secret(
     required: bool = True,
     default: str | None = None,
 ) -> str | None:
-    """Fetch a secret by ``name`` from SSM with environment fallback.
+    """Return the secret ``name``.
 
-    See module docstring for the full resolution order. The lookup is
-    per-process cached; the first call per process pays the SSM round-trip,
-    subsequent calls hit the in-memory dict.
-
-    :param name: Secret name (no prefix). E.g. ``"POLYGON_API_KEY"``.
-    :param required: If ``True`` (default), raise :exc:`SecretNotFoundError`
-        when the secret is absent. If ``False``, return ``default`` (or
-        ``None`` if ``default`` is unset).
-    :param default: Value to return if the secret is absent and
-        ``required=False``. Ignored when ``required=True``.
-    :raises SecretNotFoundError: When ``required=True`` and the secret is
-        absent from cache, SSM, and ``os.environ``.
-    :raises ValueError: When ``name`` is empty or contains a forward slash.
+    :param name: Name without the prefix, for example ``"POLYGON_API_KEY"``.
+    :param required: Raise when the secret is absent and there is no ``default``.
+    :param default: Returned when the secret is absent, also with ``required``.
+    :raises SecretNotFoundError: The secret is required and absent.
+    :raises ValueError: ``name`` is empty or contains a slash.
     """
     if not name:
         raise ValueError("secret name must be non-empty")
@@ -140,11 +99,7 @@ def get_secret(
 
 
 def clear_cache() -> None:
-    """Clear the per-process cache and re-arm SSM probing.
-
-    Mostly for tests — production code should not need to call this. Resets
-    both the secret cache and the ``_ssm_unavailable`` latch.
-    """
+    """Clear the cache and let the next lookup ask SSM again. For tests."""
     global _ssm_unavailable
     with _cache_lock:
         _cache.clear()
@@ -152,7 +107,7 @@ def clear_cache() -> None:
 
 
 def _fetch_from_ssm(name: str) -> str | None:
-    """Single-key SSM read. Returns ``None`` on miss or unavailability."""
+    """Read one parameter; ``None`` if it is absent or SSM cannot be used."""
     global _ssm_unavailable
     if _ssm_unavailable:
         return None
@@ -178,22 +133,7 @@ def _fetch_from_ssm(name: str) -> str | None:
     except ClientError as e:
         code = e.response.get("Error", {}).get("Code", "")
         if code in _PER_PARAMETER_MISS_CODES:
-            # Per-PARAMETER answers, not statements about SSM's availability.
-            # Falling through to env without latching is what lets the other
-            # secrets in this process still resolve.
-            #
-            # `AccessDeniedException` belongs here for the same reason
-            # `ParameterNotFound` does, and it matters more: on a
-            # least-privilege instance role, "denied" is the NORMAL answer for
-            # any parameter outside the grant, and the first optional secret a
-            # process happens to ask for is usually one of them. Latching on it
-            # disabled SSM for every later read in the process — measured
-            # 2026-08-16 on the canary-replay box, where an optional
-            # `FMP_API_KEY` read latched at import and the router consumer
-            # credential requested seconds later silently resolved to nothing.
-            # The route stayed `litellm_proxy` and reported healthy; the edge
-            # answered 401, which reads as a broken credential rather than as a
-            # credential that was never read (alpha-engine-config-I7448).
+            # Do not stop asking SSM: the other secrets can still resolve.
             logger.debug("SSM miss for %s (%s)", name, code)
             return None
         logger.warning(

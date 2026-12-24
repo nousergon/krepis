@@ -1,29 +1,10 @@
-"""
-Shared S3-marker-backed dedup substrate.
+"""At most one effect per key and time window, by a marker object in S3.
 
-Extracted from :mod:`krepis.alerts` (v0.24.0) when :mod:`krepis.email_sender`
-became the second consumer of the identical "at most one effect per key per
-window" pattern (config#2291) — per the ``~/Development/CLAUDE.md`` SOTA
-rule (lift to lib when >=2 consumers exist), this now lives once and both
-``alerts.publish`` and ``email_sender.send_email`` call it. Each caller owns
-its own marker *prefix* (``alerts.publish`` uses ``_alerts/_dedup``;
-``email_sender.send_email`` uses ``_email/_dedup``) so the two dedup
-namespaces never collide even though the underlying mechanism, S3 bucket,
-and marker JSON shape are shared.
+Used for alerts and email. Each caller passes its own marker prefix, so that their
+markers never collide.
 
-**Mechanism.** ``check_marker`` reads
-``s3://{bucket}/{marker_prefix}/{sha1(dedup_key)[:16]}.json``; if it exists
-and is within ``dedup_window_min`` minutes (``None`` = forever), the caller
-should skip its effect. After a successful fresh effect, ``write_marker``
-persists (read-modify-write) an incremented ``publish_count`` — the field
-name is generic ("count of effects gated by this marker"), not specific to
-alerts or email.
-
-**Failure behavior.** Fail-safe throughout: any S3/boto3 error, including a
-corrupt/unparseable marker, resolves to "no marker" (i.e. the caller
-proceeds with its effect) rather than silently suppressing it. An extra
-alert/email is preferable to a dropped one because the marker bucket was
-transiently unreachable.
+Every function here fails open unless its docstring says otherwise: when S3 cannot be
+read, the caller goes ahead, because a duplicate message is better than a lost one.
 """
 
 from __future__ import annotations
@@ -61,10 +42,7 @@ class _S3MarkerClient(Protocol):
 
 DEFAULT_DEDUP_BUCKET: Final[str] = "alpha-engine-research"
 
-#: Declared S3 surface (``krepis.s3_surface``, alpha-engine-config-I8156).
-#: The marker prefix is a REQUIRED keyword of every entry point here
-#: (``marker_prefix=``); this module never chooses a namespace of its own, so
-#: the grant obligation belongs to whichever consumer picks the prefix.
+#: This module never chooses a prefix, so the caller needs the S3 grant.
 S3_SURFACE = (
     s3_surface.caller_supplied(
         "every entry point takes marker_prefix= from the caller; this module "
@@ -74,11 +52,9 @@ S3_SURFACE = (
 
 
 def marker_key(dedup_key: str, *, marker_prefix: str) -> str:
-    """Stable S3 key for a dedup_key marker under ``marker_prefix``.
+    """Return the S3 key of the marker for ``dedup_key``.
 
-    Hashes the dedup_key so the on-disk path is opaque + bounded length.
-    The original dedup_key is preserved inside the marker JSON body for
-    debugging.
+    The key is hashed; the marker's content has the original.
     """
     digest = hashlib.sha1(dedup_key.encode("utf-8")).hexdigest()[:16]
     return f"{marker_prefix}/{digest}.json"
@@ -90,19 +66,10 @@ def check_marker(
     *,
     dedup_window_min: int | None,
 ) -> tuple[bool, str]:
-    """Check whether a recent effect for this marker key is still in window.
+    """Return ``(within_window, reason)`` for a marker.
 
-    Returns ``(within_window, reason)``. ``within_window=True`` means the
-    caller should skip its effect (already done within the window);
-    ``False`` means proceed.
-
-    Fail-safe: any S3 error other than NoSuchKey returns
-    ``(False, "<error description>")`` so the caller proceeds. An extra
-    effect (alert / email) is preferable to silently dropping a real one
-    because the marker bucket was unreachable.
-
-    ``dedup_window_min=None`` means "forever" — any existing marker
-    suppresses subsequent effects indefinitely.
+    True means that the effect already happened within the window, so skip it. A
+    window of ``None`` never ends. An S3 error returns False.
     """
     try:
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
@@ -160,12 +127,10 @@ def write_marker(
     dedup_key: str,
     message_preview: str,
 ) -> None:
-    """Persist (or refresh) the dedup marker after a successful effect.
+    """Write or refresh the marker after a successful effect.
 
-    Read-modify-write: increments ``publish_count`` if the marker already
-    exists, otherwise starts a fresh marker. Best-effort — any failure is
-    logged at WARNING and swallowed (worst case: one duplicate effect next
-    time within the window).
+    Counts the effects in ``publish_count``. Never raises; a failure is logged
+    and can lead to one duplicate.
     """
     try:
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
@@ -224,11 +189,13 @@ def claim_marker(
     dedup_window_min: int = 0,
     state: bool | None = None,
 ) -> tuple[bool, str]:
-    """Atomically claim a new window or a change in boolean episode state.
+    """Claim a window, or a change of a boolean state, atomically.
 
-    With state, a missing marker means False and the marker has no expiry.
-    Storage errors propagate in state mode so callers cannot announce a
-    transition they did not claim. Window-mode callers retain fail-open behavior.
+    Returns ``(claimed, reason)``; only one of several callers gets True.
+
+    With ``state``, a missing marker means False and the marker does not expire.
+    Errors then raise, so that no caller announces a change that it did not claim.
+    Without ``state``, an error returns True.
     """
     claimed, reason, _ = _claim_marker(
         bucket, key, dedup_key=dedup_key, dedup_window_min=dedup_window_min, state=state,
@@ -239,11 +206,11 @@ def claim_marker(
 def claim_chat_marker(
     bucket: str, key: str, *, dedup_key: str, dedup_window_min: int,
 ) -> tuple[bool, str, Callable[[bool], None] | None]:
-    """Claim a chat receipt before sending and settle it with the send outcome.
+    """Claim a chat message before it is sent.
 
-    A confirmed send starts the cooldown. A failed send releases the claim
-    with a conditional overwrite. The lease also expires if its owner
-    crashes or cannot settle the receipt.
+    Returns ``(claimed, reason, settle)``. Call ``settle(sent)``, if it is not
+    None, with the outcome: True starts the window, False releases the claim. A
+    claim that is never settled expires after five minutes.
     """
     return _claim_marker(
         bucket, key, dedup_key=dedup_key, dedup_window_min=dedup_window_min,

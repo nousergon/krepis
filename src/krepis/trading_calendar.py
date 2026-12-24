@@ -1,32 +1,17 @@
-"""
-trading_calendar.py — NYSE trading day check with holiday awareness.
+"""NYSE trading days, holidays and session times, without dependencies.
 
-Lightweight implementation that doesn't require exchange_calendars or
-pandas_market_calendars. Maintains a static list of NYSE holidays through
-``NYSE_CALENDAR_COVERS_THROUGH`` (see below), reconciled in CI against
-``exchange_calendars`` (a dev-only dependency — never installed at runtime)
-by ``tests/test_trading_calendar_reconciliation.py``.
+The holiday and early-close tables are static and cover
+``NYSE_CALENDAR_COVERS_FROM`` to ``NYSE_CALENDAR_COVERS_THROUGH``. A test compares
+them with ``exchange_calendars``, which is a development dependency only: it would
+bring numpy and pandas to every user of this package.
 
-Deliberate departure from the reference implementations (alpha-engine-config-
-I9998): a full swap to ``exchange_calendars``/``pandas_market_calendars``
-is the strictly-correct answer and was rejected here because it pulls
-numpy/pandas transitively onto every consumer of this library, including
-Lambdas that install krepis for unrelated primitives (SSM secrets, alert
-transport, cost telemetry). The CI reconciliation check gives the
-correctness property — divergence from the authoritative calendar fails
-the build — without the runtime dependency. If the dependency becomes
-acceptable at the consumer tier, prefer the swap and delete this table.
+Command line::
 
-Usage:
-    python trading_calendar.py              # check today
-    python trading_calendar.py 2026-04-03   # check specific date
+    python trading_calendar.py              # today
+    python trading_calendar.py 2026-04-03   # a given date
 
-Exit codes:
-    Always exits 0 — Step Function checks stdout markers, not exit code.
-
-Stdout markers:
-    "TRADING DAY"  = NYSE is open (proceed with pipeline)
-    "MARKET_CLOSED" = weekend or holiday (skip pipeline)
+Prints ``TRADING DAY`` or ``MARKET_CLOSED`` and exits 0 in both cases, so read the
+text and not the exit code.
 """
 
 from __future__ import annotations
@@ -35,17 +20,10 @@ import sys
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-# NYSE observed holidays through NYSE_CALENDAR_COVERS_THROUGH (below).
 # Source: https://www.nyse.com/markets/hours-calendars
-# Updated annually — add new years as they're published. Kept honest by
-# tests/test_trading_calendar_reconciliation.py, which fails CI on any
-# divergence from exchange_calendars for the declared range (I9998) — this
-# comment alone did not catch the table missing 2025-01-09, below.
+# After a change run tests/test_trading_calendar_reconciliation.py.
 NYSE_HOLIDAYS: set[date] = {
-    # Years before 2025 carry no per-holiday comment: they were generated
-    # from exchange_calendars by the same reconciliation this table is
-    # checked against, and a hand-written label on a generated row is a
-    # second source that can disagree with the date beside it.
+    # The years before 2025 are generated from exchange_calendars.
     # 2016
     date(2016, 1, 1),
     date(2016, 1, 18),
@@ -229,76 +207,33 @@ NYSE_HOLIDAYS: set[date] = {
     date(2032, 12, 24),  # Christmas (observed, Dec 25 is Saturday)
 }
 
-# Last calendar date this module has verified holiday + early-close data
-# for. `is_trading_day` (and everything built on it) RAISES past this date
-# rather than silently treating every weekday as a trading day — the
-# degrade-unsafe failure measured in alpha-engine-config-I9998 (the table
-# ran out at 2030-12-25 and every weekday after, including Christmas,
-# read as a trading day with no assertion, no expiry check, no log line).
-# Bump this (with the holiday + early-close tables) when the calendar is
-# next extended — never past what has actually been verified.
+# Last date with checked holiday and early-close data. Extend it together with both
+# tables: without data, every weekday would read as a trading day.
 NYSE_CALENDAR_COVERS_THROUGH: date = date(2032, 12, 31)
 
 
-# FIRST calendar date this module has verified holiday + early-close data
-# for. `is_trading_day` RAISES below it for the same reason it raises above
-# `NYSE_CALENDAR_COVERS_THROUGH`: with no data, every weekday reads as a
-# trading day, and the guard was written on the future edge only
-# (alpha-engine-config-I10127). Measured 2026-09-07: `is_trading_day` said
-# True for 2024-09-02 (Labor Day), 2024-07-04, 2024-11-28 and 2024-12-25,
-# and a `crucible data.heal` backfill of the 2024-08-07..2025-01-21 window
-# failed on the first of them — the panel correctly carried no rows for a
-# closed market on a day the calendar called a session.
-#
-# The table now starts here rather than at 2025 because the price history
-# every historical run reads begins in 2016, so a session the store can
-# hold is a session this calendar must be able to resolve. Extend the
-# tables and this constant together, never one alone.
+# First date with checked holiday and early-close data. Extend it together with both
+# tables.
 NYSE_CALENDAR_COVERS_FROM: date = date(2016, 1, 1)
 
 
 class TradingCalendarRangeError(ValueError):
-    """Raised when a date falls outside the verified calendar range.
-
-    Base of the two edge-specific errors below. Catch this to mean "the
-    table cannot answer for this date"; catch a subclass when the two
-    edges need different remediation, which they do — one is extended
-    forwards and the other backwards.
-    """
+    """The date is outside the range that the tables cover."""
 
 
 class TradingCalendarExpiredError(TradingCalendarRangeError):
-    """Raised when a date falls past the verified calendar range.
-
-    Distinct from plain ``ValueError`` so a caller that wants to catch
-    this specific condition (e.g. to page for a calendar-table refresh)
-    doesn't have to pattern-match an error string.
-    """
+    """The date is after ``NYSE_CALENDAR_COVERS_THROUGH``."""
 
 
 class TradingCalendarPrecedesCoverageError(TradingCalendarRangeError):
-    """Raised when a date falls before the verified calendar range.
-
-    The mirror of :class:`TradingCalendarExpiredError`, and a DIFFERENT
-    remediation: the table is extended backwards, and until it is, every
-    weekday in the uncovered range would otherwise read as a trading day
-    — including Christmas. A distinct type so a caller that pages for a
-    forward refresh does not silently absorb a historical run asking
-    about a range nobody has verified.
-    """
+    """The date is before ``NYSE_CALENDAR_COVERS_FROM``."""
 
 
 def is_trading_day(d: date | None = None) -> bool:
-    """Return True if the given date is an NYSE trading day.
+    """Return True if ``d`` (default: today) is an NYSE trading day.
 
-    Raises :class:`TradingCalendarExpiredError` for any ``d`` past
-    :data:`NYSE_CALENDAR_COVERS_THROUGH`, and
-    :class:`TradingCalendarPrecedesCoverageError` for any ``d`` before
-    :data:`NYSE_CALENDAR_COVERS_FROM` — outside either edge the table has no
-    holiday or early-close data, and silently answering ``True`` for every
-    such weekday (including Christmas) is the unsafe direction for a
-    function every artifact key is built on. Both edges raise; the guard
-    covered only the future one until alpha-engine-config-I10127.
+    Raises :class:`TradingCalendarRangeError` for a date that the tables do not
+    cover. Every function of this module that asks for a trading day does the same.
     """
     if d is None:
         d = date.today()
@@ -347,13 +282,10 @@ def previous_trading_day(d: date | None = None) -> date:
 
 
 def add_trading_days(start: date, n: int) -> date:
-    """Add ``n`` NYSE trading days to ``start`` (n >= 0).
+    """Return the date ``n`` trading days after ``start``.
 
-    Skips weekends + NYSE holidays. ``add_trading_days(d, 0) == d``
-    (no rounding to a trading day if ``d`` itself is not one — only
-    the forward steps land on trading days).
-
-    Use ``subtract_trading_days`` for negative offsets.
+    ``n`` = 0 returns ``start``, also when it is not a trading day. Raises
+    ``ValueError`` for a negative ``n``.
     """
     if n < 0:
         raise ValueError(f"add_trading_days requires n >= 0, got {n}")
@@ -364,7 +296,10 @@ def add_trading_days(start: date, n: int) -> date:
 
 
 def subtract_trading_days(start: date, n: int) -> date:
-    """Subtract ``n`` NYSE trading days from ``start`` (n >= 0)."""
+    """Return the date ``n`` trading days before ``start``.
+
+    Raises ``ValueError`` for a negative ``n``.
+    """
     if n < 0:
         raise ValueError(f"subtract_trading_days requires n >= 0, got {n}")
     current = start
@@ -374,13 +309,9 @@ def subtract_trading_days(start: date, n: int) -> date:
 
 
 def count_trading_days(start: date, end: date) -> int:
-    """Count NYSE trading days strictly between ``start`` and ``end``.
+    """Count the trading days in ``(start, end]``; 0 when ``end <= start``.
 
-    Half-open interval ``(start, end]`` — same convention as
-    ``add_trading_days``: ``count_trading_days(d, add_trading_days(d, n)) == n``
-    for any ``n >= 0`` and ``d`` (whether or not ``d`` is a trading day).
-
-    Returns 0 when ``end <= start``.
+    ``count_trading_days(d, add_trading_days(d, n)) == n`` for every ``n >= 0``.
     """
     if end <= start:
         return 0
@@ -393,16 +324,8 @@ def count_trading_days(start: date, end: date) -> int:
     return total
 
 
-# Sessions that close early (1 PM ET) rather than the regular 4 PM close —
-# the day after Thanksgiving, Christmas Eve when it is itself a trading
-# day (it is a full NYSE_HOLIDAYS closure, not an early close, in the
-# years the observed Christmas holiday falls on it — 2027 and 2032
-# below), and the day before Independence Day when July 4 falls
-# midweek (Tue-Fri) so July 3 is itself a trading day. Reconciled
-# against exchange_calendars in CI alongside NYSE_HOLIDAYS (I9998) —
-# the July-3rd early closes below were found BY that reconciliation
-# script, not composed by hand; do not hand-add a new one without
-# re-running it.
+# Sessions that close at 1 PM ET. Do not add a date by hand without running
+# tests/test_trading_calendar_reconciliation.py.
 NYSE_EARLY_CLOSES: set[date] = {
     # 2016
     date(2016, 11, 25),  # close 13:00:00
@@ -437,11 +360,9 @@ NYSE_EARLY_CLOSES: set[date] = {
     date(2026, 11, 27),  # day after Thanksgiving
     date(2026, 12, 24),  # Christmas Eve
     date(2027, 11, 26),  # day after Thanksgiving
-    # 2027-12-24 is the observed Christmas holiday (12/25 is a Saturday) —
-    # a full closure, not an early close.
+    # 2027-12-24 is a full closure (observed Christmas).
     date(2028, 7, 3),    # day before Independence Day (July 4 is Tuesday)
     date(2028, 11, 24),  # day after Thanksgiving
-    # 2028-12-24 is a Sunday — not a trading day at all.
     date(2029, 7, 3),    # day before Independence Day (July 4 is Wednesday)
     date(2029, 11, 23),  # day after Thanksgiving
     date(2029, 12, 24),  # Christmas Eve
@@ -452,32 +373,19 @@ NYSE_EARLY_CLOSES: set[date] = {
     date(2031, 11, 28),  # day after Thanksgiving
     date(2031, 12, 24),  # Christmas Eve
     date(2032, 11, 26),  # day after Thanksgiving
-    # 2032-12-24 is the observed Christmas holiday (12/25 is a Saturday) —
-    # a full closure, not an early close. 2032 July 4 is a Sunday
-    # (observed Monday July 5) so July 3 (Saturday) is not a trading day.
+    # 2032-12-24 is a full closure (observed Christmas).
 }
 
-# NYSE regular-session close. Consumers that need the ACTUAL close on a
-# given day (last_closed_trading_day) must read session_close_et(d)
-# instead — this constant alone does not know about early closes.
+# Regular session. Use session_close_et(d) for the real close of a given day.
 _NYSE_CLOSE_ET = time(16, 0)
 _EARLY_CLOSE_ET = time(13, 0)
 _NYSE_TZ = ZoneInfo("America/New_York")
 
-# NYSE regular-session open. Paired with ``_NYSE_CLOSE_ET`` above so the
-# session window has exactly one definition in the fleet.
 _NYSE_OPEN_ET = time(9, 30)
 
 
 def session_close_et(d: date) -> time:
-    """Return the actual NYSE close time for session ``d``.
-
-    ``time(13, 0)`` on a day in :data:`NYSE_EARLY_CLOSES`, else the
-    regular ``time(16, 0)`` close. This is the close :func:`last_closed_trading_day`
-    must use — that function answers "has this session actually closed",
-    and answering it with the regular close on an early-close day reports
-    a session as still-open for three hours after it settled (I9998 §3).
-    """
+    """Return the close of session ``d`` in ET: 13:00 on an early-close day, else 16:00."""
     return _EARLY_CLOSE_ET if d in NYSE_EARLY_CLOSES else _NYSE_CLOSE_ET
 
 
@@ -487,45 +395,17 @@ def is_market_hours(
     open_et: time | None = None,
     close_et: time | None = None,
 ) -> bool:
-    """Return True iff ``now`` falls inside a live NYSE regular session.
+    """Return True if ``now`` is inside a regular NYSE session.
 
-    The session is the half-open interval ``[09:30, 16:00)`` ET on a
-    trading day — open-inclusive, close-EXCLUSIVE. The exclusive close is
-    load-bearing, not a detail: the post-close chain (daemon shutdown ->
-    ``ne-postclose-trading-pipeline``) fires *at* 16:00:0x ET, and a
-    close-inclusive boundary would classify the legitimate settlement run
-    as in-session. It matches ``session_date``'s partition, whose
-    ``(close(S-1), close(S)]`` convention puts the close instant itself in
-    the closing session rather than the next one.
+    The session is ``[09:30, 16:00)`` ET on a trading day. The close itself is
+    outside, because post-close jobs start at 16:00.
 
-    Lifted here from ``crucible-executor/executor/market_hours.py``
-    (alpha-engine-config-I7111), which carried a second hand-maintained
-    copy of :data:`NYSE_HOLIDAYS`. This module already owns the NYSE
-    calendar and the close constant, so the session predicate belongs
-    beside them: one holiday table, one session window, one definition of
-    "the market is open". Reachable as
-    ``nousergon_lib.trading_calendar.is_market_hours`` — that module is an
-    alias for this one.
+    Early closes are not considered: on such a day the function returns True
+    until 16:00. This is the safe side for a caller that must not act during a
+    session. :func:`last_closed_trading_day` uses the real close.
 
-    Deliberately answers only "is the regular session live" and
-    deliberately does NOT consult :func:`session_close_et` /
-    :data:`NYSE_EARLY_CLOSES`: early-close sessions (the day after
-    Thanksgiving, Christmas Eve) close at 13:00 ET and are reported as
-    open until 16:00 here; that is the conservative direction for every
-    caller this serves — a caller refusing to act in-session refuses for
-    three extra hours rather than acting inside a session it thought had
-    ended. :func:`last_closed_trading_day` is the opposite case (the
-    knowledge axis, not the action axis) and DOES use the actual close —
-    see its docstring.
-
-    Args:
-        now: naive (assumed NYSE-local) or tz-aware datetime; defaults to
-            the current moment in NYSE time.
-        open_et / close_et: session-window overrides, for callers that
-            pin a different close (``crucible-executor`` exposes them as
-            ``MARKET_CLOSE_HOUR`` / ``MARKET_CLOSE_MINUTE``). Read per
-            call, never captured at import — a window baked in at process
-            start is a deploy artifact rather than a configuration.
+    ``now`` defaults to the current time; a naive value is taken as New York
+    time. ``open_et`` and ``close_et`` replace the limits of the session.
     """
     if now is None:
         now = datetime.now(_NYSE_TZ)
@@ -543,38 +423,26 @@ def is_market_hours(
 def session_date(
     now: datetime | None = None, *, strict: bool = False
 ) -> date:
-    """Return the NYSE session a moment belongs to (event-time axis).
+    """Return the NYSE session that an event at ``now`` belongs to.
 
-    Partitions time by session closes: session S owns the interval
-    ``(close(S-1), close(S)]`` in ET. This is the *trade-date* axis — the
-    session a fill, NAV mark, or account snapshot physically belongs to —
-    and is deliberately distinct from ``last_closed_trading_day`` (the
-    *knowledge/as-of* axis: the newest fully-closed session whose data a
-    computation may use). During a live session the two differ by exactly
-    one session; conflating them is the off-by-one that mis-joined the EOD
-    reconcile (config#1610, 2026-07-02).
+    Session S owns the interval from the close of the session before it
+    (exclusive) to its own close (inclusive), in ET. This is the trade date of a
+    fill or an account snapshot. It is not :func:`last_closed_trading_day`, which
+    is the newest session with complete data; during a session the two differ by
+    one session.
 
-      - Monday 9 AM ET     → Mon (pre-open: the upcoming session)
-      - Monday 1 PM ET     → Mon (intraday)
-      - Monday 4:00 PM ET  → Mon (at the close, inclusive)
-      - Monday 4:05 PM ET  → Tue (post-close events print next session)
-      - Saturday           → Mon (next session)
-      - Fri 2026-07-03 (holiday) → Mon 2026-07-06
+    - Monday 9 AM or 1 PM ET: Monday
+    - Monday 4:00 PM ET: Monday
+    - Monday 4:05 PM ET: Tuesday
+    - Saturday, or a holiday: the next session
 
-    Session-scoped processes (the intraday daemon) should resolve this
-    ONCE at startup and freeze it — the frozen value stays correct through
-    the close, and freezing prevents a post-close shutdown path from
-    drifting onto the next session.
+    The close is always 16:00, also on an early-close day. A process that works
+    for one session should call this once at its start and keep the value, because
+    the result changes at the close.
 
-    Args:
-        now: naive (assumed NYSE-local) or tz-aware datetime; defaults to
-            the current moment in NYSE time.
-        strict: when True, raise ``ValueError`` unless ``now`` falls on the
-            returned session's own calendar day at-or-before the close —
-            i.e. fail loud instead of silently attributing a weekend,
-            holiday, or post-close start to the next session. Session-
-            scoped processes that must never start outside their own
-            session (the daemon) pass ``strict=True``.
+    ``now`` defaults to the current time; a naive value is taken as New York
+    time. With ``strict``, raises ``ValueError`` when ``now`` is not on the
+    session's own day at or before the close.
     """
     if now is None:
         now = datetime.now(_NYSE_TZ)
@@ -598,13 +466,10 @@ def session_date(
 
 
 def assert_within_session(ts: datetime, session: date | str) -> None:
-    """Fail-loud content-vs-key check: ``ts`` must belong to ``session``.
+    """Raise ``ValueError`` if ``ts`` does not belong to ``session``.
 
-    Writers of session-keyed event artifacts (trade log, nav_series,
-    snapshots) call this before persisting, so an event timestamped in a
-    different session than its label raises at write time instead of
-    silently mis-keying — the write-time guard that would have caught the
-    daemon's D-1 mislabeling (config#1610) on day one.
+    Call it before you write an event under a session key. ``session`` is a date
+    or an ISO string.
     """
     if isinstance(session, str):
         session = date.fromisoformat(session)
@@ -619,32 +484,15 @@ def assert_within_session(ts: datetime, session: date | str) -> None:
 
 
 def last_closed_trading_day(now: datetime | None = None) -> date:
-    """Return the most recent NYSE trading day whose session has actually closed.
+    """Return the newest NYSE trading day whose session has closed at ``now``.
 
-    Unified "last closed trading day" semantic for data consumers in
-    both pre-open and post-close contexts:
+    - Monday 9 AM ET: Friday
+    - Monday 4:30 PM ET: Monday
+    - Sunday: Friday
 
-      - Monday 9 AM ET    → Fri (Monday's session has not closed yet)
-      - Monday 4:30 PM ET → Mon (Monday's session has closed)
-      - Sunday 10 AM ET   → Fri (nothing has closed since Fri)
-      - Tue after MLK Day → Fri before MLK Day (MLK is not a trading day)
-
-    Morning consumers naturally land on the prior trading day (market
-    hasn't closed yet); EOD consumers naturally land on the same day
-    (market has closed). Both consumers ask the same question and get
-    the correct answer without knowing which context they're in.
-
-    Accepts either a naive datetime (assumed in NYSE local time) or a
-    timezone-aware datetime (converted to NYSE time for comparison).
-    Defaults to now in NYSE time.
-
-    Reads the actual close via :func:`session_close_et` (unlike
-    :func:`is_market_hours`, which deliberately pins the regular 16:00
-    close for every day) — this is the knowledge axis: a postclose
-    consumer running at 14:00 ET on an early-close day must see today's
-    session as already closed, not two hours from closing
-    (alpha-engine-config-I9998 §3; measured: previously returned the
-    PRIOR session at 14:00 ET on an early-close day).
+    Uses the real close, so on an early-close day the session counts as closed
+    from 13:00 ET. ``now`` defaults to the current time; a naive value is taken
+    as New York time.
     """
     if now is None:
         now = datetime.now(_NYSE_TZ)
@@ -677,6 +525,5 @@ if __name__ == "__main__":
         reason = "weekend" if check_date.weekday() > 4 else "NYSE holiday"
         nxt = next_trading_day(check_date)
         print(f"{check_date} ({day_name}): MARKET_CLOSED ({reason}) — next trading day: {nxt}")
-        # Exit 0 so SSM reports Success — Step Function checks stdout marker
-        # instead of exit code to distinguish holidays from script crashes.
+        # Callers read the printed text, so that exit codes other than 0 mean a crash.
         sys.exit(0)

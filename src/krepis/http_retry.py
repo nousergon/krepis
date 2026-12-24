@@ -1,39 +1,10 @@
-"""Bounded-backoff HTTP retry primitive — the transient external-API
-resilience chokepoint (L4499).
+"""Retries with limited exponential backoff and jitter.
 
-Consolidates the backoff + full-jitter + ``Retry-After`` + api-key-scrub
-retry idiom that was mirrored across four alpha-engine-data sites:
-
-  * ``collectors/daily_closes.py::_fred_get_with_retry``     (L4480)
-  * ``polygon_client.py::_get`` / ``_backoff``               (L4496)
-  * ``preflight.py::_reachability_get``                      (L4494)
-  * ``collectors/daily_closes_fred_repair.py::_fetch_fred_range``
-
-Each had its own copy of "exponential backoff + full jitter, honor
-``Retry-After``, retry the transient class, scrub the api-key from the
-error before logging/raising, then fail loud." This module is the single
-source of truth for that policy so the four callsites stop drifting.
-
-Two layers are exported:
-
-  * :func:`request_with_retry` — the full GET-with-retry for the plain
-    callsites (FRED fetch, preflight probe, FRED repair). Returns the final
-    ``requests.Response``; the caller still owns status interpretation
-    (``raise_for_status`` / special-casing a 403), so genuinely different
-    consumers compose it without a leaky mega-config.
-  * :func:`backoff_delay` + :func:`scrub_api_keys` — the low-level pieces for
-    a consumer with bespoke control flow (the rate-limited ``polygon_client``
-    keeps its own loop + 403 handling + JSON parse + rate limiter, but shares
-    the delay math and the scrubber).
-  * :func:`call_with_retry` — the generic callable loop for gRPC / boto /
-    subprocess and other non-HTTP consumers. Shares :func:`backoff_delay` and
-    ships :func:`is_transient_google_error` / :func:`is_transient_boto_error`
-    classifiers for the common provider surfaces.
-
-Design note (anti-over-engineering): this is deliberately NOT a
-pluggable-everything HTTP framework. It captures the one invariant the four
-sites share; consumers whose semantics diverge (polygon's 403 + rate limiter)
-reuse the primitives rather than being forced through a generic loop.
+- :func:`request_with_retry`: one HTTP request.
+- :func:`call_with_retry`: any callable, with :func:`is_transient_google_error` and
+  :func:`is_transient_boto_error` as ready-made tests.
+- :func:`backoff_delay` and :func:`scrub_api_keys`: the parts, for a caller with its own
+  loop.
 """
 
 from __future__ import annotations
@@ -51,40 +22,25 @@ _DEFAULT_LOGGER = _logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
-# Transient HTTP status class: 429 (rate limit) + the retryable 5xx. A 4xx
-# other than 429 is a deterministic client error — retrying it is pointless,
-# so it is NOT in the default set and is returned to the caller as-is.
+# Other 4xx codes are the caller's error, and a retry cannot help.
 DEFAULT_TRANSIENT_STATUS: "frozenset[int]" = frozenset({429, 500, 502, 503, 504})
 
-# Mask FRED ``api_key=`` (snake) and polygon ``apiKey=`` (camel) querystring
-# VALUES — both leak via ``requests`` exception ``str()`` (the effective URL)
-# and via hand-built error strings. Mirrors the per-repo scrubbers this module
-# replaces; complements ``krepis.logging.SecretsRedactingFilter``
-# (which catches token-shaped secrets, not query-param api keys).
+# ``requests`` puts the whole URL into its exceptions, and with it these parameters.
 _API_KEY_RE = re.compile(r"(?:api_key|apiKey)=[^&\s]+")
 
 
 def scrub_api_keys(msg: object) -> str:
-    """Mask ``api_key=...`` / ``apiKey=...`` querystring values in a string.
-
-    Preserves the key NAME (so logs still show *which* param) and the value
-    delimiter, replacing only the secret value with ``***``. Idempotent.
-    """
+    """Replace the values of ``api_key=`` and ``apiKey=`` with ``***``."""
     return _API_KEY_RE.sub(lambda m: m.group(0).split("=", 1)[0] + "=***", str(msg))
 
 
 class HttpRetryError(RuntimeError):
-    """Raised when all attempts are exhausted on a transient NETWORK error
-    (``requests.Timeout`` / ``requests.ConnectionError``) or an error in the
-    request itself.
+    """The request failed on the network after all attempts, or was invalid.
 
-    The message is api-key-scrubbed. The original error can quote a query key
-    or a header value, so it is never attached: ``__cause__`` is empty and
-    ``.last_exc`` is a stand-in. A network error's stand-in has the same
-    ``requests`` class and its text without URL queries; any other error's is a
-    ``RequestException`` naming only its class. ``.label`` / ``.attempts`` carry
-    context for callers that want to re-wrap (e.g. preflight's
-    ``RuntimeError(... unreachable ...)``).
+    The original error can quote a key, so it is never attached: ``__cause__`` is
+    empty and ``last_exc`` is a stand-in. For a network error the stand-in has the
+    same ``requests`` class and a text without URL queries; for any other error it
+    is a ``RequestException`` that names only the class.
     """
 
     def __init__(self, label: str, attempts: int, last_exc: BaseException) -> None:
@@ -126,13 +82,10 @@ def backoff_delay(
     retry_after: "str | float | None" = None,
     rng: "_random.Random | None" = None,
 ) -> float:
-    """Full-jitter exponential backoff: ``min(base*2**attempt + U(0, base), cap)``.
+    """Return a delay in seconds: ``min(base * 2**attempt + U(0, base), cap)``.
 
-    ``attempt`` is 0-indexed. Honors a server ``Retry-After`` (seconds, str or
-    float) when supplied — a numeric value replaces the exponential term (still
-    + jitter, still capped); a non-numeric ``Retry-After`` (HTTP-date form)
-    falls back to the exponential term. ``rng`` is injectable for deterministic
-    tests.
+    ``attempt`` starts at 0. A numeric ``retry_after`` replaces the exponential
+    term; an HTTP date is ignored. ``rng`` is for tests.
     """
     wait: "float | None" = None
     if retry_after is not None:
@@ -167,28 +120,20 @@ def request_with_retry(
     label: str = "",
     sleep: Callable[[float], None] = _time.sleep,
 ) -> requests.Response:
-    """``method`` ``url`` with bounded backoff + full jitter on the transient
-    class, returning the final :class:`requests.Response`.
+    """Send a request, retry transient failures and return the last response.
 
-    Retries:
-      * responses whose status is in ``transient_status`` (default 429 + 5xx),
-        honoring ``Retry-After`` when ``honor_retry_after``; and
-      * (when ``retry_network``) ``requests.Timeout`` / ``ConnectionError``.
+    Retries statuses in ``transient_status`` (honouring ``Retry-After``) and, with
+    ``retry_network``, timeouts and connection errors.
 
-    Terminal behavior:
-      * a transient-status response that survives ``max_attempts`` is
-        **returned** — the caller decides whether to ``raise_for_status`` or
-        special-case it (e.g. a 403, which is NOT in the transient set, is
-        returned immediately for the caller to convert); and
-      * an exhausted NETWORK error raises :class:`HttpRetryError` (scrubbed);
-        and
-      * a request that cannot succeed (bad URL, too many redirects, invalid
-        header) raises :class:`HttpRetryError` naming only the error's class.
+    A transient status that remains after ``max_attempts`` is returned and does
+    not raise; the caller checks the status.
 
-    ``scrub`` is applied to every error string raised. Warnings hold only
-    ``label`` as given or, without one, the URL's scheme and host. ``session``
-    lets a caller reuse a session (e.g. one carrying auth query params).
-    ``sleep`` is injectable for tests. ``max_attempts`` must be >= 1.
+    Raises :class:`HttpRetryError` for a network error that remains, and at once
+    for a request that cannot succeed (bad URL, invalid header, too many
+    redirects). Raises ``ValueError`` if ``max_attempts`` is below 1.
+
+    ``scrub`` cleans every error text. A warning holds only ``label`` or, without
+    one, the scheme and host of the URL.
     """
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
@@ -208,8 +153,7 @@ def request_with_retry(
         # Handled outside the except block so that not even __context__ holds
         # the original error.
         if failure is not None:
-            # Anything but a network error (bad URL, invalid header) is
-            # deterministic: retrying is pointless, so fail loud now.
+            # Only a network error is worth a retry.
             if last or not retry_network or not isinstance(failure, _NETWORK_ERRORS):
                 raise HttpRetryError(scrub(label), attempt + 1, failure)
             delay = backoff_delay(attempt, base=backoff_base, cap=backoff_cap)
@@ -234,22 +178,15 @@ def request_with_retry(
             continue
         return resp
 
-    # Loop exhausted on transient-status responses: return the last one for the
-    # caller to interpret (network exhaustion already raised above). resp is
-    # non-None because max_attempts >= 1 guarantees at least one assignment.
+    # A transient status remained.
     assert resp is not None
     return resp
 
 
-# ── Generic callable retry (gRPC / boto / subprocess / any transient class) ──
-#
-# Mirrors the ``request_with_retry`` / ``invoke_lambda_with_retry`` split:
-# ``backoff_delay`` is the shared math; ``call_with_retry`` is the generic loop
-# for consumers whose control flow is not a plain HTTP GET or Lambda invoke.
+# ── Retry of any callable ────────────────────────────────────────────────────
 
 
-# google.api_core gRPC exception names in the transient class. Matched by name
-# (not isinstance) so callers without the google extra installed never import it.
+# Compared by name, so that the google packages are not needed here.
 DEFAULT_TRANSIENT_GOOGLE_EXCEPTIONS: "frozenset[str]" = frozenset({
     "ServiceUnavailable",
     "InternalServerError",
@@ -258,8 +195,6 @@ DEFAULT_TRANSIENT_GOOGLE_EXCEPTIONS: "frozenset[str]" = frozenset({
     "Aborted",
 })
 
-# botocore ClientError codes in the transient class (Polly throttling, Lambda
-# throttle, generic AWS 5xx). Callers may pass a narrower ``codes`` set.
 DEFAULT_TRANSIENT_BOTO_ERROR_CODES: "frozenset[str]" = frozenset({
     "ThrottlingException",
     "TooManyRequestsException",
@@ -275,7 +210,7 @@ def is_transient_google_error(
     *,
     names: Iterable[str] = DEFAULT_TRANSIENT_GOOGLE_EXCEPTIONS,
 ) -> bool:
-    """True for ``google.api_core`` blips worth retrying (503, overload, …)."""
+    """Return True for a ``google.api_core`` error in ``names``."""
     mod = type(exc).__module__
     return mod.startswith("google.api_core") and type(exc).__name__ in frozenset(names)
 
@@ -285,7 +220,7 @@ def is_transient_boto_error(
     *,
     codes: Iterable[str] = DEFAULT_TRANSIENT_BOTO_ERROR_CODES,
 ) -> bool:
-    """True for ``botocore.exceptions.ClientError`` in the transient code class."""
+    """Return True for a botocore ``ClientError`` whose code is in ``codes``."""
     if type(exc).__name__ != "ClientError" or not type(exc).__module__.startswith("botocore"):
         return False
     # ClientError's untyped response carries the provider's nested error mapping.
@@ -306,16 +241,11 @@ def call_with_retry(
     logger: "_logging.Logger | None" = None,
     sleep: "Callable[[float], None]" = _time.sleep,
 ) -> _T:
-    """Run ``fn`` with bounded full-jitter backoff on retryable exceptions.
+    """Return ``fn()``, retrying when ``is_retryable(exc)`` is true.
 
-    Retries when ``is_retryable(exc)`` is true, up to ``max_attempts``. On
-    exhaustion the **original** exception is re-raised (preserving type and
-    cause) — same terminal contract as ``request_with_retry`` returning the
-    last 503 for the caller to interpret.
-
-    ``retry_after(exc)`` may return a server hint (seconds) that replaces the
-    exponential term in :func:`backoff_delay`, mirroring HTTP ``Retry-After``.
-    ``sleep`` is injectable for tests. ``max_attempts`` must be >= 1.
+    After ``max_attempts`` the original exception is raised. ``retry_after(exc)``
+    can return the server's hint in seconds, as in :func:`backoff_delay`. Raises
+    ``ValueError`` if ``max_attempts`` is below 1.
     """
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")

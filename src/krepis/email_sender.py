@@ -1,68 +1,8 @@
-"""
-Email-send client for Alpha Engine modules.
+"""Send an email through Gmail SMTP, or through AWS SES when no app password is set.
 
-Consolidation substrate for transactional email across consumer repos.
-Before this module, every repo independently implemented the
-"Gmail SMTP primary + AWS SES fallback" send path against the same
-``EMAIL_SENDER`` / ``EMAIL_RECIPIENTS`` / ``GMAIL_APP_PASSWORD`` /
-``AWS_REGION`` env-var convention (``~/Development/CLAUDE.md`` "Email"):
-``alpha-engine/executor/eod_emailer.py``, ``alpha-engine-research``'s
-sender, plus the predictor morning briefing, backtester evaluator email,
-and data-collector failure alerts. Email is the higher-cardinality
-producer (>=4 modules), so the "two writers diverged silently"
-antipattern — drift on retry semantics, MIME shape, fallback ordering —
-carries more risk here than it did for the Telegram consolidation
-(``krepis.telegram``, lib v0.14.0) that surfaced this gap.
-
-**Public API:**
-
-- :func:`send_email` — primitive single-message send. Returns ``bool``,
-  never raises. Missing/misconfigured secrets resolve to a logged warning
-  + ``False``, not an exception, so every caller can be fire-and-forget.
-
-**Transport.** Gmail SMTP (``smtp.gmail.com:587`` STARTTLS) is the primary
-path when ``GMAIL_APP_PASSWORD`` is set — mail originates from Gmail's
-servers and passes SPF/DKIM. When the app password is absent the send
-falls back to AWS SES in ``AWS_REGION``. (SES delivers reliably only with
-a verified custom-domain sender; an ``@gmail.com`` SES sender may be
-silently dropped — the legacy per-repo behavior, preserved here.)
-
-**Secret resolution.** ``EMAIL_SENDER``, ``EMAIL_RECIPIENTS``,
-``GMAIL_APP_PASSWORD`` and ``AWS_REGION`` are loaded via
-:func:`krepis.secrets.get_secret` with ``required=False``.
-Explicit ``sender`` / ``recipients`` / ``region`` arguments override the
-resolved secrets. If no sender or no recipients can be determined the call
-logs a warning and returns ``False`` — configured-or-no-op without
-conditional branching at the call site, matching
-:func:`krepis.telegram.send_message`.
-
-**Failure behavior.** SMTP auth failures, network errors, SES
-``ClientError``, and any other exception are logged at ERROR and returned
-as ``False``. No exceptions propagate. By design — a failed notification
-must never block trade execution, EOD reconcile, or a Saturday-SF stage.
-
-**Migration arc**: ``alpha-engine-config/private-docs/ROADMAP.md`` L3204
-("Consolidate ``email_sender`` into ``krepis``"), PR 1 of the
-~5-PR sequence (this PR = lib substrate + tests + version bump; PRs 2-N
-migrate each consumer with a lockstep requirements pin bump).
-
-**Dedup** (v0.NEXT, config#2291). ``send_email`` accepts an optional
-``dedup_key`` — when set, an S3 marker at
-``s3://{dedup_bucket}/{EMAIL_DEDUP_MARKER_PREFIX}/{sha1(dedup_key)[:16]}.json``
-gates the send exactly like :func:`krepis.alerts.publish`'s dedup (same
-underlying mechanism, lifted to :mod:`krepis._dedup` so both consolidation
-points share one marker-check/write implementation; separate marker
-namespace so alert dedup and email dedup never collide). Motivating case:
-five fleet digest producers (eod-report / model-zoo / analysis / director /
-backtester) share this chokepoint, and a producer that fires its digest
-call from more than one process/phase for the same logical unit of work
-(e.g. the backtester's Saturday-SF PredictorBacktest + PortfolioOptimizer-
-Backtest + main-backtest states each calling ``send_digest_email`` for the
-same ``trading_day``) previously sent one email per invocation instead of
-one per day (config#2291 — Brian got 3 near-identical digest emails for one
-trading_day). Pass a deterministic ``dedup_key`` (e.g.
-``f"{producer_slug}:{trading_day}"``) to collapse repeat/duplicate-cause
-sends to exactly one.
+:func:`send_email` never raises: a failed notification must not stop the caller.
+SES delivers reliably only for a verified sender domain; it can drop mail from an
+``@gmail.com`` sender without an error.
 """
 
 from __future__ import annotations
@@ -84,23 +24,14 @@ GMAIL_SMTP_PORT: Final[int] = 587
 SMTP_TIMEOUT_SEC: Final[int] = 30
 DEFAULT_AWS_REGION: Final[str] = "us-east-1"
 
-# ── Dedup (v0.NEXT) ──────────────────────────────────────────────────────────
-# Mirrors krepis.alerts' dedup (v0.24.0): an S3 marker gates repeat sends of
-# the same dedup_key within dedup_window_min. Separate marker prefix from
-# alerts' "_alerts/_dedup" so the two dedup domains never collide even
-# though both share the krepis._dedup mechanism + bucket default.
+# Separate from the alert markers, so that the two never collide in one bucket.
 EMAIL_DEDUP_MARKER_PREFIX: Final[str] = "_email/_dedup"
 DEFAULT_EMAIL_DEDUP_BUCKET: Final[str] = _dedup.DEFAULT_DEDUP_BUCKET
 DEFAULT_EMAIL_DEDUP_WINDOW_MIN: Final[int] = 1440  # 24h — one send per calendar day by default
 
 
 def _resolve_recipients(recipients: list[str] | None) -> list[str]:
-    """Return the recipient list, preferring the explicit argument.
-
-    Falls back to the comma-separated ``EMAIL_RECIPIENTS`` secret. Blank
-    entries are stripped so a trailing comma in the env value doesn't
-    produce an empty-string recipient.
-    """
+    """Return ``recipients``, or the comma-separated ``EMAIL_RECIPIENTS`` secret."""
     if recipients:
         return [r.strip() for r in recipients if r and r.strip()]
     raw = get_secret("EMAIL_RECIPIENTS", required=False, default="") or ""
@@ -111,7 +42,7 @@ def _send_via_gmail(
     *, sender: str, recipients: list[str], subject: str,
     plain_body: str, html: str | None, app_password: str,
 ) -> bool:
-    """Send through Gmail SMTP with STARTTLS. Returns success bool."""
+    """Send through Gmail SMTP with STARTTLS. Returns True on success."""
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"] = sender
@@ -144,7 +75,7 @@ def _send_via_ses(
     *, sender: str, recipients: list[str], subject: str,
     plain_body: str, html: str | None, region: str,
 ) -> bool:
-    """Send through AWS SES. Returns success bool."""
+    """Send through AWS SES. Returns True on success."""
     logger.warning(
         "GMAIL_APP_PASSWORD not set — falling back to SES. "
         "If sender is @gmail.com, email may be silently dropped."
@@ -190,62 +121,26 @@ def send_email(
     dedup_window_min: int | None = DEFAULT_EMAIL_DEDUP_WINDOW_MIN,
     dedup_bucket: str | None = None,
 ) -> bool:
-    """Send a single email via Gmail SMTP (primary) or AWS SES (fallback).
+    """Send one email. Returns True if it was sent or was a duplicate, else False.
 
-    Resolves ``EMAIL_SENDER`` / ``EMAIL_RECIPIENTS`` / ``GMAIL_APP_PASSWORD``
-    / ``AWS_REGION`` via :func:`krepis.secrets.get_secret`
-    (``required=False``); explicit arguments override the resolved secrets.
-    Gmail SMTP is used when an app password is available, otherwise SES.
-    Returns ``True`` only on a confirmed successful send (or on a
-    dedup-skip — see below); ``False`` on missing config, auth failure,
-    network error, or any other outcome (logged). **Never raises** —
-    callers are fire-and-forget.
+    Never raises; a failure or missing configuration is logged. Secret-shaped
+    text in the subject and body is redacted.
 
-    **Dedup** (config#2291). When ``dedup_key`` is provided, the call
-    first checks an S3 marker at
-    ``s3://{dedup_bucket}/{EMAIL_DEDUP_MARKER_PREFIX}/{sha1(dedup_key)[:16]}.json``
-    (mirrors :func:`krepis.alerts.publish`'s dedup, same
-    :mod:`krepis._dedup` mechanism, separate marker namespace). If an
-    earlier send for the same key is within ``dedup_window_min`` minutes
-    (default 1440 = 24h; ``None`` = forever), THIS send is suppressed
-    (logged, no SMTP/SES attempt) and the call returns ``True`` — the
-    email is logically already in the recipient's inbox by virtue of the
-    earlier send. After a successful fresh send, the marker is written
-    (or refreshed) with an incremented send count. Use a deterministic key
-    scoped to the logical unit of work, e.g.
-    ``dedup_key=f"backtest-digest:{trading_day}"`` so multiple
-    phase/mode invocations that all try to email the same trading_day's
-    digest collapse to one actual send.
+    With ``dedup_key`` the email is sent at most once per window. Use a key for the
+    unit of work, such as ``f"backtest-digest:{trading_day}"``. When the marker
+    cannot be read the email is sent, because a duplicate is better than a loss.
 
-    Dedup is best-effort: any S3 error during the check falls through to
-    sending (better an extra email than a silently dropped one because the
-    marker bucket was unreachable).
-
-    :param subject: Email subject line.
-    :param body: Plain-text body (always sent as the ``text/plain`` part).
-    :param recipients: Explicit recipient list. Overrides
-        ``EMAIL_RECIPIENTS`` when truthy.
-    :param html: Optional HTML body. When provided the message is
-        ``multipart/alternative`` (plain + html); otherwise plain only.
-    :param sender: Explicit From address. Overrides ``EMAIL_SENDER``.
-    :param region: Explicit AWS region for the SES fallback. Overrides
-        ``AWS_REGION`` (default ``us-east-1``).
-    :param dedup_key: Opaque caller-chosen string. Same key + same window
-        ⇒ at most one actual send per window. ``None`` (default) disables
-        dedup entirely; legacy callers behave unchanged.
-    :param dedup_window_min: Window in minutes after which a fresh send is
-        allowed for the same ``dedup_key``. Default ``1440`` (24h). Pass
-        ``None`` for "forever" (send once per ``dedup_key`` for the
-        lifetime of the marker bucket).
-    :param dedup_bucket: S3 bucket holding the dedup markers. Defaults to
-        ``alpha-engine-research``.
-    :returns: ``True`` if the email was sent (or dedup-suppressed),
-        ``False`` otherwise.
+    :param subject: Subject line.
+    :param body: Plain-text body.
+    :param recipients: Replaces the ``EMAIL_RECIPIENTS`` secret.
+    :param html: Optional HTML body, sent beside the plain text.
+    :param sender: Replaces the ``EMAIL_SENDER`` secret.
+    :param region: AWS region for SES; replaces ``AWS_REGION``.
+    :param dedup_key: Same key and window: one email. ``None`` sends always.
+    :param dedup_window_min: Window in minutes; ``None`` means forever.
+    :param dedup_bucket: S3 bucket of the markers.
     """
-    # Outbound text is redacted before anything else sees it, the dedup
-    # marker's subject preview included: an exception string carrying a
-    # credential (a URL with ?apiKey=) must not leave the process by email
-    # (alpha-engine-config-I13042, nous-ergon-ops-I2002).
+    # First, because the dedup marker also stores the subject.
     subject = redact_secrets(subject)
     body = redact_secrets(body)
     if html:
