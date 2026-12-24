@@ -1,5 +1,7 @@
 """Tests for ``krepis.llm_config`` — spec parsing + env→SSM→default resolution."""
 
+import json
+
 import pytest
 
 from krepis.llm_config import (
@@ -40,6 +42,33 @@ class TestParseCompact:
 
 
 class TestParseJson:
+    @pytest.mark.parametrize(
+        "field,bad,expected",
+        [
+            ("provider", 731, "string"),
+            ("model", 731, "string"),
+            ("max_tokens", True, "integer"),
+            ("base_url", 731, "string or null"),
+            ("api_key_env", 731, "string or null"),
+            ("reasoning", "private-setting", "object or null"),
+            ("structured_outputs", "private-setting", "boolean"),
+            ("supports_automatic_prefix_caching", 731, "boolean"),
+            ("supports_streaming", "private-setting", "boolean"),
+            ("supports_prompt_caching", "private-setting", "boolean or null"),
+        ],
+    )
+    def test_wrong_value_type_cannot_reach_provider_call(self, field, bad, expected):
+        raw = {"provider": "openai", "model": "example", field: bad}
+        with pytest.raises(LLMConfigError) as exc:
+            parse_model_spec(json.dumps(raw), source="env TEST_MODEL_SPEC")
+        message = str(exc.value)
+        assert repr(field) in message
+        assert expected in message
+        assert "env TEST_MODEL_SPEC" in message
+        assert f"got {type(bad).__name__}" in message
+        assert str(bad) not in message
+        assert json.dumps(bad) not in message.split("; got ")[1]
+
     def test_full_object(self):
         spec = parse_model_spec(
             '{"provider": "openrouter", "model": "moonshotai/kimi-k2.6", '

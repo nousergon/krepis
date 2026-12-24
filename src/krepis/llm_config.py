@@ -30,7 +30,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Dict, Optional, Union, cast
+from typing import Dict, Optional, Protocol, TypedDict, Union, cast
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,7 @@ class ProviderDefaults:
 
 # Any other provider name needs an explicit ``base_url`` and ``api_key_env``,
 # and uses the OpenAI-compatible transport.
-PROVIDER_REGISTRY: dict = {
+PROVIDER_REGISTRY: dict[str, ProviderDefaults] = {
     "anthropic": ProviderDefaults(
         transport=TRANSPORT_ANTHROPIC,
         base_url=None,
@@ -106,7 +106,7 @@ PROVIDER_REGISTRY: dict = {
 
 def provider_transport(provider: str) -> str:
     """Which SDK drives *provider*; an unknown one is a custom OpenAI-compatible endpoint."""
-    defaults = cast("dict[str, ProviderDefaults]", PROVIDER_REGISTRY).get(provider)
+    defaults = PROVIDER_REGISTRY.get(provider)
     return TRANSPORT_OPENAI if defaults is None else defaults.transport
 
 
@@ -180,7 +180,7 @@ class ModelSpec:
     base_url: Optional[str] = None
     structured_outputs: bool = True
     api_key_env: Optional[str] = None
-    reasoning: Optional[dict] = None
+    reasoning: Optional[dict[str, object]] = None
     supports_automatic_prefix_caching: bool = False
     #: ``None`` (undeclared) defers to the provider's default; ``False``
     #: overrides it.
@@ -290,18 +290,37 @@ class ModelSpec:
         )
 
 
-_SPEC_JSON_FIELDS = {
-    "provider",
-    "model",
-    "max_tokens",
-    "base_url",
-    "structured_outputs",
-    "api_key_env",
-    "reasoning",
-    "supports_automatic_prefix_caching",
-    "supports_prompt_caching",
-    "supports_streaming",
+class _RequiredSpecJson(TypedDict):
+    provider: str
+    model: str
+
+
+class _SpecJson(_RequiredSpecJson, total=False):
+    max_tokens: int
+    base_url: Optional[str]
+    structured_outputs: bool
+    api_key_env: Optional[str]
+    reasoning: Optional[dict[str, object]]
+    supports_automatic_prefix_caching: bool
+    supports_prompt_caching: Optional[bool]
+    supports_streaming: bool
+
+
+# JSON decoding produces exactly these builtin types. Exact matching also
+# prevents bool (an int subclass) from being accepted as max_tokens.
+_SPEC_JSON_CHECKS: dict[str, tuple[tuple[type, ...], str]] = {
+    "provider": ((str,), "string"),
+    "model": ((str,), "string"),
+    "max_tokens": ((int,), "integer"),
+    "base_url": ((str, type(None)), "string or null"),
+    "structured_outputs": ((bool,), "boolean (true or false)"),
+    "api_key_env": ((str, type(None)), "string or null"),
+    "reasoning": ((dict, type(None)), "object or null"),
+    "supports_automatic_prefix_caching": ((bool,), "boolean (true or false)"),
+    "supports_prompt_caching": ((bool, type(None)), "boolean or null"),
+    "supports_streaming": ((bool,), "boolean (true or false)"),
 }
+_SPEC_JSON_FIELDS = set(_SPEC_JSON_CHECKS)
 
 
 def parse_model_spec(value: str, *, source: str = "") -> ModelSpec:
@@ -316,16 +335,18 @@ def parse_model_spec(value: str, *, source: str = "") -> ModelSpec:
 
     if text.startswith("{"):
         try:
-            raw = json.loads(text)
+            decoded: object = json.loads(text)
         except json.JSONDecodeError as exc:
             raise LLMConfigError(
                 f"model spec JSON failed to parse{where}: {exc}"
             ) from exc
-        if not isinstance(raw, dict):
+        if not isinstance(decoded, dict):
             raise LLMConfigError(
                 f"model spec JSON must be an object{where}; got "
-                f"{type(raw).__name__}"
+                f"{type(decoded).__name__}"
             )
+        # json.loads guarantees string keys for every decoded object.
+        raw = cast("dict[str, object]", decoded)
         unknown = set(raw) - _SPEC_JSON_FIELDS
         if unknown:
             raise LLMConfigError(
@@ -337,12 +358,17 @@ def parse_model_spec(value: str, *, source: str = "") -> ModelSpec:
                 f"model spec JSON must include 'provider' and 'model'{where}: "
                 f"{text!r}"
             )
-        try:
-            return ModelSpec(**cast("Dict[str, Any]", raw))  # pyright: ignore[reportExplicitAny]
-        except TypeError as exc:  # wrong value types
-            raise LLMConfigError(
-                f"model spec JSON has invalid field value(s){where}: {exc}"
-            ) from exc
+        for field, field_value in raw.items():
+            allowed_types, expected = _SPEC_JSON_CHECKS[field]
+            if type(field_value) not in allowed_types:
+                raise LLMConfigError(
+                    f"model spec JSON field {field!r} must be {expected}{where}; "
+                    f"got {type(field_value).__name__}"
+                )
+        # Required keys, allowed keys and each value's type were checked above;
+        # JSON object keys (including reasoning's) are strings. Omitted values
+        # retain ModelSpec's defaults, with no coercion of supplied values.
+        return ModelSpec(**cast(_SpecJson, raw))
 
     # Only the first colon separates: OpenRouter slugs have their own suffix
     # (':floor', ':online').
@@ -363,7 +389,7 @@ def parse_model_spec(value: str, *, source: str = "") -> ModelSpec:
 # ── Runtime resolution (env → SSM → default) ─────────────────────────────
 
 # param name -> (monotonic expiry, ModelSpec)
-_SPEC_CACHE: dict = {}
+_SPEC_CACHE: dict[str, tuple[float, ModelSpec]] = {}
 _SPEC_CACHE_LOCK = threading.Lock()
 
 
@@ -373,7 +399,13 @@ def clear_spec_cache() -> None:
         _SPEC_CACHE.clear()
 
 
-def _read_ssm_parameter(name: str, ssm_client: Any) -> str:
+class _SSMClient(Protocol):
+    def get_parameter(
+        self, *, Name: str, WithDecryption: bool
+    ) -> dict[str, dict[str, str]]: ...
+
+
+def _read_ssm_parameter(name: str, ssm_client: Optional[_SSMClient]) -> str:
     client = ssm_client
     if client is None:
         import boto3
@@ -391,7 +423,7 @@ def resolve_model_spec(
     env_var: Optional[str] = None,
     default: Optional[ModelSpec] = None,
     ttl_seconds: int = 60,
-    ssm_client: Any = None,
+    ssm_client: Optional[_SSMClient] = None,
     max_tokens: Optional[int] = None,
 ) -> ModelSpec:
     """Resolve the active :class:`ModelSpec` for a product or tier.
