@@ -19,6 +19,7 @@ Doc = dict[str, Any]
 DEPLOY = {"example-deploy.service", "example-deploy.timer"}
 JOBS = {
     "llm_usage": {"llm-usage-daily"},
+    "router_calls": {"router-calls"},
     "router_probes": {"funded-depth", "model-probe", "spend-export", "declared-routes"},
     "edge_secrets": {"edge-secrets"},
 }
@@ -38,6 +39,7 @@ def document() -> Doc:
             "deploy_memory": memory(90),
             "jobs": {
                 "llm-usage-daily": {"user": "metrics", "on_calendar": "*-*-* 01:15:00 Europe/Paris", "memory": memory(10)},
+                "router-calls": {"user": "metrics", "on_calendar": "*-*-* *:05:00 UTC", "memory": memory(15)},
                 "funded-depth": {"user": "probe", "on_calendar": "*-*-* 11:30:00 UTC", "memory": memory(20)},
                 "model-probe": {"user": "probe", "on_calendar": "*-*-* 12:00:00 UTC", "memory": memory(30)},
                 "spend-export": {"user": "export", "on_calendar": "*-*-* 06:20:00 UTC", "memory": memory(40)},
@@ -52,6 +54,8 @@ def document() -> Doc:
             "daily": {"dsn_parameter": "/example/dsn", "table": "x.day", "trace_table": "x.trace", "timezone": "UTC",
                       "retention_days": 30, "export": {"bucket": "example", "key": "table.json"}},
         },
+        "router_calls": {"region": "example-region-1", "source_dsn_parameter": "/example/router", "dsn_parameter": "/example/dsn",
+                         "table": "x.call"},
         "router_probes": {
             "region": "us-east-1", "exec_context": "ec2", "registry_path": "/srv/example/current/config/models.yaml",
             "router_url": "https://example.net:8443", "router_credential_secret": "PROBE",
