@@ -131,12 +131,17 @@ def metrics_write_window(now: datetime) -> datetime | None:
 
 
 def connect_store(parameter: str, *, region: str, application_name: str = "agent_slot") -> _Connection:
-    """Read the DSN on demand and keep connection diagnostics free of credentials."""
-    driver = import_module("psycopg2")
+    """Read the DSN on demand and connect to it."""
     try:
         dsn = ssm_secret(parameter, region=region)
     except Exception:
         raise RuntimeError("could not read metrics DSN from SSM") from None
+    return connect_dsn(dsn, application_name=application_name)
+
+
+def connect_dsn(dsn: str, *, application_name: str) -> _Connection:
+    """Keep connection diagnostics free of credentials."""
+    driver = import_module("psycopg2")
     if "-pooler." in dsn:
         raise ValueError("metrics DSN must use the direct PostgreSQL endpoint")
     try:
