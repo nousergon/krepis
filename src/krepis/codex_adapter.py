@@ -1,4 +1,4 @@
-"""A6 native harness adapter for an already resolved, qualified content route.
+"""Native harness adapter for an already resolved, qualified content route.
 
 No selection, registry, credential issuance or fallback lives here. Operated
 configuration supplies the binary and isolated worker homes, allowed egress,

@@ -1,9 +1,8 @@
 """session_date / assert_within_session — the event-time (trade-date) axis.
 
-The invariant class under test: during a live session the event axis
-(``session_date``) and the knowledge axis (``last_closed_trading_day``)
-differ by exactly one session. Conflating them mis-keyed the executor's
-trade/NAV artifacts and mis-joined the EOD reconcile (config#1610).
+During a live session the event axis (``session_date``) and the knowledge axis
+(``last_closed_trading_day``) differ by exactly one session. Conflating them
+keys trade artifacts to the wrong day.
 """
 
 from __future__ import annotations
@@ -53,8 +52,7 @@ class TestSessionDate:
         assert session_date(ts) == date(2026, 7, 6)
 
     def test_tz_aware_utc_converted_to_et(self):
-        # 2026-07-02 13:31 UTC = 9:31 AM ET, intraday July 2 — the exact
-        # timestamp shape from the mislabeled nav_series file.
+        # 2026-07-02 13:31 UTC = 9:31 AM ET, intraday July 2.
         ts = datetime(2026, 7, 2, 13, 31, tzinfo=timezone.utc)
         assert session_date(ts) == date(2026, 7, 2)
 
@@ -66,9 +64,8 @@ class TestSessionDate:
         assert isinstance(session_date(), date)
 
     def test_incident_shape_daemon_startup(self):
-        # The config#1610 incident: daemon started intraday 2026-07-02
-        # used last_closed (2026-07-01) as its run_date. session_date is
-        # the correct axis and returns the physical session.
+        # A process started intraday must not take last_closed (the day
+        # before) as its run date; session_date returns the physical session.
         startup = datetime(2026, 7, 2, 9, 45, tzinfo=ET)
         assert session_date(startup) == date(2026, 7, 2)
         assert last_closed_trading_day(startup) == date(2026, 7, 1)
@@ -125,8 +122,8 @@ class TestAssertWithinSession:
         assert_within_session(fill, "2026-07-02")  # str label accepted
 
     def test_incident_mislabel_raises(self):
-        # The live artifact from the incident: NAV point timestamped in
-        # the physical July-2 session, labeled 2026-07-01.
+        # A point timestamped in the physical July-2 session, labeled
+        # 2026-07-01.
         point = datetime(2026, 7, 2, 13, 31, tzinfo=timezone.utc)
         with pytest.raises(ValueError, match="mis-keyed"):
             assert_within_session(point, "2026-07-01")

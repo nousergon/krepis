@@ -94,11 +94,10 @@ LABEL = "Router model probe (every model answers, thinking on)"
 TABLE = "praxis.router_model_probe"
 COLUMNS = ("run_id", "model", "ran_at", "exec_context", "status", "reason", "thinking", "thinking_level",
            "calls", "reasoning_tokens", "output_tokens", "elapsed_ms", "detail", "usage_unknown")
-#: The table's schema: the store it continues, plus usage_unknown. Keys (run_id,
-#: model). Units: elapsed_ms milliseconds, tokens provider-reported, both
-#: summed over the model's calls (2 for a model that declares thinking).
-#: usage_unknown: a call reported no usage, so the sums are too low; NULL when
-#: the row has no call, or is older than the column. reasoning_tokens is a share
+#: The table's schema. Keys (run_id, model). Units: elapsed_ms milliseconds, tokens
+#: provider-reported, both summed over the model's calls (2 for a model that declares
+#: thinking). usage_unknown: a call reported no usage, so the sums are too low; NULL
+#: when the row has no call, or was written before the column existed. reasoning_tokens is a share
 #: of output_tokens, and 0 also when the provider reports usage without the split.
 DDL = (
     "CREATE SCHEMA IF NOT EXISTS praxis",

@@ -1,9 +1,8 @@
 """Tests for :mod:`krepis.stage_coverage` — the per-stage output assertion.
 
 Every status has a test that PRODUCES it, in both polarities where the status
-has two. This fleet has shipped three detectors that could not fail; these are
-the proof this one can — and, just as importantly, that it cannot fail the
-stage it observes.
+has two. They prove that the check can fail, and that it cannot fail the stage
+it observes.
 """
 
 from __future__ import annotations
@@ -171,9 +170,8 @@ def test_covered_when_the_declared_artifact_was_written_in_window() -> None:
 def test_covered_requires_the_cycle_date_not_the_run_date() -> None:
     """`{date}` is the CYCLE tick, not the execution's run_date.
 
-    Measured 2026-08-13: the 08-08 execution carries run_date=2026-08-08 while
-    every artifact it produced landed under 2026-08-07. Resolving with run_date
-    produced 28 confident and entirely false `missing` verdicts.
+    On a weekend the two differ, and resolving with run_date gives false
+    `missing` verdicts for every artifact.
     """
     s3 = FakeS3({KEY: WINDOW + timedelta(minutes=30)})
     assert _evaluate(s3).status == sc.STATUS_COVERED
@@ -259,10 +257,9 @@ def test_stale_when_the_artifact_predates_this_runs_window() -> None:
 
 
 def test_wholly_stale_is_always_a_finding() -> None:
-    """`ReplayConcordance` shape, measured 2026-08-22: it declares exactly
-    ONE artifact and that artifact is stale — zero covered. STALE with zero
-    covered is indistinguishable from the stage not having run at all and is
-    a finding unconditionally, full stop (`alpha-engine-config-I8166`)."""
+    """A stage that declares exactly ONE artifact, and that artifact is stale:
+    zero covered. STALE with zero covered is indistinguishable from the stage
+    not having run at all and is a finding unconditionally."""
     verdict = _evaluate(FakeS3({KEY: WINDOW - timedelta(days=7)}))
     assert verdict.status == sc.STATUS_STALE
     assert verdict.covered == []
@@ -276,9 +273,7 @@ _MULTI_KEY_STALE = "champions/2026-08-14/predictor_meta_champion_weights.json"
 
 
 def _multi_registry(*, refresh: str | None = None, refresh_reason: str | None = None) -> dict[str, Any]:
-    """`PredictorTraining` shape, measured 2026-08-22: 7 covered, 1 stale
-    (`predictor_meta_champion_weights` — the artifact champion selection
-    writes)."""
+    """7 covered, 1 stale."""
     artifact_row: dict[str, Any] = {
         "artifact_id": "predictor_meta_champion_weights",
         "s3_bucket": "alpha-engine-research",
@@ -309,9 +304,8 @@ def _multi_registry(*, refresh: str | None = None, refresh_reason: str | None = 
 
 
 def test_partially_stale_with_no_conditional_declaration_is_a_finding() -> None:
-    """`PredictorTraining` shape, measured 2026-08-22: `covered=7, stale=1`
-    (`predictor_meta_champion_weights`), no `refresh: conditional` row — a
-    promotion decision nobody can confirm happened. A finding."""
+    """`covered=7, stale=1` with no `refresh: conditional` row: a refresh nobody
+    can confirm happened. A finding."""
     s3 = FakeS3(
         {
             _MULTI_KEY_COVERED: WINDOW + timedelta(minutes=30),
@@ -384,8 +378,7 @@ def test_a_stage_absent_from_the_registry_is_unmeasured_not_covered() -> None:
 
 
 def test_a_non_404_probe_failure_is_unmeasured_not_missing() -> None:
-    """A detector reporting its own harness fault AS the defect is this
-    fleet's most-repeated detector bug, and it always errs alarming."""
+    """A detector must not report its own harness fault AS the defect."""
     verdict = _evaluate(FakeS3({KEY: _ClientError("403", 403)}))
     assert verdict.status == sc.STATUS_UNMEASURED
     assert verdict.missing == []
@@ -502,15 +495,10 @@ def test_assert_stage_coverage_never_raises_when_everything_fails() -> None:
 def test_assert_stage_coverage_builds_clients_with_no_region_in_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Regression for alpha-engine-config-I7428.
-
-    SSM ``AWS-RunShellScript`` runs with neither ``AWS_REGION`` nor
+    """SSM ``AWS-RunShellScript`` runs with neither ``AWS_REGION`` nor
     ``AWS_DEFAULT_REGION`` set and no per-user boto profile — reproduced here
-    by clearing both. Before the fix, the internal ``boto3.client("s3")`` /
-    ``boto3.client("cloudwatch")`` construction (no clients injected, so the
-    module builds its own) raised ``NoRegionError`` on the CloudWatch client
-    and the whole assertion degraded to UNMEASURED on every single box run —
-    never a genuine COVERED/MISSING/STALE verdict. Patching
+    by clearing both. A client built without a region raises ``NoRegionError``,
+    and the whole assertion would degrade to UNMEASURED. Patching
     ``krepis.aws_region._from_botocore_session`` and ``_from_imds`` to ``None``
     forces the chain all the way to :data:`krepis.aws_region.DEFAULT_REGION`,
     matching a bare EC2/SSM box with no profile and no IMDS reachable in the
@@ -554,12 +542,11 @@ def test_assert_stage_coverage_builds_clients_with_no_region_in_env(
 def test_a_genuine_no_region_error_is_marked_as_a_resolver_bug(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """If ``resolve_region()`` itself regresses to returning something boto3
-    rejects, the resulting NoRegionError must be distinguishable — on the log
-    surface and in the verdict's ``reason`` — from an ordinary environment
-    UNMEASURED (unreadable registry, unresolvable cycle date), per
-    alpha-engine-config-I7428 deliverable 5: a missing region is a caller
-    defect, not an unmeasurable condition."""
+    """If ``resolve_region()`` itself returns something boto3 rejects, the
+    resulting NoRegionError must be distinguishable — on the log surface and in
+    the verdict's ``reason`` — from an ordinary environment UNMEASURED
+    (unreadable registry, unresolvable cycle date): a missing region is a
+    caller defect, not an unmeasurable condition."""
     from botocore.exceptions import NoRegionError
 
     def _boom(service_name: str, **_: Any) -> Any:
@@ -771,7 +758,7 @@ def test_the_registry_mirror_key_is_the_one_config_syncs_on_merge() -> None:
     assert sc.DEFAULT_BUCKET == "alpha-engine-research"
 
 
-# ── run_date is the grouping key, and it is REQUIRED (config-I8155) ──────────
+# ── run_date is the grouping key, and it is REQUIRED ─────────────────────────
 
 
 def test_a_verdict_cannot_be_constructed_without_a_run_date() -> None:
@@ -804,8 +791,8 @@ def test_evaluate_stage_refuses_a_blank_run_date() -> None:
 
 
 def test_the_verdict_key_never_falls_back_to_the_cycle_date() -> None:
-    """The 2026-08-22 split: run_date and cycle_date genuinely differ on a
-    weekend, and the fall-back scattered one execution across two prefixes."""
+    """run_date and cycle_date genuinely differ on a weekend, so a fall-back
+    from one to the other scatters one execution across two prefixes."""
     verdict = sc.StageVerdict(
         stage="Backtester",
         status=sc.STATUS_COVERED,
@@ -866,7 +853,7 @@ def test_the_cli_run_date_exit_code_is_distinct_from_a_coverage_finding() -> Non
     assert sc.EXIT_NO_RUN_DATE != sc.EXIT_COVERAGE_FAILURE
 
 
-# ── Per-run declared skip (alpha-engine-config-I11474) ───────────────────────
+# ── Per-run declared skip ────────────────────────────────────────────────────
 
 _GUARD_REASON = (
     "stale_overwrite (polygon target=2026-09-22, ArcticDB SPY last=2026-09-23)"
@@ -874,11 +861,9 @@ _GUARD_REASON = (
 
 
 def test_a_guard_declared_skip_is_not_graded_stale() -> None:
-    """rehearsal-2026-09-23-2: MorningEnrich's own stale-overwrite guard
-    correctly skipped the enrich, and coverage logged `STALE — WHOLLY STALE —
-    0 of 1 declared artifact(s) refreshed`. A declared, deliberate non-run is
-    not a producer finding; it records COVERED_NO_OUTPUT carrying the guard's
-    reason, with the stale list still on the record."""
+    """A stage's own guard can correctly skip the work. A declared, deliberate
+    non-run is not a producer finding; it records COVERED_NO_OUTPUT carrying the
+    guard's reason, with the stale list still on the record."""
     verdict = _evaluate(
         FakeS3({KEY: WINDOW - timedelta(days=1)}),
         not_applicable_reason=_GUARD_REASON,
@@ -957,7 +942,7 @@ def test_cli_omitting_the_reason_forwards_no_declaration(
     assert seen[0]["not_applicable_reason"] is None
 
 
-# ── Producer-chosen ``*`` segment (alpha-engine-config-I11521) ───────────────
+# ── Producer-chosen ``*`` segment ────────────────────────────────────────────
 
 OOS_DATED = "predictor/diagnostics/oos_rows/*/{date}.parquet"
 OOS_PREFIX = "predictor/diagnostics/oos_rows/"

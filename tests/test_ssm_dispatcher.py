@@ -1,15 +1,8 @@
 """
 Unit tests for ``krepis.ssm_dispatcher``.
 
-Pins the institutional-chokepoint contract that the three alpha-engine
-dispatcher scripts (alpha-engine-predictor ``spot_train.sh``,
-alpha-engine-data ``spot_data_weekly.sh``,
-alpha-engine-backtester ``spot_backtest.sh``) will rely on after the
-2026-05-26 ``run_ssm`` bash-helper lift to lib:
-
 * Success → exit 0; Failed / TimedOut / Cancelled / TerminalError →
-  exit 1; unknown status → exit 1 (no silent skip per
-  ``[[feedback_no_silent_fails]]``).
+  exit 1; unknown status → exit 1 (no silent skip).
 * StdOut streaming: deltas are written to the dispatcher's stdout as
   the inner command produces output; 24KB-cap rotation is detected and
   surfaced (without aborting the poll).
@@ -18,8 +11,7 @@ alpha-engine-backtester ``spot_backtest.sh``) will rely on after the
   greppable.
 * InvocationDoesNotExist during the registration grace window
   (≤60s post-SendCommand) keeps polling; after the grace window it
-  fails loud — closes the 2026-05-23 substrate weakness at the
-  chokepoint level rather than per-SF JSON Retry block.
+  fails loud.
 * Throttling exceptions during polling are transient (keep polling).
 * The script body is base64-wrapped before transport so embedded
   heredocs, Python, and single quotes survive AWS-RunShellScript.
@@ -275,15 +267,9 @@ class TestRunTerminalFailures:
 
 
 class TestResourceKillClassification:
-    """alpha-engine-config-I7258: this module reads the REMOTE process's
-    exit status (SSM's own `ResponseCode`), so it is the chokepoint where
-    a resource kill must be classified — authoritative even when a
-    caller's own shell handler has not yet been fixed to preserve its rc,
-    because `ResponseCode` is what the SSM agent observed on the box
-    BEFORE any local `if ! cmd; then exit 1; fi` laundering happened.
-
-    Brian's 2026-08-13 ruling: any OOM or timeout is a HARD FAIL, NAMED as
-    a resource kill in what the operator reads.
+    """This module reads the REMOTE script's exit status (SSM's own
+    `ResponseCode`), so a resource kill is classified here: any OOM or timeout
+    is a hard failure, NAMED as a resource kill in what the operator reads.
     """
 
     def test_oom_response_code_137_is_named_in_the_terminal_message(self):
@@ -405,9 +391,8 @@ class TestResourceKillClassification:
 
 class TestUnknownStatus:
     def test_unknown_status_fails_loud(self):
-        # Per [[feedback_no_silent_fails]] — anything outside the
-        # documented {Success | terminal-non-Success | pending} set
-        # MUST surface, not get treated as Pending forever.
+        # Anything outside the documented {Success | terminal-non-Success |
+        # pending} set MUST surface, not get treated as Pending forever.
         ssm = _fake_ssm(
             poll_sequence=[{"Status": "Confused", "StandardOutputContent": ""}]
         )
@@ -626,9 +611,7 @@ class TestSendCommandShape:
         assert kw["TimeoutSeconds"] == 900
         # Runtime cap: the AWS-RunShellScript document parameter, NOT
         # TimeoutSeconds (delivery-only). Without it SSM applies its 3600s
-        # default and kills longer workloads — the 2026-07-18 weekly
-        # RAGIngestion incident (caller passed --timeout 14400, workload
-        # SIGKILLed at exactly 1h).
+        # default and kills longer workloads.
         assert kw["Parameters"]["executionTimeout"] == ["900"]
         assert kw["OutputS3BucketName"] == "bkt"
         assert kw["OutputS3KeyPrefix"] == "pfx"
@@ -794,7 +777,7 @@ class TestModuleEntrypoint:
 
 
 # ---------------------------------------------------------------------------
-# L369 — diagnostics-write on terminal non-Success
+# Diagnostics-write on terminal non-Success
 # ---------------------------------------------------------------------------
 
 
@@ -980,11 +963,9 @@ class TestRunWritesDiagnosticsOnTerminalFailure:
             s3_client=s3,
         )
         assert rc == 0
-        # Narrowed 2026-08-13 (alpha-engine-config-I7260): the success path may
-        # now write the peak-RSS budget row under ops/checks/, which is a
-        # different surface with the opposite polarity (success-only, because
-        # an OOM-killed process reports no peak RSS). The clause this test
-        # owns is that no DIAGNOSTICS object is written on success.
+        # The success path may write the peak-RSS budget row under ops/checks/,
+        # a different surface. The clause this test owns is that no DIAGNOSTICS
+        # object is written on success.
         for call in s3.put_object.call_args_list:
             assert not call.kwargs["Key"].startswith("_spot_diagnostics/")
 
@@ -1165,12 +1146,11 @@ class TestCliDiagnosticsFlags:
 
 
 class TestPeakRssBudget:
-    """The peak-RSS budget wired into the dispatch chokepoint
-    (alpha-engine-config-I7260).
+    """The peak-RSS budget wired into the dispatcher.
 
-    Placed HERE and not in ssm_log_capture because ssm_log_capture's direct
-    child is the dispatcher script on the dashboard box; the process that gets
-    OOM-killed runs on the spot instance reached through this module.
+    Placed HERE and not in ssm_log_capture because the direct child of
+    ssm_log_capture is the dispatcher script; the process that can run out of
+    memory runs on the instance reached through this module.
     """
 
     def test_success_publishes_the_stage_row(self):
@@ -1315,7 +1295,7 @@ class TestPeakRssBudget:
 
     def test_a_stage_that_reported_nothing_still_gets_an_unobserved_row(self):
         """A missing row is indistinguishable from a stage that does not
-        exist; UNOBSERVED is the honest rendering (principles.md §2.7)."""
+        exist; UNOBSERVED is the honest rendering."""
         ssm = _fake_ssm(
             poll_sequence=[{"Status": "Success", "StandardOutputContent": "no sentinel\n"}]
         )
@@ -1345,12 +1325,9 @@ _RSS_STDOUT_KEY = (
 
 
 class TestPeakRssSentinelPastTheInlineCap:
-    """alpha-engine-config-I11486.
-
-    ``StandardOutputContent`` keeps the FIRST ~24KB and then stops, ending in
-    ``--output truncated--``; the harness writes its sentinel LAST. On the
-    2026-09-23 rehearsal every heavy stage lost its sentinel this way. The
-    dispatcher now reads the sentinel from SSM's uncapped S3 copy.
+    """``StandardOutputContent`` keeps the FIRST ~24KB and then stops, ending in
+    ``--output truncated--``; the harness writes its sentinel LAST. The
+    dispatcher therefore reads the sentinel from SSM's uncapped S3 copy.
     """
 
     READING = {
@@ -1446,7 +1423,7 @@ def _missing_row_then(get_object):
 
 
 class _FakeS3ForTail:
-    """S3 stand-in for the terminal-failure remote-output tail read (I7442)."""
+    """S3 stand-in for the terminal-failure remote-output tail read."""
 
     def __init__(self, objects=None, list_empty_first=0):
         self.objects = dict(objects or {})
@@ -1482,12 +1459,9 @@ _STDOUT_KEY = (
 
 
 class TestRemoteOutputTail:
-    """alpha-engine-config-I7442.
-
-    The 2026-08-15 weekly PredictorBacktest failure: the remote script laundered
-    its 137 to `exit 1`, the inline 24KB window had rotated past the kill line,
-    and the S3 copy that held it was deleted by teardown before anyone read it.
-    The dispatcher now reads that copy's TAIL, in-process, before returning.
+    """When the remote script launders its 137 to `exit 1` and the inline 24KB
+    window has no kill line, only the S3 copy has it, and teardown deletes that
+    copy. The dispatcher reads its TAIL, in-process, before returning.
     """
 
     def _run(self, s3, *, response_code=1, poll_out=""):
@@ -1531,8 +1505,8 @@ class TestRemoteOutputTail:
         assert s3.ranges == ["bytes=-{}".format(ssm_dispatcher.REMOTE_TAIL_BYTES)]
 
     def test_the_tail_is_appended_to_stderr_unconditionally(self):
-        """The captured _ssm_logs copy previously ended at SSM's own
-        `--output truncated--` marker, which keeps the HEAD."""
+        """SSM's inline copy ends at its own `--output truncated--` marker and
+        keeps the HEAD, so the tail has to be printed separately."""
         s3 = _FakeS3ForTail({_STDOUT_KEY: b"the last thing that happened\n"})
         _, text = self._run(s3)
         assert "remote output tail" in text
@@ -1594,8 +1568,8 @@ class TestRemoteOutputTail:
 
 
 class TestResourceLimitIsNamed:
-    """sf-pipeline-policy §3 obligation 3 — name the stage, the LIMIT and the
-    observed value in what the operator reads."""
+    """Name the stage, the LIMIT and the observed value in what the operator
+    reads."""
 
     def test_launcher_supplied_limit_and_own_budget_both_appear(self):
         s3 = _FakeS3ForTail({_STDOUT_KEY: b"bash: line 1: 2 Killed  python\n"})

@@ -1,10 +1,8 @@
 """Tests for :mod:`krepis.s3_surface` — the writer's own S3 declaration.
 
-The last test in this file is the one that matters most: it is the anti-rot
-guard. ``alpha-engine-config-I8156`` exists because a consumer's IAM contract
-claimed to cover "every top-level prefix this code reads or writes" while
-structurally being unable to see a library-mediated one. A declaration that
-only humans remember to update fails exactly the same way, one release later.
+The last test in this file is the one that matters most: it fails when the code
+touches a prefix that is not declared, so the declaration can't go stale. A
+consumer can't see a library-mediated prefix in its own code.
 """
 
 from __future__ import annotations
@@ -143,7 +141,7 @@ def test_declarations_for_returns_the_raw_entries() -> None:
     assert decl["krepis.stage_coverage"] == stage_coverage.S3_SURFACE
 
 
-# ── The two prefixes I8156 was opened for ────────────────────────────────────
+# ── Two prefixes a consumer can't see in its own code ────────────────────────
 
 
 def test_stage_coverage_declares_the_prefix_it_actually_writes() -> None:

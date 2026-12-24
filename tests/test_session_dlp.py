@@ -112,10 +112,8 @@ class TestScanIntegration:
 
         The key body is derived at runtime from fixed digests, so it has a
         real key's shape and entropy without a key-shaped literal in this
-        file for the repo's own gitleaks scan to flag. The old literal
-        (``FAKEtestKEY...ABCDEF...``) never fired a rule, so this test only
-        ever skipped; under the packaged ruleset a realistic body fires
-        ``nousergon-anthropic-api-key`` (alpha-engine-config-I8058).
+        file for the repo's own gitleaks scan to flag. A made-up literal
+        without that entropy would fire no rule.
         """
         import base64
         import hashlib
@@ -180,13 +178,10 @@ class TestScanIntegration:
         assert not verdict.should_block
 
 
-# ── CWD fragility (alpha-engine-config-I8267) ──────────────────────────────
+# ── CWD fragility ──────────────────────────────────────────────────────────
 
-# The ruleset packaged inside krepis, and only that one. A fleet checkout on
-# the machine that ran the suite is not the ruleset this package ships, so
-# consulting it first proved the wrong rules on exactly the machines that had
-# one; the packaged directory is present wherever krepis is installed, so this
-# class runs — against the shipped rules — on every machine.
+# The ruleset packaged inside krepis, and only that one. A checkout on the
+# machine that runs the suite is not the ruleset this package ships.
 _REAL_CONFIG_DIR = session_dlp.packaged_gitleaks_dir()
 _GITLEAKS_ON_PATH = shutil.which("gitleaks") is not None
 
@@ -199,19 +194,8 @@ class TestGitleaksCwdFragility:
     """`gitleaks-egress.toml` extends `./gitleaks-custom.toml` by a path
     resolved against the gitleaks PROCESS CWD, not the config file's own
     directory. A scan invoked from any CWD other than the config directory
-    must still resolve the chain and scan cleanly — it must NOT depend on
-    the caller's ambient working directory.
-
-    Verified red against pre-fix code (no `cwd=` on the subprocess.run
-    call in `session_dlp.scan_request`):
-
-        $ PYTHONPATH=$PWD/src .venv/bin/python3 -m pytest \\
-            tests/test_session_dlp.py::TestGitleaksCwdFragility -q
-        FAILED ... verdict == 'scan_error' (gitleaks exited 1 but wrote no
-        readable report ... open ./gitleaks-custom.toml: no such file or
-        directory)
-
-    Green once `cwd=GITLEAKS_DIR` is passed to the subprocess.run call.
+    must still resolve the chain and scan cleanly, so `scan_request` passes
+    `cwd=GITLEAKS_DIR` to the subprocess.
     """
 
     def test_scan_succeeds_from_arbitrary_cwd(self, monkeypatch, tmp_path):
@@ -227,8 +211,8 @@ class TestGitleaksCwdFragility:
         session_dlp._cache._config_sig = None
 
         # The CWD the test process happens to be running from (pytest's
-        # rootdir) is NOT the config directory — that mismatch is exactly
-        # the bug. tmp_path makes the mismatch explicit and unambiguous.
+        # rootdir) is NOT the config directory. tmp_path makes the mismatch
+        # explicit and unambiguous.
         monkeypatch.chdir(tmp_path)
         assert os.getcwd() != _REAL_CONFIG_DIR
 
@@ -249,7 +233,7 @@ class TestGitleaksCwdFragility:
         )
 
 
-# ── extend-chain resolution error (alpha-engine-config-I8267 deliverable 3) ─
+# ── extend-chain resolution error ───────────────────────────────────────────
 
 
 class TestExtendChainVerification:
@@ -334,7 +318,7 @@ class TestAdminDisable:
         assert "disabled" in reason.lower()
 
 
-# ── extend-chain resolution in the CACHE SIGNATURE (I8329) ────────────────
+# ── extend-chain resolution in the CACHE SIGNATURE ──────────────────────────
 
 
 class TestConfigSignatureResolvesTheExtendChain:
@@ -342,21 +326,11 @@ class TestConfigSignatureResolvesTheExtendChain:
     disk — so the signature must actually be able to SEE the chain.
 
     `[extend].path` is relative by contract, and `os.stat` resolves a relative
-    path against the process cwd exactly as gitleaks does. `krepis-PR183` gave
-    the scan subprocess its `cwd=GITLEAKS_DIR` and left this read without one,
-    which is the ordinary shape of a partial fix: the instance that announces
-    itself gets the patch.
-
-    Measured 2026-08-25 from `/tmp` at v0.59.35, with the scan itself already
-    healthy — `('./gitleaks-custom.toml', None, None)`.
-
-    It degrades in the one direction this cache must never degrade. With the
-    extend target unstat-able the signature cannot change when
-    `gitleaks-custom.toml` does — the file holding every fleet-specific secret
-    shape — so TIGHTENING A RULE would not clear the cache, and content
-    scanned clean under the looser ruleset would keep passing on a cached
-    verdict. A stale ALLOW that nothing reports: the scan goes on returning
-    `ok`, quickly, which is what a healthy cache looks like.
+    path against the process cwd exactly as gitleaks does. With the extend target
+    unstat-able the signature could not change when `gitleaks-custom.toml` does,
+    so TIGHTENING A RULE would not clear the cache, and content scanned clean
+    under the looser ruleset would keep passing on a cached verdict, which
+    nothing reports.
 
     Hermetic — no gitleaks binary, no real routing directory.
     """

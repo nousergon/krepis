@@ -1,6 +1,6 @@
 """``LLMClient`` emits one ``llm_trace.v1`` row per public call.
 
-These pin the chokepoint, not the record shape (``test_llm_trace.py`` owns
+These pin the emission, not the record shape (``test_llm_trace.py`` owns
 that): every public method traces through ``_finalize_result``, sources are
 bound into the exact user content that is sent, the router edge is tagged,
 the cost row joins the trace row, and emission never raises.
@@ -417,8 +417,7 @@ class TestRaisedCallsAreTraced:
         # An exception's text can quote the model's output or the prompt (a
         # structured-output LLMError names the invalid payload, a provider 400
         # can echo the request). hash_only promises no body text, so the
-        # record keeps error.type and drops error.message
-        # (alpha-engine-config-I12312, found building metron-ops-PR367).
+        # record keeps error.type and drops error.message.
         class Boom(Exception):
             pass
 

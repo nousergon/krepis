@@ -1,4 +1,4 @@
-"""Bounded A6 decoder for model evidence in a native Responses SSE stream.
+"""Bounded decoder for model evidence in a native Responses SSE stream.
 
 Feed only bytes read from the qualified upstream's successful, uncompressed
 text/event-stream response. HTTP status, content type/encoding and TLS identity

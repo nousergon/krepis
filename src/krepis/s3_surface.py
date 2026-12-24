@@ -1,69 +1,17 @@
-"""The writer declares its S3 surface; the consumer's IAM contract consumes it.
+"""Let a module declare the S3 prefixes it uses, so that callers can grant them.
 
-**The bug class this closes** (``alpha-engine-config-I8156``). A consumer repo's
-IAM S3-prefix contract test reads *its own* AST: it enumerates the boto3
-``Key=`` / ``Prefix=`` call sites in its own production packages and asserts
-each resolvable prefix is declared in a contract file the ops repo grants
-against. A prefix written by an **imported library** has no call site in that
-scan, so it is invisible to the guard while being entirely real at runtime.
+A test that compares a repository's IAM grants with its own S3 calls does not see the
+prefixes that an imported library writes. A krepis module that uses S3 therefore
+declares them in :data:`ATTRIBUTE`, and such a test asks :func:`prefixes_for`.
 
-Measured 2026-08-22: :mod:`krepis.stage_coverage` writes ``_stage_coverage/``
-and :mod:`krepis.cost_sink` writes ``decision_artifacts/``. Neither was
-declared in ``crucible-evaluator/grading/iam_s3_contract.json``,
-``alpha-engine-evaluator-role`` never granted either, and the result stood
-undetected for as long as the prefixes existed — four weekly stages with zero
-coverage verdicts since 2026-08-14, and the Director's LLM spend never once
-attributed. The failure mode produces no PR signal, no CI signal and no page:
-only a fail-soft ``ERROR`` log nobody reads.
+There are three kinds of declaration:
 
-**Why the declaration lives with the WRITER.** The consumer cannot derive it —
-that is the whole defect. Every repo adopting :mod:`krepis.stage_coverage` or
-:mod:`krepis.cost_sink` inherits the same hole, so a per-consumer fix scales
-with the number of consumers and is wrong the moment a new one appears. The
-writing module knows its own namespace; it says so once, here, and every
-consumer's contract test reads the same declaration.
+- :func:`literal`: a fixed top-level prefix.
+- :func:`from_env_var`: the prefix is in an environment variable.
+- :func:`caller_supplied`: the caller chooses bucket and prefix. It adds no prefix, but
+  it says that the module was considered.
 
-**Three declaration kinds, because krepis writes three ways:**
-
-- :data:`KIND_LITERAL` — a fixed top-level prefix baked into the module
-  (``_stage_coverage``, ``_ssm_logs``). Resolves unconditionally.
-- :data:`KIND_ENV` — the target is an environment fact, not a code fact
-  (:mod:`krepis.cost_sink`'s ``KREPIS_COST_SINK_PREFIX``). The declaration
-  names the **variable**; :func:`prefixes_for` resolves it against a
-  **caller-supplied** environment mapping so the consumer checks the value its
-  own deploy config actually sets, not this laptop's. An unset variable
-  resolves to nothing — the module writes nowhere, so nothing needs granting.
-- :data:`KIND_CALLER_SUPPLIED` — the bucket and prefix are arguments
-  (:mod:`krepis.locks`, :mod:`krepis._dedup`, :mod:`krepis.ssm_dispatcher`).
-  krepis cannot name a prefix it never chooses. This kind contributes **no**
-  prefix, and exists so that a module which genuinely has nothing to declare
-  has still *said so*. "Declared caller-supplied" and "nobody ever considered
-  this module" are different claims and only the first is a pass — the same
-  distinction :mod:`krepis.stage_coverage` draws between ``output: none`` and
-  an absent registry row.
-
-**Modes are ``read`` / ``readwrite``**, matching the consumer contract's own
-vocabulary, so a declaration drops into an IAM contract without translation.
-Unioning takes the **wider** mode: a prefix declared ``read`` by one module and
-``readwrite`` by another needs ``readwrite``.
-
-**Fail loud.** A module with no declaration is not silently skipped — it simply
-contributes nothing, and ``tests/test_s3_surface.py`` in this repo fails any
-module that performs an S3 write without a declaration, so the declaration
-cannot rot the way the contract it feeds did. An unimportable module named to
-:func:`prefixes_for` raises: a consumer asking about a module that does not
-exist has a broken scan, and answering "no prefixes" would render that as a
-clean bill of health.
-
-Public surface:
-
-- :class:`SurfaceEntry` — one declared prefix (or variable) and its mode.
-- :func:`literal` / :func:`from_env_var` / :func:`caller_supplied` —
-  constructors.
-- :func:`prefixes_for` — ``modules -> {prefix: mode}``, the consumer's door.
-- :func:`declarations_for` — the raw entries, for a caller that wants to
-  report *why* a prefix is required (or why one did not resolve).
-- :func:`module_declares_surface` — whether one module has declared anything.
+``tests/test_s3_surface.py`` fails for a module that writes to S3 without a declaration.
 """
 
 from __future__ import annotations
@@ -89,7 +37,7 @@ __all__ = [
     "widest_mode",
 ]
 
-#: The module-level attribute a writing module declares its surface in.
+#: Module attribute that holds the declaration.
 ATTRIBUTE: Final[str] = "S3_SURFACE"
 
 KIND_LITERAL: Final[str] = "literal"
@@ -105,22 +53,18 @@ _MODES: Final[frozenset] = frozenset({MODE_READ, MODE_READWRITE})
 
 @dataclass(frozen=True)
 class SurfaceEntry:
-    """One declared element of a module's S3 surface.
+    """One declared prefix, or the reason why there is none.
 
     Attributes:
-        kind: One of :data:`KIND_LITERAL`, :data:`KIND_ENV`,
-            :data:`KIND_CALLER_SUPPLIED`.
-        mode: :data:`MODE_READ` or :data:`MODE_READWRITE` — the access the
-            module needs, in the consumer contract's own vocabulary.
-        prefix: The **top-level** prefix, for :data:`KIND_LITERAL`. A key
-            like ``overseer/intake-fallback/...`` declares ``overseer``:
-            IAM grants are written per top-level namespace, and declaring a
-            deeper path would not match the contract it feeds.
-        variable: The environment variable naming the prefix, for
-            :data:`KIND_ENV`.
-        reason: Why this module has no nameable prefix, for
-            :data:`KIND_CALLER_SUPPLIED`. Required for that kind: a bare
-            "nothing to declare" is indistinguishable from an oversight.
+        kind: One of the ``KIND_*`` constants.
+        mode: :data:`MODE_READ` or :data:`MODE_READWRITE`.
+        prefix: For :data:`KIND_LITERAL`: the first path segment only, because
+            grants are written for top-level prefixes.
+        variable: For :data:`KIND_ENV`: the environment variable.
+        reason: For :data:`KIND_CALLER_SUPPLIED`: why there is no prefix.
+            Required, so that it cannot be an oversight.
+
+    Raises ``ValueError`` for an invalid or incomplete entry.
     """
 
     kind: str
@@ -177,7 +121,7 @@ def caller_supplied(reason: str, mode: str = MODE_READWRITE) -> SurfaceEntry:
 
 
 def widest_mode(left: str, right: str) -> str:
-    """The mode satisfying both. ``readwrite`` strictly contains ``read``."""
+    """Return the mode that satisfies both."""
     return MODE_READWRITE if MODE_READWRITE in (left, right) else MODE_READ
 
 
@@ -199,11 +143,11 @@ def _import(module: str) -> Any:
 
 
 def declarations_for(modules: Iterable[str]) -> "Dict[str, Tuple[SurfaceEntry, ...]]":
-    """Return ``{dotted_module_name: entries}`` for each named module.
+    """Return ``{module_name: entries}`` for the named modules.
 
-    A bare name (``"stage_coverage"``) is resolved under ``krepis.``. A module
-    with no declaration maps to an empty tuple — that is a real answer, and the
-    krepis anti-rot test is what keeps it from being the wrong one.
+    A bare name means a module of ``krepis``. A module without a declaration maps
+    to an empty tuple. Raises ``ImportError`` for a module that cannot be
+    imported, so that a typo does not read as "no prefixes".
     """
     out: "Dict[str, Tuple[SurfaceEntry, ...]]" = {}
     for name in modules:
@@ -217,25 +161,16 @@ def prefixes_for(
     *,
     environment: Optional[Mapping[str, str]] = None,
 ) -> "Dict[str, str]":
-    """Return ``{top_level_prefix: mode}`` for everything ``modules`` declare.
+    """Return ``{top_level_prefix: mode}`` for everything that ``modules`` declare.
 
     Args:
-        modules: krepis module names, bare (``"cost_sink"``) or dotted
-            (``"krepis.cost_sink"``).
-        environment: The mapping :data:`KIND_ENV` declarations resolve against.
-            **Caller-supplied on purpose** — the consumer passes the deploy
-            configuration its own Lambda or box actually sets, so the contract
-            it checks is the one that will run. ``None`` means "nothing
-            configured", which resolves every env-kind declaration to nothing
-            rather than silently reading this process's own environment: an
-            implicit fall-back to the auditing machine's configuration is
-            exactly the answer-about-a-different-world this module exists to
-            prevent.
+        modules: krepis module names, bare (``"cost_sink"``) or dotted.
+        environment: Values for the declarations that name a variable. Pass the
+            configuration of the deployed program; this process's own environment
+            is never read. A variable that is missing or blank adds no prefix.
 
-    Returns:
-        Mapping of top-level prefix to the widest mode any declaring module
-        needs. Entries of kind :data:`KIND_CALLER_SUPPLIED`, and env-kind
-        entries whose variable is unset or blank, contribute nothing.
+    A prefix declared twice gets the wider mode. Raises ``ImportError`` like
+    :func:`declarations_for`.
     """
     configured: Mapping[str, str] = environment if environment is not None else {}
     resolved: "Dict[str, str]" = {}
@@ -258,6 +193,6 @@ def prefixes_for(
 
 
 def module_declares_surface(module: str) -> bool:
-    """Whether ``module`` carries a non-empty :data:`ATTRIBUTE` declaration."""
+    """Return True if ``module`` has a non-empty declaration."""
     entries: "List[SurfaceEntry]" = list(getattr(_import(module), ATTRIBUTE, ()) or [])
     return bool(entries)

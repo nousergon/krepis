@@ -1,81 +1,17 @@
-"""
-EC2 spot-launch capacity-resilience chokepoint.
+"""Launch EC2 spot instances with rotation on capacity errors.
 
-Consolidation substrate for the spot-launch pattern that previously
-appeared as three mirrored copies of the same fragility across the
-alpha-engine fleet — each repo's launcher script (``spot_data_weekly.sh``
-in alpha-engine-data, ``spot_train.sh`` in alpha-engine-predictor,
-``spot_backtest.sh`` in alpha-engine-backtester) independently encoded
-the same hardcoded ``--subnet-id`` (single AZ, us-east-1f) +
-``--instance-type c5.large`` (single SKU) + N retries-with-backoff. When
-AWS ran out of c5.large capacity in us-east-1f, every spot-launching
-state failed simultaneously with no resilience.
+- :func:`launch` tries ``(instance_type, subnet)`` combinations in the order
+  given and returns the first instance id.
+- :func:`launch_self_starting` launches a box that runs its own job from
+  user-data, falls back to on-demand, and is safe to retry.
+- :func:`classify_termination` says whether AWS reclaimed an instance.
+- :func:`relaunch_decision` says whether a launcher should try again.
 
-**Why now (2026-05-22 evening):** The post-trap-fix dry-pass of the
-Saturday SF (``postfix-keystone-20260522T232655Z``) hit
-``InsufficientInstanceCapacity`` on the Evaluator's spot launch in
-us-east-1f. The 2 earlier spots (Backtester + Parity) happened to clear
-because AWS capacity rolled between the launches; Evaluator drew the
-short straw. The defect class is "any single Saturday SF run has a
-non-trivial chance of hitting capacity in at least one of the 3+ spot
-states." The Friday-PM dry-pass exposed it (third in a row caught break
-of the dry-pass safety net — first was the trap escape, second was the
-keystone merge order, third is this).
-
-**Why a CLI, not a bash function:**
-
-Per ``~/Development/CLAUDE.md`` SOTA sub-sub-rule — "when mirroring a
-pattern across repos, consider lifting it into ``nousergon-lib``...
-Pure-Bash primitives can stay mirrored unless re-expressible as a Python
-CLI entry callable from Bash, in which case the CLI re-expression is
-the institutional path." Third repo with the same fragility is well
-past the second-recurrence trigger. The CLI shape mirrors
-:mod:`krepis.alerts` + :mod:`krepis.ssm_log_capture`
-precedent.
-
-**Strategy:**
-
-The function iterates ``(instance_type, subnet)`` combinations in the
-order given, attempting :func:`RunInstances` against each. On
-``InsufficientInstanceCapacity`` / ``InsufficientHostCapacity`` /
-``Unsupported`` (instance type not in AZ) → rotate to the next
-combination. On an account-wide spot quota error (config#2698 —
-``MaxSpotInstanceCountExceeded`` / ``SpotInstanceRequestLimitExceeded`` /
-``MaxSpotFleetRequestCountExceeded``) → raise :class:`SpotQuotaExceededError`
-immediately, skipping rotation (every remaining combination draws on the
-same account-wide quota and would fail identically). On any other error
-(auth, AMI not found) → raise :class:`SpotLaunchError`.
-
-Caller controls the rotation order by listing types/subnets. Default
-shape we use in the fleet:
-
-- types: ``[c5.large, m5.large, c6i.large, c5a.large]`` (all 2 vCPU /
-  ~4-8 GB RAM; capacity-resilient set chosen 2026-05-22)
-- subnets: all default-VPC subnets across us-east-1{a,b,c,d,e,f}
-
-**Public API:**
-
-- :func:`launch` — Python API returning ``InstanceId`` on success,
-  raising :class:`SpotCapacityExhausted` if every combination hit a
-  capacity error, or :class:`SpotLaunchError` on any other error.
-- CLI: ``python -m krepis.ec2_spot launch --types ... --subnets ...``.
-  Returns ``InstanceId`` on stdout. Exits non-zero on failure;
-  capacity-exhaustion exits 64 (distinguishable from generic failure).
-- :func:`classify_termination` — classify why a (spot) instance terminated:
-  ``reclaim`` (AWS reclaimed → caller should relaunch on a fresh spot),
-  ``other`` (real crash / OOM / timeout → do NOT blind-retry), or ``unknown``.
-  CLI: ``python -m krepis.ec2_spot classify-termination
-  --instance-id <id>`` prints ``classification<TAB>state<TAB>reason_code<TAB>
-  transition_reason``. The fleet-wide chokepoint for the spot-reclaim
-  classification that previously lived (buggy) in ``spot_backtest.sh`` and was
-  absent from ``spot_train.sh`` / the data spot launchers.
-- :func:`relaunch_decision` / ``relaunch-decision`` CLI — the bounded mid-run
-  relaunch DECISION wrapped around classification: given the attempt number, a
-  ``MAX_SPOT_ATTEMPTS`` budget, and (optionally) the outer SF
-  ``executionTimeout`` coupling guard, decide whether the launcher should exec a
-  fresh spot. Lifts the divergent inline copies in ``spot_data_weekly.sh`` (#349)
-  and ``spot_backtest.sh`` (#283/#289) and supplies the missing predictor
-  adopter. CLI exits 0 = relaunch, 75 = hold (fail loud).
+The CLI (``python -m krepis.ec2_spot``) offers ``launch``,
+``classify-termination`` and ``relaunch-decision``. ``launch`` prints the
+instance id on stdout and exits :data:`CAPACITY_EXIT_CODE` when every
+combination was out of capacity and :data:`QUOTA_EXIT_CODE` on an account-wide
+spot quota.
 """
 
 from __future__ import annotations
@@ -96,8 +32,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Error codes (RunInstances) that mean "this combination is out of
-# capacity, try another." Anything else is a hard error.
+# RunInstances error codes that mean "this combination is out of capacity, try
+# another". Anything else is a hard error.
 CAPACITY_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
         "InsufficientInstanceCapacity",
@@ -109,14 +45,8 @@ CAPACITY_ERROR_CODES: Final[frozenset[str]] = frozenset(
     }
 )
 
-# Error codes that mean "spot is unavailable ACCOUNT-WIDE" (a quota, not a
-# per-(type, subnet) capacity shortfall). Deliberately kept OUT of
-# CAPACITY_ERROR_CODES (config#2698): capacity semantics are "try the next
-# combination" — rotating never clears a quota error, every remaining
-# attempt in the loop would fail identically. Quota semantics are "spot is
-# closed account-wide, go on-demand" — the caller falls back exactly as it
-# already does for full capacity exhaustion (see
-# krepis.SpotQuotaExceededError / nousergon_lib.spot_dispatch.launch_with_fallback).
+# Error codes for an account-wide spot quota. Kept out of CAPACITY_ERROR_CODES
+# because rotation cannot clear them: every other combination would fail too.
 QUOTA_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
         "MaxSpotInstanceCountExceeded",
@@ -127,61 +57,26 @@ QUOTA_ERROR_CODES: Final[frozenset[str]] = frozenset(
 
 CAPACITY_EXIT_CODE: Final[int] = 64
 
-# CLI ``launch`` exit code for a quota error — distinct from CAPACITY_EXIT_CODE
-# (64) so a bash caller can tell "rotate/wait" (capacity) apart from "spot is
-# closed account-wide" (quota) instead of both collapsing into the same code.
+# CLI ``launch`` exit code for a quota error.
 QUOTA_EXIT_CODE: Final[int] = 65
 
-# relaunch-decision CLI, LEGACY exit-code contract: exit 0 = RELAUNCH, this =
-# HOLD (do not relaunch, fail loud). Distinct from 64 (capacity) and 1 (generic)
-# so a bash caller can branch on it unambiguously: `python -m ...
-# relaunch-decision ...; case $? in 0) exec ...;; 75) exit "$orig";; esac`.
+# Exit code of the ``relaunch-decision`` CLI for "hold" without ``--json``
+# (0 = relaunch).
 #
-# DEPRECATED AS THE DEFAULT ANSWER SHAPE — prefer `--json` (see below).
-#
-# Why: "hold" is not an error. It is the ordinary, expected verdict for every
-# failure that is not an AWS reclaim, i.e. the large majority of calls. Encoding
-# it as a NON-ZERO EXIT put the API's normal answer into the one channel that
-# `set -e` treats as fatal, and every bash adopter wrote the natural
-# `VAR="$(cmd)"` — a simple command whose status IS the substitution's. Errexit
-# then fired ON THE NORMAL ANSWER, inside the EXIT trap that was calling it, so
-# `terminate-instances` was never reached and the spot instance leaked. The
-# abort was silent because `set -e` does not re-enter a trap it is running.
-#
-# Measured 2026-08-12 across the fleet: SIX call sites in FIVE repos, all
-# written the same way, none of them guarded. Three were live leaks
-# (crucible-predictor, crucible-backtester ×2 — the second reached by ten
-# per-stage launchers — and crucible-dashboard); two more (nousergon-data ×2,
-# crucible-research) escaped only because their single caller happened to write
-# `|| reason=""`, which suppresses errexit through the whole call. Six of six
-# adopters made the same mistake, which makes it an API defect, not six user
-# errors: an interface whose normal answer is indistinguishable from a failure
-# will be misused by every correct-looking caller.
-#
-# The exit code is retained verbatim for the callers already handling it — a
-# change here would break them silently — but new callers should ask for
-# `--json`, where the verdict is a FIELD and the exit status means only whether
-# the CLI could answer at all.
+# Prefer ``--json``. "Hold" is the ordinary answer, and as a non-zero exit it
+# is fatal under ``set -e`` in ``VAR="$(cmd)"``, for example inside an EXIT trap
+# that has yet to terminate the instance. Existing callers test for this code,
+# so it must not change.
 NO_RELAUNCH_EXIT_CODE: Final[int] = 75
 
 # ── Spot-reclaim classification ──────────────────────────────────────────────
-# A mid-run AWS spot reclaim surfaces to a dispatcher as a generic command
-# failure with no traceback. The authoritative signal is the instance's
-# ``StateReason.Code`` — AWS sets ``Server.SpotInstanceTermination`` (or
-# ``Server.InsufficientInstanceCapacity``) when it reclaims. Earlier, each
-# spot launcher tried to classify this from ``StateTransitionReason`` alone
-# (which only shows the human ``"Service initiated (<ts>)"`` form, NEVER the
-# code) and matched against ``Server.SpotInstanceTermination`` — a field/value
-# mismatch that could never hit, so two real backtester reclaims on 2026-06-06
-# hard-failed instead of relaunching. This chokepoint reads the RIGHT field.
+# AWS sets the instance's ``StateReason.Code`` to one of these when it reclaims
+# a spot. ``StateTransitionReason`` never contains these codes.
 SPOT_RECLAIM_REASON_CODES: Final[frozenset[str]] = frozenset(
     {"Server.SpotInstanceTermination", "Server.InsufficientInstanceCapacity"}
 )
-# The MOST authoritative reclaim signal is the Spot Instance Request's
-# Status.Code (queried first below). These are the SIR status codes that mean
-# AWS reclaimed/never-maintained the instance for capacity/price reasons — a
-# strict superset of what spot_data_weekly.sh already classified on, so this
-# chokepoint never regresses the best existing launcher.
+# ``Status.Code`` values of the Spot Instance Request that mean AWS reclaimed
+# the instance for capacity or price. The most authoritative signal.
 SPOT_RECLAIM_SIR_STATUS_CODES: Final[frozenset[str]] = frozenset(
     {
         "instance-terminated-no-capacity",
@@ -193,17 +88,15 @@ SPOT_RECLAIM_SIR_STATUS_CODES: Final[frozenset[str]] = frozenset(
         "marked-for-termination",
     }
 )
-# Belt-and-suspenders: a worker already in one of these states whose
-# StateTransitionReason contains "Service initiated" was torn down by AWS out
-# from under a still-running dispatcher. A genuine in-instance crash/OOM leaves
-# the instance ``running`` until the dispatcher terminates it, so this can never
-# mis-fire on a real bug.
+# An instance in one of these states with "Service initiated" in its
+# StateTransitionReason was torn down by AWS. After a crash inside the instance
+# it stays ``running`` until the dispatcher terminates it.
 _RECLAIM_TRANSITION_STATES: Final[frozenset[str]] = frozenset({"shutting-down", "terminated"})
 _RECLAIM_TRANSITION_MARKER: Final[str] = "Service initiated"
 
 
 class SpotLaunchError(Exception):
-    """Non-capacity RunInstances failure (auth, quota, AMI not found, …)."""
+    """RunInstances failed for a reason other than capacity."""
 
 
 class SpotCapacityExhausted(SpotLaunchError):
@@ -211,41 +104,28 @@ class SpotCapacityExhausted(SpotLaunchError):
 
 
 class SpotQuotaExceededError(SpotLaunchError):
-    """RunInstances returned an account-wide spot quota error (one of
-    :data:`QUOTA_ERROR_CODES`). Raised immediately on the FIRST quota error —
-    unlike :class:`SpotCapacityExhausted`, rotation is skipped entirely
-    because every remaining (type, subnet) combination draws on the same
-    account-wide quota and would fail identically. A sibling of
-    ``SpotCapacityExhausted`` (both are ``SpotLaunchError``, not each other)
-    so callers can branch on the two distinct semantics: "try on-demand
-    because every combo is out of capacity" vs. "try on-demand because spot
-    itself is closed account-wide" — see ``nousergon_lib.spot_dispatch.
-    launch_with_fallback``, which catches both and falls back to on-demand,
-    paging only on the quota case (quota pressure needs an operator's eyes;
-    ordinary capacity rotation exhaustion does not)."""
+    """RunInstances returned an account-wide spot quota error.
+
+    Raised on the first such error, without rotation, because every other
+    combination draws on the same quota (:data:`QUOTA_ERROR_CODES`). Not a
+    subclass of :class:`SpotCapacityExhausted`: only a quota needs an operator.
+    """
 
 
 class IdempotencyConflict(SpotLaunchError):
-    """RunInstances refused a ``ClientToken`` it had already seen with
-    different parameters (``IdempotentParameterMismatch``). The token already
-    launched an instance, so this is never grounds for launching another one:
-    :func:`launch_self_starting` answers it by finding that instance."""
+    """RunInstances refused a ``ClientToken`` already used with other parameters.
+
+    The token already launched an instance, so this is never a reason to launch
+    another one. :func:`launch_self_starting` looks that instance up.
+    """
 
 
-# ── Idempotent, self-starting launch (alpha-engine-config-I11597) ────────────
+# ── Idempotent, self-starting launch ─────────────────────────────────────────
 #
-# The dispatcher pattern this replaces for a one-shot job was
-# ``launch`` -> wait for SSM Online -> ``send-command``: two non-atomic steps
-# inside a timeout-bounded Lambda. On 2026-09-23 (alpha-engine-config-I11532)
-# SSM registered slowly, the Lambda was killed between the launch and the
-# send, and the async retry found a running box that had never been given
-# its job. The box idled; the day's run was lost.
-#
-# A self-starting box carries its own work: ONE RunInstances whose user-data
-# installs and starts the job as a systemd unit at boot
-# (``krepis.spot_bootstrap.render_self_starting_user_data``). There is no
-# second step to lose. What remains is making the one step replay-safe, which
-# is what EC2's ``ClientToken`` is for.
+# Launching and then sending a command over SSM are two steps, and a caller
+# killed between them leaves a box without a job. A self-starting box gets its
+# job in user-data (``krepis.spot_bootstrap.render_self_starting_user_data``),
+# and EC2's ``ClientToken`` makes the one remaining step safe to replay.
 
 #: RunInstances error code for a reused ClientToken with different parameters.
 IDEMPOTENT_MISMATCH_CODE: Final[str] = "IdempotentParameterMismatch"
@@ -253,18 +133,11 @@ IDEMPOTENT_MISMATCH_CODE: Final[str] = "IdempotentParameterMismatch"
 #: EC2 caps a ClientToken at 64 ASCII characters.
 CLIENT_TOKEN_MAX_LEN: Final[int] = 64
 
-#: EC2's user-data ceiling: 16 KB of RAW data (the limit applies before the
-#: base64 encoding boto3 adds). A job whose script would exceed it must have
-#: its user-data FETCH the script (a git checkout or an S3 object) instead of
-#: inlining it.
+#: EC2's user-data limit, in raw bytes before the base64 encoding boto3 adds.
 USER_DATA_MAX_BYTES: Final[int] = 16 * 1024
 
-#: Launch provenance tags. The VALUES are a contract shared with
-#: ``nousergon_lib.spot_dispatch`` (LAUNCH_MARKET_TAG / LAUNCH_REASON_TAG and
-#: its REASON_* vocabulary, alpha-engine-config-I5727): consumers classify
-#: launches by these strings, so a self-starting launch must be countable in
-#: exactly the same terms as an SSM-dispatched one.
-#: ``tests/test_ec2_spot_self_starting.py`` pins the literals.
+#: Launch provenance tags. The values are a contract: consumers count launches
+#: by these strings (pinned in ``tests/test_ec2_spot_self_starting.py``).
 LAUNCH_MARKET_TAG: Final[str] = "LaunchMarket"
 LAUNCH_REASON_TAG: Final[str] = "LaunchReason"
 REASON_SPOT_OK: Final[str] = "spot_ok"
@@ -272,9 +145,8 @@ REASON_CAPACITY: Final[str] = "capacity_exhausted"
 REASON_QUOTA: Final[str] = "quota_exceeded"
 REASON_FORCED: Final[str] = "force_on_demand"
 
-#: Filter values per DescribeInstances call when probing by client token.
-#: Conservative: a dispatcher rotating 9 types x 6 subnets x 2 markets has 108
-#: tokens, and one oversized filter must not become a probe failure.
+#: Filter values per DescribeInstances call when probing by client token. One
+#: launch can have more than a hundred tokens.
 _PROBE_CHUNK = 50
 
 
@@ -298,10 +170,8 @@ def client_token(
     """The RunInstances ``ClientToken`` for one launch attempt.
 
     Deterministic in all four inputs. The attempt's parameters are part of it
-    because EC2 rejects a token reused with DIFFERENT parameters
-    (``IdempotentParameterMismatch``): one token per (market, type, subnet)
-    lets rotation proceed normally, while a replay that reaches the same
-    attempt gets the same instance back instead of launching a second one.
+    because EC2 rejects a token reused with different parameters. Raises
+    ``ValueError`` on an empty key.
     """
     if not idempotency_key:
         raise ValueError("idempotency_key must be non-empty")
@@ -335,22 +205,15 @@ def find_by_idempotency_key(
     region: str = "us-east-1",
     session: boto3.Session | None = None,
 ) -> tuple[str, str] | None:
-    """``(instance_id, market)`` of the instance an earlier launch with this
-    key created, in ANY state, or ``None`` if the probe found none.
+    """``(instance_id, market)`` of the instance launched with this key, or ``None``.
 
-    Needed on top of the per-attempt ``ClientToken``: a replay walks the same
-    rotation, but capacity may have come back in a pool the first call was
-    refused, so the replay's first successful attempt can carry a different
-    token than the original's. Every token the key could have produced is
-    looked up by DescribeInstances' ``client-token`` filter.
+    Needed on top of the per-attempt ``ClientToken``: capacity may have come
+    back in a pool that refused the first call, so a replay can succeed on an
+    attempt with a different token. A terminated instance counts, because the
+    key already had its launch.
 
-    A terminated instance counts: the key already had its launch, and whether
-    that box finished is for the completion marker and the reaper to judge,
-    not grounds for a second launch.
-
-    Raises whatever DescribeInstances raised. A failed probe is not "no
-    instance" — :func:`launch_self_starting` records it and relies on the
-    per-attempt tokens alone.
+    Raises whatever DescribeInstances raises: a failed probe is not "no
+    instance".
     """
     import boto3
 
@@ -388,10 +251,9 @@ def find_by_idempotency_key(
 class SelfStartingLaunch:
     """What :func:`launch_self_starting` did.
 
-    ``replayed`` is True when the key had ALREADY launched this instance — the
-    caller is a retry of an invocation that got as far as RunInstances.
-    ``probe_degraded`` is True when the lookup by key failed and the launch
-    relied on the per-attempt ClientTokens alone (recorded, never silent).
+    ``replayed`` is True when the key had already launched this instance.
+    ``probe_degraded`` is True when the lookup by key failed and only the
+    per-attempt ClientTokens protect against a second launch.
     """
 
     instance_id: str
@@ -417,44 +279,30 @@ def launch_self_starting(
     region: str = "us-east-1",
     session: boto3.Session | None = None,
 ) -> SelfStartingLaunch:
-    """Launch a box that runs its own job from user-data, replay-safely.
+    """Launch a box that runs its own job from user-data, safe to replay.
 
-    One call does the whole dispatch: there is no SSM wait and no command to
-    send, so there is no half-done state for a killed caller to leave behind.
-    Built for a Lambda dispatcher passing its invocation's request id as
-    ``idempotency_key``: Lambda's async retries of one event carry that
-    event's request id, so a retry gets back the box its killed predecessor
-    launched instead of launching a second one.
+    ``idempotency_key`` identifies the job, for example the request id of a
+    Lambda invocation, which its async retries share. In order:
 
-    Order of operations:
+    1. If the key already launched a box, return it (``replayed=True``).
+    2. Spot, rotating types x subnets, each attempt with its own ClientToken.
+    3. On capacity exhaustion or a spot quota, on-demand over the same
+       rotation. A quota also sends an operator alert. ``force_on_demand``
+       starts here.
+    4. On :class:`IdempotencyConflict`, return the box the token launched; raise
+       when it cannot be found.
 
-    1. :func:`find_by_idempotency_key` — if this key already launched a box,
-       return it (``replayed=True``) and launch nothing.
-    2. Spot, rotating types x subnets (:func:`launch`), each attempt with its
-       own ClientToken.
-    3. On capacity exhaustion or an account-wide spot quota, on-demand across
-       the same rotation — the fallback ``nousergon_lib.spot_dispatch.
-       launch_with_fallback`` applies, with the same ``LaunchMarket`` /
-       ``LaunchReason`` provenance tags and the same operator page on a quota
-       ceiling. ``force_on_demand`` skips straight to this step.
-    4. :class:`IdempotencyConflict` from either step means a token already
-       launched a box with different parameters: that box is looked up and
-       returned (``replayed=True``); if it cannot be found, the conflict
-       raises rather than launching again.
+    ``user_data`` is readable through ``DescribeInstanceAttribute``, so it must
+    carry references, never secrets.
 
-    ``user_data`` is normally ``krepis.spot_bootstrap.
-    render_self_starting_user_data(...)``. It is readable through
-    ``DescribeInstanceAttribute``, so it must carry references, never secrets.
-
-    ``session`` is the boto3 session every EC2 call here (the probe and each
-    RunInstances) is made with: pass one built from the credentials the launch
-    must run as. Never lend credentials through ``os.environ`` instead: boto3's
-    default session keeps the first credentials it resolved, so once anything
-    in the process has used it, variables set later are ignored and the launch
-    runs as the process's own identity. ``None`` uses the default session.
+    ``session`` is the boto3 session for every EC2 call here; ``None`` uses the
+    default session. To launch as another identity, pass a session: the default
+    one keeps the first credentials it resolved and ignores a later change of
+    ``os.environ``.
 
     Raises :class:`SpotLaunchError` (or a subclass) when spot and on-demand are
-    both exhausted, or on any non-capacity RunInstances error.
+    both exhausted or on any other RunInstances error, and ``ValueError`` on
+    empty or oversized input.
     """
     if not idempotency_key:
         raise ValueError("idempotency_key must be non-empty")
@@ -470,9 +318,8 @@ def launch_self_starting(
             idempotency_key, instance_types, subnets, region=region, session=session
         )
     except Exception as exc:  # noqa: BLE001 - recorded on the result + logged; tokens still hold
-        # The per-attempt ClientTokens remain in force, so a replay reaching
-        # the same attempt still gets the same box back; what is lost is only
-        # the cross-attempt case. Recorded on the result the caller returns.
+        # A replay that reaches the same attempt still gets the same box from
+        # its ClientToken; only the cross-attempt case is unprotected.
         logger.error(
             "ec2_spot: idempotency probe for %s failed (%s: %s) — launching "
             "with per-attempt ClientTokens only",
@@ -495,7 +342,7 @@ def launch_self_starting(
 
     def attempt(spot: bool, reason: str) -> str:
         tags = dict(extra_tags or {})
-        # Library keys win on collision: measured facts about the launch.
+        # Library keys win on collision: they are facts about the launch.
         tags[LAUNCH_MARKET_TAG] = "spot" if spot else "on-demand"
         tags[LAUNCH_REASON_TAG] = reason
         return launch(
@@ -559,8 +406,7 @@ def launch_self_starting(
 
 
 def _page_quota(tag_name: str, region: str, exc: Exception) -> None:
-    """Same operator page ``nousergon_lib.spot_dispatch`` sends: a quota
-    ceiling only clears when a human requests an increase."""
+    """Alert an operator: a quota clears only when someone requests an increase."""
     from krepis import alerts
 
     alerts.publish(
@@ -614,27 +460,17 @@ def _build_run_instances_kwargs(
                 "InstanceInterruptionBehavior": "terminate",
             },
         }
-    # Merge Name + extra_tags into ONE TagSpecifications entry so every
-    # discriminator tag rides the same RunInstances call atomically (root fix
-    # for alpha-engine-config#2292 / config#2267 site 2: a POST-LAUNCH
-    # create_tags call leaves a seconds-wide window where the box exists
-    # untagged — invisible to a dedupe guard, undiscoverable by the
-    # orphan-reaper's completion-marker key derivation). extra_tags wins on a
-    # key collision with Name (an explicit caller-supplied tag is more
-    # specific than the generic Name convenience param) — last-Key-wins is
-    # also how AWS itself would apply a duplicate-key Tags list.
+    # Tags go in the RunInstances call, not in a later create_tags, so the box
+    # is never visible untagged to deduplication or cleanup. AWS applies the
+    # last of two equal keys, so extra_tags wins over Name.
     tags = []
     if tag_name:
         tags.append({"Key": "Name", "Value": tag_name})
     if extra_tags:
         tags.extend({"Key": k, "Value": v} for k, v in extra_tags.items())
     if tags:
-        # Tag the EBS volume too (same RunInstances call, second
-        # TagSpecifications entry) — the volume created via
-        # BlockDeviceMappings is otherwise untagged and invisible to every
-        # cost-allocation-tag CUR query forever (alpha-engine-config-I11273).
-        # A post-launch create_tags call would reintroduce the untagged-box
-        # race this function was built to close above.
+        # The volume needs its own entry, otherwise it stays out of cost
+        # allocation by tag.
         kwargs["TagSpecifications"] = [
             {
                 "ResourceType": "instance",
@@ -645,10 +481,8 @@ def _build_run_instances_kwargs(
                 "Tags": tags,
             },
         ]
-    # Both keys are ABSENT unless asked for, so every existing caller's
-    # RunInstances request is byte-for-byte what it was before they existed.
     if user_data is not None:
-        # boto3 base64-encodes UserData for RunInstances itself; pass it raw.
+        # boto3 base64-encodes UserData itself; pass it raw.
         kwargs["UserData"] = user_data
     if client_token is not None:
         kwargs["ClientToken"] = client_token
@@ -677,27 +511,16 @@ def launch(
     """Launch a spot, rotating across instance_types × subnets on capacity error.
 
     Args:
-        extra_tags: additional ``{key: value}`` instance tags merged into the
-            SAME ``TagSpecifications`` entry as the ``Name`` tag, so they ride
-            the RunInstances call atomically — the box is never observably
-            untagged. This is the root fix for the post-launch ``create_tags``
-            race (alpha-engine-config#2292): a caller that previously wrote
-            discriminator tags via a separate, post-launch ``create_tags``
-            call (with its own bounded retry) should pass them here instead
-            and delete that retry path entirely — one mechanism, not two.
+        extra_tags: additional ``{key: value}`` tags for the instance and its
+            volume, set in the RunInstances call itself.
         user_data: script the instance runs at first boot (cloud-init). At
             most :data:`USER_DATA_MAX_BYTES` raw bytes. Readable by anyone
             holding ``ec2:DescribeInstanceAttribute`` — never put a secret in
             it; pass references (SSM parameter names, S3 keys) instead.
-        idempotency_key: makes the launch replay-safe (alpha-engine-config-
-            I11597). Every RunInstances attempt carries a ``ClientToken``
-            derived from this key AND the attempt's (market, type, subnet) —
-            see :func:`client_token` — so a caller retried with the same key
-            gets back the instance its earlier attempt created instead of a
-            second box. Rotation never reuses a token across different
-            parameters, which EC2 would reject as ``IdempotentParameterMismatch``.
-            Callers that also rotate markets should use
-            :func:`launch_self_starting`, which probes every token first.
+        idempotency_key: makes a retry with the same key safe. Each attempt
+            carries a ``ClientToken`` from :func:`client_token`, so it returns
+            the instance an earlier attempt created. A caller that also
+            rotates markets should use :func:`launch_self_starting`.
         session: boto3 session the RunInstances calls are made with; ``None``
             uses boto3's default session (see :func:`launch_self_starting`).
 
@@ -706,10 +529,12 @@ def launch(
 
     Raises:
         SpotCapacityExhausted: every (type, subnet) combination returned
-            a capacity error. Caller can wait + retry, or escalate.
-        SpotLaunchError: any other RunInstances error (auth, quota,
-            AMI not found, …) — these don't retry, they raise loud.
-        ValueError: empty instance_types or subnets list.
+            a capacity error.
+        SpotQuotaExceededError: the account-wide spot quota is reached.
+        IdempotencyConflict: this attempt's token was already used with
+            different parameters.
+        SpotLaunchError: any other RunInstances error; not retried.
+        ValueError: empty instance_types or subnets, or oversized user_data.
     """
     if not instance_types:
         raise ValueError("instance_types must be non-empty")
@@ -757,9 +582,6 @@ def launch(
                 code = err.get("Code", "UnknownError")
                 msg = err.get("Message", str(exc))
                 if code in QUOTA_ERROR_CODES:
-                    # Account-wide — every remaining (type, subnet)
-                    # combination would fail identically, so rotation is
-                    # skipped outright (config#2698).
                     logger.warning(
                         "ec2_spot: %s (account-wide spot quota) for %s@%s — "
                         "not rotating, caller should fall back to on-demand",
@@ -790,10 +612,6 @@ def launch(
                     )
                     continue
                 if code == IDEMPOTENT_MISMATCH_CODE:
-                    # This attempt's token already launched something, with
-                    # different parameters (e.g. a tag value that moved between
-                    # the original call and the retry). The box exists; it is
-                    # the caller's to find, never a reason to launch another.
                     raise IdempotencyConflict(
                         f"RunInstances refused a reused ClientToken with "
                         f"different parameters ({instance_type}@{subnet_id}): "
@@ -835,21 +653,19 @@ def classify_termination(
     Returns a dict with keys ``classification`` (``"reclaim"`` | ``"other"`` |
     ``"unknown"``), ``state``, ``reason_code``, ``transition_reason``.
 
-    ``"reclaim"`` means AWS reclaimed the spot — the caller should relaunch on a
-    fresh spot rather than treat the failure as terminal. ``"other"`` is any
-    other terminal cause (real crash / OOM / delivery timeout / user shutdown):
-    the caller must NOT blind-retry it. ``"unknown"`` if the instance cannot be
-    described (it may already be gone).
+    ``"reclaim"`` means AWS took the spot back: relaunch. ``"other"`` is any
+    other cause (crash, OOM, timeout, shutdown): do not retry blindly.
+    ``"unknown"`` means neither the instance nor its spot request could be
+    read.
 
-    Classification is reclaim iff ANY of (in authority order):
+    It is a reclaim if any of these holds, most authoritative first:
 
-    1. the Spot Instance Request's ``Status.Code`` is one of
-       :data:`SPOT_RECLAIM_SIR_STATUS_CODES` (the most authoritative signal —
-       the ``sir_code`` field in the result), OR
-    2. the instance's ``StateReason.Code`` is one of
-       :data:`SPOT_RECLAIM_REASON_CODES` (the ``reason_code`` field), OR
+    1. the Spot Instance Request's ``Status.Code`` (``sir_code`` in the
+       result) is one of :data:`SPOT_RECLAIM_SIR_STATUS_CODES`;
+    2. the instance's ``StateReason.Code`` (``reason_code``) is one of
+       :data:`SPOT_RECLAIM_REASON_CODES`;
     3. the instance is shutting-down/terminated with a "Service initiated"
-       ``StateTransitionReason`` (see module notes — the field-mismatch fix).
+       ``StateTransitionReason``.
     """
     import boto3
 
@@ -862,10 +678,8 @@ def classify_termination(
         "sir_code": "",
     }
 
-    # 1. Spot Instance Request Status.Code — the authoritative reclaim signal,
-    #    queryable even after the instance is gone. Best-effort: on-demand
-    #    instances have no SIR (empty), and a describe failure just falls
-    #    through to the instance-level checks.
+    # 1. The Spot Instance Request, which stays queryable after the instance is
+    #    gone. On-demand instances have none; on an error, use the checks below.
     try:
         sir = ec2.describe_spot_instance_requests(
             Filters=[{"Name": "instance-id", "Values": [instance_id]}]
@@ -897,7 +711,6 @@ def classify_termination(
             "ec2_spot: describe-instances failed for %s: %s", instance_id, exc
         )
 
-    # If neither the SIR nor the instance could be read, we genuinely don't know.
     if not result["sir_code"] and not described:
         return result  # classification stays "unknown"
 
@@ -913,30 +726,11 @@ def classify_termination(
     return result
 
 
-# ── Bounded mid-run relaunch decision ────────────────────────────────────────
-# classify_termination answers "was this a reclaim?". The relaunch *decision*
-# that wraps it — "given the verdict and how many attempts we've already burned,
-# should the launcher exec a fresh spot, and does the attempt budget still fit
-# the outer Step-Functions executionTimeout?" — was duplicated, with divergent
-# conventions, in every adopter:
-#   * alpha-engine-data/spot_data_weekly.sh (#349): forward SPOT_ATTEMPT counter
-#     vs MAX_SPOT_ATTEMPTS, relaunch iff reason non-empty AND attempts remain.
-#   * alpha-engine-backtester/spot_backtest.sh (#283/#289): decrementing
-#     RECLAIM_RELAUNCH_MAX budget, relaunch iff reclaim AND budget > 0.
-#   * predictor spot_train.sh: NO relaunch at all (the open gap, issue #883).
-# Two divergent in-repo copies + one missing adopter is exactly the ≥2-consumer
-# lift-to-lib trigger. This chokepoint owns the decision so all three launchers
-# collapse to: classify → ask the lib → exec-relaunch (the exec itself stays in
-# bash; it must replace the launcher's own PID and cannot be lifted).
-DEFAULT_MAX_SPOT_ATTEMPTS: Final[int] = 2  # one relaunch; matches #349 default
+# ── Bounded relaunch decision ────────────────────────────────────────────────
+DEFAULT_MAX_SPOT_ATTEMPTS: Final[int] = 2  # one relaunch
 
-# Outer Step-Functions executionTimeout (seconds) per orchestrated state, used
-# to guard the MAX_SPOT_ATTEMPTS ↔ SF-budget coupling the issue calls out: each
-# relaunch costs a fresh boot (~7 min) plus a worst-case full re-run, so attempts
-# beyond what the SF budget can absorb are dead budget that silently expire the
-# state. A launcher passes ``--sf-execution-timeout`` (the SF budget it runs
-# under) and a per-attempt wall-time estimate; we refuse to advise a relaunch the
-# budget cannot fit. Known fleet budgets (from the Saturday SF definitions):
+# Step Functions executionTimeout (seconds) per state, for the
+# ``sf_execution_timeout`` guard of :func:`relaunch_decision`.
 SF_EXECUTION_TIMEOUTS: Final[dict[str, int]] = {
     "DataPhase1": 5400,
     "MorningEnrich": 5400,
@@ -954,23 +748,15 @@ def relaunch_decision(
 ) -> dict[str, object]:
     """Decide whether a launcher should relaunch on a fresh spot.
 
-    Pure decision logic (no AWS calls) so it is trivially testable and the
-    caller stays in control of the AWS describe (via :func:`classify_termination`)
-    and the ``exec`` re-launch. Inputs:
+    Makes no AWS calls. Arguments:
 
-    * ``classification`` — the verdict from :func:`classify_termination`
-      (``"reclaim"`` | ``"other"`` | ``"unknown"``). Only ``"reclaim"`` is
-      retryable; ``"other"`` (real crash/OOM/timeout) and ``"unknown"`` must
-      fail loud so a blind retry never masks a genuine bug.
-    * ``attempt`` — 1-based count of the attempt that just finished (the first
-      run is attempt 1).
-    * ``max_attempts`` — total attempts allowed including the first
-      (default :data:`DEFAULT_MAX_SPOT_ATTEMPTS` = 2, i.e. one relaunch).
-    * ``sf_execution_timeout`` / ``per_attempt_seconds`` — optional coupling
-      guard. When BOTH are given, the next attempt is only advised if
-      ``(attempt + 1) * per_attempt_seconds <= sf_execution_timeout`` — so
-      raising ``max_attempts`` past what the outer SF budget can absorb can
-      never silently produce dead attempts (the issue's explicit requirement).
+    * ``classification``: the verdict from :func:`classify_termination`. Only
+      ``"reclaim"`` is retryable.
+    * ``attempt``: 1-based number of the attempt that just finished.
+    * ``max_attempts``: total attempts allowed, including the first.
+    * ``sf_execution_timeout`` / ``per_attempt_seconds``: when both are given,
+      refuse a relaunch unless ``(attempt + 1) * per_attempt_seconds`` fits the
+      timeout of the surrounding Step Functions state.
 
     Returns a dict with:
 
@@ -1221,13 +1007,8 @@ def main(argv: list[str] | None = None) -> int:
         verdict = "relaunch" if decision["relaunch"] else "hold"
 
         if args.as_json:
-            # The RECOMMENDED contract: the verdict is DATA, and the exit
-            # status carries exactly one bit of meaning — could the CLI answer
-            # at all. "hold" is the ordinary answer for every non-reclaim
-            # failure, so putting it in the exit status made the normal path
-            # fatal under `set -e` for six of six bash adopters (see
-            # NO_RELAUNCH_EXIT_CODE). Reaching a decision is a SUCCESS whatever
-            # the decision is.
+            # Reaching a decision is a success whatever the decision is; see
+            # NO_RELAUNCH_EXIT_CODE.
             print(
                 json.dumps(
                     {
@@ -1242,8 +1023,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        # LEGACY contract, retained byte-for-byte. Changing it would silently
-        # invert the branch in every caller that currently tests for 75.
+        # Callers test for exit code 75; keep output and codes as they are.
         print(
             "\t".join(
                 (

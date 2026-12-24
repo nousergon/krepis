@@ -1,19 +1,13 @@
 """Streaming completions through ``krepis.llm.LLMClient``.
 
-Why this path exists (``alpha-engine-config-I8164``): every Director plan
-failure in August 2026 had one shape — a non-streaming completion ran into a
-request deadline, returned nothing, and the entire partial generation was
-discarded. Four attempts on 2026-08-22, two on 2026-08-14, two on 2026-08-08.
 Streaming replaces "how long may the whole generation take" with "how long may
 the model be SILENT", which is the only condition a client can diagnose from
-outside — so a slow call completes and a hung one is caught FASTER than a slow
-one was before.
+outside: a slow call completes, and a hung one is caught early.
 
-These lock the four properties that make that true rather than merely claimed:
-the inter-chunk budget actually fires, a completed stream returns the SAME
-shape as the non-streaming path, ``finish_reason`` reaches the result, and a
-streamed call is still attributed — priced when usage arrives, and explicitly
-UNPRICED (never zero) when it does not.
+These lock four properties: the inter-chunk budget actually fires, a completed
+stream returns the SAME shape as the non-streaming path, ``finish_reason``
+reaches the result, and a streamed call is still attributed: priced when usage
+arrives, and explicitly UNPRICED (never zero) when it does not.
 """
 
 import threading
@@ -113,9 +107,8 @@ class _StallingStream:
 class _RelentlessStream:
     """Yields a chunk every *interval* seconds, FOREVER — never idle.
 
-    This is alpha-engine-config-I8348's exact failure shape: a route that
-    keeps producing chunks fast enough to keep resetting the idle clock, so
-    an idle-only bound never fires and only a TOTAL bound can catch it.
+    A route that keeps producing chunks fast enough to keep resetting the
+    idle clock: only a TOTAL bound can catch it.
     """
 
     def __init__(self, interval):
@@ -137,9 +130,9 @@ class _RelentlessStream:
 class _ReasoningOnlyStream:
     """Yields REASONING deltas every *interval* seconds, forever — no content.
 
-    alpha-engine-config-I11936's shape: a reasoning model still thinking when
-    the total budget ran out. Every chunk carries ``reasoning_content`` and an
-    empty ``content``, so a content-only count reports "0 character(s)".
+    A reasoning model still thinking when the total budget ran out. Every
+    chunk carries ``reasoning_content`` and an empty ``content``, so a
+    content-only count reports "0 character(s)".
     """
 
     def __init__(self, interval, field="reasoning_content"):
@@ -277,7 +270,7 @@ class TestInterChunkIdleTimeoutFires:
             )
 
 
-# ── the TOTAL budget (alpha-engine-config-I8348) ──────────────────────────
+# ── the TOTAL budget ────────────────────────────────────────────────────────
 
 
 class TestTotalDurationBoundFires:
@@ -310,9 +303,9 @@ class TestTotalDurationBoundFires:
 
     @pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
     def test_a_reasoning_only_overrun_counts_its_reasoning(self, field):
-        """alpha-engine-config-I11936: 19,440 chunks and "0 character(s)" read
-        as an empty stream when the model was reasoning the whole time. The
-        reasoning is counted — and kept OUT of the answer text."""
+        """Many chunks and "0 character(s)" read as an empty stream when the
+        model was reasoning the whole time. The reasoning is counted, and kept
+        OUT of the answer text."""
         stream = _ReasoningOnlyStream(0.02, field=field)
         fake = FakeOpenAI([stream])
         client = _client(OPENROUTER_SPEC, fake)
@@ -483,8 +476,7 @@ class TestStreamedResultMatchesNonStreamed:
 
 class TestFinishReasonIsSurfaced:
     """It separates "the model finished" from "the budget ran out" from "the
-    stream died" — and was previously read only inside the failure paths, so a
-    successful call recorded nothing about how it ended."""
+    stream died", so a successful call records it too."""
 
     @pytest.mark.parametrize("reason", ["stop", "length", "tool_calls"])
     def test_openai_streamed(self, reason):
@@ -780,19 +772,14 @@ class TestAnthropicStreamAccumulation:
 
 class TestAnExhaustedBudgetEscalatesOnTheStreamedPathToo:
     """A budget exhausted MID-STREAM escalates exactly as it does on the
-    non-streamed path (``alpha-engine-config-I6917`` + I8164).
+    non-streamed path.
 
-    The two changes met in ``structured()``, and the failure mode of getting
-    the meeting wrong is quiet in both directions: a streamed exhaustion that
-    escalated but should not have doubles the cost of a certain failure, and
-    one that did not escalate when it should have hands back a truncated body
-    dressed as a complete answer. What makes it compose rather than need its
-    own copy is that a streamed response is re-assembled into the same
-    ``ChatCompletion`` shape — so ``_reject_budget_exhausted`` reads the same
-    ``finish_reason='length'`` on an empty body it always did, raises the same
-    ``BudgetExhaustedError``, and the escalation wrapper above it never learns
-    that the transport streamed. These tests pin that, so a future change to
-    either half cannot quietly decouple them.
+    Getting this wrong is quiet in both directions: a needless escalation
+    doubles the cost of a certain failure, and a missing one hands back a
+    truncated body dressed as a complete answer. It works because a streamed
+    response is re-assembled into the same ``ChatCompletion`` shape, so
+    ``_reject_budget_exhausted`` reads the same ``finish_reason='length'`` on an
+    empty body and raises the same ``BudgetExhaustedError``.
     """
 
     def _exhausted_stream(self):

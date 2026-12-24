@@ -2,11 +2,9 @@
 
 At each start the model router asks every group for every capability, and the
 config generator leaves out whatever does not exist. That is the normal answer,
-but it used to be logged at WARNING — seven warnings at every start, the same
-seven every time, which is exactly the noise that hides the one warning that
-matters. So :meth:`Registry.live_group_ids` now warns only when a group has no
-live member at all, and stays silent (DEBUG) when the emptiness is only the
-absence of a capability nobody has.
+and a warning for it would hide the one that matters. So
+:meth:`Registry.live_group_ids` warns only when a group has no live member at
+all, and stays silent (DEBUG) when only a capability is absent.
 """
 
 from __future__ import annotations

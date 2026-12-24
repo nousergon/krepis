@@ -1,10 +1,8 @@
-"""DLP on outbound alert text (alpha-engine-config-I13042).
+"""DLP on outbound alert text.
 
-On 2026-10-02 a live Polygon key reached a Telegram alert inside an exception
-string (``...?apiKey=<key>``; nous-ergon-ops-I2002). The point fix stopped one
-client from putting the key in its errors; this module is the check that any
-credential-shaped text handed to an outbound alert sender is gone by the time
-it reaches the transport.
+An exception string can carry a live key (``...?apiKey=<key>``). Any
+credential-shaped text handed to an outbound alert sender must be gone by the
+time it reaches the transport.
 
 Two halves, and both are needed:
 
@@ -187,7 +185,7 @@ def test_every_outbound_alert_transport_is_covered() -> None:
     assert not stale, f"OUTBOUND_SENDERS lists modules with no transport any more: {stale}"
 
 
-# ── Codex review 2026-11-03 (fa0a94a): three ways a credential still left ──
+# ── three less obvious ways a credential can leave ───────────────────────────
 
 
 def _sent_text(**kwargs: Any) -> str:

@@ -1,59 +1,11 @@
 """Render the remote bootstrap script for an EC2 spot workload.
 
-The last stage of the spot lifecycle that was not already a krepis module,
-and the only one that duplicated. `ec2_spot` launches, `ssm_dispatcher`
-dispatches, `ssm_log_capture` ships logs, `heartbeat` reports liveness — and
-the bootstrap, the script those dispatchers actually send, lived as a Bash
-heredoc copied into two repos that then diverged (alpha-engine-config-I6922).
+The script has a fixed procedure (environment, watchdog, interpreter) and a
+tail that is data: which repositories to clone and which staged config files to
+copy. :class:`SpotBootstrapSpec` holds that data.
 
-## What that cost, measured
-
-`crucible-predictor/infrastructure/_spot_common.sh` and
-`nousergon-data/infrastructure/_spot_common.sh` were created eight days apart
-by independently applying the same written standard (ARCHITECTURE.md §111),
-which specified the shape and named no implementation. Neither was forked from
-the other; 9 of their ~12 functions share a name.
-
-On 2026-08-11 the weekly pipeline failed three consecutive times, each on a
-different defect inside this one script, each revealed only once the previous
-was fixed:
-
-| Run | Failure | Fixed by |
-|---|---|---|
-| `watch-rerun-2026-08-10-5` | `rc=137` at exactly PT5M0.0s — `systemctl start` blocked forever on a `Type=oneshot` unit whose `ExecStart` never exits | `crucible-predictor#461` |
-| `-6` | `ERROR: python3.12 not found` — the bootstrap ASSERTED an interpreter the AL2023 AMI does not ship | `#462` |
-| `-7` | `fatal: repository '' does not exist` — `REPO_URL` documented as exported into the heredoc, never actually exported | `#463` |
-
-The first two had already been fixed in `nousergon-data`'s copy (`#1294`,
-`#1296`) 16 and 23 hours earlier. Each fix was hand-carried, and each port cost
-a failed weekly run to discover. Three ports in two days is why this module
-exists rather than a fourth.
-
-## What is shared and what is not
-
-Everything up to the clone is byte-identical across both repos once their
-fixes converge, and it is where all three defects lived:
-
-1. preamble — `set -eo pipefail` plus the environment every workload needs
-2. **watchdog** — the systemd unit, its supervision loop, and a guarded enable
-3. **interpreter** — install, then assert as a POST-condition
-
-Only the tail differs, and only in data:
-
-4. clone — which repo, at which checkout path
-5. config staging — which S3 keys land at which paths
-
-So the parameters are a repo, a checkout, and a list of config copies. Nothing
-about the hard part is repo-specific, which is exactly why it should never
-have been copied.
-
-## Why render rather than execute
-
-This module emits the script; `ssm_dispatcher` sends it. Keeping those
-separate means the output is a pure function of its inputs — testable without
-AWS, diffable in review, and assertable against the defects above. A module
-that both rendered and dispatched would need a live spot to test the thing
-most worth testing.
+This module only renders. `krepis.ssm_dispatcher` sends the script, so the
+output is a pure function of the spec and can be tested without AWS.
 """
 
 from __future__ import annotations
@@ -88,16 +40,12 @@ __all__ = [
     "scan_for_inline_bootstraps",
 ]
 
-#: Interpreter the fleet's `requirements.txt` files are resolved against. A
-#: silent fall back to the AMI's system python3 is drift, not resilience —
-#: the wheels differ.
+#: Interpreter the workloads' ``requirements.txt`` files are resolved against.
+#: The AMI's system python3 is not a substitute: its wheels differ.
 PYTHON = "python3.12"
 
-#: Seconds `systemctl enable --now` is allowed before the bootstrap gives up.
-#: The guard exists because a misdeclared unit blocks FOREVER: run 5 above
-#: consumed its entire 300s SSM budget and died under SIGKILL with no output,
-#: which read as "bootstrap is slow" rather than "systemctl is blocked". A
-#: bounded failure with a message is worth more than the 60s it costs.
+#: Seconds ``systemctl enable --now`` may take. A misdeclared unit blocks
+#: forever, and without a limit it would use up the whole SSM budget silently.
 SYSTEMCTL_ENABLE_TIMEOUT_SEC = 60
 
 
@@ -105,31 +53,22 @@ SYSTEMCTL_ENABLE_TIMEOUT_SEC = 60
 class ConfigCopy:
     """One ``aws s3 cp`` from the staging prefix onto the spot.
 
-    ``dest`` is an absolute path on the instance. It must be a path the
-    workload's own config resolver actually searches — staging a file
-    somewhere plausible but unsearched is a `FileNotFoundError` at workload
-    start, not at bootstrap (alpha-engine-config-I6846: the per-stage split
-    moved `config.yaml` to `/home/ec2-user/data/config/`, which
-    `resolve_experiment_config` does not look in, and MorningEnrich died on
-    it for two days). Assert the destination against the resolver in the
-    consuming repo's tests; this module cannot know the resolver.
+    ``dest`` is an absolute path on the instance. It must be a path that the
+    workload's own config resolver searches, otherwise the workload fails with
+    `FileNotFoundError` at start, after a successful bootstrap. This module
+    cannot check that; assert it in the consumer's tests.
     """
 
     source_name: str
     dest: str
     #: Directory to create first. Defaults to ``dest``'s parent.
     mkdir: str | None = None
-    #: ``chown -R ec2-user:ec2-user`` this path after the copy. Needed when
-    #: the destination tree is created by root during bootstrap but read by
-    #: ec2-user during the workload.
+    #: ``chown -R ec2-user:ec2-user`` this path after the copy. Needed when root
+    #: creates the tree during bootstrap and ec2-user reads it.
     chown: str | None = None
-    #: Shell condition gating this copy, e.g. ``"${STAGED_PREDICTOR_CONFIG}"``.
-    #: Rendered as ``if [ <when> = "1" ]``, with an ``else`` that SAYS the copy
-    #: was skipped. An optional artifact that vanishes silently is
-    #: indistinguishable from one that failed to copy, and the workload then
-    #: dies on a `FileNotFoundError` several minutes and one process later.
-    #: The condition is a launcher-side value that must reach the spot through
-    #: :attr:`SpotBootstrapSpec.exports`, like every other interpolation.
+    #: Shell condition gating this copy, e.g. ``"${STAGED_CONFIG}"``. Rendered
+    #: as ``if [ <when> = "1" ]``; a skipped copy is announced in the output.
+    #: The value must reach the spot through :attr:`SpotBootstrapSpec.exports`.
     when: str | None = None
 
     def parent(self) -> str:
@@ -142,11 +81,7 @@ class ConfigCopy:
 class Clone:
     """One additional repository checkout on the spot.
 
-    A workload that needs a sibling repo on ``sys.path`` clones more than one
-    — `crucible-backtester` clones three (itself, `crucible-executor`,
-    `crucible-predictor`) because its predictor replay runs the predictor's
-    modules in-process. Modelling that as data is what stops the third repo
-    from being a reason to keep a private fork of the whole bootstrap.
+    For a workload that imports modules of a sibling repository.
     """
 
     repo_url: str
@@ -161,24 +96,14 @@ class RunLog:
     """Capture this run's whole output and keep it after the box is gone.
 
     An SSM command invocation is not a run log: its output is truncated and it
-    expires, so a workload whose only record is the invocation cannot be
-    post-mortemed at all — which is the state
-    `alpha-engine-config/infrastructure/config_runner_spot_bootstrap.sh` has
-    shipped in since it was written (alpha-engine-config-I7374).
+    expires. The rendered script therefore:
 
-    Three properties, each of which the fleet has already paid to learn
-    (alpha-engine-config-I5512):
-
-    1. **Flush before reading.** ``tee`` behind a process substitution is a
-       background writer holding bytes in a pipe. A ``[ -s "$FILE" ]`` guard
-       read at trap time is FALSE while the file is non-empty milliseconds
-       later, so the guard skipped the upload entirely and the S3 prefix stayed
-       empty for weeks while every run "shipped".
-    2. **Never silent.** The outcome is logged either way. Non-fatal, because
-       the failure being fixed is silence, not the fail-open.
-    3. **Ship periodically, not only at exit.** An exit-time-only write cannot
-       survive the failure mode it exists for. A box killed mid-run leaves a
-       log at most ``ship_interval_seconds`` stale instead of nothing.
+    1. waits for ``tee`` to drain before it checks the file size, because
+       ``tee`` behind a process substitution is a background writer and the
+       file can still look empty when a trap runs;
+    2. logs the outcome of every final upload; a failed upload is not fatal;
+    3. uploads periodically as well as at exit, so a box killed mid-run leaves
+       a log at most ``ship_interval_seconds`` old.
     """
 
     local_path: str
@@ -187,25 +112,10 @@ class RunLog:
     ship_interval_seconds: int = 60
     #: Tenths of a second the flush waits for ``tee`` to drain before giving up.
     flush_wait_deciseconds: int = 20
-    #: Compress only the FINAL push (the one made from the TERM/INT trap or the
-    #: EXIT trap's ``finish()``), as ``<s3_uri>.gz``, deleting the plain key
-    #: once the gzipped one lands. The periodic loop keeps shipping plain —
-    #: append semantics, and readable the instant a reader opens it.
-    #:
-    #: **Trade-off, stated rather than discovered later:** a box that dies
-    #: before either trap runs (SIGKILL, an ungraceful spot reclaim, a hard
-    #: power loss) is read from the last PLAIN periodic push, at most
-    #: ``ship_interval_seconds`` stale — never gzipped, and there is no
-    #: ``.log.gz`` object at all for that run. That is the same staleness
-    #: bound ``RunLog`` already accepted for the periodic path; gzip changes
-    #: only the shape of the terminal object, never the survives-a-crash
-    #: property. A design that gzipped at exit ONLY (no periodic push) would
-    #: reproduce the exact defect this class exists to prevent — see the
-    #: class docstring's point 3 — so that shape was rejected outright rather
-    #: than offered as the other option.
-    #:
-    #: Default ``False``: an existing caller's manifest keeps ending in
-    #: ``.log`` on upgrade, unchanged.
+    #: Compress only the final push (from the TERM/INT trap or the EXIT trap's
+    #: ``finish()``) to ``<s3_uri>.gz``, and delete the plain key once that
+    #: lands. Periodic pushes stay plain, so a box that dies before a trap runs
+    #: leaves only the plain object, and no ``.gz``.
     gzip: bool = False
 
 
@@ -213,16 +123,14 @@ class RunLog:
 class SsmSecret:
     """One SSM parameter fetched on the box, by the instance profile.
 
-    ``via_file`` routes the value into the 0600 env file the privilege-drop
-    child sources and unlinks, instead of across ``runuser -- env`` where it
-    would be visible in the child's argv (alpha-engine-config-I4949/I4956).
-    Any value that is a credential belongs there.
+    ``via_file`` puts the value in the 0600 env file that the privilege-drop
+    child sources and unlinks. Use it for every credential: a value passed
+    through ``runuser -- env`` is visible in the child's argv.
     """
 
     env_var: str
     parameter: str
-    #: An absent value is FATAL. Default False: several fleet secrets are
-    #: genuinely optional and their consumers degrade with a stated WARN.
+    #: Abort the bootstrap when the value is absent. Otherwise it only warns.
     required: bool = False
     via_file: bool = False
 
@@ -231,21 +139,17 @@ class SsmSecret:
 class EgressProxy:
     """A local content-scanning LLM proxy, staged and health-checked per run.
 
-    Per-workload port and staging directory, never constants: co-tenant
-    workloads on one host collide otherwise, and a collision presents as one
-    workload silently reading another's upstream.
+    Port and staging directory are per workload: two workloads on one host
+    that share them would read each other's upstream.
 
-    Fail-closed on both edges. A missing scanner binary and an unhealthy proxy
-    both abort the bootstrap — an agent that reaches its upstream without the
-    scan in front of it is the exact outcome the proxy exists to prevent, and
-    "the proxy did not come up" must never degrade into "ran ungated".
+    A missing scanner binary or an unhealthy proxy aborts the bootstrap, so a
+    workload never reaches its upstream unscanned.
     """
 
     port: int
     stage_dir: str
-    #: Directory ON THE BOX holding the proxy's own files, staged by the clone
-    #: or a config copy. Named rather than embedded: krepis renders the
-    #: procedure, the consumer owns the proxy implementation.
+    #: Directory on the box holding the proxy's own files, staged by the clone
+    #: or a config copy. The consumer owns the proxy implementation.
     source_dir: str
     upstream_host: str
     #: Environment variable the proxy reads its upstream credential from.
@@ -268,33 +172,27 @@ class EgressProxy:
 class PrivilegeDrop:
     """Run the workload as a non-root user with an EXPLICIT env allow-list.
 
-    ``runuser -- /usr/bin/env NAME=VALUE …`` passes ONLY what is named. That is
-    the point and also the hazard: anything omitted reaches the workload UNSET,
-    and a script reading an unset variable mostly degrades quietly rather than
-    failing. On 2026-07-27 an auth token never crossed this boundary and the
-    alert-drain lane failed for five days looking like a provider outage.
-
-    So the allow-list is data on the spec, diffable in review, and asserted in
-    tests against what the workload actually reads.
+    ``runuser -- /usr/bin/env NAME=VALUE …`` passes only what is named. Anything
+    left out reaches the workload unset, which most scripts do not report, so
+    test ``env`` against what the workload reads.
 
     ``env`` values are rendered as double-quoted shell words, so
     ``"${GH_TOKEN:-}"``-style expansion works. A value carrying ``"``, a
-    backtick or ``$(`` is REJECTED at render time rather than emitted: command
-    substitution inside the privilege-drop line runs as ROOT, before the drop.
+    backtick or ``$(`` is rejected: command substitution inside the
+    privilege-drop line would run as root, before the drop.
     """
 
     user: str
     #: argv of the workload, run as ``user``.
     command: "tuple[str, ...]"
-    #: ``NAME -> shell word``. Ordered as given; the render preserves order so
-    #: a diff of two renders is readable.
+    #: ``NAME -> shell word``, rendered in the given order.
     env: "tuple[tuple[str, str], ...]" = ()
     #: Names staged into the 0600 env file the child sources then unlinks.
     #: Their values must already be in this shell (usually from an
     #: :class:`SsmSecret` with ``via_file=True``).
     secret_env_vars: "tuple[str, ...]" = ()
-    #: Paths handed to ``user`` (``chown -R``) before the drop. Root cloned
-    #: them; the workload writes them.
+    #: Paths handed to ``user`` (``chown -R``) before the drop, because root
+    #: cloned them and the workload writes them.
     chown: "tuple[str, ...]" = ()
     #: Prefix for the mktemp template of the secret env file.
     secret_file_prefix: str = "spot-secret-env"
@@ -309,26 +207,18 @@ class SpotBootstrapSpec:
 
     repo_url: str = ""
     checkout: str = ""
-    #: Shell variable references are expanded ON THE SPOT, so anything the
-    #: script interpolates must reach it through ``exports``. The predictor's
-    #: `REPO_URL` was interpolated but never exported, and the clone ran
-    #: against an empty string for a day (crucible-predictor#463). Passing the
-    #: URL as a literal here removes that class entirely.
+    #: Shell variable references are expanded on the spot, so anything they
+    #: name must reach it through ``exports``.
     config_copies: tuple[ConfigCopy, ...] = ()
     #: Extra ``KEY=value`` pairs exported before the script body.
     exports: dict[str, str] = field(default_factory=dict)
     branch: str = "main"
     region: str = "us-east-1"
-    #: Exact commit (40 hex) the PRIMARY checkout must run, or None for the
-    #: branch tip. A clone at ``--branch main`` resolves main at the moment the
-    #: box boots, so a workload that is retried, re-issued or run as the second
-    #: of several boxes in one execution runs whatever main is THEN: one
-    #: execution, two code SHAs, results that cannot be tied to either
-    #: (alpha-engine-config-I11570). The launcher resolves the SHA once per
-    #: execution and passes it here; the bootstrap checks it out and ASSERTS
-    #: ``HEAD`` equals it, exiting non-zero otherwise. It never falls back to
-    #: the branch tip, because a silent fallback is exactly how the defect
-    #: arises. The pin also holds on an already-present checkout.
+    #: Exact commit (40 hex) the primary checkout must run, or None for the
+    #: branch tip. The launcher resolves the SHA once per execution, so that a
+    #: retry or a second box runs the same code. The bootstrap asserts ``HEAD``
+    #: equals it, also on an already-present checkout, and exits non-zero
+    #: otherwise; it never falls back to the branch tip.
     pin_sha: str | None = None
     #: Repos cloned in ADDITION to the primary one, in order.
     extra_clones: tuple[Clone, ...] = ()
@@ -336,42 +226,26 @@ class SpotBootstrapSpec:
     #: that powers the instance off after this many seconds, whatever the
     #: workload is doing.
     #:
-    #: This is a SEPARATE guarantee from the ``ec2-spot-watchdog`` unit, not an
-    #: alternative to it, and the two are always rendered together. The unit
-    #: answers "the SSM agent died, so nothing can ever reach this box again";
-    #: the timer answers "the workload itself hung". `crucible-backtester`
-    #: carried only the timer and `nousergon-data`/`crucible-predictor` only
-    #: the unit, so each fork was uncovered against the other's failure mode —
-    #: which is the per-copy divergence this module exists to end, showing up
-    #: as a missing guarantee rather than as a bug.
+    #: This does not replace the ``ec2-spot-watchdog`` unit. The unit covers a
+    #: dead SSM agent, the timer covers a hung workload.
     max_runtime_seconds: int | None = None
 
-    # ── Overseer-substrate capabilities (alpha-engine-config-I7374) ──────────
+    # ── Optional capabilities ────────────────────────────────────────────────
     #
-    # Every field below defaults to OFF and renders nothing, so a spec written
-    # before they existed renders byte-identically — asserted against a frozen
-    # golden in tests/golden/pre_extension_bootstrap.sh. That is not politeness:
-    # `krepis.spot_bootstrap` acquired live consumers in the data plane on
-    # 2026-08-14, and this extension landed under them.
+    # Every field below defaults to off and renders nothing, so a spec that does
+    # not use them renders byte-identically (tests/golden/pre_extension_bootstrap.sh).
 
-    #: Prefix for every systemd unit this spec renders. Per-workload, because
-    #: two workloads on one host would otherwise fight over a unit name.
+    #: Prefix for every systemd unit this spec renders. Two workloads on one
+    #: host need different prefixes.
     unit_prefix: str = "ec2-spot"
 
-    #: **Tier one of two: the dead-man.** Armed before the script can fail,
-    #: above ``max_runtime_seconds``, and cancelled by the exit trap. A
-    #: bootstrap that dies before arming its real cap otherwise leaves a box
-    #: running with no watchdog, no marker and no cost ceiling — measured
-    #: 2026-07-28 as 11 ci-watch plus 1 sf-watch boxes alive with dead
-    #: charters. ``max_runtime_seconds`` is tier two and answers a different
-    #: question (the workload hung); the SSM-liveness unit is a third and
-    #: answers a third (nothing can reach this box again). None replaces
-    #: another.
+    #: Dead-man timer, armed before anything can fail and cancelled by the exit
+    #: trap. It covers a bootstrap that dies before ``max_runtime_seconds`` is
+    #: armed, and must be larger than that cap.
     deadman_seconds: "int | None" = None
 
-    #: Extra command a terminating timer runs BEFORE powering the box off,
-    #: with ``KILL_REASON`` exported. See :func:`render_bootstrap` for why
-    #: every terminating timer routes through one recorder.
+    #: Extra command a terminating timer runs before powering the box off, with
+    #: ``KILL_REASON`` exported.
     record_before_kill: "str | None" = None
 
     run_log: "RunLog | None" = None
@@ -383,44 +257,25 @@ class SpotBootstrapSpec:
 
     privilege_drop: "PrivilegeDrop | None" = None
 
-    #: Deferred self-terminate from the EXIT trap. Shutting the box down
-    #: IMMEDIATELY on exit races the SSM agent's own final-status callback:
-    #: when shutdown wins, the control plane reports Failed/Undeliverable for
-    #: a command that genuinely succeeded, and anything trusting SSM's terminal
-    #: status as ground truth reports a false failure
-    #: (alpha-engine-config#1472). Sleeping does NOT fix it — the agent only
-    #: starts its callback after the monitored process exits, so a blocking
-    #: sleep merely delays when the race begins. Scheduling the shutdown out of
-    #: band and exiting immediately is what decouples the two.
+    #: Delay before the EXIT trap powers the box off. An immediate shutdown
+    #: races the SSM agent's final status callback, and SSM then reports a
+    #: successful command as failed. The shutdown is scheduled out of band
+    #: because the agent only reports after the script exits; a sleep in the
+    #: script would not help.
     shutdown_delay_seconds: "int | None" = None
 
-    #: Extra command the EXIT trap runs after the log ship and before the
-    #: shutdown is scheduled — the workload's own run record, lane telemetry,
-    #: completion marker. ``rc`` is in scope.
+    #: Extra command the EXIT trap runs after the log upload and before the
+    #: shutdown is scheduled. ``rc`` is in scope.
     finish_hook: "str | None" = None
 
-    #: Extra shell the bootstrap runs as ROOT after the clone, the config
-    #: copies, the secret fetch and the egress-proxy staging, and immediately
-    #: BEFORE the privilege drop (``runuser``) — rendered verbatim, under the
-    #: script's ``set -eo pipefail``, so a failing hook aborts the bootstrap
-    #: instead of handing a half-prepared box to the workload.
-    #:
-    #: This is the root-side setup no other field expresses: building a venv
-    #: the dropped user will pip into at runtime and chowning it, installing a
-    #: policy layer, a final ``chown -R`` of the checkout
-    #: (alpha-engine-config-I8131 — the ``custom_executor`` escape hatch).
-    #: ``PrivilegeDrop.chown`` covers path ownership only, and ``finish_hook``
-    #: runs in the EXIT trap, which is too late. A hook placed AFTER the drop
-    #: would run as the wrong user and mostly degrade quietly, so the
-    #: insertion point is asserted in tests rather than assumed. The module
-    #: still knows no workload: the shell comes from the spec.
+    #: Extra shell that runs as root after the clone, config copies, secrets and
+    #: egress proxy, and immediately before the privilege drop. Rendered
+    #: verbatim under ``set -eo pipefail``, so a failing hook aborts the
+    #: bootstrap. For root-side setup such as a venv for the dropped user.
     pre_exec_hook: "str | None" = None
 
-    #: **No-clone mode.** Six of the seven Overseer bootstraps never clone:
-    #: their dispatcher's SSM prelude already placed the checkout, and they
-    #: derive a repo root from ``$0``. Deriving is not asserting — a prelude
-    #: that half-failed leaves a path that exists and is wrong. With
-    #: ``clone=False`` the checkout is ASSERTED as a precondition instead.
+    #: ``False`` when the dispatcher places the checkout. The bootstrap then
+    #: asserts that it is a git checkout instead of cloning.
     clone: bool = True
 
     def __post_init__(self) -> None:
@@ -481,11 +336,8 @@ def _quote(value: str) -> str:
 def _watchdog_block() -> str:
     """systemd watchdog — self-terminate if the SSM agent stops.
 
-    ``Type=simple``, never ``oneshot``: ``ExecStart`` is an endless
-    supervision loop, and ``systemctl start`` on a ``Type=oneshot`` unit
-    blocks until ``ExecStart`` exits, with ``TimeoutStartSec`` defaulting to
-    infinity. The unit shipped as ``oneshot`` + ``RemainAfterExit=yes`` and
-    therefore hung every bootstrap that used it.
+    ``Type=simple``, never ``oneshot``: ``ExecStart`` is an endless loop, and
+    ``systemctl start`` on a ``oneshot`` unit blocks until it exits.
     """
     return f"""
 if ! systemctl is-enabled ec2-spot-watchdog 2>/dev/null; then
@@ -527,13 +379,7 @@ fi
 
 
 def _interpreter_block() -> str:
-    """Install the interpreter, then assert it as a POST-condition.
-
-    The assertion came first historically and the install was absent — an AMI
-    contract nothing provides. The order matters: asserting before installing
-    is a precondition on an image we do not build, and the fleet has now paid
-    for that twice.
-    """
+    """Install the interpreter, then assert it. The stock AMI does not ship it."""
     return f"""
 dnf install -y -q {PYTHON} {PYTHON}-pip {PYTHON}-devel git gcc 2>/dev/null || \\
     dnf install -y -q python3 python3-pip python3-devel git gcc
@@ -545,16 +391,9 @@ echo "Using: $({PYTHON} --version)"
 def _hard_timeout_block(spec: SpotBootstrapSpec) -> str:
     """Power the box off after ``max_runtime_seconds``, whatever is running.
 
-    A transient timer rather than a unit file: it needs no ``[Install]``
-    section, no ``daemon-reload`` and no idempotence guard, and it dies with
-    the instance. ``systemd-run`` failing is fatal — an uncapped spot whose
-    workload hangs runs until somebody notices the bill, and "the cap could
-    not be armed" is exactly the condition under which the run must not
-    start.
-
-    Since alpha-engine-config-I7374 this routes through the kill recorder when
-    the spec has anything to record, so the cap firing is distinguishable from
-    a clean exit rather than being the same silence.
+    A transient timer needs no unit file and dies with the instance. Failing to
+    arm it is fatal: an uncapped spot whose workload hangs runs up cost until
+    someone notices.
     """
     seconds = int(spec.max_runtime_seconds or 0)
     return _terminating_timer(
@@ -574,11 +413,8 @@ def _hard_timeout_block(spec: SpotBootstrapSpec) -> str:
 def _pin_block(checkout: str, sha: str) -> str:
     """Check ``checkout`` out at exactly ``sha`` and assert it landed there.
 
-    Runs OUTSIDE the clone's idempotency guard: a checkout that already exists
-    (a re-issued stage on a reused box) must be moved to the pin too, not left
-    wherever an earlier call put it. The object is fetched by exact SHA only
-    when it is not already present; ``HEAD`` is then compared, so a fetch that
-    quietly produced a different commit still fails the bootstrap.
+    Runs outside the clone's idempotency guard, so that a checkout left on a
+    reused box is moved to the pin too.
     """
     q = _quote(checkout)
     s = _quote(sha)
@@ -613,16 +449,11 @@ def _one_clone(
 def _clone_block(spec: SpotBootstrapSpec) -> str:
     """Clone the workload repo and any siblings, idempotently.
 
-    The URL and branch are baked in as literals rather than interpolated from
-    the spot's environment — see :class:`SpotBootstrapSpec`.
+    URL and branch are literals, not variables from the spot's environment.
     """
     if not spec.clone:
-        # No-clone mode. The dispatcher's SSM prelude placed this checkout; the
-        # bootstrap ASSERTS it rather than deriving a path from $0 and trusting
-        # it. A prelude that half-failed leaves a directory that exists and is
-        # not a checkout, which is indistinguishable from success to a
-        # `dirname $0` — and the workload then fails several minutes later on a
-        # missing file, in another process.
+        # Assert rather than trust: a dispatcher that half-failed can leave a
+        # directory that exists and is not a checkout.
         q = _quote(spec.checkout)
         return (
             f"if [ ! -d {q}/.git ]; then\n"
@@ -675,7 +506,7 @@ def _config_block(spec: SpotBootstrapSpec) -> str:
     return "\n".join(lines)
 
 
-# ── Overseer-substrate blocks (alpha-engine-config-I7374) ────────────────────
+# ── Optional blocks ──────────────────────────────────────────────────────────
 
 
 def _record_kill_path(spec: SpotBootstrapSpec) -> str:
@@ -683,15 +514,9 @@ def _record_kill_path(spec: SpotBootstrapSpec) -> str:
 
 
 def _wants_kill_record(spec: SpotBootstrapSpec) -> bool:
-    """Does this spec have anything to record before a timer kills the box?
+    """Whether a terminating timer has anything to record before it kills the box.
 
-    A run log alone is enough. The whole point of
-    alpha-engine-config-I7374's second defect is that four of seven bootstraps
-    armed their watchdog straight at ``/sbin/shutdown -h now``, so a watchdog
-    kill was indistinguishable from a clean exit — and every one of those four
-    HAD a run log it could have stamped. Making the recorder follow the run log
-    rather than an opt-in flag is what stops the next spec from reproducing it
-    by omission.
+    A run log is enough: it gets the stamp that tells a kill from a clean exit.
     """
     return spec.run_log is not None or spec.record_before_kill is not None
 
@@ -699,15 +524,11 @@ def _wants_kill_record(spec: SpotBootstrapSpec) -> bool:
 def _record_kill_block(spec: SpotBootstrapSpec) -> str:
     """Write the script every terminating timer runs before powering off.
 
-    ``shutdown -h now`` races the bootstrap's own EXIT trap, so without this a
-    watchdog death and a spot reclaim are the same event in the telemetry —
-    both look like "heartbeat stopped". Stamping the reason first is what
-    separates "the run needed more than its budget" from "the box was taken
-    away", and those two have opposite remedies.
+    Without the recorded reason, a watchdog kill and a spot reclaim look the
+    same in the logs.
 
-    The script NEVER shuts the box down itself; the timer's own command does
-    that unconditionally afterwards. A recorder that owned the shutdown would
-    make every future edit to it a chance to strand a box.
+    The script never powers the box off itself. The timer's own command does
+    that afterwards, so a broken recorder cannot strand a box.
     """
     log = spec.run_log
     lines = [
@@ -758,12 +579,8 @@ def _terminating_timer(
 ) -> str:
     """One ``systemd-run`` timer that powers the box off after ``seconds``.
 
-    Transient rather than a unit file: no ``[Install]``, no ``daemon-reload``,
-    no idempotence guard, and it dies with the instance.
-
-    The shutdown is emitted unconditionally after the recorder, so a recorder
-    that fails cannot strand a running box — the failure mode a
-    record-before-kill hook must not introduce.
+    The shutdown runs whether or not the recorder succeeds. ``on_failure`` is
+    the shell that runs when the timer cannot be armed.
     """
     if _wants_kill_record(spec):
         rec = _record_kill_path(spec)
@@ -939,11 +756,8 @@ def _secrets_block(spec: SpotBootstrapSpec) -> str:
         f"  --query 'Parameter.Value' --output text --region {_quote(spec.region)} 2>/dev/null; }}",
     ]
     for secret in spec.secrets:
-        # `|| true` on the FETCH only. Under `set -e` a failed command
-        # substitution aborts the script right here, before the named check
-        # below can say WHICH parameter was missing — and "the bootstrap died
-        # at line 90" is not the same information as "GH_TOKEN is absent from
-        # /alpha-engine/.../github_pat". The guard below is what fails.
+        # `|| true` on the fetch only: under `set -e` a failed substitution
+        # aborts here, before the check below can name the missing parameter.
         lines.append(
             f'{secret.env_var}="$(get_secret {_quote(secret.parameter)})" || true'
         )
@@ -1089,10 +903,8 @@ def _privilege_drop_block(spec: SpotBootstrapSpec) -> str:
             "unset SECRET_ENV_FILE; exec \"$0\" \"$@\"' \\",
         ]
     lines.append("    " + " ".join(_quote(part) for part in drop.command))
-    # Reached only on success: under `set -e` a non-zero workload aborts here
-    # and the EXIT trap tears the box down with that code, which is the same
-    # outcome by a shorter path. Stated because the absence of an explicit
-    # failure branch reads like an omission.
+    # Reached only on success: under `set -e` a non-zero workload aborts above
+    # and the EXIT trap ends the box with that code.
     lines.append("_workload_rc=$?")
     lines.append('exit "$_workload_rc"')
     return "\n".join(lines)
@@ -1101,9 +913,7 @@ def _privilege_drop_block(spec: SpotBootstrapSpec) -> str:
 def render_bootstrap(spec: SpotBootstrapSpec) -> str:
     """The complete remote bootstrap script.
 
-    A pure function of ``spec`` — no AWS calls, no clock, no environment
-    reads — so the defects this module exists to prevent are assertable in a
-    unit test rather than on a live spot.
+    A pure function of ``spec``: no AWS calls, no clock, no environment reads.
     """
     exports = " ".join(
         f"{key}={_quote(value)}" for key, value in sorted(spec.exports.items())
@@ -1117,9 +927,8 @@ def render_bootstrap(spec: SpotBootstrapSpec) -> str:
         preamble += f"\nexport {exports}"
 
     blocks = [preamble]
-    # The recorder is written BEFORE any timer is armed. A timer whose
-    # ExecStart does not exist yet is a timer that fires into nothing, and the
-    # box it was guarding keeps running.
+    # The recorder is written before any timer is armed, because every timer
+    # calls it.
     if _wants_kill_record(spec):
         blocks.append(_record_kill_block(spec))
     if spec.deadman_seconds is not None:
@@ -1149,31 +958,12 @@ def render_bootstrap(spec: SpotBootstrapSpec) -> str:
 def render_install_deps(spec: SpotBootstrapSpec) -> str:
     """``pip install -r requirements.txt`` in the checkout.
 
-    Separate from the bootstrap because it has its own SSM budget — deps take
-    minutes where the bootstrap takes ~50s, and one timeout covering both
-    tells you nothing about which was slow.
+    Separate from the bootstrap so that each step has its own SSM budget.
 
-    No system-python fallback: :func:`render_bootstrap` guarantees the
-    interpreter, so falling back here would silently resolve wheels against a
-    different version than ``requirements.txt`` was compiled for.
-
-    The install log is kept, not piped through ``tail -1``. A pip run that
-    exits 0 having quietly skipped an extra looks identical to a clean one
-    through a one-line window, and that window is all a failure downstream
-    leaves behind: on 2026-08-11 the predictor's spot smoke died on a missing
-    ``flow_doctor`` — a strict-mode dependency named in ``requirements.txt`` —
-    and the deps step's only surviving output was pip's run-as-root warning
-    (config-I6949). ``pip check`` after the install names an environment whose
-    dependencies do not actually resolve, which is the shape that failure
-    takes when it is a resolution problem rather than a missing line.
-
-    **A dropped extra is fatal here, not merely reported.** Surfacing it in the
-    log is not enough: pip emits it as a WARNING on a zero exit, so the step
-    passes and the failure lands later as an ``ImportError`` in a different
-    process with the install log gone. This renderer is the fleet copy of a
-    guard the predictor's ``_spot_common.sh`` already carried; it was the
-    weaker of the two until config-I6922, so migrating a consumer onto it
-    would have silently regressed that consumer. Raised to a superset instead.
+    There is no fallback to the system python: its wheels resolve differently.
+    The end of the install log is printed when the install fails. An extra that pip
+    drops with only a warning is fatal here, because otherwise it surfaces
+    later as an ``ImportError`` in another process.
     """
     return f"""set -eo pipefail
 export HOME=/home/ec2-user XDG_CACHE_HOME=/tmp AWS_REGION={spec.region} AWS_DEFAULT_REGION={spec.region}
@@ -1210,18 +1000,13 @@ fi
 """
 
 
-# ── Self-starting boxes (alpha-engine-config-I11597) ────────────────────────
+# ── Self-starting boxes ──────────────────────────────────────────────────────
 #
-# Everything above renders a script that a dispatcher SENDS over SSM after the
-# box registers Online. For a one-shot job that is two non-atomic steps inside
-# a timeout-bounded Lambda: on 2026-09-23 (alpha-engine-config-I11532) the
-# Lambda was killed between the launch and the send, and the box it launched
-# never received its job.
-#
-# A self-starting box receives its job IN the launch: user-data installs it as
-# a systemd unit and starts it at first boot. ``krepis.ec2_spot.
-# launch_self_starting`` makes that one launch replay-safe. The dispatcher
-# returns in seconds and never talks to SSM.
+# A script sent over SSM needs two steps, launch and send, and a dispatcher
+# that dies between them leaves a box without a job. A self-starting box gets
+# its job in the launch: user-data installs it as a systemd unit and starts it
+# at first boot. ``krepis.ec2_spot.launch_self_starting`` makes that launch
+# safe to replay.
 
 #: Directory the job script is written to on the box.
 SELF_START_DIR = "/usr/local/lib/krepis-self-start"
@@ -1253,15 +1038,11 @@ def _launch_record_block(
 ) -> str:
     """Shell that writes the launch record, best-effort, before the job starts.
 
-    The static fields are rendered here (``json.dumps``); the three only the
-    box knows — its instance id (IMDSv2), its boot time and the deadline
-    derived from it — are filled in on the box. Nothing clock-dependent is
-    rendered, so the user-data stays a pure function of its inputs, which is
-    what lets a replayed RunInstances match its ClientToken.
+    Instance id, boot time and deadline are filled in on the box. Nothing
+    clock-dependent is rendered, so the user-data is a pure function of its
+    inputs and a replayed RunInstances matches its ClientToken.
 
-    Best-effort by design, and said so on the console: the record is how a
-    completion reconciler finds the run (alpha-engine-config-I5752), but a
-    failed write must not cost the run itself.
+    A failed write is printed to the console and does not stop the job.
     """
     if not _S3_URI.match(uri):
         raise ValueError(f"launch_record_uri {uri!r} is not a plain s3:// object URI")
@@ -1312,44 +1093,35 @@ def render_self_starting_user_data(
     1. writes ``job_script`` VERBATIM to ``SELF_START_DIR/<unit>.sh`` (a quoted
        heredoc: nothing in it is expanded at render time or by cloud-init);
     2. writes ``/etc/systemd/system/<unit>.service``;
-    3. ``systemctl start --no-block`` — never a blocking start. A oneshot's
-       ``systemctl start`` waits for ``ExecStart`` to exit (the defect
-       ``_watchdog_block`` documents), which would hold cloud-init for the
-       whole job.
+    3. ``systemctl start --no-block``. A blocking start of a oneshot waits for
+       the job and would hold cloud-init until it ends.
 
     The unit:
 
-    * ``Type=oneshot`` with ``TimeoutStartSec=timeout_seconds`` — the job's
-      hard cap, the role SSM's ``executionTimeout`` played. ``RuntimeMaxSec``
-      would be wrong here: it has no effect on a oneshot.
+    * ``Type=oneshot`` with ``TimeoutStartSec=timeout_seconds``, the job's hard
+      cap. ``RuntimeMaxSec`` has no effect on a oneshot.
     * default ``KillMode=control-group``, so the cap's SIGTERM reaches the
       workload's children, and an EXIT trap in the job gets
-      ``stop_grace_seconds`` to report before SIGKILL.
-    * ``ExecStopPost=/sbin/shutdown -h now`` — the box powers off however the
-      job ends, including a job that exits without shutting down itself. With
-      ``InstanceInitiatedShutdownBehavior=terminate`` that ends the billing.
-    * **Not enabled.** A reboot does not re-run a half-finished job.
+      ``stop_grace_seconds`` before SIGKILL.
+    * ``ExecStopPost=/sbin/shutdown -h now``: the box powers off however the
+      job ends. Launch with ``InstanceInitiatedShutdownBehavior=terminate`` to
+      end the billing.
+    * not enabled, so a reboot does not re-run a half-finished job.
 
     If anything in the user-data itself fails before the job starts, the ERR
     trap powers the box off rather than leaving it idle.
 
-    **Launch record** (``launch_record_uri``). With no SSM command there is no
-    ``command_id`` for a completion reconciler to follow
-    (alpha-engine-config-I5752), so the box writes one JSON object at boot,
-    before the job starts: the caller's static ``launch_record`` fields (run
-    token, trading day, budget, ...) plus ``schema``
-    (:data:`LAUNCH_RECORD_SCHEMA`), ``unit``, ``timeout_seconds`` and the three
-    only the box knows: ``instance_id``, ``booted_at`` and ``deadline_at``
-    (``booted_at + timeout_seconds``, when the unit's cap fires), all UTC.
-    Put it beside the workload's completion marker, keyed the same way, so a
-    reconciler pairs "launched" with "completed" by key. The write is
-    best-effort (a failure is printed to the console and the job still
-    starts). A box that never boots writes nothing, so the dispatcher's own
-    return value and instance tags stay the record of the launch itself.
+    With ``launch_record_uri``, the box writes one JSON object there before the
+    job starts: the caller's static ``launch_record`` fields plus ``schema``
+    (:data:`LAUNCH_RECORD_SCHEMA`), ``unit``, ``timeout_seconds``,
+    ``instance_id``, ``booted_at`` and ``deadline_at`` (``booted_at +
+    timeout_seconds``), all UTC. Key it like the workload's completion marker,
+    so that a reconciler can pair "launched" with "completed". The write is
+    best-effort, and a box that never boots writes nothing.
 
-    NOTHING SECRET may be in ``job_script``: user-data is readable by anyone
+    Nothing secret may be in ``job_script``: user-data is readable by anyone
     holding ``ec2:DescribeInstanceAttribute``. Pass references (SSM parameter
-    names, S3 keys, a run token) and let the job resolve them on the box.
+    names, S3 keys) and let the job resolve them on the box.
 
     Raises ``ValueError`` on an unsafe unit name, a multi-line description, a
     job script containing the heredoc terminator, a non-positive timeout, or a
@@ -1436,36 +1208,14 @@ def render_self_starting_user_data(
     return rendered
 
 
-# ── Fork detection ───────────────────────────────────────────────────────────
+# ── Inline bootstrap detection ───────────────────────────────────────────────
 #
-# The seventh copy is the one nobody looks for. `alpha-engine-config-I6922`
-# deliverable 4 said "search the fleet for further copies" and named the search:
-# `grep -rl ec2-spot-watchdog --include=*.sh`. It found exactly two, and it was
-# wrong — `crucible-backtester/infrastructure/_spot_common.sh` was a third copy,
-# 908 lines, invisible to that grep because it had never adopted the watchdog
-# unit whose name the grep anchored on. A search keyed to ONE marker cannot see
-# a fork whose divergence is the absence of that marker, which is the divergence
-# most worth seeing.
-#
-# So the detector is keyed on a SET of behaviours a spot bootstrap performs.
-#
-# A file trips it by matching two different CATEGORIES, not two patterns.
-# Categories, because several patterns describe one act: a transient timer
-# whose command is `shutdown -h now` matches both `systemd-transient-timer`
-# and `self-terminate` while doing a single thing, and counting that as two
-# made `nousergon-data/infrastructure/preflight_sweep.sh` — which arms a
-# watchdog on a box somebody else already provisioned — read as a bootstrap.
-# A detector with a false positive gets an exemption list, and an exemption
-# list is where the next real fork goes to hide.
-#
-# Only supervision collapses into one category, and only because that is where
-# the double-count was: installing an interpreter and cloning a checkout are
-# genuinely two acts, so they stay separate and a file doing both is caught
-# even when it neither supervises nor dispatches.
+# Keyed on what a bootstrap does, not on one marker: a copy that lacks the
+# marker is the one worth finding. A file must match two different categories.
+# Patterns that describe one act share a category, so that a script that only
+# arms a shutdown timer is not reported.
 
-#: ``name -> (category, pattern)``. Adding a signature here tightens every
-#: repo's detector at once, which is the point: a fleet-wide invariant with one
-#: definition cannot drift between the repos that enforce it.
+#: ``name -> (category, pattern)``.
 BOOTSTRAP_SIGNATURES = {
     "systemd-unit": ("supervision", re.compile(r"^\s*ExecStart\s*=", re.M)),
     "systemd-transient-timer": (
@@ -1485,12 +1235,8 @@ BOOTSTRAP_SIGNATURES = {
     ),
 }
 
-#: A file that reaches the renderer is not a fork — it IS the shared copy.
-#: Matched against the INVOCATION, never a mention. Both surviving forks carry
-#: a comment naming `krepis.spot_bootstrap` and telling the reader to keep the
-#: copies in step; a detector matching the name would read those comments as
-#: proof of adoption and clear the two files the whole exercise is about.
-#: Measured — that is exactly what the first cut of this scan did.
+#: A call of this module's renderer. Matches the invocation, not a mention: a
+#: comment that names the module is no proof that the file uses it.
 _DELEGATES = re.compile(r"-m\s+krepis\.spot_bootstrap\b")
 
 #: Minimum distinct signature CATEGORIES before a file is called a bootstrap.
@@ -1498,40 +1244,18 @@ MIN_CATEGORIES = 2
 
 
 def _strip_comments(text: str) -> str:
-    """Drop whole-line shell comments before classifying.
-
-    Both directions matter. A file explaining a defect it has already fixed
-    must not read as carrying it — the fleet's existing guards were bitten by
-    a naive substring check that reported the `Type=oneshot` explanation as
-    the `Type=oneshot` bug. And a comment must not be able to CLEAR a file
-    either, which is the failure above.
-    """
+    """Drop whole-line shell comments, so they can neither trip nor clear a file."""
     return "\n".join(
         line for line in text.splitlines() if not line.lstrip().startswith("#")
     )
 
 
 def _mask_delegate_invocations(code: str) -> str:
-    """Blank the renderer INVOCATION, and only it — never the rest of the file.
+    """Blank statements that call the renderer; the rest of the file stays.
 
-    ``scan_for_inline_bootstraps`` used to ``continue`` on the first
-    `_DELEGATES` match anywhere in a file (alpha-engine-config-I7378): a file
-    that renders through this module and still carries a restated heredoc
-    fork elsewhere read as clean, because the whole file stopped being
-    evaluated the moment the sanctioned call appeared in it. The cutover this
-    scanner exists to enforce made every file it converted permanently
-    exempt from it.
-
-    A shell statement invoking the renderer is usually spread across several
-    physical lines via backslash continuation (``--repo-url u \\``, one flag
-    per line) — every corpus example does this. So the unit masked is the
-    LOGICAL line: a run of physical lines chained by a trailing ``\\``. Only
-    the logical lines that themselves contain a real `_DELEGATES` match are
-    blanked; a heredoc body, a second statement, or anything else in the file
-    is untouched and still evaluated below. This keeps the two invariants
-    that matter: a comment can never clear anything (comments are already
-    gone by the time this runs), and a real invocation clears only the
-    statement it IS, never the file it lives in.
+    A call usually spans several lines, so the unit is the logical line: a run
+    of lines joined by a trailing ``\\``. Blanking only the call keeps a file
+    that uses the renderer and also carries an inline bootstrap detectable.
     """
     lines = code.split("\n")
     n = len(lines)
@@ -1569,16 +1293,9 @@ def scan_for_inline_bootstraps(
 ) -> "list[InlineBootstrap]":
     """Every shell file under ``root`` that bootstraps a spot inline.
 
-    Returns the findings; raising is the caller's job, because the useful
-    assertion differs by repo — most want "none", and a repo mid-cutover wants
-    "none outside this declared set" for exactly as long as its cutover PR is
-    open.
-
-    Derived, not enumerated: nothing here names a file, and the classifier is
-    behavioural. A copy under a new name, in a new directory, with a new
-    function prefix — `crucible-backtester`'s fork renamed every function it
-    shared with its twin — still matches, because what it DOES is unchanged.
-    That is the property a filename list cannot have.
+    Returns the findings and never raises for them; the caller decides what is
+    allowed. A file that cannot be read is reported with the signature
+    ``unreadable``.
     """
     root = Path(root)
     findings: list[InlineBootstrap] = []
@@ -1592,9 +1309,7 @@ def scan_for_inline_bootstraps(
             try:
                 text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
-                # Unreadable is not clean. A file this scan cannot open is a
-                # file it cannot clear, and reporting it as absent is how a
-                # detector reports green while measuring nothing.
+                # A file that cannot be read cannot be cleared.
                 findings.append(InlineBootstrap(path=path, signatures=("unreadable",)))
                 continue
             code = _mask_delegate_invocations(_strip_comments(text))
@@ -1608,17 +1323,10 @@ def scan_for_inline_bootstraps(
     return findings
 
 
-# ── Many workloads, one procedure (alpha-engine-config-I7374 capability 9) ───
+# ── Workload tables ──────────────────────────────────────────────────────────
 #
-# The Overseer grew its own `case "$PLAYBOOK"` dispatcher — a second
-# unification competing with this module, inside the repo whose forks it was
-# meant to end. Two rival unifications are worse than either, and the losing
-# one is the one that is Bash in a private repo, because the differences it
-# carries are unassertable without a live spot.
-#
-# So dispatch is DATA read by this renderer, and this module knows no workload
-# names: it holds the PROCEDURE, the consumer holds the TABLE. Adding a
-# workload is a row, and a row cannot fork a procedure.
+# This module holds the procedure and knows no workload names; the consumer
+# holds the table.
 
 _NESTED = {
     "config_copies": ConfigCopy,
@@ -1639,9 +1347,7 @@ def _build(cls: type[_Built], value: object) -> _Built:
     known = {f.name for f in fields(cls)}
     unknown = sorted(set(mapping) - known)
     if unknown:
-        # Fail loud. A misspelled parameter that silently does nothing is the
-        # exact shape of a declared guarantee that was never armed — which is
-        # the class this whole module exists to end.
+        # A misspelled key must not silently drop a guarantee.
         raise ValueError(
             f"{cls.__name__}: unknown key(s) {unknown} — known keys are "
             f"{sorted(known)}"
@@ -1668,7 +1374,10 @@ def _coerce(cls: type, key: str, raw: object) -> object:
 
 
 def spec_from_mapping(mapping: "dict[str, object]") -> SpotBootstrapSpec:
-    """One :class:`SpotBootstrapSpec` from a plain mapping (JSON/YAML row)."""
+    """One :class:`SpotBootstrapSpec` from a plain mapping (JSON/YAML row).
+
+    Raises ``ValueError`` on an unknown key or an invalid value.
+    """
     return _build(SpotBootstrapSpec, mapping)
 
 
@@ -1683,7 +1392,7 @@ def _merge(base: dict, over: dict) -> dict:
 
 
 def load_workloads(source: "Path | str") -> "dict[str, SpotBootstrapSpec]":
-    """Every workload declared in a JSON or YAML table, as rendered specs.
+    """Every workload declared in a JSON or YAML table, by name.
 
     Shape::
 
@@ -1692,15 +1401,13 @@ def load_workloads(source: "Path | str") -> "dict[str, SpotBootstrapSpec]":
           deadman_seconds: 28800
         workloads:
           ci-watch:
-            checkout: /home/ec2-user/alpha-engine-config
+                    checkout: /home/ec2-user/my-repo
             clone: false
             max_runtime_seconds: 19200
 
-    ``defaults`` is merged UNDER each row, one level deep into nested mappings,
-    so a shared dead-man or shutdown delay is declared once. A row still
-    overrides any of it — the table is where differences live, and a default
-    that could not be overridden would push the next difference back into a
-    fork.
+    ``defaults`` is merged under each row, recursively for nested mappings, so
+    a row can override any of it. Raises ``ValueError`` naming the workload
+    whose row is invalid.
     """
     path = Path(source)
     text = path.read_text(encoding="utf-8")
@@ -1718,8 +1425,6 @@ def load_workloads(source: "Path | str") -> "dict[str, SpotBootstrapSpec]":
         try:
             out[name] = spec_from_mapping(_merge(defaults, row or {}))
         except (ValueError, TypeError) as exc:
-            # Name the workload. A table-wide error message that does not say
-            # WHICH row is invalid sends the reader through every row by hand.
             raise ValueError(f"workload {name!r}: {exc}") from exc
     return out
 
@@ -1783,8 +1488,6 @@ def _spec_from_args(args: argparse.Namespace) -> SpotBootstrapSpec:
     known = {args.checkout} | {c.checkout for c in clones}
     unknown = sorted(set(pins) - known)
     if unknown:
-        # A pin for a checkout that is not rendered would be a guarantee that
-        # silently never armed.
         raise SystemExit(
             f"--pin-sha names checkout(s) {unknown} that are neither --checkout "
             f"nor an --extra-clone (known: {sorted(known)})"
@@ -1929,9 +1632,7 @@ def main(argv: list[str] | None = None) -> int:
         findings = scan_for_inline_bootstraps(args.root)
         for finding in findings:
             print(finding)
-        # Exit code IS the verdict: this is meant to run in CI and in the
-        # fleet sweep, and a scanner whose only output is prose gets read by
-        # nobody twice.
+        # The exit code is the verdict, for CI.
         return 1 if findings else 0
 
     if args.spec_file or args.workload:
@@ -1939,9 +1640,6 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--spec-file and --workload are used together")
         table = load_workloads(args.spec_file)
         if args.workload not in table:
-            # Name the alternatives. "unknown workload" alone sends the reader
-            # to open the file, and the dispatcher that produced the typo is
-            # usually a Lambda whose operator cannot.
             raise SystemExit(
                 f"unknown workload {args.workload!r} — declared: "
                 + ", ".join(sorted(table))
@@ -1950,15 +1648,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         spec = _spec_from_args(args)
     script = render_bootstrap(spec) if args.cmd == "render" else render_install_deps(spec)
-    # CodeQL `py/clear-text-logging-sensitive-data` taints `script` because the
-    # spec has a field called `secrets`. It is identifier-pattern matching, not
-    # a value flow: `SsmSecret` carries a parameter PATH and an env-var NAME,
-    # both of which are non-secret by construction, and the rendered script
-    # fetches the value on the box at runtime through `get_secret`. Pinned by
-    # `test_a_secret_value_can_never_reach_the_rendered_script` — if that ever
-    # becomes false, the test fails before this suppression can hide it.
-    # Same rule, same rationale, same remedy as Brian's 2026-08-04 ruling on
-    # krepis-PR113 / alpha-engine-config-I6414.
+    # CodeQL taints `script` because the spec has a field called `secrets`.
+    # `SsmSecret` carries only a parameter path and an env-var name; the script
+    # fetches the value on the box. `test_a_secret_value_can_never_reach_the_rendered_script`
+    # keeps that true. See krepis-PR113.
     if args.json:
         print(json.dumps({"script": script}))  # codeql[py/clear-text-logging-sensitive-data]
     else:
