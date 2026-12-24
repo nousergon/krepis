@@ -15,6 +15,7 @@ Restart=always
 RestartSec=10
 TimeoutStartSec=600
 TimeoutStopSec=300
+CPUWeight=1000
 ExecStopPost=-/usr/bin/aws cloudwatch put-metric-data --namespace Example/Router --metric-name RouterRestart --value 1 --unit Count --dimensions Host=example --region example-region-1
 
 [Install]
