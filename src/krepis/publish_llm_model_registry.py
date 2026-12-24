@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from yaml.nodes import MappingNode, ScalarNode
 
 from krepis import s3_surface
+from krepis.cost import unpriced_live_primaries
 from krepis.model_registry import ModelRegistryDocument, Registry
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields, start_logging
@@ -102,6 +103,10 @@ def api_projection(path: Path) -> bytes:
     registry = Registry(path, sections)  # Safe to index now: every row has its own id.
     if not any(registry.iter_live_groups()):
         raise ValueError("no API group has a live model")
+    # A live group's first model with no price card records every call of its model as unpriced, and
+    # nothing else fails. Nameless: the source's own text must reach neither the record nor a log.
+    if unpriced_live_primaries(registry):
+        raise ValueError("a live group's first model has no active price card")
 
     root = cast(MappingNode, yaml.compose(text, Loader=yaml.SafeLoader))  # pyright: ignore[reportUnknownMemberType]  # as in strict_config
     keys = [cast(ScalarNode, key) for key, _ in root.value]
