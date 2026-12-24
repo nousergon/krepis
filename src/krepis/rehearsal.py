@@ -4,10 +4,10 @@ A rehearsal is a full run of a scheduled pipeline, started by hand to prove that
 works. It must not write the records of the scheduled run.
 
 A process is a rehearsal when its execution name starts with
-:data:`REHEARSAL_PREFIX`. Without one, it is a rehearsal when ``AE_PIPELINE_ROLE``
-is ``rehearsal`` — whatever ``RUN_TOKEN`` (set by :mod:`krepis.ssm_log_capture`)
-holds — or, failing that, when ``RUN_TOKEN`` itself starts with
-:data:`REHEARSAL_PREFIX`.
+:data:`REHEARSAL_PREFIX`. Without one, ``RUN_TOKEN`` (set by
+:mod:`krepis.ssm_log_capture`) decides first: a token that names a rehearsal keeps
+its name, and only then does ``AE_PIPELINE_ROLE=rehearsal`` give a name, the
+:data:`UNNAMED_TOKEN`, to a run whose execution has another name.
 
 :func:`namespaced_key` moves a record under ``.rehearsal/<token>/`` inside its own
 top-level prefix. Readers of the live record do not see it there, and a role that can
@@ -29,7 +29,7 @@ REHEARSAL_PREFIX: Final[str] = "rehearsal-"
 RUN_TOKEN_ENV: Final[str] = "RUN_TOKEN"  # noqa: S105 — an env var NAME, not a secret
 #: Explicit override for a hand-launched rehearsal process.
 PIPELINE_ROLE_ENV: Final[str] = "AE_PIPELINE_ROLE"
-#: Token used when ``AE_PIPELINE_ROLE=rehearsal`` is set and no execution name outranks it.
+#: Token used when ``AE_PIPELINE_ROLE=rehearsal`` is set and ``RUN_TOKEN`` names no rehearsal.
 UNNAMED_TOKEN: Final[str] = "rehearsal-unnamed"
 #: Path segment a rehearsal's records sit under, below their own prefix.
 NAMESPACE_SEGMENT: Final[str] = ".rehearsal"
@@ -53,17 +53,20 @@ def rehearsal_token(
     """Return the rehearsal's execution name, or ``None`` if this is not one.
 
     ``execution_name`` is a name or an execution ARN. When it is given,
-    ``RUN_TOKEN`` and ``AE_PIPELINE_ROLE`` are not looked at. Without it,
-    ``AE_PIPELINE_ROLE=rehearsal`` names the rehearsal whatever ``RUN_TOKEN``
-    says, so a run started under another name can never write a live record.
-    The result is safe as one S3 path segment.
+    ``RUN_TOKEN`` and ``AE_PIPELINE_ROLE`` are not looked at. Without it, a
+    ``RUN_TOKEN`` that names a rehearsal gives that name; otherwise
+    ``AE_PIPELINE_ROLE=rehearsal`` gives :data:`UNNAMED_TOKEN`, so a run started
+    under another name can never write a live record. The result is safe as one
+    S3 path segment.
     """
     env = os.environ if env is None else env
     name = _name_from(execution_name)
     if not name:
-        if (env.get(PIPELINE_ROLE_ENV) or "").strip().lower() == "rehearsal":
-            return UNNAMED_TOKEN
         name = _name_from(env.get(RUN_TOKEN_ENV))
+        if not name.startswith(REHEARSAL_PREFIX):
+            if (env.get(PIPELINE_ROLE_ENV) or "").strip().lower() != "rehearsal":
+                return None
+            return UNNAMED_TOKEN
     if not name.startswith(REHEARSAL_PREFIX):
         return None
     return _UNSAFE.sub("", name) or UNNAMED_TOKEN
