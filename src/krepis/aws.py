@@ -1,9 +1,7 @@
 """AWS Lambda invoke helpers — the deploy-canary resilience chokepoint.
 
-Consolidation substrate for the **"invoke a Lambda with bounded retry on the
-throttle / reserved-concurrency-limit class, then fail loud"** idiom that was
-mirrored across four alpha-engine ``deploy.sh`` canary blocks (crucible-research,
-nousergon-data, crucible-predictor, crucible-evaluator — config#1494).
+Shared helpers to **invoke a Lambda with bounded retry on the throttle /
+reserved-concurrency-limit class, then fail loud**.
 
 A canary ``aws lambda invoke`` can hit ``TooManyRequestsException`` /
 ``ReservedFunctionConcurrentInvocationLimitExceeded`` when the function's
@@ -11,11 +9,9 @@ concurrency slot is momentarily occupied — an overlapping deploy's canary
 (cancelling a GitHub Actions run does NOT stop the Lambda execution it already
 dispatched) or an in-flight scheduled invocation. The AWS CLI's own retry
 (max 2, seconds-scale) can't outwait an in-flight execution, and under
-``set -euo pipefail`` the invoke's non-zero exit aborted the whole deploy on a
-transient smoke-test throttle (bit crucible-research CI 2026-07-01, config#1493).
-Each ``deploy.sh`` grew its own Bash copy of "retry ONLY on the throttle signal,
-bounded exp backoff + jitter, fail loud on exhaustion." This module is the
-single source of truth for that policy so the four callsites stop drifting.
+``set -euo pipefail`` a transient smoke-test throttle can abort the whole deploy.
+Retry only on the throttle signal with bounded exponential backoff and jitter,
+then raise on exhaustion; this module keeps that policy consistent for callers.
 
 Two layers are exported, mirroring :mod:`krepis.http_retry`:
 
@@ -35,7 +31,7 @@ Two layers are exported, mirroring :mod:`krepis.http_retry`:
     non-throttle boto error or exhausted retries.
 
 Design note (anti-over-engineering, per :mod:`krepis.http_retry`): this
-captures the one invariant the four deploy canaries share — throttle-only
+captures the invariant deploy canaries share — throttle-only
 retry with fail-loud exhaustion. It is NOT a general Lambda-management wrapper.
 The throttle timing reuses :func:`krepis.http_retry.backoff_delay` rather than
 re-deriving the full-jitter math.
@@ -117,8 +113,8 @@ class InvokeResult:
     """The invoke API metadata plus the response payload bytes.
 
     ``status_code`` / ``function_error`` / ``executed_version`` are the invoke
-    API metadata (``FunctionError`` lives here, NOT in the payload — the field
-    predictor's canary parses). ``payload`` is the raw response body bytes (the
+    API metadata (``FunctionError`` lives here, NOT in the payload).
+    ``payload`` is the raw response body bytes (the
     function's own ``{"status": ...}`` / ``{"statusCode": ...}`` JSON).
     """
 
@@ -261,13 +257,8 @@ def merge_lambda_environment(
     are printed. The values never reach stdout, a command line, or a shell
     trace.
 
-    Why this lives in krepis rather than in each ``deploy.sh``: three
-    alpha-engine repos need the same merge to turn on cost telemetry
-    (``alpha-engine-config-I7179``), and the Bash+heredoc form of it had
-    already been written once in crucible-research. A second and third copy
-    is the drift mechanism ``shared-code-policy`` names, and this one is
-    re-expressible as a Python CLI entry, which is where the fleet rule
-    stops permitting a mirrored Bash primitive.
+    This lives in krepis so deploy scripts share one Python CLI entry
+    instead of maintaining Bash copies whose merge behaviour can drift.
     """
     if not updates:
         raise LambdaEnvMergeError("merge_lambda_environment called with no updates")
@@ -332,10 +323,9 @@ class LambdaAliasPinnedError(LambdaEnvMergeError):
     ``update-function-configuration`` mutates ``$LATEST`` only. A function
     invoked through an alias pinned to a PUBLISHED version keeps serving the
     frozen environment of that version, so the edit appears to succeed and
-    changes nothing — the L4497 footgun, documented at length in
-    ``crucible-predictor/config.py`` after an env flip silently did nothing.
+    changes nothing.
     An edit that cannot take effect is a failure, not a success, so this is
-    raised rather than logged (fleet rule: fail loud, no silent swallows).
+    raised rather than logged.
     """
 
 
@@ -451,23 +441,12 @@ def remove_lambda_environment_keys(
             "and promote_aliases both say it has one. At most one of these "
             "can be true, so stating two is a caller bug, not a preference"
         )
-    # `defer_publish` is a statement about what the CALLER does next, so the
-    # alias state cannot change the outcome — and enumerating it anyway cost
-    # the crucible-predictor deploy a PARTIAL run on 2026-08-21 (run
-    # 32509752554): `github-actions-lambda-deploy` holds no `lambda:ListAliases`,
-    # so this raised, `publish-version` and the alias move never happened, and
-    # the live alias served a stale image while main had moved on. Asking for
-    # an IAM action to answer a question the caller already answered is the
-    # wrong trade (alpha-engine-config-I7925).
-    # `assert_unaliased` is the same trade for the other true case, added for
-    # alpha-engine-config-I8037. `crucible-research`'s alerts Lambda has NO
-    # alias and no version promotion, so its deploy deliberately does not pass
-    # `--defer-publish` — its own comment says why: there is no later publish
-    # step to carry a deferred edit. 0.59.24 therefore did not help it, and
-    # two deploys failed on the same AccessDenied with 0.59.24 installed (runs
-    # 32512239555 and 32514368875). A caller that is correct had no
-    # expressible path: it cannot claim a publish it does not perform, and it
-    # cannot enumerate aliases it is not permitted to read.
+    # `defer_publish` says the caller will publish and move aliases; skip
+    # enumeration so missing `lambda:ListAliases` permission cannot block
+    # that later publish and leave traffic on a stale version.
+    # `assert_unaliased` says traffic uses $LATEST without an alias, so no
+    # promotion is needed; callers must not claim a deferred publish they
+    # do not perform merely to avoid an unauthorized enumeration.
     #
     # `_pinned_aliases` still raises for anyone who claims NEITHER — guessing
     # "no aliases" on an enumeration failure is the silent no-op this whole
@@ -793,7 +772,7 @@ def main(argv: "list[str] | None" = None) -> int:
         with open(args.out, "wb") as fh:
             fh.write(result.payload)
         # Metadata → stdout for the Bash caller (mirrors `aws lambda invoke`
-        # stdout; predictor parses FunctionError from here).
+        # stdout; callers parse FunctionError from here).
         print(result.metadata_json())
         return 0
 

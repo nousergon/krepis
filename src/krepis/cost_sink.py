@@ -27,21 +27,16 @@ Usage::
 **Buffering is the point, not an optimization.** An agentic loop makes
 hundreds of calls; a sink that PUT per record would issue hundreds of S3
 writes per run. Records accumulate in memory and flush as one JSONL object
-per ``(date, run_id, callsite_id)`` — matching the shape the fleet's
-retired per-frame tracker used, so downstream aggregators that glob
-``*.jsonl`` under a date prefix need no change.
+per ``(date, run_id, callsite_id)`` so downstream aggregators can glob
+``*.jsonl`` under a date prefix.
 
 **Opting in is an environment fact, not a code fact.**
 :func:`default_sink_from_env` builds a process-scoped sink from
 ``KREPIS_COST_SINK_BUCKET`` + ``KREPIS_COST_SINK_PREFIX``, and
 :class:`krepis.llm.LLMClient` consults it whenever the caller passed no
-``cost_sink``. That inversion is the whole point: while the sink was a
-constructor argument, every call site had to remember to pass it, so cost
-telemetry covered exactly the call sites whose authors happened to think
-of it — measured 2026-08-13, one process (the Think Tank) out of every
-LLM-calling stage in the Alpha Engine weekly pipeline
-(``alpha-engine-config-I7179``). A new call site now emits by
-construction, and *forgetting* is no longer expressible.
+``cost_sink``. That inversion prevents silent omissions: each call site
+would otherwise have to remember to pass the constructor argument to emit
+cost telemetry.
 
 Nothing fleet-specific is added by that: with neither variable set the
 default is ``None`` and a public consumer pays nothing.
@@ -80,7 +75,7 @@ __all__ = [
 BUCKET_ENV_VAR = "KREPIS_COST_SINK_BUCKET"
 PREFIX_ENV_VAR = "KREPIS_COST_SINK_PREFIX"
 
-#: Declared S3 surface (``krepis.s3_surface``, alpha-engine-config-I8156).
+#: Declared S3 surface (``krepis.s3_surface``).
 #: Opting in is an environment fact, not a code fact, so the declaration names
 #: the VARIABLE rather than a prefix: a consumer resolves it against its own
 #: deploy configuration and checks the value that will actually run. An unset
@@ -110,7 +105,7 @@ class CostSinkConfigError(ValueError):
 # agentic loop to a single PUT while capping worst-case loss.
 DEFAULT_FLUSH_THRESHOLD = 200
 
-# A group whose PUT keeps failing re-buffers its records (I10000) rather than
+# A group whose PUT keeps failing re-buffers its records rather than
 # retrying forever unbounded. Cap retained records per group at this many
 # multiples of flush_threshold; anything past the cap is dropped and counted
 # on `records_dropped` — bounded, counted loss instead of unbounded memory
@@ -126,10 +121,8 @@ def resolve_run_id(env_var: str = "KREPIS_RUN_ID") -> str:
     inventing a second one destroys that join. Falls back to a random id so
     a sink is never unusable for want of configuration.
 
-    **No format is imposed.** An earlier fleet aggregator required run ids to
-    start with an ISO date and silently discarded 100% of production rows for
-    17 days when a producer's id format changed
-    (alpha-engine-config-I5206). Run ids are opaque here, deliberately.
+    **No format is imposed.** Run ids are opaque so a producer's format
+    change cannot cause an aggregator to silently discard its rows.
     """
     value = os.environ.get(env_var, "").strip()
     return value or f"krepis-{uuid.uuid4().hex[:12]}"
@@ -162,12 +155,9 @@ class S3JsonlCostSink:
     reason. Failures are logged at ERROR and counted on
     :attr:`flush_errors`, which is the surface a caller asserts on.
 
-    **A failed flush re-buffers its records instead of dropping them**
-    (alpha-engine-config-I10000): the pre-fix implementation cleared
-    ``_buffers`` before the PUT, so a failure logged, counted, and then
-    permanently discarded the records it was holding — a later successful
-    flush recovered nothing. Failed groups go back to the front of their
-    buffer (oldest-first) so the next flush — the auto-threshold flush, the
+    **A failed flush re-buffers its records instead of dropping them** so a
+    later successful flush can recover them. Failed groups go to the front
+    of their buffer (oldest-first) so the next flush — the auto-threshold flush, the
     next ``flush_default_sink()`` call, or the atexit/handler-exit hook —
     retries them, and a per-group retained-buffer cap
     (:data:`MAX_RETAINED_MULTIPLE` × ``flush_threshold``) bounds memory if
@@ -217,13 +207,12 @@ class S3JsonlCostSink:
 
     def __call__(self, record: dict) -> None:
         """Accept one cost record. This is the ``cost_sink`` callable."""
-        # ``run_id`` on the ROW, not only in the key (alpha-engine-config-I7393).
+        # ``run_id`` on the ROW, not only in the key.
         # The sink already partitions by it — {prefix}/{date}/{run_id}/... — so
         # it is the only layer that knows it; the record builder in cost.py
         # cannot. The contract (nousergon-lib transparency_inventory.yaml
-        # `cost_telemetry`) asserts it as a COLUMN, and the aggregator
-        # (crucible-research scripts/aggregate_costs.py) builds its DataFrame
-        # straight from these rows, so a value present only in the S3 key never
+        # `cost_telemetry`) asserts it as a COLUMN, and the aggregator builds
+        # its DataFrame straight from these rows, so a value only in the S3 key never
         # reaches the parquet. An explicitly-set run_id on the record wins.
         record.setdefault("run_id", self.run_id)
         group = (self._record_date(record), str(record.get("callsite_id") or "unknown"))
@@ -245,7 +234,7 @@ class S3JsonlCostSink:
         """Write every buffered group. Returns the number of objects PUT.
 
         A group whose PUT fails is re-buffered (oldest-first) rather than
-        dropped — see the class docstring (I10000). Sequences are reserved
+        dropped — see the class docstring. Sequences are reserved
         before PUT and never reused, including on retry. Gaps are harmless:
         readers list objects by prefix rather than requiring contiguous seqs.
         """
@@ -345,8 +334,7 @@ class S3JsonlCostSink:
             #     counter a caller can assert on, and — for consumers who
             #     monitor the destination prefix for freshness — the
             #     absence of the object itself. That last layer is what
-            #     catches SUSTAINED loss when logs go unread, and its
-            #     absence is what let alpha-engine-config-I5206 run 17 days.
+            #     catches SUSTAINED loss when logs go unread.
             with self._lock:
                 self.flush_errors += 1
             logger.error(
@@ -406,9 +394,7 @@ def default_sink_from_env(
     becomes months of unattributed spend: nothing errors, nothing logs,
     and the destination prefix simply keeps not growing — which is
     indistinguishable from a quiet week. Raising costs a loud failure at
-    client construction, *before* the first billable call, and that is
-    the trade this fleet has already paid the other way once
-    (``alpha-engine-config-I5206``, 17 days of 100% row loss).
+    client construction, *before* the first billable call.
 
     The run id comes from :func:`resolve_run_id`, so an orchestrator that
     exports ``KREPIS_RUN_ID`` gets its own join key and one that does not
@@ -457,21 +443,14 @@ def default_sink_from_env(
 def flush_default_sink() -> int:
     """Flush the process-default sink now. Returns the number of objects PUT.
 
-    **Required at the end of every AWS Lambda handler that makes LLM calls**
-    (alpha-engine-config-I7423). The sink buffers to
+    **Required at the end of every AWS Lambda handler that makes LLM calls**.
+    The sink buffers to
     :data:`DEFAULT_FLUSH_THRESHOLD` records per ``(date, callsite_id)`` group
     and otherwise relies on the ``atexit`` hook — and **a Lambda container is
     frozen between invocations, not exited, so ``atexit`` does not run.** A
     handler that finishes below the threshold therefore writes NOTHING, and
     the container may be reclaimed hours later without ever unfreezing to a
     normal interpreter shutdown.
-
-    Measured 2026-08-15 on weekly-SF execution ``watch-rerun-2026-08-15-2``:
-    ``ReplayConcordance`` ran 812 seconds of DeepSeek calls over 119 artifacts
-    — comfortably under the 200-record threshold — and the fan-in coverage
-    check reported ``2 stage(s) ran and emitted no cost record ... Observed
-    producers: (none)``. The env wiring was correct, the sink was constructed,
-    the records were accepted, and every one of them died in the buffer.
 
     Returns 0 when no default sink is configured, so a caller may invoke this
     unconditionally in a ``finally`` without knowing whether cost telemetry is
@@ -489,9 +468,8 @@ def flush_default_sink() -> int:
 def flush_cost_on_exit(func: Callable[..., Any]) -> Callable[..., Any]:
     """Decorator: flush the process-default cost sink when ``func`` returns.
 
-    The Lambda-handler form of :func:`flush_default_sink`
-    (alpha-engine-config-I7423). Wrapping the handler rather than calling the
-    flush before each ``return`` is deliberate: a handler grows return paths
+    The Lambda-handler form of :func:`flush_default_sink`. Wrapping the handler
+    rather than calling flush before each ``return`` covers growing return paths
     over time — a dry-run short circuit, an early validation bail, an
     exception branch — and a per-return call covers the paths that existed
     when someone last thought about it. The one that gets added next is the
@@ -505,12 +483,10 @@ def flush_cost_on_exit(func: Callable[..., Any]) -> Callable[..., Any]:
     failed one, and does nothing when no sink is configured — a consumer
     with cost telemetry switched off pays one function call.
 
-    **Logs unconditionally, not only ``if n``** (alpha-engine-config-I10000):
-    the pre-fix version logged nothing when a flush wrote zero objects, which
-    is indistinguishable from a run with no sink configured at all — a run
-    whose every PUT failed produced no signal from this decorator, with the
-    only surface being a lower-severity ERROR line per failed group. This
-    version logs at INFO whenever a sink is configured (naming ``n``,
+    **Logs unconditionally, not only ``if n``**: logging zero-object flushes
+    distinguishes a run whose every PUT failed from an unconfigured sink,
+    without relying only on per-group ERROR logs. Logs at INFO whenever a
+    sink is configured (naming ``n``,
     ``flush_errors`` and ``records_dropped`` every time) and at DEBUG when
     none is, so the two cases are never confused on the same log line.
 
