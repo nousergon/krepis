@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, cast
 
 from .llm_trace import usage_unreported
+from .provider_answer import out_of_credit
 
 if TYPE_CHECKING:
     from .llm import LLMResult
@@ -68,6 +69,7 @@ __all__ = [
     "REASONS",
     "ProbeResult",
     "grade_text",
+    "error_reason",
     "agent_answer_text",
     "probe_api_model",
     "probe_agent",
@@ -82,11 +84,6 @@ PROMPT_USER = "What is 17 multiplied by 23?"
 EXPECTED = "391"
 #: Agent CLI wall-clock bound per probe, seconds.
 AGENT_DEADLINE_S = 300.0
-# LiteLLM can surface upstream balance refusals as HTTP 429.
-_PROVIDER_BALANCE_PHRASES = (
-    "prepayment credits are depleted",
-    "insufficient balance or no resource package",
-)
 #: Every fail reason a result can carry.
 REASONS = (
     "thinking_ate_output",
@@ -99,7 +96,10 @@ REASONS = (
     "agent_output_unreadable",
     "authentication_required",
     "rate_limited",
-    "invalid_request", "payment_required", "permission_denied", "model_not_found",
+    "invalid_request",
+    "payment_required",
+    "permission_denied",
+    "model_not_found",
     "call_timeout", "upstream_server_error", "http_error", "dependency_unavailable",
     "route_unavailable", "context_unreachable", "synthetic_target", "native_transport_required",
     "probe_configuration_invalid", "probe_error", "probe_not_run", "probe_not_configured",
@@ -174,7 +174,14 @@ class Completer(Protocol):
 
 
 def error_reason(exc: BaseException) -> Tuple[str, str]:
-    """Classify a failed model call without returning upstream text."""
+    """Classify a failed model call without returning upstream text.
+
+    An empty account is asked about first (:func:`krepis.provider_answer.out_of_credit`),
+    before the table of statuses: a provider whose balance has run out answers
+    ``400``, ``401``, ``403`` or ``429`` depending on the vendor, and the status
+    alone would call that a bad request, a lost key or a rate limit instead of
+    the bill that it is.
+    """
     from .llm import BudgetExhaustedError
     from .llm_errors import split_fallback_noise
 
@@ -186,14 +193,10 @@ def error_reason(exc: BaseException) -> Tuple[str, str]:
         return "call_timeout", type(exc).__name__
     status = getattr(exc, "status_code", None)
     if isinstance(status, int) and not isinstance(status, bool):
+        if out_of_credit(status, split_fallback_noise(str(exc))[0]):
+            return "payment_required", type(exc).__name__
         if status == 429:
-            message, _ = split_fallback_noise(str(exc))
-            cause = message.casefold()
-            reason = (
-                "payment_required" if any(phrase in cause for phrase in _PROVIDER_BALANCE_PHRASES)
-                else "rate_limited"
-            )
-            return reason, type(exc).__name__
+            return "rate_limited", type(exc).__name__
         reasons = {400: "invalid_request", 401: "authentication_required",
                    402: "payment_required", 403: "permission_denied", 404: "model_not_found",
                    408: "call_timeout", 422: "invalid_request"}
