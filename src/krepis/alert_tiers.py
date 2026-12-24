@@ -128,8 +128,7 @@ REGISTRY_PATH_ENV: Final[str] = "KREPIS_ALERT_TIER_REGISTRY_PATH"
 CACHE_TTL_SEC: Final[int] = 900
 
 #: The SNS topic the fleet-default `alpha-engine-alerts` publisher redirects
-#: non-`page` emissions to. Measured 2026-09-09: it exists in
-#: 711398986525/us-east-1 and has ZERO subscriptions, so it is a durable
+#: non-`page` emissions to. The operator created it with no subscription, so it is a durable
 #: record with no delivery — which is precisely what "suppress the
 #: notification, keep the recording" means (§7.2a). The record is NOT
 #: dropped: the message still lands on a topic, and the §7.3 bus event is

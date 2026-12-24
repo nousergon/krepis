@@ -39,7 +39,7 @@ def _stub_transports(monkeypatch, *, sns_ok: bool, telegram_ok: bool, event_ok: 
     monkeypatch.setattr(alerts, "_fetch_takedown_list", lambda bucket: None)
     monkeypatch.setattr(
         alerts, "_resolve_sns_topic_arn",
-        lambda explicit: "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts",
+        lambda explicit: "arn:aws:sns:us-east-1:123456789012:alpha-engine-alerts",
     )
     monkeypatch.setattr(
         alerts, "_publish_sns",

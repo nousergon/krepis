@@ -43,8 +43,8 @@ class FakeS3:
         return {}
 
 
-STAGING = "s3://alpha-engine-research/tmp/spot_predictor-backtest/20260815T123311Z-i-08a4371deec28ef07"
-PREFIX = "tmp/spot_predictor-backtest/20260815T123311Z-i-08a4371deec28ef07"
+STAGING = "s3://alpha-engine-research/tmp/spot_predictor-backtest/20260815T123311Z-i-0123456789abcdef0"
+PREFIX = "tmp/spot_predictor-backtest/20260815T123311Z-i-0123456789abcdef0"
 
 # The exact key shape SSM writes under OutputS3KeyPrefix, and the exact prefix
 # the 2026-08-15 teardown emptied.
@@ -83,7 +83,7 @@ class TestFailedRun:
         assert result["deleted"] is True
         durable = (
             "_spot_evidence/predictor-backtest/2026-08-15/"
-            "20260815T123311Z-i-08a4371deec28ef07"
+            "20260815T123311Z-i-0123456789abcdef0"
         )
         preserved = [k for k in s3.objects if k.startswith(durable)]
         assert any(k.endswith("/stdout") for k in preserved)

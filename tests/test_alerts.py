@@ -24,7 +24,7 @@ from krepis import alerts
 def fake_boto3():
     """boto3 stub that returns mocked SNS + STS clients keyed by service."""
     sts_client = MagicMock()
-    sts_client.get_caller_identity.return_value = {"Account": "711398986525"}
+    sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
     sns_client = MagicMock()
     sns_client.publish.return_value = {"MessageId": "test-msg-id-abc123"}
 
@@ -63,7 +63,7 @@ class TestResolveSnsTopicArn:
         with patch.object(alerts, "__name__", alerts.__name__):
             with patch.dict("sys.modules", {"boto3": fake}):
                 result = alerts._resolve_sns_topic_arn(None)
-        assert result == "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts"
+        assert result == "arn:aws:sns:us-east-1:123456789012:alpha-engine-alerts"
         sts.get_caller_identity.assert_called_once()
 
     def test_returns_none_when_sts_fails(self, monkeypatch):
@@ -334,7 +334,7 @@ def fake_boto3_with_s3():
     from botocore.exceptions import ClientError
 
     sts_client = MagicMock()
-    sts_client.get_caller_identity.return_value = {"Account": "711398986525"}
+    sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
     sns_client = MagicMock()
     sns_client.publish.return_value = {"MessageId": "test-msg-id-abc123"}
 
