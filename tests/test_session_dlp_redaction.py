@@ -17,6 +17,7 @@ import pytest
 from krepis import session_dlp as dlp
 
 KEY = "sk-ant-api03-" + "planted" * 3
+PRIVATE = "RSA PRIVATE" + " KEY"  # in parts, so the repository's own secret scan does not see a key here
 MARK = "[proxy-redacted:nousergon-anthropic-api-key:34chars]"
 needs_gitleaks = pytest.mark.skipif(not shutil.which("gitleaks"), reason="test.yml installs gitleaks")
 
@@ -108,8 +109,8 @@ def test_requests_at_once_share_a_scan_and_none_gets_the_finding_of_another(monk
 
     monkeypatch.setattr(dlp, "_scanner", scanner)
     monkeypatch.setattr(subprocess, "run", counted)
-    texts = [f"{i} {KEY}" if i % 3 == 0 else f"{i} -----BEGIN RSA PRIVATE KEY-----" if i % 3 == 1
-             else f"{i} {'MIIE' * 20}\n-----END RSA PRIVATE KEY-----" for i in range(12)]
+    texts = [f"{i} {KEY}" if i % 3 == 0 else f"{i} -----BEGIN {PRIVATE}-----" if i % 3 == 1
+             else f"{i} {'MIIE' * 20}\n-----END {PRIVATE}-----" for i in range(12)]
     payloads: list[dict[str, object]] = [{"content": text} for text in texts]
     with ThreadPoolExecutor(12) as pool:
         verdicts = list(pool.map(dlp.redact_request, payloads))
