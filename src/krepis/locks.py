@@ -82,10 +82,25 @@ import os
 import socket
 import time
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Iterator, Protocol, TypedDict, cast
 from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
+
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _S3Object(TypedDict):
+    Body: _Body
+
+
+class _S3Client(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> _S3Object: ...
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, IfNoneMatch: str, ContentType: str) -> object: ...
+    def delete_object(self, *, Bucket: str, Key: str) -> object: ...
+
 
 DEFAULT_BUCKET = "alpha-engine-research"
 DEFAULT_LOCK_KEY = "locks/universe-writer.lock"
@@ -145,7 +160,7 @@ class LockHeldByAnotherWriterError(RuntimeError):
     caller can log/render it without re-reading S3.
     """
 
-    def __init__(self, holder: LockHolder, lock_uri: str):
+    def __init__(self, holder: LockHolder, lock_uri: str) -> None:
         self.holder = holder
         self.lock_uri = lock_uri
         super().__init__(
@@ -176,7 +191,7 @@ def _build_holder(writer_id: str, ttl_seconds: int) -> LockHolder:
 
 
 def _read_existing_holder(
-    s3_client, bucket: str, key: str
+    s3_client: _S3Client, bucket: str, key: str
 ) -> LockHolder | None:
     """Read + parse the current lock body, or None if absent / malformed.
 
@@ -215,7 +230,7 @@ def _read_existing_holder(
 
 
 def _try_conditional_put(
-    s3_client, bucket: str, key: str, holder: LockHolder
+    s3_client: _S3Client, bucket: str, key: str, holder: LockHolder
 ) -> bool:
     """Attempt ``put_object(IfNoneMatch='*')``. Return True on acquired,
     False on PreconditionFailed (lock now held by someone else).
@@ -248,7 +263,7 @@ def universe_writer_lock(
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     bucket: str = DEFAULT_BUCKET,
     lock_key: str = DEFAULT_LOCK_KEY,
-    s3_client=None,
+    s3_client: _S3Client | None = None,
 ) -> Iterator[LockHolder]:
     """Acquire the universe-writer lock; release on context exit.
 
@@ -271,7 +286,7 @@ def universe_writer_lock(
     if s3_client is None:
         import boto3
 
-        s3_client = boto3.client("s3")
+        s3_client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
 
     lock_uri = f"s3://{bucket}/{lock_key}"
     holder = _build_holder(writer_id=writer_id, ttl_seconds=ttl_seconds)

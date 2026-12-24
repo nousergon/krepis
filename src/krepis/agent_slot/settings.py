@@ -12,6 +12,10 @@ from .context import Layout
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
+#: A PostgreSQL server on this host that knows the system user (peer authentication), reached through its socket: Prisma
+#: and libpq both take this form. A password can't be written in it, so it is a setting and not a secret.
+LocalDsn = Annotated[str, StringConstraints(
+    pattern=r"^postgresql://[a-z_][a-z0-9_]*@localhost/[a-z_][a-z0-9_]*\?host=/[a-zA-Z0-9_./-]+$")]
 #: Written into Description=, where % is a specifier and a quote or backslash is an escape.
 UnitLabel = Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f%\"'\\]+$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^sha256:[a-f0-9]{64}$")]
