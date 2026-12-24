@@ -23,7 +23,8 @@ A status of 0 means our own router gave no answer, so the entry is
 unmeasured, not failing. Per group the run reports which members serve and how
 many providers they span: none is ``error``, one is ``attention``, and an
 unmeasured member leaves the group unmeasured unless two providers serve
-anyway. Each run writes one row per entry to ``praxis.router_funded_depth``,
+anyway. A group that serves nothing is asked a second time before that is
+said (:func:`confirm_empty_groups`). Each run writes one row per entry to ``praxis.router_funded_depth``,
 one record to the object store, the check envelope, and an alert only when a
 human must act today (money ran out, or a group can serve nothing).
 
@@ -66,6 +67,10 @@ from ._common import (
 from .settings import RouterProbeSettings
 
 logger = logging.getLogger("krepis.router_probes.funded_depth")
+
+#: Seconds before the members of a group that served nothing are asked again. Longer than the router's
+#: cooldown, inside which it refuses a member without asking its provider.
+CONFIRM_AFTER_S = 150
 
 COMPONENT_ID = "router-funded-depth"
 LABEL = "Router funded depth (can each model actually serve?)"
@@ -155,10 +160,10 @@ def population(registry: Registry, offered: Sequence[str], context: str) -> Popu
                       providers={mid: str(row.get("provider") or "") for mid, row in registry.models.items()})
 
 
-def probe_entries(pop: Population, serve: Callable[[str], tuple[str, int]]) -> list[Entry]:
-    """One result per model in the population; ``not_probed`` when the router itself gave no answer."""
+def probe_entries(models: Sequence[str], serve: Callable[[str], tuple[str, int]]) -> list[Entry]:
+    """One result per model; ``not_probed`` when the router itself gave no answer."""
     out: list[Entry] = []
-    for model in pop.probe:
+    for model in models:
         started = time.monotonic()
         try:
             verdict, status = serve(model)
@@ -168,6 +173,23 @@ def probe_entries(pop: Population, serve: Callable[[str], tuple[str, int]]) -> l
         out.append({"model": model, "verdict": verdict if status else "not_probed", "http_status": status or None,
                     "detail": detail, "duration_s": round(time.monotonic() - started, 2)})
     return out
+
+
+def confirm_empty_groups(results: Sequence[Entry], pop: Population, serve: Callable[[str], tuple[str, int]],
+                         run_id: str) -> list[Entry]:
+    """*results*, with the members of each group that served nothing asked once more after a pause.
+
+    One refused call is not an outage, and this verdict pages a person. An empty account does not refill
+    by itself, so an ``unfunded`` member keeps its first answer."""
+    first = {str(r["model"]): str(r["verdict"]) for r in results}
+    again = {m for members in pop.production_groups.values() if "servable" not in {first.get(m) for m in members}
+             for m in members if m in first and first[m] != "unfunded"}
+    if not again:
+        return list(results)
+    log_step(logger, "confirm", run_id=run_id, outcome="waiting", models=sorted(again), seconds=CONFIRM_AFTER_S)
+    time.sleep(CONFIRM_AFTER_S)
+    second = {str(r["model"]): r for r in probe_entries([m for m in pop.probe if m in again], serve)}
+    return [second.get(str(r["model"]), r) for r in results]
 
 
 def account_entries(account: Account, results: Sequence[Entry], pop: Population) -> None:
@@ -240,7 +262,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
         return {}, Account.refused(logger, run_id, exc).finish(published, check_id=check_id_for(context), label=LABEL)
     log_step(logger, "population", run_id=run_id, outcome="ok", probe=len(pop.probe), owed=len(pop.owed),
              skipped=len(pop.skipped))
-    results = probe_entries(pop, router.serve)
+    results = confirm_empty_groups(probe_entries(pop.probe, router.serve), pop, router.serve, run_id)
     account_entries(account, results, pop)
     groups = account_groups(account, results, pop)
     prefix = f"{settings.funded_depth_prefix}/hosts/{context}"
