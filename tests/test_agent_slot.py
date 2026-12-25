@@ -1455,8 +1455,14 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
         with pytest.raises(SystemExit):
             lead.main(["--config", str(config), "--agent", AGENT, "--op", op, "--cleanup"])
     assert sibling.is_dir() and (credentials / AGENT / "check" / "ROUTINE_TOKEN").exists() and not removed
+    # A stop hook after a deploy that removed leads still empties its ramfs: the root is fixed.
+    del doc["live"][AGENT]["leads"]
+    config.write_text(json.dumps(doc))
     assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check", "--cleanup"]) == 0
     assert not (credentials / AGENT / "check").exists() and (credentials / AGENT).is_dir()
+    with pytest.raises(SystemExit):
+        lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"])
+    doc["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
     # The container goes before its credentials, by its fixed name, even when its client was killed.
     assert removed == [["podman", "rm", "--force", "--ignore", "--time=0", f"agent-lead-{AGENT}-check"]]
 
@@ -1481,8 +1487,18 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     with pytest.raises(ValidationError):
         LeadSettings(secrets={}, check_minutes=60)
     root = "/run/agent-lead"
+    # The host installs only what deploy.enable names: leads and their check timer come and go together.
+    with pytest.raises(ValidationError, match="must be set together"):
+        Deployment.model_validate(doc)
+    doc["deploy"]["enable"].append(lead.check_timer(AGENT))
     assert Deployment.model_validate(doc).live[AGENT].leads is not None
-    for field, overlapping in (("state", f"{root}/gen/state.db"), ("credential_dir", root), ("credential_dir", "/run"),
+    timer_only = json.loads(json.dumps(doc))
+    del timer_only["live"][AGENT]["leads"]
+    with pytest.raises(ValidationError, match="must be set together"):
+        Deployment.model_validate(timer_only)
+    # The state file's own folder is what the container binds: a state file directly in /run binds all of /run.
+    for field, overlapping in (("state", f"{root}/gen/state.db"), ("state", "/run/state.db"),
+                               ("credential_dir", root), ("credential_dir", "/run"),
                                ("health_publish.metrics_outbox", f"{root}/outbox")):
         bad = json.loads(json.dumps(doc))
         *parents, key = field.split(".")

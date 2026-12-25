@@ -304,7 +304,7 @@ Unit=agent-lead-{agent}@check.service
 [Install]
 WantedBy=timers.target
 """
-    return [(f"agent-lead-{agent}@.service", service), (f"agent-lead-{agent}-check.timer", timer)]
+    return [(f"agent-lead-{agent}@.service", service), (lead.check_timer(agent), timer)]
 
 
 #: The daily backup's fixed off-peak start, after the overnight batch and before the US day.

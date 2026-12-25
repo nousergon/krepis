@@ -43,6 +43,11 @@ def check_id(agent: str) -> str:
     return f"agent-lead-{agent}"
 
 
+def check_timer(agent: str) -> str:
+    """The unit that runs an agent's `lead check` on its schedule; `deploy.enable` must name it with `leads`."""
+    return f"agent-lead-{agent}-check.timer"
+
+
 def label(agent: str) -> str:
     return f"Agent {agent}: track leads"
 
@@ -179,8 +184,11 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
     deployment = agents.get(args.agent)
-    if deployment is None or deployment.leads is None or not OP.fullmatch(args.op):
-        parser.refuse("a live agent with leads and a lead operation are required")
+    if deployment is None or not OP.fullmatch(args.op):
+        parser.refuse("a live agent and a lead operation are required")
+    # Cleanup needs no `leads`: the root is fixed, so a stop hook still empties its ramfs after a deploy removed them.
+    if not args.cleanup and deployment.leads is None:
+        parser.refuse("a live agent with leads is required")
     if args.cleanup:
         # The instance name reaches this hook unchecked by systemd: only a validated operation names a directory.
         # The container goes first, so nothing holds the credentials when they are removed.
