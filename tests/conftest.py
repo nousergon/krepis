@@ -7,6 +7,7 @@ Telegram transports, so they must opt back in via
 ``ALPHA_ENGINE_ALLOW_TEST_ALERTS``. Enable it for the whole suite here;
 the test that verifies the guard itself unsets it.
 """
+import logging
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -34,6 +35,20 @@ def _no_real_aws(monkeypatch):
     yield
     if requests:
         pytest.fail("Real AWS requests attempted: " + ", ".join(requests))
+
+
+@pytest.fixture(autouse=True)
+def _root_logger_is_given_back():
+    """A command under test gives the root logger a handler on the stream captured for that test. Left
+    there, it writes the logs of later tests on the same worker to that closed stream, and Python's
+    report of the failure puts the raw record into their output.
+    """
+    before, level = logging.root.handlers[:], logging.root.level
+    yield
+    logging.root.setLevel(level)
+    for handler in logging.root.handlers[:]:
+        if handler not in before:
+            logging.root.removeHandler(handler)
 
 
 @pytest.fixture(autouse=True)

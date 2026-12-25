@@ -150,6 +150,16 @@ def atomic_text(path: Path, text: str) -> None:
     os.replace(temp, path)
 
 
+def never_installed(root: Path, deployment: LiveSettings) -> bool:
+    """Whether no release was ever promoted or pending under `root` and no unit of the agent exists: it is set up
+    here but was never switched on, so nothing is expected to run."""
+    state = swap.read_pointer(root)
+    if state.get("current") is not None or state.get("pending"):
+        return False
+    return not any(path.exists() for path in (Path(deployment.bundle_unit), Path(deployment.quadlet_path),
+                                              root / "bundle-unit.service"))
+
+
 def preserve_bundle(root: Path, unit: Path) -> None:
     """Snapshot the immediately previous bundle on every bundle-owned migration."""
     state = swap.read_pointer(root)
@@ -241,26 +251,10 @@ class BoxRuntime:
         except ValueError as error:
             raise swap.Refused(str(error)) from None
         swap.atomic_json(image_dir / "config.json", config)
-        timers = image_dir / "jobs"
-        if timers.exists():
-            shutil.rmtree(timers)
-        timers.mkdir()
-        for name, calendar in manifest.jobs.items():
-            # Checked here, before the live unit stops: activation's `enable` would refuse it after.
-            if refusal := job.calendar_refusal(self.run, calendar):
-                raise swap.Refused(refusal)
-            atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, calendar))
+        self._stage_timers(image_dir, manifest.jobs)
         # The bind-mounted config has no secrets. The mapped user must be able to read it.
         (image_dir / "config.json").chmod(0o644)
-        if self.deployment.limits is not None:
-            memory_max, tasks_max = self.deployment.limits.memory_max, self.deployment.limits.tasks_max
-        elif first:
-            raise swap.Refused("a first install needs live.limits: there is no running unit to take them from")
-        else:
-            caps = _checked(self.run, ["systemctl", "show", self.deployment.unit,
-                                      "--property=MemoryMax,TasksMax"]).splitlines()
-            limits = dict(line.split("=", 1) for line in caps if "=" in line)
-            memory_max, tasks_max = int(limits["MemoryMax"]), int(limits["TasksMax"])
+        memory_max, tasks_max = self._limits(first)
         try:
             identity = pwd.getpwnam(self.deployment.account)
         except KeyError:
@@ -280,6 +274,33 @@ class BoxRuntime:
                           deployment=self.deployment, umount=self.settings.umount, image_spec=spec, refs=refs, targets=list(parameter_refs),
                           proc_unmask=manifest.proc_unmask)
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
+        self._back_up(image_dir, first)
+
+    def _stage_timers(self, image_dir: Path, jobs: dict[str, str]) -> None:
+        """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""
+        timers = image_dir / "jobs"
+        if timers.exists():
+            shutil.rmtree(timers)
+        timers.mkdir()
+        for name, calendar in jobs.items():
+            # Checked here, before the live unit stops: activation's `enable` would refuse it after.
+            if refusal := job.calendar_refusal(self.run, calendar):
+                raise swap.Refused(refusal)
+            atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, calendar))
+
+    def _limits(self, first: bool) -> tuple[int, int]:
+        """The declared limits, or those read from the running unit; a first install with neither is refused."""
+        if self.deployment.limits is not None:
+            return self.deployment.limits.memory_max, self.deployment.limits.tasks_max
+        if first:
+            raise swap.Refused("a first install needs live.limits: there is no running unit to take them from")
+        caps = _checked(self.run, ["systemctl", "show", self.deployment.unit,
+                                  "--property=MemoryMax,TasksMax"]).splitlines()
+        limits = dict(line.split("=", 1) for line in caps if "=" in line)
+        return int(limits["MemoryMax"]), int(limits["TasksMax"])
+
+    def _back_up(self, image_dir: Path, first: bool) -> None:
+        """Preserve the previous bundle and copy the state database into the staged directory."""
         bundle, retained = Path(self.deployment.bundle_unit), self.root / "bundle-unit.service"
         # An agent that began with a first install never had a bundle: once it has a current release and neither
         # unit exists, there is nothing to preserve. Without a current release a missing bundle still refuses.
@@ -301,11 +322,7 @@ class BoxRuntime:
     def first_install(self) -> bool:
         """Whether the agent has never run here: no promoted release, and no unit of any kind. Its state folder must
         already exist (the host creates it, owned by the agent's account), because the unit mounts it."""
-        state = swap.read_pointer(self.root)
-        if state.get("current") is not None or state.get("pending"):
-            return False
-        if any(path.exists() for path in (Path(self.deployment.bundle_unit), Path(self.deployment.quadlet_path),
-                                          self.root / "bundle-unit.service")):
+        if not never_installed(self.root, self.deployment):
             return False
         if not Path(self.deployment.state).parent.is_dir():
             raise swap.Refused("a first install needs the agent's state folder, owned by its account")

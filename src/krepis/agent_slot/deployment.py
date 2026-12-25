@@ -7,16 +7,17 @@ from pathlib import Path, PurePosixPath
 from typing import Annotated, cast
 
 from nousergon_lib.host_deploy import Deploy
+import yaml
 from pydantic import (
     Field,
     PositiveInt,
     model_validator,
 )
 
-from krepis.strict_config import yaml_document
+from krepis.strict_config import json_document, yaml_document
 from krepis.unit_memory import Memory
 
-from .context import Layout
+from .context import Layout, mapping, text
 from .secret_files import LEAD_ROOT
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath
 
@@ -80,3 +81,28 @@ def _absolute_paths(value: object) -> list[str]:
     if isinstance(value, (list, tuple)):
         return [path for item in cast(list[object], value) for path in _absolute_paths(item)]
     return []
+
+
+def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
+    """Where an agent's own config, beside `config` in the same release, names a state or heartbeat file other than
+    the one its `live` block backs up and watches. Two homes for one path drift apart silently: a backup or a
+    health check then reads a file nobody writes, and still reports a sound result."""
+    folder = PurePosixPath(deployment.deploy.source.config).parent
+
+    def local(relative: str) -> Path:
+        return config.parent / PurePosixPath(relative).relative_to(folder)
+
+    refusals: list[str] = []
+    for name, agent in sorted(deployment.live.items()):
+        try:
+            manifest = mapping(yaml_document(local(deployment.layout.manifest(name)).read_text(encoding="utf-8")),
+                               "agent.yaml")
+            own = mapping(json_document(local(text(mapping(manifest.get("slot"), "slot"), "config", "slot"))
+                                        .read_text(encoding="utf-8")), "agent config")
+        except (OSError, ValueError, yaml.YAMLError) as error:
+            refusals.append(f"{name}: its agent config could not be read ({type(error).__name__})")
+            continue
+        for key, expected in (("state_path", agent.state), ("health_path", agent.health_path)):
+            if own.get(key) != expected:
+                refusals.append(f"{name}: {key} in its agent config differs from live.{name}")
+    return refusals

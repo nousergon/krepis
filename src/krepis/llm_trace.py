@@ -559,6 +559,65 @@ def _source_entry(
     }
 
 
+def _web_citations(
+    result: object, keep_content: bool
+) -> tuple[List[Dict[str, object]], Dict[str, TraceBlob]]:
+    """Return the web-citation entries of ``result`` and the blobs of their snippets.
+
+    The blobs are empty when ``keep_content`` is False.
+    """
+    entries: List[Dict[str, object]] = []
+    blobs: Dict[str, TraceBlob] = {}
+    # Web citations come from the answer, not from the prompt, so they have no span.
+    web_citations: Iterable[Optional[Mapping[str, object]]] = (
+        getattr(result, "citations", None) or []
+    )
+    for index, entry in enumerate(web_citations, start=1):
+        web: Mapping[str, object] = entry or {}
+        url = web.get("url") or ""
+        snippet = web.get("snippet")
+        snippet_sha = sha256_hex(snippet) if isinstance(snippet, str) else None
+        if isinstance(snippet, str) and snippet_sha and keep_content:
+            blobs[snippet_sha] = TraceBlob(
+                snippet.encode("utf-8"), "text/plain; charset=utf-8"
+            )
+        entries.append(
+            {
+                "cid": f"web{index}",
+                "kind": "web",
+                "source_id": url,
+                "document_id": None,
+                "uri": url or None,
+                "version": None,
+                "content_sha256": snippet_sha,
+                "span": None,
+                "retrieval": {"method": "web_search"},
+                "meta": {"title": web.get("title")},
+                "cited_in_output": True,
+            }
+        )
+    return entries, blobs
+
+
+def _error_entry(
+    error: Optional[BaseException], dlp_verdict: object, capture: str
+) -> Optional[Dict[str, object]]:
+    """Return the ``error`` object of a row, or None for a call that did not fail.
+
+    The error text is left out when the scan blocked or failed, and under
+    ``hash_only``, because an exception can quote the prompt or the output.
+    """
+    if error is None:
+        return None
+    message: Optional[str] = str(error)[:500]
+    if dlp_verdict in ("dlp_block", "scan_error"):
+        message = None  # a DLP reason may quote what it matched
+    elif capture == CAPTURE_HASH_ONLY:
+        # So can any exception text quote the prompt or the output.
+        message = None
+    return {"type": type(error).__name__, "message": message}
+
+
 def build_trace_record(
     result: object,
     *,
@@ -639,34 +698,9 @@ def build_trace_record(
     cited = cited_cids(scan_text, known)
     citations: List[Dict[str, object]] = [_source_entry(s, cited) for s in sources]
 
-    # Web citations come from the answer, not from the prompt, so they have no span.
-    web_citations: Iterable[Optional[Mapping[str, object]]] = (
-        getattr(result, "citations", None) or []
-    )
-    for index, entry in enumerate(web_citations, start=1):
-        web: Mapping[str, object] = entry or {}
-        url = web.get("url") or ""
-        snippet = web.get("snippet")
-        snippet_sha = sha256_hex(snippet) if isinstance(snippet, str) else None
-        if isinstance(snippet, str) and snippet_sha and capture == CAPTURE_FULL:
-            blobs[snippet_sha] = TraceBlob(
-                snippet.encode("utf-8"), "text/plain; charset=utf-8"
-            )
-        citations.append(
-            {
-                "cid": f"web{index}",
-                "kind": "web",
-                "source_id": url,
-                "document_id": None,
-                "uri": url or None,
-                "version": None,
-                "content_sha256": snippet_sha,
-                "span": None,
-                "retrieval": {"method": "web_search"},
-                "meta": {"title": web.get("title")},
-                "cited_in_output": True,
-            }
-        )
+    web_entries, web_blobs = _web_citations(result, capture == CAPTURE_FULL)
+    citations.extend(web_entries)
+    blobs.update(web_blobs)
 
     gen_usage, usage_ext = _usage_fields(getattr(result, "usage", None))
     if input_sha is None:
@@ -686,15 +720,7 @@ def build_trace_record(
     }
     gen_ai.update(gen_usage)
 
-    error_entry = None
-    if error is not None:
-        message: Optional[str] = str(error)[:500]
-        if dlp_verdict in ("dlp_block", "scan_error"):
-            message = None  # a DLP reason may quote what it matched
-        elif capture == CAPTURE_HASH_ONLY:
-            # So can any exception text quote the prompt or the output.
-            message = None
-        error_entry = {"type": type(error).__name__, "message": message}
+    error_entry = _error_entry(error, dlp_verdict, capture)
 
     extension: Dict[str, object] = {
         "callsite_id": callsite_id,
