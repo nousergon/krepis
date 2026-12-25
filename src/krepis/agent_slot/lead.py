@@ -133,17 +133,21 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
                 f"--userns=auto:uidmapping={deployment.image_uid}:{uid}:1,gidmapping={deployment.image_uid}:{gid}:1",
                 f"--volume={sources[state_dir]}:{state_dir}:rw",
                 f"--volume={sources[deployment.config_target]}:{deployment.config_target}:ro",
-                f"--volume={directory}:{LEAD_MOUNT}:ro", f"--entrypoint={json.dumps(command_line)}",
-                image, "lead", *args, "--config", deployment.config_target]
+                f"--volume={directory}:{LEAD_MOUNT}:ro",
+                # As the live Quadlet does: each credential is found only through its NAME_FILE variable.
+                *(f"--env={k}={v}" for k, v in secret_files.file_bindings(list(leads.secrets), LEAD_MOUNT).items()),
+                f"--entrypoint={json.dumps(command_line)}", image, "lead", *args, "--config", deployment.config_target]
         try:
-            result = command(argv, timeout=RUN_TIMEOUT_S)
+            result: subprocess.CompletedProcess[str] | None = command(argv, timeout=RUN_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            return failed("lead_timeout")
+            result = None
     finally:
         cleanup = [] if remove_container(command, settings.podman, name) else ["the lead container was not removed"]
         cleanup += secret_files.remove(directory, mounts=mounts, release=release)
     if cleanup:
-        return failed("credential_cleanup_failed", detail="; ".join(cleanup)[:200])
+        return failed("credential_cleanup_failed", detail="; ".join(cleanup)[:200], timed_out=result is None)
+    if result is None:
+        return failed("lead_timeout")
     if result.returncode != 0:
         return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout))
     try:

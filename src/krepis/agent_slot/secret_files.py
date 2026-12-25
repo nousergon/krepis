@@ -56,8 +56,9 @@ def unmount(directory: Path, *, binary: str) -> None:
     subprocess.run([binary, str(directory)], check=True, capture_output=True, timeout=30)
 
 
-def file_bindings(targets: list[str]) -> dict[str, str]:
-    return {f"{target}_FILE": f"{MOUNT}/{target}" for target in sorted(targets)}
+def file_bindings(targets: list[str], mount: str = MOUNT) -> dict[str, str]:
+    """`<NAME>_FILE` -> the file's path in the container: how a container finds each credential mounted at `mount`."""
+    return {f"{target}_FILE": f"{mount}/{target}" for target in sorted(targets)}
 
 
 def write(directory: Path, secrets: dict[str, str], resolve: Callable[[str], str], *,

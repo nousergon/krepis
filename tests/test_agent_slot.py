@@ -1427,6 +1427,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert volumes == [f"--volume=/srv/state:{state_dir}:rw", f"--volume=/srv/config.json:{deployment.config_target}:ro",
                        f"--volume={credentials / AGENT / 'fire-42'}:{lead.LEAD_MOUNT}:ro"]
     assert '--entrypoint=["node", "cli.js"]' in argv and "--cap-drop=all" in argv
+    # Agens reads a credential only through NAME_FILE: without it every env-named lead credential is missing.
+    assert [part for part in argv if part.startswith("--env=")] == [f"--env=ROUTINE_TOKEN_FILE={lead.LEAD_MOUNT}/ROUTINE_TOKEN"]
 
     calls, seen, command = command_for(3)
     status, line = run(command, op="check")
