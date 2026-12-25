@@ -34,11 +34,12 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from decimal import Decimal
-from email.message import Message
 from http.client import HTTPResponse
-from typing import IO, Callable, Dict, List, Mapping, Optional, Sequence, Union, cast
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Union, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+from krepis.direct_http import open_direct
 
 Json = Dict[str, object]
 
@@ -160,16 +161,9 @@ def price(route: Mapping[str, object], usage: Mapping[str, int]) -> Optional[flo
 Opener = Callable[[Union[str, urllib.request.Request], float], HTTPResponse]
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
-                         headers: Message, newurl: str) -> Optional[urllib.request.Request]:
-        raise urllib.error.HTTPError(req.full_url, code, "credit redirects refused", headers, fp)
-
-
 def _open(request: Union[str, urllib.request.Request], timeout: float) -> HTTPResponse:
-    # No ambient forward proxy and no redirects: the loopback proxy is the only hop.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-    return cast(HTTPResponse, opener.open(request, timeout=timeout))
+    # The loopback proxy is the only hop.
+    return open_direct(request, timeout)
 
 
 def _read_json(response: HTTPResponse) -> Json:

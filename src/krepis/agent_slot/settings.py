@@ -136,6 +136,8 @@ class InputSettings(StrictModel):
             raise ValueError("inputs needs files, pages or both")
         if self.files and self.bucket is None:
             raise ValueError("inputs files need a bucket")
+        if self.pages is not None and self.pages.folder in self.files:
+            raise ValueError("inputs pages folder must not be a file name")
         return self
 
 

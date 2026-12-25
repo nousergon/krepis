@@ -14,12 +14,12 @@ import json
 import os
 import re
 import tempfile
-import urllib.request
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, cast
 
+from krepis.direct_http import open_direct
 from krepis.safe_arguments import ArgumentParser
 
 from . import slot
@@ -38,8 +38,9 @@ Fetch = Callable[[str], bytes]
 
 
 def http_get(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=20) as response:  # noqa: S310 - settings allow loopback http only
-        return cast(bytes, response.read(MAX_BYTES + 1))
+    # The settings check the index once; a followed redirect or an ambient proxy would leave loopback.
+    with open_direct(url, timeout=20) as response:
+        return response.read(MAX_BYTES + 1)
 
 
 def write(target: Path, name: str, data: bytes) -> None:
@@ -54,18 +55,19 @@ def copy_pages(pages: PageSource, target: Path, fetch: Fetch, copied: list[dict[
                failed: list[dict[str, object]]) -> int:
     """Copies each page the index lists; returns how many it lists. A failed index keeps every last copy."""
     folder_path = target / pages.folder
-    folder_path.mkdir(mode=0o755, exist_ok=True)
     try:
+        folder_path.mkdir(mode=0o755, exist_ok=True)
         listed = fetch(pages.index).decode("utf-8").split()
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
         failed.append({"key": pages.index, "reason": "read_failed", "error_code": type(error).__name__})
-        return 0
+        return 1
     names = [name for name in listed if PAGE.fullmatch(name)]
-    if len(names) != len(listed) or len(set(names)) != len(names):
+    # An empty list is refused too: a transient empty answer must not remove every last copy.
+    if not names or len(names) != len(listed) or len(set(names)) != len(names):
         failed.append({"key": pages.index, "reason": "bad_index"})
-        return len(listed)
+        return max(len(listed), 1)
     for name in names:
-        url = f"{pages.index}/{name}"
+        url = url_of(pages, name)
         try:
             data = fetch(url)
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
@@ -74,12 +76,24 @@ def copy_pages(pages: PageSource, target: Path, fetch: Fetch, copied: list[dict[
         if len(data) > MAX_BYTES:
             failed.append({"key": url, "reason": "too_large"})
             continue
-        write(folder_path, f"{name}.txt", data)
+        try:
+            write(folder_path, f"{name}.txt", data)
+        except OSError as error:
+            failed.append({"key": url, "reason": "write_failed", "error_code": type(error).__name__})
+            continue
         copied.append({"key": url, "file": f"{pages.folder}/{name}.txt", "bytes": len(data)})
     for old in folder_path.glob("*.txt"):
         if old.stem not in names:
-            old.unlink()
+            try:
+                old.unlink()
+            except OSError as error:
+                failed.append({"key": url_of(pages, old.stem), "reason": "write_failed",
+                               "error_code": type(error).__name__})
     return len(names)
+
+
+def url_of(pages: PageSource, name: str) -> str:
+    return f"{pages.index}/{name}"
 
 
 def folder(deployment: LiveSettings) -> Path:
