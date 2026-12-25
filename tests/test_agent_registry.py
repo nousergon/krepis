@@ -72,7 +72,7 @@ def test_inactive_or_unknown_agent_refuses(tmp_path, monkeypatch, status):
     doc = copy.deepcopy(BASE)
     doc["agent_registry"]["agents"][2]["status"] = status
     _write(tmp_path, monkeypatch, doc)
-    with pytest.raises(ValueError, match="R4"):
+    with pytest.raises(ValueError, match="is not reachable"):
         router.resolve_agent_structured("agent-off")
     with pytest.raises(ValueError, match="not an agent id"):
         router.resolve_agent_structured("api-one")

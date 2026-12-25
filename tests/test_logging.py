@@ -14,6 +14,8 @@ from krepis.logging import (
     SecretsRedactingFilter,
     _seed_flow_doctor_secrets,
     get_flow_doctor,
+    guard_entrypoint,
+    monitor_handler,
     setup_logging,
 )
 
@@ -26,6 +28,7 @@ def _reset_root_logger():
     # Reset the module-level singleton so tests don't bleed state.
     import krepis.logging as m
     m._fd_instance = None
+    m._alert_handler = None
 
 
 # ── JSONFormatter ────────────────────────────────────────────────────────
@@ -656,3 +659,101 @@ def test_end_to_end_setup_logging_redacts_emitted_message(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "1vR8poht91Y6snXRwZdGaAUgqGAalagf" not in (captured.out + captured.err)
     assert "<REDACTED>" in (captured.out + captured.err)
+
+
+# ── alert_source ─────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def published(monkeypatch):
+    """What a deployed process with an alert source publishes."""
+    monkeypatch.setenv("ALPHA_ENGINE_DEPLOYED", "1")
+    monkeypatch.delenv("FLOW_DOCTOR_ENABLED", raising=False)
+    with mock.patch("krepis.alerts.publish") as publish:
+        setup_logging("job", alert_source="my-job", exclude_patterns=["not worth it"])
+        yield publish.call_args_list
+
+
+def test_error_record_reaches_the_alert_path_once(published):
+    log = logging.getLogger("app")
+    log.warning("only a warning")
+    log.error("this is not worth it")
+    logging.getLogger("krepis.alerts").error("a channel failed")
+    assert published == []
+    log.error("no price for %s, key %s", "X", "AKIA" + "A" * 16)
+    log.critical("down")
+    first, second = published
+    assert first.args == ("no price for X, key <AWS_ACCESS_KEY_REDACTED>",)
+    assert first.kwargs | {"dedup_key": ""} == {
+        "severity": "error", "source": "my-job", "dedup_key": "", "parse_mode": None, "raise_on_total_failure": False}
+    assert second.kwargs["severity"] == "critical"
+
+
+def test_failing_publish_does_not_reach_the_caller_or_recurse(published, capsys):
+    def publish(*_, **__):
+        logging.getLogger("botocore").error("no answer")
+        raise OSError("no route")
+
+    with mock.patch("krepis.alerts.publish", side_effect=publish) as failing:
+        logging.getLogger("app").error("first")
+        logging.getLogger("app").error("second")
+    assert failing.call_count == 2
+    assert "no route" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("logged", [False, True], ids=["raised", "logged-and-raised"])
+@pytest.mark.parametrize("decorated", [False, True], ids=["guard", "decorator"])
+def test_uncaught_exception_is_published_and_raised(published, decorated, logged):
+    def fails():
+        try:
+            raise ValueError("a" * 3000 + " end")
+        except ValueError:
+            if logged:
+                logging.getLogger("app").exception("failed")
+            raise
+
+    with pytest.raises(ValueError):
+        if decorated:
+            monitor_handler(fails)()
+        else:
+            with guard_entrypoint():
+                fails()
+    (call,) = published
+    assert call.args[0].endswith(" end")
+    assert call.args[0].startswith("failed" if logged else "Uncaught ValueError: ")
+    assert call.kwargs["dedup_key"].endswith(":ValueError")
+
+
+def test_a_requested_exit_is_not_an_alert(published):
+    for asked in (SystemExit, KeyboardInterrupt):
+        with pytest.raises(asked), guard_entrypoint():
+            raise asked
+    assert published == []
+
+
+def test_same_line_shares_a_dedup_key(published):
+    for text in ("one", "two"):
+        logging.getLogger("app").error(text)
+    logging.getLogger("app").error("three")
+    one, two, three = (call.kwargs["dedup_key"] for call in published)
+    assert one == two != three
+
+
+def test_text_with_angle_brackets_is_sent_as_plain_text(published):
+    logging.getLogger("app").error("in <module>")
+    assert published[0].args == ("in <module>",)
+    assert published[0].kwargs["parse_mode"] is None
+
+
+def test_without_a_source_or_a_deployment_nothing_is_published(published, monkeypatch):
+    setup_logging("job")
+    logging.getLogger("app").error("no source")
+    monkeypatch.delenv("ALPHA_ENGINE_DEPLOYED")
+    setup_logging("job", alert_source="my-job")
+    logging.getLogger("app").error("not deployed")
+    assert published == []
+
+
+def test_two_alert_paths_are_refused():
+    with pytest.raises(ValueError, match="not both"):
+        setup_logging("job", alert_source="my-job", flow_doctor_yaml="x.yaml")

@@ -176,6 +176,17 @@ class HealthPublishSettings(StrictModel):
     run_key: str = Field(min_length=1, description="Value for both the run key and kind.")
     run_name: str = Field(min_length=1)
     run_source: str = Field(min_length=1)
+    #: Tool calls the agent could not run (its sandbox failed, or it could not get a GitHub token) in the hour its
+    #: heartbeat reports. At this many the health turns red and pages. Normal runs report none.
+    tool_failure_limit: PositiveInt = 3
+
+
+class UnitLimits(StrictModel):
+    """The live unit's `MemoryMax=` (bytes) and `TasksMax=`. Without them the swap carries over the limits of the
+    unit that runs now, so an agent with no unit yet (a first install) needs them."""
+
+    memory_max: PositiveInt
+    tasks_max: PositiveInt
 
 
 class LiveSettings(StrictModel):
@@ -200,6 +211,8 @@ class LiveSettings(StrictModel):
     health_path: str | None = None
     #: Where activation installs the release's job timers (agent.yaml `live.jobs`).
     job_timer_dir: str = "/etc/systemd/system"
+
+    limits: UnitLimits | None = None
 
     health_publish: HealthPublishSettings | None = None
     state_backup: StateBackupSettings | None = None

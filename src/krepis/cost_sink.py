@@ -1,17 +1,11 @@
 """Persistence for the cost records :mod:`krepis.cost` produces.
 
-**Why this exists.** :meth:`krepis.llm.LLMClient` builds a priced cost record
-for every completed call and hands it to a ``cost_sink`` callable. Something
-has to write those records somewhere durable. Left to each consumer, that
-"something" gets reimplemented per repo and the copies drift — and a cost
-sink that drifts fails the way cost telemetry always fails: silently, with
-no wrong answer to notice, discovered on an invoice weeks later.
+:meth:`krepis.llm.LLMClient` builds a priced cost record for every completed call and hands it to a ``cost_sink``
+callable. This module is the sink that writes them, and :func:`default_sink_from_env` is how
+:class:`krepis.llm.LLMClient` finds it without the caller passing one.
 
-So the sink ships once, here, next to the record producer.
-
-**Nothing fleet-specific is baked in.** Bucket, key prefix and run id are
-constructor arguments. This is a public, pip-installable library; it knows
-how to write partitioned JSONL to S3 and nothing about anyone's data layout.
+Records buffer in memory and flush as one JSONL object per ``(date, run_id, callsite_id)``, so an agentic loop makes
+one S3 write per group rather than one per call.
 
 Usage::
 
@@ -24,27 +18,8 @@ Usage::
         client.complete(system="...", user_content="...")
     # one PUT per (date, run_id, callsite_id) on exit
 
-**Buffering is the point, not an optimization.** An agentic loop makes
-hundreds of calls; a sink that PUT per record would issue hundreds of S3
-writes per run. Records accumulate in memory and flush as one JSONL object
-per ``(date, run_id, callsite_id)`` — matching the shape the fleet's
-retired per-frame tracker used, so downstream aggregators that glob
-``*.jsonl`` under a date prefix need no change.
-
-**Opting in is an environment fact, not a code fact.**
-:func:`default_sink_from_env` builds a process-scoped sink from
-``KREPIS_COST_SINK_BUCKET`` + ``KREPIS_COST_SINK_PREFIX``, and
-:class:`krepis.llm.LLMClient` consults it whenever the caller passed no
-``cost_sink``. That inversion is the whole point: while the sink was a
-constructor argument, every call site had to remember to pass it, so cost
-telemetry covered exactly the call sites whose authors happened to think
-of it — measured 2026-08-13, one process (the Think Tank) out of every
-LLM-calling stage in the Alpha Engine weekly pipeline
-(``alpha-engine-config-I7179``). A new call site now emits by
-construction, and *forgetting* is no longer expressible.
-
-Nothing fleet-specific is added by that: with neither variable set the
-default is ``None`` and a public consumer pays nothing.
+Bucket, key prefix and run id are constructor arguments: this is a public library and knows nothing about a
+consumer's data layout.
 """
 
 from __future__ import annotations
@@ -111,10 +86,8 @@ def resolve_run_id(env_var: str = "KREPIS_RUN_ID") -> str:
     inventing a second one destroys that join. Falls back to a random id so
     a sink is never unusable for want of configuration.
 
-    **No format is imposed.** An earlier fleet aggregator required run ids to
-    start with an ISO date and silently discarded 100% of production rows for
-    17 days when a producer's id format changed
-    (alpha-engine-config-I5206). Run ids are opaque here, deliberately.
+    No format is imposed: a run id is opaque here, and an aggregator that expects one silently discards rows of
+    producers that differ.
     """
     value = os.environ.get(env_var, "").strip()
     return value or f"krepis-{uuid.uuid4().hex[:12]}"
@@ -136,9 +109,9 @@ class S3JsonlCostSink(BufferedS3Sink):
         flush_threshold: Auto-flush a group at this many buffered records.
         register_atexit: Flush at interpreter exit, for callers that forget to close. Disable in tests.
 
-    Flush failures never raise. They are counted on ``flush_errors`` and their records are kept for the next flush.
-    ``records_dropped`` counts what is lost for good, so that a run whose every PUT failed is told apart from one
-    without a sink.
+    Flush failures never raise: they are counted on ``flush_errors`` and their records are kept for the next flush.
+    ``records_dropped`` counts what is lost for good, so a run whose every PUT failed is told apart from one without
+    a sink.
     """
 
     label = "cost sink"
@@ -165,7 +138,7 @@ class S3JsonlCostSink(BufferedS3Sink):
 
     @property
     def records_dropped(self) -> int:
-        """Records lost for good: past the retained cap, or still buffered at :meth:`close`."""
+        """Records lost for good: past the retained cap, or still buffered at :meth:`close` after a failed flush."""
         return self._dropped
 
     def __call__(self, record: Record) -> None:
@@ -220,10 +193,10 @@ _DEFAULT: "ProcessDefault[S3JsonlCostSink]" = ProcessDefault(
 def default_sink_from_env(*, s3_client: Optional[S3Client] = None) -> "Optional[S3JsonlCostSink]":
     """Return the process-scoped default sink, or ``None`` when unconfigured.
 
-    Reads :data:`BUCKET_ENV_VAR` and :data:`PREFIX_ENV_VAR`. Neither set → ``None``. Both set → one
-    :class:`S3JsonlCostSink` per process, shared by every :class:`krepis.llm.LLMClient` built in it. Exactly one set
-    raises :exc:`CostSinkConfigError` at client construction, before the first billable call. The run id comes from
-    :func:`resolve_run_id`.
+    Reads :data:`BUCKET_ENV_VAR` and :data:`PREFIX_ENV_VAR`. Neither set → ``None``, so a public consumer pays
+    nothing. Both set → one :class:`S3JsonlCostSink` per process, shared by every :class:`krepis.llm.LLMClient` built
+    in it, so a new call site emits without passing one. Exactly one set raises :exc:`CostSinkConfigError` at client
+    construction, before the first billable call. The run id comes from :func:`resolve_run_id`.
     """
     return _DEFAULT.get(
         lambda bucket, prefix: S3JsonlCostSink(bucket=bucket, prefix=prefix, s3_client=s3_client))
@@ -232,10 +205,10 @@ def default_sink_from_env(*, s3_client: Optional[S3Client] = None) -> "Optional[
 def flush_default_sink() -> int:
     """Flush the process-default sink now. Returns the number of objects PUT.
 
-    **Required at the end of every AWS Lambda handler that makes LLM calls.** A Lambda container is frozen between
-    invocations, not exited, so ``atexit`` does not run: a handler that ends below :data:`DEFAULT_FLUSH_THRESHOLD`
-    records would write nothing. Returns 0 when no default sink is configured, and never raises, so it can stand in a
-    ``finally``.
+    Required at the end of every AWS Lambda handler that makes LLM calls: a Lambda container is frozen between
+    invocations, not exited, so ``atexit`` does not run and a handler that ends below
+    :data:`DEFAULT_FLUSH_THRESHOLD` records would write nothing. Returns 0 when no default sink is configured, and
+    never raises, so it can stand in a ``finally``.
     """
     return _DEFAULT.flush()
 
@@ -243,8 +216,8 @@ def flush_default_sink() -> int:
 def flush_cost_on_exit(func: Callable[P, R]) -> Callable[P, R]:
     """Decorator: flush the process-default cost sink when ``func`` returns or raises.
 
-    The Lambda-handler form of :func:`flush_default_sink`. It wraps the handler because a flush before each ``return``
-    misses the return path that someone adds next. It never raises.
+    The Lambda-handler form of :func:`flush_default_sink`. It wraps the handler because a flush before each
+    ``return`` misses the return path that someone adds next. It never raises.
 
     Usage::
 

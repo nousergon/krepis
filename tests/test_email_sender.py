@@ -183,6 +183,10 @@ class TestSesFallback:
             bc.side_effect = RuntimeError("no creds")
             assert es.send_email("s", "b") is False
 
+    def test_missing_boto3_returns_false_and_does_not_raise(self, ses_env):
+        with patch.dict("sys.modules", {"boto3": None}):
+            assert es.send_email("s", "b") is False
+
 
 # ── send_email — dedup gate ─────────────────────────────────────────────────
 #

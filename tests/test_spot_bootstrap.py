@@ -213,13 +213,13 @@ def test_cli_renders_to_stdout(capsys):
             "--export",
             "S3_STAGING=s3://b/p",
             "--config-copy",
-            "config.yaml:/home/ec2-user/alpha-engine-config/data/config.yaml:/home/ec2-user/alpha-engine-config",
+            "config.yaml:/home/ec2-user/example-repo/data/config.yaml:/home/ec2-user/example-repo",
         ]
     )
     out = capsys.readouterr().out
     assert rc == 0
     assert "Type=simple" in out
-    assert "chown -R ec2-user:ec2-user /home/ec2-user/alpha-engine-config" in out
+    assert "chown -R ec2-user:ec2-user /home/ec2-user/example-repo" in out
 
 
 def test_cli_rejects_a_malformed_config_copy():

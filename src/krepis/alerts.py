@@ -22,8 +22,6 @@ CLI convention.
   ``state="cleared"``, no dedup key. Before this existed every alert in the
   fleet was WRITE-ONCE: a condition that cleared emitted nothing, so no page
   could be told from a live outage.
-- :func:`diff_conditions` — the set arithmetic a publisher runs between two
-  observations to get ``(opened, still_open, cleared)``.
 - :func:`resolve_destination` — the pure severity/config → destination
   decision, exposed so a call site (or a test) can assert on where a finding
   WOULD go without publishing it. Destinations are
@@ -184,7 +182,7 @@ import os
 import re
 import socket
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, Protocol, cast
 
@@ -249,10 +247,9 @@ SEVERITY_PUSH: Final[frozenset[str]] = SEVERITY_PHONE_PUSH
 #
 # `console_only` is the one that could become a silent drop, so it is the one
 # that requires evidence: `console_artifact` must name the artifact / envelope
-# URI. The pattern it encodes already exists downstream in
-# `crucible-dashboard/infrastructure/emit_box_health_hygiene.py`, which routes
-# its `notice` tier to the console alone and is safe for reasons this argument
-# is asserting on the caller's behalf: the envelope is published on EVERY run
+# URI. A box-health report is the pattern it encodes: that report routes its
+# `notice` tier to the console alone and is safe for reasons this argument is
+# asserting on the caller's behalf: the envelope is published on EVERY run
 # including clean ones, `ran_at` + `cadence_minutes` make a dead emitter read
 # STALE rather than green, and a missing artifact renders `unreadable`, never
 # `ok`. A destination that can go dark without saying so is a drop with extra
@@ -2185,32 +2182,6 @@ def publish_clear(
         destination=destination,
         console_artifact=console_artifact,
         alert_class=alert_class,
-    )
-
-
-def diff_conditions(
-    previous: "Iterable[str]", current: "Iterable[str]"
-) -> tuple[list[str], list[str], list[str]]:
-    """Classify two observations of a condition set into the three states.
-
-    The set arithmetic behind the open/clear pair, in one place so every
-    publisher that grows a lifecycle computes it identically rather than
-    re-deriving the direction of the difference (the ``cleared`` set is the
-    one call sites get backwards, because the alerting path only ever needed
-    the other direction).
-
-    :param previous: Conditions true at the previous observation.
-    :param current: Conditions true now.
-    :returns: ``(opened, still_open, cleared)``, each sorted for a stable
-        emission order — an unordered emission makes two identical ticks
-        produce different journals and defeats diffing them.
-    """
-    prev_set = set(previous)
-    cur_set = set(current)
-    return (
-        sorted(cur_set - prev_set),
-        sorted(cur_set & prev_set),
-        sorted(prev_set - cur_set),
     )
 
 

@@ -64,7 +64,7 @@ def test_coverage_floor_is_enforced_once_and_never_lowered() -> None:
     assert int(found[0]) >= MINIMUM_FLOOR, (
         f"coverage floor {found[0]} is below the ratchet {MINIMUM_FLOOR}. "
         "A floor is raised as coverage improves and never lowered to make a "
-        "change pass (repository-baseline-policy.md §4.2 C3)."
+        "change pass."
     )
 
 

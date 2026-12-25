@@ -16,7 +16,7 @@ those dicts against the schema.
 from __future__ import annotations
 
 import json
-from typing import Dict, List, Literal, Optional, Tuple, Union, get_args
+from typing import Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import JsonSchemaValue
@@ -40,12 +40,8 @@ SCHEMA_ID = (
 
 #: Routes that a resolution can name. The registry's ``route`` field decides.
 ResolveRoute = Literal["litellm_proxy", "egress_proxy", "openrouter", "direct"]
-RESOLVE_ROUTES: Tuple[ResolveRoute, ...] = get_args(ResolveRoute)
-
 #: What kind of name ``model`` and ``deployment_id`` carry.
 WireAddressing = Literal["group", "capability_group", "deployment"]
-WIRE_ADDRESSING: Tuple[WireAddressing, ...] = get_args(WireAddressing)
-
 #: Which credential the caller must present. Keep in step with the table of secret
 #: names in :mod:`krepis.router`.
 AuthTokenType = Literal[
@@ -54,9 +50,6 @@ AuthTokenType = Literal[
     "litellm_master_key",
     "direct_api_key",
 ]
-AUTH_TOKEN_TYPES: Tuple[AuthTokenType, ...] = get_args(AuthTokenType)
-
-
 class ResolveCapabilities(BaseModel):
     """Per-model feature flags as declared in the registry."""
 
@@ -298,7 +291,7 @@ class ResolveContract(BaseModel):
         default=None,
         description=(
             "Registry entries skipped during resolution, with the reason. "
-            "R12/R29: a consumer that discards this cannot tell a fallback from a "
+            "A consumer that discards this cannot tell a fallback from a "
             "primary, and a resolution that dropped the group's declared primary "
             "logs identically to one that did not. Reasons distinguish 'not "
             "reachable from execution context X', 'no <wire>-wire endpoint "
@@ -309,8 +302,8 @@ class ResolveContract(BaseModel):
     exec_context: Optional[Literal[EXEC_CONTEXTS]] = Field(  # type: ignore[valid-type]
         default=None,
         description=(
-            "The execution context this resolution was performed for "
-            "(model-router-policy R29). DECLARED by the caller, never inferred by "
+            "The execution context this resolution was performed for. "
+            "DECLARED by the caller, never inferred by "
             "the resolver. Entries the registry does not mark reachable_from this "
             "context are filtered out and recorded in skipped_entries. Added at "
             "schema_version 2 as an additive field; consumers predating it ignore "

@@ -1,4 +1,4 @@
-"""Exactly one concurrent sender wins a chat-cooldown claim (I14071, 2026-12-07)."""
+"""Exactly one concurrent sender wins a chat-cooldown claim."""
 
 from __future__ import annotations
 

@@ -119,9 +119,6 @@ DEFAULT_BLOB_FLUSH_BYTES = 8 * 1024 * 1024
 
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.\-]")
 
-TraceSinkCallable = Callable[[Dict[str, Any], Mapping[str, TraceBlob]], None]
-
-
 class TraceSinkConfigError(ValueError):
     """The default trace-sink environment is half-configured."""
 

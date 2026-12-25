@@ -19,13 +19,25 @@ is shown as ``attention`` with the reason, never as ``ok``.
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 import logging
 import re
 import statistics
-from collections.abc import Iterable
 from datetime import datetime, timezone
-from typing import Final, Optional, Protocol, SupportsIndex, SupportsInt, TypedDict, cast
+from types import ModuleType
+from typing import (
+    Final,
+    Iterable,
+    List,
+    Optional,
+    Protocol,
+    SupportsIndex,
+    SupportsInt,
+    TypeGuard,
+    TypedDict,
+)
+
 from krepis import rehearsal as rehearsal_ns
 from krepis import s3_surface
 
@@ -50,19 +62,50 @@ class _S3RowClient(Protocol):
     ) -> object: ...
 
 
+def _is_mapping(value: object) -> TypeGuard[dict[object, object]]:
+    """``value`` is a JSON object: a ``dict`` with keys and values of any type.
+
+    A ``TypeGuard`` states the container's key and value types as ``object``,
+    which is what ``isinstance(value, dict)`` would otherwise leave unknown.
+    """
+    return isinstance(value, dict)
+
+
+def _is_sequence(value: object) -> TypeGuard[list[object]]:
+    """``value`` is a JSON array: a ``list`` of items of any type."""
+    return isinstance(value, list)
+
+
 def _json_object(value: object) -> "Optional[dict[str, object]]":
-    """``value`` when it is a dict (a JSON object), else ``None``."""
-    if isinstance(value, dict):
-        # Rows and readings are JSON objects, so the keys are str.
-        return cast("dict[str, object]", value)
-    return None
+    """``value`` when it is a JSON object (a ``dict``), else ``None``.
+
+    A parsed document arrives as ``object``. Reading it with
+    :func:`_is_mapping` states each key and value as ``object``, which is what
+    lets the rest of the module read them. Rows and readings are JSON objects,
+    so a non-``str`` key means ``value`` is not one of those.
+    """
+    if not _is_mapping(value):
+        return None
+    narrowed: "dict[str, object]" = {}
+    for name in value:
+        if not isinstance(name, str):
+            return None
+        item: object = value[name]
+        narrowed[name] = item
+    return narrowed
 
 
-def _json_iter(value: object) -> "Iterable[object]":
-    """``value`` for iteration; a non-iterable raises ``TypeError`` as ``for`` would."""
-    if isinstance(value, Iterable):
-        return cast("Iterable[object]", value)
-    raise TypeError(f"{type(value).__name__!r} object is not iterable")
+def _json_list(value: object) -> "Optional[list[object]]":
+    """``value`` when it is a JSON array (a ``list``), else ``None``.
+
+    The elements are copied one at a time, each typed ``object``.
+    """
+    if not _is_sequence(value):
+        return None
+    narrowed: "list[object]" = []
+    for item in value:
+        narrowed.append(item)
+    return narrowed
 
 
 def _json_int(value: object) -> int:
@@ -73,6 +116,51 @@ def _json_int(value: object) -> int:
         "int() argument must be a string, a bytes-like object or a real number, "
         f"not {type(value).__name__!r}"
     )
+
+
+def _row_client(client: object) -> "_S3RowClient":
+    """``client`` narrowed to the :class:`_S3RowClient` methods :func:`publish` calls.
+
+    boto3 ships no stubs, so an S3 client reaches this module as ``object``. The
+    two methods are checked here, at the boundary where the client is supplied,
+    so a client of another shape fails where it was chosen rather than later.
+    """
+    get_object = getattr(client, "get_object", None)
+    put_object = getattr(client, "put_object", None)
+    if not callable(get_object) or not callable(put_object):
+        raise TypeError(
+            "s3_client must provide get_object and put_object "
+            f"(an S3 client); got {type(client).__name__!r}"
+        )
+    row_client: "_S3RowClient" = _BoundRowClient(client)
+    return row_client
+
+
+class _BoundRowClient:
+    """One S3 client, narrowed to the two methods :func:`publish` calls.
+
+    The methods are looked up on the wrapped client on every call, so a test
+    double's own attributes are used, and the shapes are declared here once.
+    """
+
+    def __init__(self, client: object) -> None:
+        self._client = client
+
+    def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse:
+        call = getattr(self._client, "get_object")
+        response: _GetObjectResponse = call(Bucket=Bucket, Key=Key)
+        return response
+
+    def put_object(
+        self, *, Bucket: str, Key: str, Body: bytes, ContentType: str
+    ) -> object:
+        call = getattr(self._client, "put_object")
+        return call(Bucket=Bucket, Key=Key, Body=Body, ContentType=ContentType)
+
+
+def _boto3() -> ModuleType:
+    """The ``boto3`` module (which ships no stubs), as a :class:`ModuleType`."""
+    return importlib.import_module("boto3")
 
 
 # ── Status row ───────────────────────────────────────────────────────────────
@@ -291,7 +379,7 @@ def trend_median(history: "Iterable[object]") -> "Optional[tuple[float, int]]":
 
     ``None`` below :data:`MIN_TREND_SAMPLES` readings.
     """
-    values: "list[float]" = []
+    values: "List[float]" = []
     for r in history:
         row = _json_object(r)
         if row is None:
@@ -372,6 +460,31 @@ def classify(
     return (ENVELOPE_OK, label)
 
 
+def _history_rows(previous: "dict[str, object]") -> "list[dict[str, object]]":
+    """The ``history`` array of a previous row, each element a JSON object."""
+    history: "list[dict[str, object]]" = []
+    stored = _json_list(previous.get("history", []))
+    if stored is None:
+        return history
+    for item in stored:
+        entry = _json_object(item)
+        if entry is not None:
+            history.append(entry)
+    return history
+
+
+def _unobserved_steps(previous: "dict[str, object]") -> "list[str]":
+    """The ``unobserved_steps`` array of a previous row, as strings."""
+    steps: "list[str]" = []
+    stored = _json_list(previous.get("unobserved_steps") or [])
+    if stored is None:
+        return steps
+    for item in stored:
+        if isinstance(item, str):
+            steps.append(item)
+    return steps
+
+
 def build_envelope(
     *,
     stage: str,
@@ -394,27 +507,19 @@ def build_envelope(
       enter the trend.
     """
     ran_at = _now_iso(now)
-    previous_row = _json_object(previous)
-    previous = previous_row if previous_row is not None else {}
-    prev_instance = previous.get("instance_id")
-    history: "list[dict[str, object]]" = []
-    for h in _json_iter(previous.get("history", [])):
-        entry = _json_object(h)
-        if entry is not None:
-            history.append(entry)
+    prev_row = _json_object(previous)
+    prev: "dict[str, object]" = prev_row if prev_row is not None else {}
+    prev_instance = prev.get("instance_id")
+    history = _history_rows(prev)
 
     same_box = prev_instance == instance_id
-    unobserved_steps: "list[str]" = (
-        [s for s in _json_iter(previous.get("unobserved_steps") or []) if isinstance(s, str)]
-        if same_box
-        else []
-    )
+    unobserved_steps: "list[str]" = _unobserved_steps(prev) if same_box else []
     if not (reading and reading.get("measured")) and step not in unobserved_steps:
         unobserved_steps.append(step)
 
     merged = reading
-    if same_box and previous.get("reading"):
-        prev_reading = _json_object(previous["reading"])
+    if same_box and prev.get("reading"):
+        prev_reading = _json_object(prev["reading"])
         # Keep the higher peak, and a real measurement over a missing one.
         if prev_reading is not None and prev_reading.get("measured"):
             if not (reading and reading.get("measured")):
@@ -424,22 +529,22 @@ def build_envelope(
             ):
                 merged = prev_reading
     elif not same_box and (
-        previous.get("reading") is not None or previous.get("headroom") is not None
+        prev.get("reading") is not None or prev.get("headroom") is not None
     ):
         # A new run. A peak that was only a lower bound stays out of the trend,
         # where it would look like more headroom than the run had.
-        if isinstance(previous.get("headroom"), (int, float)) and not previous.get(
+        if isinstance(prev.get("headroom"), (int, float)) and not prev.get(
             "peak_is_lower_bound"
         ):
             history.append(
                 {
-                    "ran_at": previous.get("ran_at"),
+                    "ran_at": prev.get("ran_at"),
                     "instance_id": prev_instance,
-                    "instance_type": previous.get("instance_type"),
-                    "peak_rss_kb": previous.get("peak_rss_kb"),
-                    "mem_total_kb": previous.get("mem_total_kb"),
-                    "headroom": previous.get("headroom"),
-                    "correlation_id": previous.get("correlation_id"),
+                    "instance_type": prev.get("instance_type"),
+                    "peak_rss_kb": prev.get("peak_rss_kb"),
+                    "mem_total_kb": prev.get("mem_total_kb"),
+                    "headroom": prev.get("headroom"),
+                    "correlation_id": prev.get("correlation_id"),
                 }
             )
     history = history[-HISTORY_LIMIT:]
@@ -542,27 +647,27 @@ def publish(
             envelope_key(stage, prefix), rehearsal_ns.rehearsal_token(correlation_id)
         )
 
-        if s3_client is None:
-            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-            s3_client = boto3.client("s3")
+        client: object = s3_client
+        if client is None:
+            made: object = _boto3().client("s3")
+            client = made
         # boto3 ships no stubs; the client is used only through the methods
-        # _S3RowClient names.
-        s3 = cast("_S3RowClient", s3_client)
+        # _S3RowClient names, checked here at the boundary.
+        s3 = _row_client(client)
 
-        previous: object = None
+        prev: object = None
         try:
             obj = s3.get_object(Bucket=bucket, Key=key)
-            previous = json.loads(obj["Body"].read().decode("utf-8"))
+            prev = json.loads(obj["Body"].read().decode("utf-8"))
         except Exception:
             # No previous row, or an unreadable one: the trend starts again.
-            previous = None
+            prev = None
 
         body = build_envelope(
             stage=stage,
             step=step,
             reading=reading,
-            previous=previous,
+            previous=prev,
             instance_id=instance_id,
             correlation_id=correlation_id,
             now=now,
@@ -623,8 +728,8 @@ def _selftest() -> int:
         return 0 if proc.returncode == 0 else 1
     status, summary = classify(reading, [])
     # The harness writes both fields as ints.
-    peak_kb = cast(int, reading["peak_rss_kb"])
-    total_kb = cast(int, reading["mem_total_kb"])
+    peak_kb = _json_int(reading["peak_rss_kb"])
+    total_kb = _json_int(reading["mem_total_kb"])
     print(f"headroom       : {headroom(peak_kb, total_kb):.4f}")
     print(f"verdict        : {status} — {summary}")
     return 0 if proc.returncode == 0 else 1

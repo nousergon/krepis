@@ -64,6 +64,9 @@ class RouterProbeSettings(_Strict):
     funded_depth_prefix: Prefix
     #: How many providers must serve each group. An operator with one provider by choice says so with 1.
     group_providers: int = Field(default=2, ge=1)
+    #: Whether this host can call a provider without the router, as the registry's direct routes say.
+    #: Where nothing serves those addresses, every group must refuse while the router is down.
+    direct_routes: bool = True
     spend_export_prefix: Prefix
     #: State kept between runs. The host provides, mode 0755, each owned by the
     #: user that writes it: ``requests`` (prepare and publish), ``results`` (root

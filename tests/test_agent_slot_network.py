@@ -392,6 +392,7 @@ def test_health_publishes_when_every_probe_command_times_out(
         tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch) -> None:
     """The real runner raises TimeoutExpired; the publisher still writes both records."""
     doc = test_agent_slot.config_document(settings, deployment, agent="worker")
+    Path(deployment.quadlet_path).write_text("[Container]\n")  # installed: a never-installed agent is not probed
     heartbeat = tmp_path / "heartbeat.json"
     now = datetime(2025, 1, 2, tzinfo=timezone.utc)
     heartbeat.write_text(json.dumps({"updated": now.timestamp(), "connected": True, "inference_available": True}))

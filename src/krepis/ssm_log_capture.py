@@ -215,7 +215,6 @@ _CAUSE_RE = re.compile(
 #: replace it. The private names are used by consumers' contract tests.
 _RESOURCE_KILL_RE = resource_kill.KILL_LINE_RE
 _OOM_RETURNCODES = resource_kill.OOM_RETURNCODES
-_TIMEOUT_RETURNCODES = resource_kill.TIMEOUT_RETURNCODES
 #: A killer never writes through the victim's own logging handler, so an
 #: INFO/DEBUG line is never a kill line, even with a kill token in it.
 _STRUCTURED_LOG_LINE_RE = resource_kill.STRUCTURED_LOG_LINE_RE
@@ -544,8 +543,7 @@ def main(argv: list[str] | None = None) -> int:
             "file + parent stdout, ship the log to S3 on exit, propagate "
             "the inner exit code. The institutional replacement for the "
             "inline `trap 'aws s3 cp ...' EXIT` pattern that broke under "
-            "ASL States.Array escape semantics (alpha-engine-data PR #244 "
-            "→ this lift)."
+            "ASL States.Array escape semantics."
         ),
     )
     subparsers = parser.add_subparsers(dest="cmd", required=True)

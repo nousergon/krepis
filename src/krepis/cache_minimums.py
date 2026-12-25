@@ -22,10 +22,6 @@ import yaml
 _MINIMUMS_RESOURCE = "cache_minimums.yaml"
 
 
-class CacheMinimumLookupError(LookupError):
-    """The model has no published minimum."""
-
-
 @lru_cache(maxsize=1)
 def _load() -> dict[str, int]:
     with resources.files("krepis").joinpath(_MINIMUMS_RESOURCE).open(
@@ -33,7 +29,7 @@ def _load() -> dict[str, int]:
     ) as fh:
         # The packaged YAML has a string-keyed top-level mapping.
         raw = cast("dict[str, object]", yaml.safe_load(fh))
-    minimums = (raw or {}).get("minimums") or {}
+    minimums: object = (raw or {}).get("minimums") or {}
     if not isinstance(minimums, dict) or not minimums:
         raise ValueError(
             f"krepis/{_MINIMUMS_RESOURCE} carries no 'minimums' mapping — refusing to "
@@ -67,19 +63,6 @@ def cache_minimum(model: str | None) -> int | None:
         if model.startswith(known):
             return table[known]
     return None
-
-
-def require_cache_minimum(model: str | None) -> int:
-    """Like :func:`cache_minimum`, but raise :exc:`CacheMinimumLookupError` for ``None``."""
-    value = cache_minimum(model)
-    if value is None:
-        raise CacheMinimumLookupError(
-            f"no published cache minimum for model {model!r}. If this is an "
-            "automatic-prefix provider it needs no client marker at all; if "
-            "it is a new explicit-breakpoint model, add it to "
-            "krepis/cache_minimums.yaml with a doc link."
-        )
-    return value
 
 
 def clears_cache_minimum(model: str | None, prefix_tokens: int) -> bool | None:

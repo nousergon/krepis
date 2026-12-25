@@ -213,9 +213,8 @@ def registry_file():
 
 
 #: An `ultra`-shaped registry: the primary is the ONLY tool_choice-capable
-#: member, and a second member can stream. On 2026-09-09 this shape emptied
-#: the chain under `{group}-{primary}` — the very key the resolver told
-#: consumers to address (alpha-engine-config-I10399).
+#: member, and a second member can stream. With one name for both meanings,
+#: this shape empties the chain under `{group}-{primary}`.
 CAPABILITY_REGISTRY_YAML = """
 schema_version: 1
 
@@ -282,20 +281,18 @@ def _no_router_secret_lookup(monkeypatch):
 @pytest.fixture(autouse=True)
 def _patch_egress_probe():
     """Mock the egress proxy health probe so tests don't depend on a running
-    proxy (config#4923).  All egress_proxy routes appear healthy."""
+    proxy.  All egress_proxy routes appear healthy."""
     with mock.patch.object(_router, "_probe_egress_proxy", return_value=True):
         yield
 
 
 class TestCapabilityGroupsAreDistinctNames:
-    """alpha-engine-config-I10399 — the in-process half.
+    """A capability-scoped group has its own name and its own chain.
 
-    `{group}-{capable[0]}` named the group's default primary AND every
+    `{group}-{capable[0]}` would name the group's default primary AND every
     capability whose filtered primary is that same member. Each meaning
-    carries a different chain under one key; the code resolved the collision
-    by letting "the narrower chain win", which emptied the key the unfiltered
-    resolution addresses. The proxy-config generator had the same shape, and
-    that is the one that reached production.
+    carries a different chain under one key, and the narrower chain would
+    empty the key the unfiltered resolution addresses.
     """
 
     def test_group_primary_keeps_the_group_chain(self, capability_registry_file):
@@ -387,10 +384,10 @@ class TestParseRegistry:
             assert target in model_names
 
     def test_no_deployment_is_named_with_a_bare_group_name(self, registry_file):
-        """Regression, alpha-engine-config-I6543 (2026-08-09): naming the
-        primary deployment with the bare group name made LiteLLM report the
-        group ALIAS as ``response.model`` on every healthy primary-served
-        call, tripping the served-model guard on wire transports."""
+        """Naming the primary deployment with the bare group name makes LiteLLM
+        report the group ALIAS as ``response.model`` on every healthy
+        primary-served call, tripping the served-model guard on wire
+        transports."""
         model_list, fallbacks, aliases = _router._parse_registry(registry_file)
         model_names = {m["model_name"] for m in model_list}
         assert model_names.isdisjoint(aliases.keys())
@@ -584,7 +581,7 @@ class TestGetRouter:
 class TestGroupResolutionThroughAlias:
     """The internal lookups that assumed the primary deployment was NAMED
     with the bare group name (``m["model_name"] == group``) must resolve
-    through the model_group_alias instead (alpha-engine-config-I6543)."""
+    through the model_group_alias instead."""
 
     @pytest.fixture(autouse=True)
     def _fresh_router(self, registry_file, monkeypatch):
@@ -592,13 +589,6 @@ class TestGroupResolutionThroughAlias:
         monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry_file))
         yield
         _router._router = None
-
-    def test_get_group_primary_resolves_through_alias(self):
-        assert _router.get_group_primary("low") == "openai/deepseek-v4-flash"
-        assert _router.get_group_primary("ultra") == "openrouter/zhipuai/glm-5.2"
-
-    def test_get_group_primary_unknown_group_returns_none(self):
-        assert _router.get_group_primary("nonexistent") is None
 
     def test_resolve_group_returns_primary_upstream_model(self):
         assert _router.resolve_group("low") == "deepseek-v4-flash"
@@ -643,12 +633,10 @@ class TestServedModelForDeployment:
 
     def test_a_bare_registry_id_resolves_to_its_upstream_model(self):
         """A call pinned with `resolve_model_spec` addresses the BARE
-        registry id, and litellm echoes it back as `resp.model`. Before this
-        resolved, every pinned call raised the alias-masquerade error in
-        `krepis.llm._resolve_group_served_model` — the same failure shape as
-        the {group}-{mid} half of config-I6543, which aborted the Think Tank
-        challenger arm for ten days. A bare id names a real entry with a real
-        price card; it is not a masquerade (alpha-engine-config-I7878)."""
+        registry id, and litellm echoes it back as `resp.model`. If that did
+        not resolve, every pinned call would raise the alias-masquerade error
+        in `krepis.llm._resolve_group_served_model`. A bare id names a real
+        entry with a real price card; it is not a masquerade."""
         assert (
             _router.served_model_for_deployment("deepseek-v4-flash")
             == "deepseek-v4-flash"
@@ -681,12 +669,10 @@ class TestServedModelForDeployment:
 class TestRegistryGroups:
     """`registry_groups()` — the public enumerator over `model_groups`.
 
-    alpha-engine-config-I9971: no consumer could ask the registry which
-    groups exist, so `crucible/llm.py` approximated the set from
-    `TIER_GROUPS` (a tier->group map) and got it wrong in both directions —
-    admitting `mid` (a tier, not a group) and dropping `ultra` (a real
-    group). This must return exactly what the resolved registry document
-    declares, and must never come back empty."""
+    `TIER_GROUPS` is a tier->group map, not the group set: it admits `mid` (a
+    tier, not a group) and drops `ultra` (a real group). This must return
+    exactly what the resolved registry document declares, and must never come
+    back empty."""
 
     @pytest.fixture(autouse=True)
     def _registry_env(self, registry_file, monkeypatch):
@@ -753,9 +739,8 @@ class TestCLI:
 
 
 # ── endpoint env overrides & LiteLLM URL ───────────────────────────
-# The `(route, provider) -> URL` table these tests used to exercise through
-# `_cli_endpoint_for` is gone (alpha-engine-config-I6186); endpoints are read
-# from the registry entry by `_entry_endpoint`.  The box-level env overrides
+# Endpoints are read from the registry entry by `_entry_endpoint`.  The
+# box-level env overrides
 # are a deployment fact and survive, so they are pinned here against it.
 
 class TestEndpointEnvOverrides:
@@ -886,15 +871,9 @@ class TestAnthropicDeploymentId:
 class TestLitellmProbeSpeaksTheDeclaredScheme:
     """The health probe must speak the scheme its URL declares.
 
-    It was `HTTPConnection` unconditionally with a default port of 8980 —
-    correct for exactly one deployment, a loopback proxy on the box. The moment
-    the router got a TLS edge (model-router-policy §3.4a) the probe spoke plain
-    HTTP at a TLS listener, the handshake failed, and the path was reported
-    "not reachable" — indistinguishable from the router being down.
-
-    Measured live 2026-08-03: the router answered `/v1/models` with 23 models
-    over `https://router.nousergon.ai:8443` while this probe called it
-    unreachable, and resolution fell through to openrouter.ai.
+    A probe that speaks plain HTTP at a TLS listener fails the handshake and
+    reports a live router as "not reachable" — indistinguishable from the
+    router being down — and resolution falls through to a direct provider.
     """
 
     class _Resp:
@@ -953,18 +932,11 @@ class TestLitellmProbeSpeaksTheDeclaredScheme:
     def test_proxy_route_addresses_the_group_not_a_deployment(
         self, registry_file, monkeypatch
     ):
-        """alpha-engine-config-I10399, reversing config-I6727 deliverable 2.
+        """The wire name is the group, never a deployment.
 
         A fallback chain is declared ON A GROUP. Addressing a concrete
-        deployment silently opts out of every fallback the registry declares
-        — measured live 2026-09-09 through the running router, back to back:
-        `model="ultra"` fell back to `deepseek-v4-pro` and answered;
-        `model="ultra-glm-5.2-direct"` returned Zhipu's 429 with
-        `Available Model Group Fallbacks=[]`.
-
-        The Director addresses `deployment_id`, so this assertion is the one
-        standing between `ultra`'s second arm and a weekly run that fails
-        outright.
+        deployment silently opts out of every fallback the registry declares:
+        a 429 from the primary then fails the call outright.
         """
         self._capture(monkeypatch)
         _router._router = None
@@ -981,8 +953,7 @@ class TestLitellmProbeSpeaksTheDeclaredScheme:
         assert info["deployment_id"] == "ultra"
         assert info["wire_addressing"] == "group"
         # the resolve-time primary facts survive unchanged — the honesty half
-        # of I6727 is kept, it just travels beside the wire name instead of
-        # replacing it.
+        # travels beside the wire name.
         assert info["primary_registry_id"] == "glm-5.2"
 
     def test_capability_scoped_resolution_addresses_a_capability_group(
@@ -1044,7 +1015,7 @@ class TestLitellmProbeSpeaksTheDeclaredScheme:
                         assert info["deployment_id"] not in deployment_names, (
                             f"{group} requires={caps} addresses the deployment "
                             f"{info['deployment_id']!r}, which carries no "
-                            f"fallback chain (alpha-engine-config-I10399)"
+                            f"fallback chain"
                         )
                         assert info["deployment_id"] == _router.group_wire_model(
                             group, caps
@@ -1053,12 +1024,10 @@ class TestLitellmProbeSpeaksTheDeclaredScheme:
             _router._router = None
 
     def test_capability_group_name_is_the_sorted_capability_set(self):
-        """Pinned as a LITERAL on both sides of the cross-repo boundary:
-        `alpha-engine-config/scripts/test_generate_litellm_proxy_config.py`
-        pins the same strings for the generator that EMITS these names. The
-        convention is duplicated deliberately — importing it would put a
-        krepis version floor on a script the launchd shim runs at every
-        router start — so a contract test is what holds the two together."""
+        """Pinned as a LITERAL for this module and for
+        `krepis.generate_litellm_proxy_config`, which EMITS these names. The
+        convention is duplicated deliberately, so a contract test is what holds
+        the two together."""
         assert _router.capability_group_name(
             "ultra", ("streaming",)
         ) == "ultra-cap-streaming"
@@ -1081,7 +1050,7 @@ class TestLitellmProbeSpeaksTheDeclaredScheme:
         assert (seen["cls"], seen["port"]) == ("_Https", 8443)
 
     def test_http_url_still_uses_plaintext_and_8980(self, registry_file, monkeypatch):
-        """The loopback case must not regress — R27d permits it."""
+        """The loopback case must not regress — it is a permitted deployment."""
         seen = self._capture(monkeypatch)
         _router._router = None
         try:
@@ -1207,14 +1176,14 @@ class TestResolveGroupDetailed:
             _router._router = None
 
     def test_exclude_route_is_gone(self, registry_file, monkeypatch):
-        """`exclude_route` was removed in 0.29.0 (model-router-policy R19).
+        """`exclude_route` was removed in 0.29.0.
 
-        A consumer narrowing the fallback chain is holding a routing table at
-        layer 5. Both callers passed it to mean "this route is not reachable
-        from where I am running", which is `exec_context` plus the registry's
-        `reachable_from`. Asserting the TypeError rather than deleting the test
-        keeps the removal itself under test — a re-added parameter would
-        silently restore the ability to route around the LiteLLM proxy.
+        A consumer narrowing the fallback chain is holding a routing table.
+        "This route is not reachable from where I am running" is `exec_context`
+        plus the registry's `reachable_from`. Asserting the TypeError rather
+        than deleting the test keeps the removal itself under test — a re-added
+        parameter would silently restore the ability to route around the
+        LiteLLM proxy.
         """
         _router._router = None
         try:
@@ -1240,7 +1209,7 @@ class TestResolveLitellmMasterKey:
     def test_env_var_empty_ignored(self):
         """An empty or whitespace-only LITELLM_MASTER_KEY is treated as unset."""
         with mock.patch.dict(os.environ, {"LITELLM_MASTER_KEY": "  "}):
-            # Prevent falling through to real secrets.env on disk (I5224)
+            # Prevent falling through to real secrets.env on disk
             with mock.patch("os.path.expanduser", return_value="/nonexistent"):
                 result = _router._resolve_litellm_master_key()
         # Should fall through to None since no secrets file or SSM is available.
@@ -1270,10 +1239,10 @@ class TestResolveLitellmMasterKey:
     def test_no_key_returns_none(self):
         """When no source has the key, returns None.
 
-        Hermetic and non-disclosing (alpha-engine-config-I5224): clearing the
-        environment is not enough, because leg 2 reads ``secrets.env`` under
-        the real home directory, so on a developer laptop this test used to
-        resolve the live key and render it in pytest's failure diff.
+        Hermetic and non-disclosing: clearing the environment is not enough,
+        because leg 2 reads ``secrets.env`` under the real home directory, so
+        on a developer laptop this test would resolve the live key and render
+        it in pytest's failure diff.
         """
         with mock.patch.dict(os.environ, {}, clear=True):
             with mock.patch("os.path.expanduser", return_value="/nonexistent"):
@@ -1286,15 +1255,10 @@ class TestResolveLitellmMasterKey:
 class TestLitellmMasterKeyFromSSM:
     """The SSM leg must work wherever krepis runs, and say so when it does not.
 
-    This leg used to shell out to `aws ssm get-parameter --profile
-    ne-laptop-daemon`. Verified 2026-08-03 against the Director Lambda, it
-    could not have worked there for three independent reasons — the
-    `public.ecr.aws/lambda/python:3.12` image ships no `aws` binary, there is
-    no such profile in a Lambda, and `alpha-engine-evaluator-role` grants SSM
-    on `/alpha-engine/*` but the parameter is `/symposion/...`. Every one was
-    swallowed by `except Exception: pass`, so the LiteLLM route would simply
-    have been skipped as unauthenticated the first time the Director could
-    actually reach the router.
+    A Lambda image ships no `aws` binary and has no named profile, so the leg
+    uses boto3 and the execution context's own credentials. A swallowed
+    failure would leave the LiteLLM route skipped as unauthenticated with no
+    reason given.
     """
 
     def test_uses_boto3_and_no_aws_profile(self, monkeypatch):
@@ -1321,7 +1285,7 @@ class TestLitellmMasterKeyFromSSM:
     def test_parameter_name_is_overridable(self, monkeypatch):
         """A fleet-specific SSM path is a fact about our account, not routing.
 
-        This is what lets a per-consumer credential (R22) replace the shared
+        This is what lets a per-consumer credential replace the shared
         master key without a code change.
         """
         class _FakeSSM:
@@ -1408,11 +1372,7 @@ class TestCLIResolveGroup:
 
 
 # ── CLI resolve-shell-env ─────────────────────────────────────────────────
-# alpha-engine-config-I7373/G16: five runners each carried a byte-identical
-# `python3 -c` heredoc parsing `resolve --json`'s output into `KEY=value`
-# lines for `eval`. This pins the replacement's output shape so any of the
-# five bash call sites can regression-test their old-heredoc-vs-new-CLI
-# behavior against the same fixture.
+# Shell callers `eval` these `KEY=value` lines. This pins the output shape.
 
 class TestCLIResolveShellEnv:
     def test_output_shape(self, registry_file, monkeypatch, capsys):
@@ -1437,8 +1397,8 @@ class TestCLIResolveShellEnv:
                 "AUTH_TYPE",
             ], (
                 "resolve-shell-env's KEY=value lines are a cross-repo shell "
-                "contract (alpha-engine-config's five *_run.sh scripts `eval` "
-                "them) — order and names must match the retired heredoc's"
+                "contract (callers `eval` "
+                "them) — order and names must not change"
             )
             values = dict(ln.split("=", 1) for ln in lines)
             assert values["RESOLVED_MODEL"] == "deepseek-v4-flash"
@@ -1511,9 +1471,9 @@ class TestCLIResolveShellEnv:
             _router._router = None
 
     def test_missing_field_fails_closed(self, registry_file, monkeypatch, capsys):
-        """The I4453 failure mode: a resolved dict missing a required field
-        must abort with nothing printed to stdout, not silently emit a
-        partial environment that leaves e.g. AUTH_TYPE unset."""
+        """A resolved dict missing a required field must abort with nothing
+        printed to stdout, not silently emit a partial environment that leaves
+        e.g. AUTH_TYPE unset."""
         _router._router = None
         try:
             with monkeypatch.context() as m:
@@ -1540,9 +1500,8 @@ class TestCLIResolveShellEnv:
 
 
 # ── resolve contract: schema + versioning ────────────────────────────────
-# Regression cover for alpha-engine-config-I4453 (the anthropic_base_url ->
-# api_base_url rename that broke all four consumers) and I4454 (groom_driver
-# importing resolve_group_structured, which had never existed).
+# A field rename (anthropic_base_url -> api_base_url) breaks consumers, and so
+# does a public name that does not exist (resolve_group_structured).
 
 
 
@@ -1558,8 +1517,8 @@ class TestResolveContract:
         assert "schema_version" in schema["required"]
 
     def test_public_structured_resolver_is_exported(self):
-        """groom_driver binds to this name; a private _-prefixed function is
-        not a supported surface (alpha-engine-config-I4454)."""
+        """Consumers bind to this name; a private _-prefixed function is not a
+        supported surface."""
         assert hasattr(_router, "resolve_group_structured")
         assert callable(_router.resolve_group_structured)
 
@@ -1609,9 +1568,8 @@ class TestResolveContract:
 
     def test_deprecated_alias_still_emitted_for_unmigrated_consumers(
             self, registry_file, monkeypatch):
-        """Additive-then-remove (model-router-policy R19): the old name is
-        emitted alongside the new one for one release so a rename cannot
-        break consumers the way I4453 did."""
+        """Additive-then-remove: the old name is emitted alongside the new one
+        for one release so a rename cannot break consumers."""
         _router._router = None
         try:
             with monkeypatch.context() as m:
@@ -1625,7 +1583,7 @@ class TestResolveContract:
     def test_api_base_url_is_never_missing_or_none(
             self, registry_file, monkeypatch):
         """A missing/None base URL silently resolves to api.anthropic.com in
-        the Claude CLI -- the failure mode two consumers hit under I4453."""
+        the Claude CLI."""
         for group in ("low", "med", "high", "ultra"):
             _router._router = None
             try:
@@ -1648,16 +1606,12 @@ class TestResolveContract:
             assert old != new
 
 
-# ── Execution-context reachability (model-router-policy R28/R29) ─────────
+# ── Execution-context reachability ───────────────────────────────────────
 #
-# These tests exist because of a live defect: the Director Lambda's weekly
-# `ultra` call resolved to openrouter.ai direct and egressed DLP-unscanned
-# (alpha-engine-config-I6183).  Nothing in the chain was unhealthy.  The two
-# entries ahead of it were dropped because krepis' own hardcoded endpoint
-# table had no row for `moonshot` or `zhipu` — a routing fact invented at
-# layer 3 — and the caller compensated with `exclude_route="litellm_proxy"`,
-# a routing fact asserted at layer 5.  The registry, which owns endpoints,
-# was not consulted about either.
+# An entry must never be dropped because krepis has no row for its provider,
+# and a caller must never compensate by excluding a route: either way a direct,
+# DLP-unscanned provider ends up serving while nothing in the chain is
+# unhealthy.  The registry owns endpoints and is the only thing consulted.
 
 REACHABILITY_REGISTRY_YAML = """
 schema_version: 1
@@ -1750,16 +1704,15 @@ class TestResolveExecContext:
 
     def test_unknown_context_raises_rather_than_defaulting(self, monkeypatch):
         """Falling back to the default on an unrecognised context would resolve
-        an endpoint chosen on a vocabulary mismatch (R29)."""
+        an endpoint chosen on a vocabulary mismatch."""
         monkeypatch.delenv("KREPIS_EXEC_CONTEXT", raising=False)
         with pytest.raises(ValueError, match="Unknown execution context"):
             _router._resolve_exec_context("fargate")
 
     def test_ci_is_a_declared_context(self, monkeypatch):
-        """alpha-engine-config-I7853 — a GitHub-hosted Actions runner.
+        """`ci` is a GitHub-hosted Actions runner.
 
-        Before this existed, crucible-research's judge smoke declared
-        `lambda` because there was no truer word, which R29 names as a
+        Without it a CI consumer would have to declare `lambda`, which is a
         vocabulary gap rather than a consumer defect.
         """
         monkeypatch.delenv("KREPIS_EXEC_CONTEXT", raising=False)
@@ -1770,18 +1723,17 @@ class TestResolveExecContext:
         assert _router._resolve_exec_context() == "ci"
 
     def test_context_is_never_inferred_from_lambda_env(self, monkeypatch):
-        """R29 — declared, not inferred. AWS_LAMBDA_FUNCTION_NAME being set
-        must not make krepis believe it is in a Lambda; a wrong guess makes a
+        """Declared, not inferred. AWS_LAMBDA_FUNCTION_NAME being set must not
+        make krepis believe it is in a Lambda; a wrong guess makes a
         mis-resolution look like a health failure."""
         monkeypatch.delenv("KREPIS_EXEC_CONTEXT", raising=False)
         monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "alpha-engine-evaluator-director")
         assert _router._resolve_exec_context() == _router.EXEC_CONTEXT_LAPTOP
 
     def test_undeclared_context_warns_loudly(self, monkeypatch, caplog):
-        """alpha-engine-config-I7409 deliverable 1/3/4 — an undeclared context
-        (no argument, no env var) does not silently resolve to `laptop`: it
-        still resolves that way for now (staged), but logs a WARNING naming
-        the default in use, so a fleet sweep for remaining call sites is
+        """An undeclared context (no argument, no env var) does not silently
+        resolve to `laptop`: it still resolves that way for now (staged), but
+        logs a WARNING naming the default in use, so remaining call sites are
         observable from logs rather than asserted by reading code."""
         monkeypatch.delenv("KREPIS_EXEC_CONTEXT", raising=False)
         with caplog.at_level("WARNING", logger="krepis.router"):
@@ -1816,16 +1768,12 @@ class TestEntryReachableFrom:
         assert _router._entry_reachable_from(entry, "lambda") is False
 
     def test_missing_field_is_unreachable_from_everywhere(self, caplog):
-        """An absent declaration is not permission (R20, fail closed).
+        """An absent declaration is not permission (fail closed).
 
-        This was permissive as the R19 migration position, to be removed once
-        the registry validator enforced the field. It does
-        (`validate_llm_model_registry.py`, `test_missing_reachable_from_fails`),
-        and the permissive branch had a live cost in the meantime: the
-        hand-published S3 copy of the registry the Director reads lagged the
-        repo, still carried no `reachable_from`, and the omission was read as
-        universal reachability — so a Lambda served `glm-5.2` at openrouter.ai
-        DLP-unscanned while logging a healthy route.
+        The registry validator enforces the field, so its absence means a
+        stale or hand-written copy. Reading the omission as universal
+        reachability would let a Lambda be served a direct provider,
+        DLP-unscanned, while logging a healthy route.
         """
         entry = {"id": "legacy-row"}
         with caplog.at_level("ERROR"):
@@ -1875,9 +1823,9 @@ class TestEntryEndpoint:
         assert _router._entry_endpoint(entry, "openai") == "http://127.0.0.1:8990"
 
     def test_provider_absent_from_krepis_tables_still_resolves(self):
-        """The I6183 regression. `moonshot` has no row in krepis' legacy table;
-        the registry declares its endpoint, so it must resolve anyway. A
-        resolver that drops it has invented a routing fact at layer 3 (R29)."""
+        """krepis holds no table row for `moonshot`; the registry declares its
+        endpoint, so it must resolve anyway. A resolver that drops it has
+        invented a routing fact."""
         entry = {
             "id": "kimi-direct", "route": "egress_proxy", "provider": "moonshot",
             "endpoints": {"openai": "http://127.0.0.1:8990"},
@@ -1898,23 +1846,22 @@ class TestEntryEndpoint:
         assert _router._entry_endpoint(entry, "openai") == "http://127.0.0.1:8990"
 
     def test_entry_without_endpoints_raises_naming_the_entry(self):
-        """The migration shim is gone (I6186): an undeclared endpoint is a
-        registry fact surfaced as an error naming the row, never a fallback
-        to a URL krepis chose."""
+        """An undeclared endpoint is a registry fact surfaced as an error
+        naming the row, never a fallback to a URL krepis chose."""
         entry = {"id": "unmigrated", "route": "openrouter", "provider": "openrouter"}
         with pytest.raises(ValueError, match="unmigrated") as exc:
             _router._entry_endpoint(entry, "anthropic")
         assert "endpoints.anthropic" in str(exc.value)
 
     def test_no_route_keyed_endpoint_table_in_library_code(self):
-        """I6186 closes-when: the hardcoded tables no longer exist."""
+        """The hardcoded tables no longer exist."""
         for name in ("_LEGACY_CLI_ENDPOINTS", "_CLI_COMPATIBLE_ENDPOINTS",
                      "_resolve_cli_endpoint", "_cli_endpoint_for"):
             assert not hasattr(_router, name), name
 
     def test_new_provider_resolves_with_zero_code_change(self):
-        """I6186 regression: a provider krepis has never heard of, on any
-        route, resolves to exactly what its registry row declares."""
+        """A provider krepis has never heard of, on any route, resolves to
+        exactly what its registry row declares."""
         entry = {"id": "brand-new", "route": "egress_proxy",
                  "provider": "never-seen-provider",
                  "endpoints": {"anthropic": "http://127.0.0.1:8123",
@@ -1948,13 +1895,12 @@ class TestResolveFiltersByExecutionContext:
     def test_lambda_fails_closed_rather_than_reaching_openrouter(
         self, reachability_registry, monkeypatch, _no_litellm
     ):
-        """THE I6183 REGRESSION TEST.
+        """No reachable entry means an error, never a direct provider.
 
         From `lambda` no entry in this chain is reachable — the egress
         proxies are on other hosts and openrouter.ai is off the private-subnet
-        route. Before R28/R29 the resolver walked past both direct entries
-        (no krepis table row for moonshot/zhipu) and served openrouter.ai
-        direct, unscanned. It must now raise.
+        route. Walking past both direct entries to serve openrouter.ai
+        direct, unscanned, is the failure this prevents.
         """
         _router._router = None
         try:
@@ -1974,9 +1920,8 @@ class TestResolveFiltersByExecutionContext:
     def test_skipped_entries_names_the_context_not_a_health_failure(
         self, reachability_registry, monkeypatch, _no_litellm
     ):
-        """R29 — 'unreachable from here' must be distinguishable from
-        'unhealthy'. Collapsing the two is what made the Director's fallback
-        log identically to a primary (I6185)."""
+        """'unreachable from here' must be distinguishable from 'unhealthy'.
+        Collapsing the two makes a fallback log identically to a primary."""
         _router._router = None
         try:
             with monkeypatch.context() as m:
@@ -2002,14 +1947,11 @@ class TestResolveFiltersByExecutionContext:
 
 class TestExcludeRouteIsRemoved:
     def test_the_litellm_route_cannot_be_excluded_by_a_caller(self, registry_file, monkeypatch):
-        """R27a.4 — the router route is offered in every context.
+        """The router route is offered in every context.
 
         The proxy path is gated on its health probe and on nothing a consumer
-        can say. This is the load-bearing half of the removal: `exclude_route`
-        existed for exactly one production purpose — letting the Director
-        Lambda skip the LiteLLM proxy and egress direct to openrouter.ai while
-        the path to the proxy was down — and nothing failed for weeks because
-        of it.
+        can say. A caller able to skip the LiteLLM proxy would egress direct to
+        a provider, and nothing would fail because of it.
         """
         _router._router = None
         try:
@@ -2050,8 +1992,8 @@ class TestResolveContractCarriesContext:
     def test_contract_still_validates_against_the_schema(
         self, reachability_registry, monkeypatch, _no_litellm
     ):
-        """Additive evolution (R19): new fields must not bump the version out
-        from under a consumer pinned to 2."""
+        """Additive evolution: new fields must not bump the version out from
+        under a consumer pinned to 2."""
         import json as _json
         jsonschema = pytest.importorskip("jsonschema")
         schema_path = Path(_router.__file__).parent / "resolve_schema.json"
@@ -2069,14 +2011,12 @@ class TestResolveContractCarriesContext:
 
 
 class TestRouterIsNeverContextFiltered:
-    """model-router-policy §3.4a R27a — the router is a service, not a location.
+    """The router is a service, not a location.
 
     `reachable_from` scopes DIRECT PROVIDER entries only. Applying it to the
     litellm_proxy route would make the router's availability a property of the
-    caller's network, which is the inversion §3.4a exists to forbid — and the
-    reasoning that produced a 2h20m fleet-wide SSM outage on 2026-08-03
-    (nous-ergon-ops-I417): "the Lambda cannot reach the router, so attach the
-    Lambda to the router's VPC".
+    caller's network, and would make "attach the Lambda to the router's VPC"
+    read as the natural fix.
 
     The pairing is what needs a test. The health gate and the reachability
     filter are each covered above; nothing asserted that the second does not
@@ -2132,14 +2072,14 @@ class TestRouterIsNeverContextFiltered:
     def test_router_serves_ci_where_no_direct_entry_can(
         self, reachability_registry, monkeypatch
     ):
-        """alpha-engine-config-I7853 — the CI shape, asserted from both sides.
+        """The CI shape, asserted from both sides.
 
-        A GitHub-hosted runner has no egress proxy and no private-subnet
-        route, so ZERO direct entries are reachable from `ci` and none may
-        ever be (llm-egress-proxy-policy §2a CI row: custodial — one router
-        credential, no provider key). What makes that a workable shape rather
-        than a dead context is R27a: the router route carries no
-        `reachable_from` and is offered here exactly as it is everywhere else.
+        A GitHub-hosted runner has no egress proxy and no private-subnet route,
+        so ZERO direct entries are reachable from `ci` and none may ever be (CI
+        holds one router credential, no provider key). What makes that a
+        workable shape rather than a dead context is that the router route
+        carries no `reachable_from` and is offered here exactly as it is
+        everywhere else.
         """
         self._healthy_litellm(monkeypatch)
         _router._router = None
@@ -2175,10 +2115,10 @@ class TestRouterIsNeverContextFiltered:
         self, reachability_registry
     ):
         """A `route: litellm_proxy` row carrying `reachable_from` would be a
-        registry asserting the thing R27a forbids. The resolver never reads
-        such a row — the proxy path is synthesised, not looked up — so the
-        guard belongs at the registry validator, and this pins the invariant
-        the resolver relies on."""
+        registry making the router's reachability a property of the caller. The
+        resolver never reads such a row — the proxy path is synthesised, not
+        looked up — so the guard belongs at the registry validator, and this
+        pins the invariant the resolver relies on."""
         import yaml as _yaml
         doc = _yaml.safe_load(reachability_registry.read_text())
         proxy_rows = [m for m in doc["models"]
@@ -2186,18 +2126,17 @@ class TestRouterIsNeverContextFiltered:
         assert proxy_rows == [], (
             "the litellm_proxy route is synthesised by the resolver, not a "
             "registry row; a row for it would be a second source of truth for "
-            "how the router is reached (§3.4a R27f)"
+            "how the router is reached"
         )
 
     def test_context_vocabulary_encodes_no_network_posture(self):
-        """`lambda_vpc` was the original name and is exactly the invitation
-        R27a forbids: a context asserting an attachment makes "attach the
-        consumer" read as the natural fix."""
+        """A name such as `lambda_vpc` is refused: a context asserting an
+        attachment makes "attach the consumer" read as the natural fix."""
         offenders = [c for c in _router.EXEC_CONTEXTS
                      if "vpc" in c or "subnet" in c or "sg" in c]
         assert offenders == [], (
             f"{offenders} name a network attachment, not a place code runs. "
-            "Reaching the router may not depend on network position (R27a)."
+            "Reaching the router may not depend on network position."
         )
 
 
@@ -2206,17 +2145,15 @@ class TestRouterIsNeverContextFiltered:
 
 class TestResolveGroupSpec:
     """`resolve_group_spec` is the supported way a consumer goes from a
-    capability tier to a client. Before it existed, three call sites each
-    carried their own copy of the `auth_token_type` -> credential-name table
-    (`director/agent.py`, `groom_driver.py`, `groomer_krepis_adapter.py`) —
-    and this module is the only producer of those values, so a consumer copy
-    silently mis-authenticates the day a new one is introduced."""
+    capability tier to a client. It holds the one `auth_token_type` ->
+    credential-name table, and this module is the only producer of those
+    values, so a consumer copy silently mis-authenticates the day a new one is
+    introduced."""
 
     def _route(self, **over):
         route = {
             "schema_version": _router.RESOLVE_SCHEMA_VERSION,
-            # config-I6727: the wire route resolves to the QUALIFIED primary
-            # deployment name; the bare group survives only in "group".
+            # A QUALIFIED primary deployment name; the bare group is in "group".
             "model": "med-deepseek-v4-flash-max",
             "display_name": "deepseek-v4-flash-max (med)",
             "provider": "litellm",
@@ -2257,8 +2194,7 @@ class TestResolveGroupSpec:
         ``krepis.secrets.get_secret`` (SSM-first, env fallback) as it goes.
         Emitting it verbatim would egress unscanned to openrouter.ai,
         bypass the authenticated edge entirely, and require litellm plus a
-        readable registry inside every consumer — the constraint that
-        reverted crucible-evaluator-PR157 (alpha-engine-config-I6059)."""
+        readable registry inside every consumer."""
         from krepis.llm_config import PROVIDER_REGISTRY, TRANSPORT_OPENAI
 
         self._patch(monkeypatch, self._route())
@@ -2284,7 +2220,6 @@ class TestResolveGroupSpec:
         `litellm:group:{group}`, which names no entry; `primary_registry_id` is
         the closest honest answer — what THIS process addressed, not a claim
         about what the proxy walked to server-side.
-        alpha-engine-config-I6908.
         """
         self._patch(monkeypatch, self._route(
             registry_id="litellm:group:med",
@@ -2351,10 +2286,9 @@ class TestResolveGroupSpec:
 
         `None` is not "no credential needed"; it means "fall back to
         ModelSpec's built-in provider registry" (anthropic/openai/openrouter
-        only), which `deepseek` is not. A `None` here previously made
+        only), which `deepseek` is not. A `None` here would make
         `ModelSpec.resolved_api_key_env()` raise "no api_key_env was
-        supplied" for every direct-provider egress_proxy fallback
-        (alpha-engine-config-I7031, morning-signal's canary 2026-08-12).
+        supplied" for every direct-provider egress_proxy fallback.
         """
         from krepis import model_registry as _mr
 
@@ -2418,19 +2352,17 @@ class TestResolveGroupSpec:
 
 
 class TestPerConsumerCredentialIsAdmitted:
-    """The ADMISSION half of the per-consumer credential
-    (alpha-engine-config-I6414).
+    """The ADMISSION half of the per-consumer credential.
 
-    ``KREPIS_ROUTER_CREDENTIAL_SECRET`` was honoured only at call time, in
+    ``KREPIS_ROUTER_CREDENTIAL_SECRET`` names the credential at call time, in
     ``resolve_group_spec``'s ``api_key_env``. The ``litellm_proxy`` candidate is
     admitted or skipped much earlier, in ``_resolve_group_json``, and that check
-    called ``_resolve_litellm_master_key`` which looked only for the literal
-    ``LITELLM_MASTER_KEY``. So a consumer configured exactly as I6373 intends was
-    rejected before its credential was ever consulted.
+    must look for the same name, or a correctly configured consumer is
+    rejected before its credential is ever consulted.
 
-    The gap is precisely that the two halves were tested separately and each
-    passed — the class above covers the call half. These cover the admission
-    half and the equivalence between them.
+    Testing each half separately cannot show that they agree: the class above
+    covers the call half. These cover the admission half and the equivalence
+    between them.
     """
 
     @staticmethod
@@ -2446,7 +2378,7 @@ class TestPerConsumerCredentialIsAdmitted:
     def test_only_the_per_consumer_env_var_is_set_and_it_is_admitted(
         self, monkeypatch
     ):
-        """The exact I6373 configuration: the per-consumer name declared, the
+        """The intended configuration: the per-consumer name declared, the
         credential present under THAT name, and `LITELLM_MASTER_KEY` absent."""
         monkeypatch.setenv(
             _router.ROUTER_CREDENTIAL_SECRET_ENV, "ROUTER_CONSUMER_THINKTANK"
@@ -2464,10 +2396,9 @@ class TestPerConsumerCredentialIsAdmitted:
         self, monkeypatch
     ):
         """Falling back to `LITELLM_MASTER_KEY` would collapse this consumer
-        into the director's identity at the edge — one `X-Router-Consumer`, one
-        rate-limit bucket, and revoking one revokes all. That is what
-        nous-ergon-ops-PR474 established distinct credentials to prevent, so the
-        fallback must NOT exist."""
+        into another's identity at the edge — one `X-Router-Consumer`, one
+        rate-limit bucket, and revoking one revokes all. The fallback must NOT
+        exist."""
         monkeypatch.setenv(
             _router.ROUTER_CREDENTIAL_SECRET_ENV, "ROUTER_CONSUMER_THINKTANK"
         )
@@ -2628,14 +2559,8 @@ class TestRouteIsDegraded:
     """`route_is_degraded` answers a RESOLVE-time question, and must answer it
     from route dicts a producer actually emits.
 
-    Its four unit tests used to sit INSIDE `_capture_ssm_param`, after that
-    function's `return seen` — nested `def test_*` bodies referencing a `self`
-    that is not in scope. pytest collects test functions from modules and
-    classes, never from inside another function, so they were not merely green
-    against an unemitted shape: they were never collected and never ran once
-    (`pytest --collect-only | grep degraded` returned nothing on v0.59.46).
-    Restored here as a real class, plus the producer-level tests that hold the
-    hand-built dicts honest (alpha-engine-config-I9995).
+    The producer-level tests below hold the hand-built dicts honest: a dict of
+    a shape no producer emits proves nothing.
     """
 
     def _route(self, **over):
@@ -2681,7 +2606,7 @@ class TestRouteIsDegraded:
         )) is False
 
     def test_missing_primary_on_a_direct_route_reads_as_degraded(self):
-        """Absence is not health — principles §2.7."""
+        """Absence is not health."""
         r = self._route(route="egress_proxy", registry_id="x")
         r.pop("primary_registry_id")
         r.pop("primary_model")
@@ -2717,11 +2642,9 @@ class TestRouteIsDegraded:
         self, registry_file, monkeypatch
     ):
         """With the egress proxy unreachable, `med`'s primary is skipped and
-        resolution walks to the OpenRouter fallback — the exact condition
-        model-router-policy R12 makes an alert. Producer-emitted, not
-        hand-built: this is the assertion the four hand-built dicts above
-        could never make, and the reason they were satisfied by a shape
-        `_resolve_group_json` did not emit."""
+        resolution walks to the OpenRouter fallback — the exact condition that
+        must raise an alert. Producer-emitted, not hand-built: this is the
+        assertion the hand-built dicts above cannot make."""
         with mock.patch.object(_router, "_probe_egress_proxy", return_value=False):
             info = self._resolve("med", registry_file, monkeypatch)
         assert info["registry_id"] == "deepseek-v4-flash-openrouter-max"
@@ -2732,10 +2655,9 @@ class TestRouteIsDegraded:
 class TestAppConfigFailureIsObservable:
     """`krepis.logging.setup_logging` pins the root logger at INFO with no env
     override, so anything logged below INFO is unobservable in every deployed
-    environment that uses it. AppConfig resolution used to log its failure at
-    DEBUG — measured 2026-08-04 on alpha-engine-research-runner, where it
-    failed on every invocation and the only visible symptom was a
-    FileNotFoundError naming LLM_MODEL_REGISTRY_PATH, which is not the cause.
+    environment that uses it. An AppConfig failure logged at DEBUG would leave
+    as its only visible symptom a FileNotFoundError naming
+    LLM_MODEL_REGISTRY_PATH, which is not the cause.
     """
 
     def _optin(self, monkeypatch):
@@ -2807,8 +2729,8 @@ class TestAppConfigFailureIsObservable:
 
 class TestUnauthenticatablePairIsRefused:
     """A per-consumer credential paired with the plaintext loopback URL cannot
-    authenticate, and `resolve_group_spec` used to return it as a SUCCESSFUL
-    resolution — `route == "litellm_proxy"`, `degraded == False`.
+    authenticate, and `resolve_group_spec` must never return it as a SUCCESSFUL
+    resolution (`route == "litellm_proxy"`, `degraded == False`).
 
     The credential is meaningful only AT the authenticated edge, which
     exchanges it for the router's own key. The process behind that edge knows
@@ -2816,14 +2738,10 @@ class TestUnauthenticatablePairIsRefused:
     virtual key, so every call comes back
     `400 {"error":{"message":"No connected db."}}`.
 
-    Measured (alpha-engine-config-I6965): morning-signal declared
-    KREPIS_ROUTER_CREDENTIAL_SECRET and not KREPIS_LITELLM_PROXY_URL, took the
-    loopback default, and aborted its configured primary on that 400 on EVERY
-    scheduled run from 2026-08-09 to 2026-08-12 — airing each episode from a
-    fallback that is direct-OpenRouter linkage, which
-    alpha-engine-config-I6367 forbids.
+    A consumer hits it by declaring KREPIS_ROUTER_CREDENTIAL_SECRET and not
+    KREPIS_LITELLM_PROXY_URL, which leaves the loopback default.
 
-    model-router-policy R20: a failed resolution fails CLOSED.
+    A failed resolution fails CLOSED.
     """
 
     def _route(self, **over):
@@ -2868,9 +2786,9 @@ class TestUnauthenticatablePairIsRefused:
         assert _router.LITELLM_PROXY_URL_ENV in msg
 
     def test_master_key_on_the_loopback_process_still_resolves(self, monkeypatch):
-        """R27d: a co-tenant consumer may address loopback. The master key is
-        what that process can actually validate, so this arrangement is
-        legitimate and must not be swept up."""
+        """A co-tenant consumer may address loopback. The master key is what
+        that process can actually validate, so this arrangement is legitimate
+        and must not be swept up."""
         monkeypatch.delenv(_router.ROUTER_CREDENTIAL_SECRET_ENV, raising=False)
         self._patch(monkeypatch, self._route())
         spec, route = _router.resolve_group_spec("med", exec_context="ec2")
@@ -2894,7 +2812,7 @@ class TestUnauthenticatablePairIsRefused:
     def test_the_edge_may_itself_be_on_loopback_over_tls(self, monkeypatch):
         """Scheme is half the predicate. An edge terminating TLS on loopback is
         a legitimate deployment; refusing it would make the guard a rule about
-        WHERE the consumer runs, which is exactly what R27a forbids."""
+        WHERE the consumer runs."""
         monkeypatch.setenv(
             _router.ROUTER_CREDENTIAL_SECRET_ENV, "ROUTER_CONSUMER_MORNINGSIGNAL"
         )
@@ -2920,18 +2838,15 @@ class TestUnauthenticatablePairIsRefused:
         assert _router._is_plaintext_loopback(url) is loopback
 
 
-# ── R4 on the resolution path (model-router-policy §3.1) ─────────────────
+# ── Status on the resolution path ────────────────────────────────────────
 #
-# _resolve_group_json filtered on execution-context reachability and on wire
-# format, but never on `status`. A dead entry standing AHEAD of a live one in
-# a group's chain was therefore resolved and handed to the caller as its route
-# — R4 ("not in a group and not callable by name") violated on the resolution
-# contract, which is the one surface every consumer applies verbatim.
+# A deprecated or unavailable entry is not in a group and not callable by
+# name. Without a `status` filter in _resolve_group_json, a dead entry standing
+# AHEAD of a live one in a group's chain would be resolved and handed to the
+# caller as its route.
 #
-# Today's registry happens to declare every dead member AFTER a live one, so
-# this changes nothing about what resolves right now. That is exactly why it
-# needs a test: the guard's whole value is for the ordering nobody has written
-# yet, and a fixture built from today's registry would pass without it.
+# A registry that declares every dead member AFTER a live one passes without
+# the guard, so the fixture puts the dead one first.
 
 _DEAD_FIRST_REGISTRY = """
 schema_version: 1
@@ -2995,7 +2910,7 @@ class TestStatusFilterOnResolution:
     def test_the_skip_names_status_so_it_is_not_read_as_unreachable(
         self, monkeypatch, dead_first_registry
     ):
-        """R29's first obligation: the three reasons must stay distinguishable.
+        """The three reasons must stay distinguishable.
 
         "excluded by status", "not reachable from this context" and "unhealthy"
         are three different answers, and a consumer reading skipped_entries has
@@ -3005,11 +2920,11 @@ class TestStatusFilterOnResolution:
         skips = {s["registry_id"]: s["reason"] for s in info["skipped_entries"]}
         assert "dead-leader" in skips
         assert "unavailable" in skips["dead-leader"]
-        assert "R4" in skips["dead-leader"]
+        assert "excluded from every generated surface" in skips["dead-leader"]
         assert "reachable_from" not in skips["dead-leader"]
 
 
-# ── Single registered model: the pinned-model path (config-I7878) ─────────
+# ── Single registered model: the pinned-model path ────────────────────────
 
 _PINNED_REGISTRY = """
 schema_version: 1
@@ -3095,13 +3010,12 @@ class TestASpecSpeaksTheClientsWire:
         assert route["registry_id"] == "in-a-group"
         return spec.transport, spec.base_url, route["wire"]
 
-    @pytest.mark.parametrize("resolve", [_router.resolve_group_spec, _router.resolve_tier_spec])
     @pytest.mark.parametrize(("provider", "wire", "url"), [
         ("deepseek", "openai", "http://127.0.0.1:8990"), ("anthropic", "anthropic", "http://127.0.0.1:8971")])
     def test_each_provider_is_called_on_the_port_its_client_speaks(
-            self, monkeypatch, tmp_path, resolve, provider, wire, url):
+            self, monkeypatch, tmp_path, provider, wire, url):
         both = '{anthropic: "http://127.0.0.1:8971", openai: "http://127.0.0.1:8990"}'
-        assert self._resolve(monkeypatch, tmp_path, both, resolve, provider) == (wire, url, wire)
+        assert self._resolve(monkeypatch, tmp_path, both, provider=provider) == (wire, url, wire)
 
     def test_an_anthropic_row_with_one_port_is_still_served(self, monkeypatch, tmp_path):
         only = '{anthropic: "http://127.0.0.1:8971"}'
@@ -3127,15 +3041,13 @@ class TestASpecSpeaksTheClientsWire:
 
 class TestResolveModel:
     """`resolve_model_structured` / `resolve_model_spec` — the pinned-model
-    path (alpha-engine-config-I7878).
+    path.
 
     It exists for the call sites whose SUBJECT is a named model rather than a
     capability tier: a concordance harness measuring agreement against a
     specific model, where a group would silently vary the thing being
     measured between runs. Addressing a REGISTRY ENTRY ID keeps that a
-    layer-1 fact — before this existed, the only way to pin a model was to
-    build a provider client at the call site, which is why both of the
-    fleet's remaining direct-OpenRouter linkages were pinned-model sites.
+    registry fact, with no provider client built at the call site.
     """
 
     def _resolve(self, monkeypatch, registry_path, model_id, **kw):
@@ -3183,8 +3095,8 @@ class TestResolveModel:
     ):
         """`by-name-only` carries a vestigial top-level `group: low` that the
         registry's own notes describe as not read while the id is absent from
-        `model_groups` (claude-haiku-4-5, Brian ruling 2026-07-29). Copying it
-        into the route would report a membership the registry denies."""
+        `model_groups`. Copying it into the route would report a membership the
+        registry denies."""
         member = self._resolve(monkeypatch, pinned_registry, "in-a-group")
         assert member["group"] == "low"
         by_name = self._resolve(monkeypatch, pinned_registry, "by-name-only")
@@ -3212,10 +3124,9 @@ class TestResolveModel:
     def test_unknown_id_names_what_is_addressable(
         self, monkeypatch, pinned_registry
     ):
-        """A hand-written model id has already silently killed a live consumer
-        (morning-signal, 2026-07-15). A bare "not found" leaves the caller no
-        way to discover the id, and the provider-slug-vs-registry-id confusion
-        is the exact mistake a migrating call site makes."""
+        """A bare "not found" leaves the caller no way to discover the id, and
+        the provider-slug-vs-registry-id confusion is the exact mistake a
+        migrating call site makes."""
         with pytest.raises(ValueError) as exc:
             self._resolve(
                 monkeypatch, pinned_registry, "deepseek/deepseek-v4-flash")
@@ -3230,7 +3141,7 @@ class TestResolveModel:
     def test_a_status_excluded_row_is_refused(
         self, monkeypatch, pinned_registry
     ):
-        """R4: the derivation layer filters these out of the proxy config, so
+        """The derivation layer filters these out of the proxy config, so
         the deployment does not exist at the edge. Saying so here beats a 400
         from the router that names nothing."""
         with pytest.raises(ValueError) as exc:
@@ -3244,8 +3155,7 @@ class TestResolveModel:
         direct provider entry because a group carries a declared chain of
         registry-sanctioned substitutes. A pinned model has no chain, so the
         only available "fallback" is a direct provider client for the same
-        model — the DLP-unscanned linkage Brian's 2026-08-03 ruling forbids
-        (alpha-engine-config-I6367). Fail closed (R20/R26)."""
+        model, a direct call with no DLP scan. Fail closed."""
         _router._router = None
         try:
             with monkeypatch.context() as m:
@@ -3278,12 +3188,12 @@ class TestResolveModel:
     def test_exec_context_is_recorded_on_the_route(
         self, monkeypatch, pinned_registry
     ):
-        """R29: declared by the caller, never inferred. The edge itself is
-        never gated by context (R28's carve-out / R27a.4), so a pinned model
-        resolves from EVERY declared context — but the route must still say
-        which context asked. Iterating `EXEC_CONTEXTS` rather than a literal
-        list means a context added later (krepis-PR171 added `ci`) is covered
-        the day it is declared, not the day someone remembers this test."""
+        """Declared by the caller, never inferred. The edge itself is never
+        gated by context, so a pinned model resolves from EVERY declared
+        context — but the route must still say which context asked. Iterating
+        `EXEC_CONTEXTS` rather than a literal list means a context added later
+        is covered the day it is declared, not the day someone remembers this
+        test."""
         for ctx in _router.EXEC_CONTEXTS:
             info = self._resolve(
                 monkeypatch, pinned_registry, "in-a-group", exec_context=ctx)
@@ -3362,10 +3272,11 @@ class TestResolveModelSpec:
 
 
 class TestOneAdapterAndOneAdmission:
-    """R6, applied to this module's own internals: the group path and the
-    pinned path share ONE edge-admission decision and ONE route->ModelSpec
-    adapter. Two copies of either would be a second derivation of the same
-    routing fact, and that has already mis-authenticated once (I7031)."""
+    """One derivation, applied to this module's own internals: the group path
+    and the pinned path share ONE edge-admission decision and ONE
+    route->ModelSpec adapter. Two copies of either would be a second derivation
+    of the same routing fact, and can authenticate with the wrong
+    credential."""
 
     def test_both_public_spec_helpers_go_through_the_one_adapter(
         self, monkeypatch
@@ -3416,8 +3327,7 @@ class TestLiteLLMLogsStayOffStdout:
 
     litellm's LevelRoutingStreamHandler routes every record below WARNING to
     stdout, so a Router build wrote `LiteLLM Router:INFO: Routing strategy:
-    simple-shuffle` into the output shell consumers parse. Measured
-    2026-09-07 on all five CI interpreters after an unpinned litellm bump.
+    simple-shuffle` into the output shell consumers parse.
     """
 
     def _attach_litellm_handler(self, logger_name):

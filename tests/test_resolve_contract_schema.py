@@ -140,9 +140,8 @@ class TestProducerSatisfiesTheModel:
             _rc.ResolveContract.model_validate(info)
 
     def test_compat_aliases_do_not_fail_validation(self, registry_file, monkeypatch):
-        """Additive-then-remove (R19) is unimplementable against a closed
-        schema: the deprecated alias must validate for the release it is
-        emitted in."""
+        """Additive-then-remove is unimplementable against a closed schema: the
+        deprecated alias must validate for the release it is emitted in."""
         _router._router = None
         try:
             with monkeypatch.context() as m:

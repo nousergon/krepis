@@ -35,6 +35,9 @@ CLEAR_PENDING = "release-lag-clear.json"
 
 Page = Callable[[str, str, str], None]
 Clear = Callable[[str, str, str], None]
+#: A live change under the deploy lock: it is run only when the lock is held (shared, so `current`
+#: cannot move during it); the pair is whether the lock was held and the step's result or None.
+Transactions = Callable[[Callable[[], dict[str, object] | None]], tuple[bool, dict[str, object] | None]]
 
 
 def _pending_clears(root: Path) -> list[str]:
@@ -230,15 +233,17 @@ SWAP_LOCK_WAIT_S = 15 * 60
 RECOVER_LOCK_WAIT_S = 150
 
 
-def retain_images(runtime: live.BoxRuntime, root: Path, release: Callable[[], Release]) -> None:
-    """Keep the current, previous and pinned images of the pinned repository; remove the rest."""
+def retain_images(runtime: live.BoxRuntime, roots: list[Path], release: Callable[[], Release]) -> None:
+    """Keep the pinned image and every live agent's current and previous images (agents share one image
+    repository); remove the rest. An unreadable pointer of any agent removes nothing."""
     try:
-        state = read_pointer(root)
+        states = [read_pointer(root) for root in roots]
         pin = release().pin
     except (Refused, image.ImageRefused) as error:  # retention never changes the promotion's outcome
         print(json.dumps({"event": "agent_swap_retain", "outcome": "error", "reason": type(error).__name__}))
         return
-    keep = frozenset(d for d in (digest_of(state, "current"), digest_of(state, "previous"), pin.digest) if d)
+    keep = frozenset(d for d in (pin.digest, *(digest_of(state, which) for state in states
+                                                for which in ("current", "previous"))) if d)
     failed = image.retain(runtime.run, podman=runtime.settings.podman, ref=pin.ref, keep=keep)
     print(json.dumps({"event": "agent_swap_retain", "outcome": "error" if failed else "ok", "failed": failed}))
 
@@ -276,6 +281,65 @@ def read_gate(s3: slot.ObjectStore, settings: Settings, agent: str) -> dict[str,
     return cast(dict[str, object], doc)
 
 
+def _retry_failed(pending: str, error: Exception) -> None:
+    """Report an incomplete publication that a retry could not finish; its pending file keeps it
+    for the next run."""
+    print(json.dumps({"event": "agent_swap", "outcome": "publication_retry_failed",
+                      "pending": pending, "error": type(error).__name__}))
+
+
+def _retry_publications(root: Path, gate: dict[str, object], publish: Callable[..., dict[str, object]]) -> None:
+    """Retry every unfinished publication, then the last swap whose outcome was never published."""
+    # Retry unfinished publications, then still assess the live unit below: a publication that
+    # keeps failing must not stop the swap from repairing a stopped unit. Each retry keeps its
+    # own pending file until its metrics are queued, and the newer result below is published
+    # last, so its envelope status is the one that stands.
+    for path in pending_publications(root):
+        pending = live.object_file(path)
+        try:
+            if pending.get("swap"):
+                publish(pending, cast(dict[str, object], pending["swap"]), now=time.time())
+            if path.name == LEGACY_PENDING:
+                path.unlink()  # now under PENDING_DIR when it is still incomplete
+        except Exception as error:  # noqa: BLE001 - kept pending, reported, and the live unit is still checked
+            _retry_failed(path.name, error)
+    completed = live.object_file(root / "last-swap.json")
+    if completed and completed != live.object_file(root / "last-swap-published.json"):
+        try:
+            publish(gate, completed, now=time.time())
+        except Exception as error:  # noqa: BLE001 - its pending file keeps it for the next run
+            _retry_failed("last-swap", error)
+
+
+def _promote_newest(root: Path, s3: slot.ObjectStore, settings: Settings, agent: str, repo: Path,
+                    release: Callable[[], Release], transactions: Transactions,
+                    runtime: live.BoxRuntime, deployment: live.LiveSettings
+                    ) -> tuple[dict[str, object], dict[str, object] | None]:
+    """Read the newest slot record and promote it, once the retries are done. Returns the gate read
+    and the promotion's result, or None as the result when the deploy lock was not held; a slot
+    record that cannot be read still returns the empty gate so that the lag ages."""
+    gate: dict[str, object] = {}
+    result: dict[str, object] | None
+    try:
+        try:
+            gate = read_gate(s3, settings, agent)
+        except SlotRecordUnreadable:
+            gate = {}  # missing data: no release is named, so the lag ages and nothing is promoted
+            raise
+        atomic_json(root / "gate.json", gate)
+        held, result = transactions(lambda: promote(
+            root=root, gate=gate, runtime=runtime, hold=Path(deployment.installed_hold), agent=agent,
+            release=release, hold_check=lambda: live.committed_hold(
+                repo, gate.get("ops_sha"), ref=settings.ref, path=deployment.committed_hold)))
+        if not held:
+            return gate, None
+    except SlotRecordUnreadable as exc:
+        result = {"outcome": "refused", "reason": str(exc)}
+    except (Refused, image.ImageRefused, OSError, ValueError) as exc:
+        result = {"outcome": "refused", "reason": f"{type(exc).__name__}: {exc}"[:300]}
+    return gate, result
+
+
 def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Clear = default_clear) -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("run", "recover"))
@@ -290,7 +354,7 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
     queue = partial(metrics.queue_metrics, outbox=Path(settings.state_root) / "metrics-outbox")
     root = Path(deployment.root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    release = partial(image.read_release, args.config)
+    release = partial(image.read_release, args.config, args.agent)
     wait = RECOVER_LOCK_WAIT_S if args.command == "recover" else SWAP_LOCK_WAIT_S
     s3 = slot.s3_client(settings.region)
     runtime = live.BoxRuntime(root, repo, agent=args.agent, settings=settings, deployment=deployment)
@@ -305,7 +369,7 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
                 return False, None
             result = step()
             if result is not None and result.get("outcome") in ("kept", "rolled_back", ROLLBACK_FAILED):
-                retain_images(runtime, root, release)
+                retain_images(runtime, [Path(agent.root) for agent in agents.values()], release)
             return True, result
 
     gate = live.object_file(root / "gate.json")
@@ -318,46 +382,12 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
         if result is not None:
             publish(gate, result, now=time.time())
         return 0
-    # Retry unfinished publications, then still assess the live unit below: a publication that
-    # keeps failing must not stop the swap from repairing a stopped unit. Each retry keeps its
-    # own pending file until its metrics are queued, and the newer result below is published
-    # last, so its envelope status is the one that stands.
-    for path in pending_publications(root):
-        pending = live.object_file(path)
-        try:
-            if pending.get("swap"):
-                publish(pending, cast(dict[str, object], pending["swap"]), now=time.time())
-            if path.name == LEGACY_PENDING:
-                path.unlink()  # now under PENDING_DIR when it is still incomplete
-        except Exception as error:  # noqa: BLE001 - kept pending, reported, and the live unit is still checked
-            print(json.dumps({"event": "agent_swap", "outcome": "publication_retry_failed",
-                              "pending": path.name, "error": type(error).__name__}))
-    completed = live.object_file(root / "last-swap.json")
-    if completed and completed != live.object_file(root / "last-swap-published.json"):
-        try:
-            publish(gate, completed, now=time.time())
-        except Exception as error:  # noqa: BLE001 - its pending file keeps it for the next run
-            print(json.dumps({"event": "agent_swap", "outcome": "publication_retry_failed",
-                              "pending": "last-swap", "error": type(error).__name__}))
-    result: dict[str, object] | None
-    try:
-        try:
-            gate = read_gate(s3, settings, args.agent)
-        except SlotRecordUnreadable:
-            gate = {}  # missing data: no release is named, so the lag ages and nothing is promoted
-            raise
-        atomic_json(root / "gate.json", gate)
-        held, result = transaction(lambda: promote(
-            root=root, gate=gate, runtime=runtime, hold=Path(deployment.installed_hold), agent=args.agent,
-            release=release, hold_check=lambda: live.committed_hold(
-                repo, gate.get("ops_sha"), ref=settings.ref, path=deployment.committed_hold)))
-        if not held:
-            return 0
-    except SlotRecordUnreadable as exc:
-        result = {"outcome": "refused", "reason": str(exc)}
-    except (Refused, image.ImageRefused, OSError, ValueError) as exc:
-        result = {"outcome": "refused", "reason": f"{type(exc).__name__}: {exc}"[:300]}
-    assert result is not None  # promote always returns a result
+    _retry_publications(root, gate, publish)
+    gate, result = _promote_newest(
+        root, s3, settings, args.agent, repo, cast(Callable[[], Release], release), transaction,
+        runtime, deployment)
+    if result is None:  # the deploy lock was not held, so `_promote_newest` did not promote
+        return 0
     now = time.time()
     lag = release_lag(root, gate, result, now)
     try:

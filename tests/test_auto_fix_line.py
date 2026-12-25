@@ -101,9 +101,9 @@ class TestSendMessage:
         assert len(sent) <= tg.TELEGRAM_MESSAGE_MAX_CHARS
 
     def test_callers_line_at_the_tail_survives_truncation(self, post):
-        tg.send_message("z" * 9000 + "\nAuto-fix: filed as aec#1", parse_mode=None)
+        tg.send_message("z" * 9000 + "\nAuto-fix: filed as example-repo#1", parse_mode=None)
         sent = _sent(post)
-        assert sent.endswith("Auto-fix: filed as aec#1")
+        assert sent.endswith("Auto-fix: filed as example-repo#1")
         assert len(sent) <= tg.TELEGRAM_MESSAGE_MAX_CHARS
 
     def test_bus_event_body_carries_the_line(self, post):
