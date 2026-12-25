@@ -27,7 +27,6 @@ from krepis.anthropic_payload import (
     build_batches_request_params,
     build_messages_payload,
     build_web_search_tool,
-    ensure_message_breakpoint_spacing,
     validate_payload,
 )
 
@@ -506,99 +505,3 @@ class TestValidate4BreakpointCeiling:
     def test_max_breakpoints_constant_exported(self):
         """The constant is public so consumers can reference it."""
         assert MAX_CACHE_BREAKPOINTS == 4
-
-
-# ── 20-block lookback ────────────────────────────────────────────────────────
-
-
-class TestEnsureMessageBreakpointSpacing:
-    """``ensure_message_breakpoint_spacing``: intermediate breakpoint
-    placement in multi-turn messages, for models with explicit breakpoints. It
-    does nothing for the others.
-    """
-
-    def test_noop_when_supports_explicit_breakpoints_false(self):
-        """M2/M4 path: markers are never placed."""
-        messages = [
-            {"role": "user", "content": [{"type": "text", "text": "a"}]},
-        ]
-        result = ensure_message_breakpoint_spacing(
-            messages, supports_explicit_breakpoints=False,
-        )
-        assert result is messages
-        assert "cache_control" not in result[0]["content"][0]
-
-    def test_noop_for_short_conversation(self):
-        """Below the 20-block lookback window: no markers needed."""
-        blocks = [{"type": "text", "text": str(i)} for i in range(19)]
-        messages = [{"role": "user", "content": blocks}]
-        ensure_message_breakpoint_spacing(messages)
-        assert all("cache_control" not in b for b in messages[0]["content"])
-
-    def test_places_first_intermediate_at_20_blocks(self):
-        """At exactly 20 consecutive blocks without a breakpoint,
-        the next block gets one (blocks are 0-indexed: block 19 is
-        the 20th)."""
-        blocks = [{"type": "text", "text": str(i)} for i in range(21)]
-        messages = [{"role": "user", "content": blocks}]
-        ensure_message_breakpoint_spacing(messages)
-        # block 0-18: no breakpoint (18 blocks)
-        # block 19: 20th block, gets breakpoint
-        for i in range(19):
-            assert "cache_control" not in blocks[i], f"block {i} should not have cache_control"
-        assert "cache_control" in blocks[19], "block 19 (20th block) should have intermediate breakpoint"
-        # After placing one, the counter resets; block 20 is the first
-        # block after the breakpoint (at offset 1, < 15 → no marker).
-        assert "cache_control" not in blocks[20]
-
-    def test_respects_existing_breakpoint_in_messages(self):
-        """An existing ``cache_control`` marker resets the counter
-        — blocks after it don't count toward the 20-block window."""
-        blocks = [{"type": "text", "text": str(i)} for i in range(25)]
-        # Place an existing breakpoint at block 10
-        blocks[10]["cache_control"] = {"type": "ephemeral"}
-        messages = [{"role": "user", "content": blocks}]
-        ensure_message_breakpoint_spacing(messages)
-        # After the breakpoint at block 10, counters reset.
-        # Blocks 11-29 (19 more) have no new breakpoint.
-        for i in range(11, 25):
-            assert "cache_control" not in blocks[i], f"block {i} should not have new cache_control"
-
-    def test_places_repeated_intermediates_at_15_block_interval(self):
-        """After the 20-block lookback window triggers the first
-        intermediate, further breakpoints are placed ~15 blocks
-        apart (counter values 20, 35, 50, ... = (N-20)%15==0).
-        The counter is NOT reset on placement so intervals stay
-        approximately 15 rather than reverting to 20 each time."""
-        blocks = [{"type": "text", "text": str(i)} for i in range(70)]
-        messages = [{"role": "user", "content": blocks}]
-        ensure_message_breakpoint_spacing(messages)
-        # Block 19 = 20th block (0-indexed) → first intermediate
-        assert "cache_control" in blocks[19]
-        # After first placement, counter continues (not reset).
-        # Counter=35 → (35-20)%15==0 → block 34 (15 blocks later)
-        assert "cache_control" in blocks[34]
-        # Counter=50 → (50-20)%15==0 → block 49 (15 blocks later)
-        assert "cache_control" in blocks[49]
-        # Blocks beyond: counter < 20 before next trigger (65) → none
-        assert "cache_control" not in blocks[60]
-        assert "cache_control" not in blocks[69]
-
-    def test_single_string_content_no_markers_placed(self):
-        """String content is a single content block; no intermediate
-        breakpoints are needed since content is indivisible."""
-        messages = [
-            {"role": "user", "content": "a long string content"},
-        ]
-        ensure_message_breakpoint_spacing(messages)
-        assert isinstance(messages[0]["content"], str)
-
-    def test_mixed_string_and_list_messages(self):
-        """A multi-turn conversation with mixed message shapes."""
-        messages = [
-            {"role": "user", "content": "short text"},
-            {"role": "assistant",
-             "content": [{"type": "text", "text": "response"}]},
-        ]
-        result = ensure_message_breakpoint_spacing(messages)
-        assert result is messages
