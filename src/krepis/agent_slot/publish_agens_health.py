@@ -1,7 +1,9 @@
 """Publish a configured Agens heartbeat and queue its daily database record.
 
 Each run also probes the live container's network isolation (`network.probe`): a missing guard
-table or a reached host or metadata address fails the record, so it pages."""
+table or a reached host or metadata address fails the record, so it pages. An agent that was never
+installed here (`live.never_installed`) has no container to probe and no heartbeat to expect: its
+record reads `not_installed`, which needs attention but does not page."""
 from __future__ import annotations
 
 import json
@@ -83,6 +85,21 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
     }
 
 
+def not_installed_record(now: datetime, stale_after: int, details_key: str) -> dict[str, object]:
+    """The record of an agent that was never installed: unknown, so never healthy, but nothing is down."""
+    reason = "never installed here: no release has been promoted"
+    return {
+        "schema_version": 1,
+        "observed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "stale_after_s": stale_after,
+        "state": "not_installed",
+        "state_reason": reason,
+        "down": False,
+        "breached": False,
+        details_key: {"status": "not_installed", "reasons": [reason]},
+    }
+
+
 def publish(record: dict[str, object], *, now: datetime, settings: Settings,
             health: HealthPublishSettings, s3: slot.ObjectStore, build: BuildEnvelope,
             write_window: Callable[[datetime], datetime | None],
@@ -124,10 +141,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.refuse("heartbeat path is required")
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
     now = datetime.now(timezone.utc)
-    isolation = network.probe(slot.run_command, podman=settings.podman, container=deployment.container_name,
-                              config=deployment.config_target)
-    record = health_record(Path(deployment.health_path), now, deployment.health_fresh_seconds,
-                           health.stale_after_s, health.details_key, isolation=isolation)
+    if live.never_installed(Path(deployment.root), deployment):
+        record = not_installed_record(now, health.stale_after_s, health.details_key)
+    else:
+        isolation = network.probe(slot.run_command, podman=settings.podman, container=deployment.container_name,
+                                  config=deployment.config_target)
+        record = health_record(Path(deployment.health_path), now, deployment.health_fresh_seconds,
+                               health.stale_after_s, health.details_key, isolation=isolation)
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
             build=load_builder(), write_window=metrics.metrics_write_window,
             write_health=partial(metrics.write_health_record, connect=connect, health=health))
