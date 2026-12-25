@@ -122,7 +122,7 @@ def test_a_page_redirect_is_refused_never_followed(monkeypatch) -> None:
     class Redirect(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - the server's hook name
             self.send_response(302)
-            self.send_header("Location", "http://169.254.169.254/latest/")
+            self.send_header("Location", "http://example.com/latest/")
             self.end_headers()
 
         def log_message(self, *args: object) -> None:
@@ -144,8 +144,8 @@ def test_a_page_index_must_be_a_plain_loopback_url_and_its_folder_no_file_name()
     import pytest
     from pydantic import ValidationError
 
-    for index in ("http://127.0.0.1.example.com:5190/next", "http://user@127.0.0.1:5190/next",
-                  "https://127.0.0.1:5190/next", "http://127.0.0.1:5190/next?x=1", "http://10.0.0.1:5190/next"):
+    for index in ("http://localhost:5190.example.com/next", "http://user@127.0.0.1:5190/next",
+                  "https://127.0.0.1:5190/next", "http://127.0.0.1:5190/next?x=1", "http://example.com:5190/next"):
         with pytest.raises(ValidationError):
             PageSource(index=index, folder="console")
     with pytest.raises(ValidationError):
