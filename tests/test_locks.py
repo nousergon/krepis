@@ -246,14 +246,16 @@ class TestSoftTTLSelfRecovery:
         # No delete should have been attempted (fresh lock).
         assert fake_s3.delete_object.call_count == 0
 
+    @pytest.mark.parametrize("body", [b"NOT_JSON", b"null", b"{}", (
+        b'{"writer_id": "w", "started_at": "t", "ttl_epoch": null, "hostname": "h", "pid": 1}')])
     def test_malformed_lock_body_treated_as_stale(
-        self, fake_s3, frozen_time
+        self, fake_s3, frozen_time, body
     ):
         """A non-JSON or wrong-shape body is treated as abandoned —
         delete + re-acquire. The S3-lifecycle purger eventually catches
         this anyway, but the immediate self-recovery prevents a fully-
         stuck state."""
-        fake_s3._state["body"] = b"NOT_JSON"
+        fake_s3._state["body"] = body
 
         with universe_writer_lock(
             writer_id="recoverer", s3_client=fake_s3
