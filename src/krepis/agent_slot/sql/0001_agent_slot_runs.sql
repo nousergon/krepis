@@ -1,5 +1,3 @@
-CREATE SCHEMA IF NOT EXISTS praxis;
-
 CREATE TABLE IF NOT EXISTS {slot_runs_table} (
     run_id text PRIMARY KEY,
     agent text NOT NULL,
