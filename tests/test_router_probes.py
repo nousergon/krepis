@@ -28,11 +28,13 @@ import yaml
 
 from krepis import alerts
 from krepis import model_probe as mp
+from krepis import model_registry as mr
 from krepis.llm_config import PROVIDER_REGISTRY
 from krepis.router_probes import _common
 from krepis.router_probes import declared_routes as dr
 from krepis.router_probes import funded_depth as fd
 from krepis.router_probes import model_probe_host as host
+from krepis.router_probes import model_versions as mv
 from krepis.router_probes import spend_export as se
 from krepis.router_probes._common import Account, HostIO, live_io
 from krepis.router_probes.settings import RouterProbeSettings
@@ -821,6 +823,65 @@ def test_a_cycle_runs_each_lane_once_and_publishes_it(tmp_path):
     assert {i: r["status"] for i, r in rows.items() if "sub" in i} == {
         "codex-sub": "ok", "claude-sub": "ok", "cursor-sub": "skipped"}
     assert rows["codex-sub"]["thinking"] == "observed"
+
+
+def _listed(name, day, price="0.000002"):
+    came_out = datetime(2026, 12, day, tzinfo=timezone.utc)
+    return {"id": name, "created": int(came_out.timestamp()), "pricing": {"prompt": price, "completion": "0.00001"}}
+
+
+KEYWORD = {"offers": r"p1/alpha-[\d.]+", "versions": [
+    {"model": "m-alpha", "offered_as": "p1/alpha-5", "since": NOW.date()}]}
+RUNNING = _listed("p1/alpha-5", 10)
+
+
+def _versions(listed, **keyword):
+    """How the keyword ``alpha`` ends when the public list holds *listed*."""
+    def fetch():
+        if isinstance(listed, Exception):
+            raise listed
+        return listed
+    account = Account(logging.getLogger("t"), "r", ["another item"])
+    account.ok("another item")
+    registry = mr.Registry(Path(), {**REGISTRY, "keywords": {"alpha": {**KEYWORD, **keyword}}})
+    mv.account_versions(account, registry, fetch)
+    return account
+
+
+def test_a_newer_version_of_a_model_goes_unseen():
+    account = _versions([_listed("p1/alpha-5.1", 12), RUNNING, _listed("p1/alpha-6", 14, "0.000003"), {"id": "p2/other"}])
+    finding, = account.findings()
+    assert (account.status, account.code) == ("attention", EXIT_FINDING)
+    assert finding["key"] == "alpha (version)" and finding["condition"] == mv.NEWER
+    assert "runs p1/alpha-5 (2026-12-10, $2 in and $10 out" in finding["detail"]
+    assert "new: p1/alpha-6 (2026-12-14, $3 in and $10 out" in finding["detail"]
+
+
+@pytest.mark.parametrize(("listed", "keyword"), [
+    ([RUNNING], {}),
+    ([RUNNING, _listed("p1/alpha-4", 1)], {}),
+    ([RUNNING, _listed("p1/alpha-6-mini", 14), _listed("p1/alpha-6:batch", 14)], {}),
+    ([RUNNING, _listed("p1/alpha-6", 14)], {"skip": [{"offered_as": "p1/alpha-6", "reason": "Dearer."}]}),
+], ids=["nothing new", "an older one", "another model", "skipped"])
+def test_a_version_that_nobody_has_to_look_at_is_reported(listed, keyword):
+    assert _versions(listed, **keyword).status == "ok"
+
+
+@pytest.mark.parametrize("listed", [
+    [_listed("p1/alpha-6", 14)], [], OSError("SECRET"), [RUNNING, {"id": "p1/alpha-6"}],
+], ids=["the running version is gone", "empty", "no answer", "no date or price"])
+def test_a_list_that_cannot_be_compared_passes_for_nothing_new(listed):
+    account = _versions(listed)
+    assert (account.status, account.code) == ("error", 2)
+    assert "SECRET" not in json.dumps(account.findings())
+
+
+def test_the_daily_probe_leaves_the_versions_out(tmp_path, monkeypatch):
+    lanes = Lanes(tmp_path, {**REGISTRY, "keywords": {"alpha": KEYWORD}})
+    monkeypatch.setattr(host, "fetch_offers", lambda: [RUNNING, _listed("p1/alpha-6", 14)])
+    assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
+    assert lanes.publish()[:2] == (EXIT_FINDING, "attention")
+    assert [f["condition"] for f in lanes.rec.checks[0]["findings"]] == [mv.NEWER] and not lanes.rec.alerts
 
 
 REPORTED = {"output_tokens": 0, "usage_unknown": False}

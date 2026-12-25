@@ -6,6 +6,8 @@ Four command-line components, each run by the operator's scheduler with one
 * :mod:`krepis.router_probes.funded_depth` sends one ``max_tokens=1`` call to
   every entry the router offers or the registry declares active here, and
   reports which can serve and how deep each group is.
+* :mod:`krepis.router_probes.model_versions` compares the version that each keyword
+  runs with the public model list, inside the model probe's daily run.
 * :mod:`krepis.router_probes.model_probe_host` runs :mod:`krepis.model_probe`
   on a host, including subscription lanes that must run under their own
   identity, and stores one row per model.

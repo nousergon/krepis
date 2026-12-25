@@ -842,6 +842,51 @@ def load_agents(registry: Registry) -> AgentRegistry:
     return AgentRegistry(registry.doc["agent_registry"], registry)
 
 
+class ModelVersion(Strict):
+    """One version of a keyword's model, and when it ran."""
+
+    #: As the rows name it.
+    model: Name
+    #: As the public model list names it (:mod:`krepis.router_probes.model_versions`).
+    offered_as: Name
+    since: date
+    until: Optional[date] = None
+
+
+class SkippedVersion(Strict):
+    """A newer version that the operator decided not to run."""
+
+    offered_as: Name
+    reason: Text
+
+
+class Keyword(Strict):
+    """The name by which callers ask for a model, whichever version it runs."""
+
+    #: Matches the public list's whole name of every version of this model, and of nothing else.
+    offers: Text
+    #: Newest first: the first runs, the others are the log.
+    versions: List[ModelVersion] = Field(min_length=1)
+    skip: List[SkippedVersion] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _the_first_version_runs(self) -> "Keyword":
+        current, *earlier = self.versions
+        if current.until is not None or any(version.until is None for version in earlier):
+            raise refused("only the first version has no until")
+        if any(version.until and version.until < version.since for version in earlier) or any(
+                newer.since < older.since for newer, older in zip(self.versions, earlier)):
+            raise refused("versions must be in order, the newest first")
+        names = [entry.offered_as for entry in (*self.versions, *self.skip)]
+        try:
+            matched = all(re.fullmatch(self.offers, name) for name in names)
+        except re.error:
+            matched = False
+        if not matched or _repeated(names):
+            raise refused("offers must match each offered_as, and each may be named once")
+        return self
+
+
 class ModelRegistryDocument(Strict):
     """The whole registry file, with every cross-reference resolved."""
 
@@ -854,10 +899,15 @@ class ModelRegistryDocument(Strict):
     # Required: a private section that is missing may stand under another name.
     native_registry: NativeRegistryDocument
     agent_registry: AgentRegistryDocument
+    keywords: Dict[Name, Keyword] = Field(default_factory=dict)
+    #: Ids that still name a version. Each goes once its callers have moved to the keyword.
+    old_ids: List[Name] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _references_resolve(self) -> "ModelRegistryDocument":
         problems = _membership_problems(self.models, self.model_groups)
+        if self.keywords:
+            problems += _version_problems(self.models, self.keywords, self.old_ids)
         by_id = {row.id: row for row in self.models}
         for index, (group, visibility) in enumerate(self.group_visibility.items()):
             # Neither has to be in the group: a private caller that fell back along
@@ -896,6 +946,25 @@ class ModelRegistryDocument(Strict):
 
 def _repeated(values: Iterable[str]) -> List[str]:
     return [value for value, count in Counter(values).items() if count > 1]
+
+
+def _version_problems(rows: List[ModelRow], keywords: Dict[str, Keyword], old_ids: List[str]) -> List[str]:
+    """``keywords`` alone says which version runs, so nothing that a caller may ask for names one."""
+    by_id = {row.id: row for row in rows}
+    problems = [f"keywords <{index}> needs an active model row of its name that runs its first version"
+                for index, (name, keyword) in enumerate(keywords.items())
+                if name not in by_id or by_id[name].status != "active" or by_id[name].model != keyword.versions[0].model]
+    logged = [version.model for keyword in keywords.values() for version in keyword.versions]
+    if _repeated(logged):
+        problems.append("keywords name a version twice")
+    problems += [f"models.{index} runs a version that no keyword names" for index, row in enumerate(rows)
+                 if row.status == "active" and not row.chaos_probe and row.model not in logged]
+    dated = {row.id for row in rows if re.search(r"\d", row.id)}
+    problems += [f"models.{index} has a version in its id" for index, row in enumerate(rows)
+                 if row.id in dated and row.id not in old_ids]
+    if _repeated(old_ids) or not set(old_ids) <= dated:
+        problems.append("old_ids names an id that is gone or has no version")
+    return problems
 
 
 def _membership_problems(rows: List[ModelRow], groups: Dict[str, List[str]]) -> List[str]:

@@ -170,6 +170,22 @@ def with_extra(fields: str) -> str:
     return with_row(f"{{<<: *row, id: extra, group: null, group_role: null, {fields}}}")
 
 
+KEYWORDS = r"""keywords:
+  alpha:
+    offers: 'example/claude-opus-[\d.]+'
+    versions:
+    - {model: claude-opus-4-7, offered_as: example/claude-opus-4.7, since: 2026-06-01}
+    - {model: claude-opus-4-6, offered_as: example/claude-opus-4.6, since: 2026-01-01, until: 2026-06-01}
+    skip: [{offered_as: example/claude-opus-4.8, reason: Dearer.}]
+"""
+
+
+def with_keywords(old: str = "", new: str = "", source: str = REGISTRY) -> str:
+    """The registry with one keyword, after *old* became *new* in that section."""
+    assert old in KEYWORDS, old
+    return KEYWORDS.replace(old, new, 1) + source
+
+
 VISIBILITY = "group_visibility <0> needs a known group and two active models with different providers and hosts"
 REFUSED = {  # case: (the damaged source, why the record says it was refused)
     "empty": ("", "<root>: model_type"),
@@ -285,6 +301,20 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
         json.dumps({name: value for name, value in yaml.safe_load(REGISTRY).items()
                     if name != "group_disjointness_exemptions"}), "ParserError"),
     "explicit key, which cannot be cut": (edited("native_registry:  # LEAKED\n", "? native_registry\n:\n"), "ValueError"),
+    "a keyword whose row runs another version": (
+        with_keywords("- {model: claude-opus-4-7", "- {model: LEAKED"), "keywords <0> needs an active model row"),
+    "a keyword with no row": (with_keywords("alpha:", "LEAKED:"), "keywords <0> needs an active model row"),
+    "a row that runs a version no keyword names": (
+        with_keywords(source=with_extra("model: LEAKED")), "models.2 runs a version that no keyword names"),
+    "an id that names a version": (with_keywords(source=edited("id: outside", "id: LEAKED-4-7").replace(
+        "private: outside", "private: LEAKED-4-7")), "models.3 has a version in its id"),
+    "an old id that is gone": (with_keywords() + "old_ids: [LEAKED-4-7]\n", "old_ids names an id that is gone"),
+    "a log whose running version has ended": (
+        with_keywords("since: 2026-06-01}", "since: 2026-06-01, until: 2026-07-01}"), "only the first version has no until"),
+    "a log with two running versions": (with_keywords(", until: 2026-06-01", ""), "only the first version has no until"),
+    "a log out of order": (with_keywords("since: 2026-01-01", "since: 2026-07-01"), "versions must be in order"),
+    "a pattern that would never see a version": (with_keywords("[\\d.]+", "LEAKED"), "offers must match each offered_as"),
+    "a pattern that is none": (with_keywords("[\\d.]+", "[LEAKED"), "offers must match each offered_as"),
     "a private anchor used by a public section": (
         NATIVE.replace("status: active", "status: &s active") + PUBLIC.replace("Owner", "*s") + AGENT, "ComposerError"),
 }
@@ -292,6 +322,12 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
 
 def test_the_row_that_the_damaged_rows_vary_is_published(world):
     world.source.write_text(with_extra("cost_per_1m_input: 1"), encoding="utf-8")
+    assert world.run() == 0
+
+
+def test_the_keyword_that_the_damaged_ones_vary_is_published_with_an_old_id(world):
+    old_id = edited("id: outside", "id: outside-4-7").replace("private: outside", "private: outside-4-7")
+    world.source.write_text(with_keywords(source=old_id).replace("keywords:", "old_ids: [outside-4-7]\nkeywords:", 1), encoding="utf-8")
     assert world.run() == 0
 
 

@@ -36,7 +36,8 @@ lane's user alone.
 
 ``publish`` owes every live API model reachable from here and every live
 agent and native target the registry names, except ``skipped_lanes``. A
-target is measured only by an answer that could be graded.
+target is measured only by an answer that could be graded. It also owes a word on each
+keyword's version: :mod:`~krepis.router_probes.model_versions`.
 :class:`~krepis.router_probes._common.Account` turns how each ended into the
 check status and every step's exit code.
 """
@@ -85,6 +86,7 @@ from ._common import (
     run_stamp,
     write_rows,
 )
+from .model_versions import account_versions, fetch_offers
 from .settings import AgentId, NativeLane, RouterProbeSettings
 
 logger = logging.getLogger("krepis.router_probes.model_probe_host")
@@ -437,6 +439,7 @@ def publish(settings: RouterProbeSettings, io: HostIO, *, api: Callable[..., mp.
     account = Account(logger, run_id)
     for result in results:
         account_result(account, result)
+    account_versions(account, registry, fetch_offers)
     published = mp.build_record(results)["results"]
     rows = store_rows(published, run_id=run_id, ran_at=ran_at.isoformat(), context=context)
     account.deliver(TABLE, lambda: write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows))
