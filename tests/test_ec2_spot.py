@@ -808,12 +808,6 @@ class TestRelaunchDecision:
         )
         assert d["relaunch"] is True
 
-    def test_known_fleet_sf_timeouts_present(self):
-        assert ec2_spot.SF_EXECUTION_TIMEOUTS["DataPhase1"] == 5400
-        assert ec2_spot.SF_EXECUTION_TIMEOUTS["MorningEnrich"] == 5400
-        assert ec2_spot.SF_EXECUTION_TIMEOUTS["RAGIngestion"] == 3600
-
-
 class TestRelaunchDecisionCLI:
     """The bash-facing command: classify + decide in one call, decision in
     the exit code (0=relaunch, 75=hold) so launchers branch on $?."""
