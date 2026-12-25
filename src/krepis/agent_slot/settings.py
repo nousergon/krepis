@@ -107,18 +107,38 @@ class StateBackupSettings(StrictModel):
     stale_after_s: Annotated[int, Field(strict=True, ge=86460, multiple_of=60)]
 
 
+class PageSource(StrictModel):
+    """A loopback page list copied in as text: `index` answers one page name per line, and `<index>/<name>` that
+    page's text. Loopback only, so the copy never needs a sign-in, a credential or another host."""
+
+    index: Annotated[str, StringConstraints(pattern=r"^http://(?:127\.0\.0\.1|localhost):[0-9]{1,5}(?:/[A-Za-z0-9_.-]+)+$")]
+    #: The folder under `inputs/` the pages go to; pages the index no longer lists are removed from it.
+    folder: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
+
+
 class InputSettings(StrictModel):
     """Records the agent judges from, copied by the host into `<state folder>/inputs/` every `every_minutes`
     (`fetch_inputs`): the agent's sandbox has no cloud credentials, and the host's own role reads them."""
 
-    bucket: S3BucketName
+    bucket: S3BucketName | None = None
     #: File name in the inputs folder -> S3 key. A plain file name, so a copy never leaves the folder.
     files: dict[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")],
                 Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")]] = Field(
-        min_length=1)
+        default_factory=dict)
+    pages: PageSource | None = None
     check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
     label: UnitLabel
     every_minutes: TimerMinutes = 15
+
+    @model_validator(mode="after")
+    def _copies_something(self) -> InputSettings:
+        if not self.files and self.pages is None:
+            raise ValueError("inputs needs files, pages or both")
+        if self.files and self.bucket is None:
+            raise ValueError("inputs files need a bucket")
+        if self.pages is not None and self.pages.folder in self.files:
+            raise ValueError("inputs pages folder must not be a file name")
+        return self
 
 
 class SlotSettings(StrictModel):
