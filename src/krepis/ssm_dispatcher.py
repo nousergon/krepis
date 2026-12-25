@@ -404,6 +404,241 @@ def _encode_command_payload(script: str) -> str:
     return f"echo {b64} | base64 -d | bash"
 
 
+def _send(
+    ssm_client: _SsmClient,
+    *,
+    script: str,
+    instance_id: str,
+    description: str,
+    timeout_seconds: int,
+    output_bucket: Optional[str],
+    output_key_prefix: Optional[str],
+    err: _TextSink,
+) -> Optional[str]:
+    """Send the wrapped script as one SSM command and return its command id.
+
+    Returns ``None`` when the command could not be sent, after printing why.
+    """
+    payload = _encode_command_payload(script)
+    send_kwargs: "dict[str, object]" = {
+        "InstanceIds": [instance_id],
+        "DocumentName": "AWS-RunShellScript",
+        "Comment": description[:100],  # SSM Comment cap is 100 chars
+        # TimeoutSeconds limits only the DELIVERY of the command. The runtime
+        # limit is executionTimeout below; without it AWS-RunShellScript kills
+        # every script after its own default of 3600s.
+        "TimeoutSeconds": int(timeout_seconds),
+        "Parameters": {
+            "commands": [payload],
+            "executionTimeout": [str(int(timeout_seconds))],
+        },
+    }
+    if output_bucket:
+        send_kwargs["OutputS3BucketName"] = output_bucket
+    if output_key_prefix:
+        send_kwargs["OutputS3KeyPrefix"] = output_key_prefix
+
+    try:
+        resp = ssm_client.send_command(**send_kwargs)
+    except Exception as exc:
+        print(
+            f"ssm_dispatcher: send_command failed for {description!r}: "
+            f"{type(exc).__name__}: {exc}",
+            file=err,
+        )
+        return None
+
+    command_id = resp.get("Command", {}).get("CommandId")
+    if not command_id:
+        print(
+            f"ssm_dispatcher: send_command returned no CommandId for {description!r}",
+            file=err,
+        )
+        return None
+
+    print(f"    [ssm {description}] command-id={command_id}", file=err)
+    return command_id
+
+
+def _publish_memory(
+    *,
+    status: str,
+    command_id: str,
+    description: str,
+    instance_id: str,
+    output_bucket: Optional[str],
+    output_key_prefix: Optional[str],
+    s3_client: "object | None",
+    sleep: Callable[[float], object],
+    err: _TextSink,
+    measure_rss: bool,
+    rss_tail: str,
+    diagnostics_bucket: Optional[str],
+) -> None:
+    """Publish the peak resident set of a successful command, when measuring."""
+    if status == SUCCESS_STATUS:
+        if measure_rss:
+            # Success only: a killed process reports no peak RSS, so a
+            # failed run must not overwrite the last real reading.
+            rss_stdout = _recover_rss_stdout(
+                rss_tail,
+                output_bucket=output_bucket,
+                output_key_prefix=output_key_prefix,
+                command_id=command_id,
+                s3_client=s3_client,
+                sleep=sleep,
+                err=err,
+                description=description,
+            )
+            body = rss_budget.publish(
+                # measure_rss is only ever True when diagnostics_bucket is truthy.
+                bucket=cast(str, diagnostics_bucket),
+                description=description,
+                instance_id=instance_id,
+                stdout=rss_stdout,
+                correlation_id=os.environ.get("RUN_TOKEN") or None,
+                s3_client=s3_client,
+            )
+            if body is not None:
+                err.write(
+                    f"    [ssm {description}] memory budget: "
+                    f"{body['status']} — {body['summary']}\n"
+                )
+                err.flush()
+
+
+def _report_failure(
+    *,
+    inv: _CommandInvocation,
+    status: str,
+    command_id: str,
+    description: str,
+    instance_id: str,
+    output_bucket: Optional[str],
+    output_key_prefix: Optional[str],
+    diagnostics_bucket: Optional[str],
+    diagnostics_prefix: Optional[str],
+    timeout_seconds: int,
+    resource_limit: Optional[str],
+    s3_client: "object | None",
+    sleep: Callable[[float], object],
+    err: _TextSink,
+    start_monotonic: float,
+    monotonic: Callable[[], float],
+) -> None:
+    """Write the failure report of a terminal non-Success command."""
+    std_err = inv.get("StandardErrorContent", "") or ""
+    std_out = inv.get("StandardOutputContent", "") or ""
+    response_code = inv.get("ResponseCode")
+    elapsed_seconds = monotonic() - start_monotonic
+    # Read the full output's tail before the launcher tears down the
+    # prefix: the kill line can be past the inline cap.
+    remote_tail = _fetch_remote_output_tail(
+        bucket=output_bucket,
+        key_prefix=output_key_prefix,
+        command_id=command_id,
+        s3_client=s3_client,
+        sleep=sleep,
+    )
+    kill_line = resource_kill.find_kill_line(
+        remote_tail
+    ) or resource_kill.find_kill_line("\n".join([std_err, std_out]))
+    classification = _classify_terminal_failure(
+        status, response_code, kill_line=kill_line
+    )
+    # Nested-log location is one copy-paste away rather than three
+    # Always name the S3 prefix of the full output, because a "Killed"
+    # line can be past the inline cap.
+    full_log_hint = (
+        f"s3://{output_bucket}/{output_key_prefix}/"
+        if output_bucket
+        else "no --output-bucket configured; only the 24KB inline capture above is available"
+    )
+    if classification:
+        # The cause names the stage, the limit and the observed value. This
+        # module knows only its execution budget; `resource_limit` adds what
+        # the launcher knows.
+        declared_limit = f"executionTimeout={int(timeout_seconds)}s"
+        if resource_limit:
+            declared_limit = f"{resource_limit}, {declared_limit}"
+        observed = (
+            f"{elapsed_seconds:.0f}s elapsed"
+            if classification == resource_kill.TIMEOUT
+            else None
+        )
+        err.write(
+            resource_kill.format_cause(
+                classification=classification,
+                stage=description,
+                returncode=response_code,
+                kill_line=kill_line,
+                limit=declared_limit,
+                observed=observed,
+            )
+            # Keep the tokens "SSM step", response_code=, instance= and
+            # status=: log watchers and consumers' tests search for them.
+            + f" — SSM step {description!r} terminal status={status} "
+            f"response_code={response_code} instance={instance_id} — "
+            f"full remote log: {full_log_hint}\n"
+        )
+    else:
+        err.write(
+            f"ERROR: SSM step {description!r} terminal status={status} "
+            f"response_code={response_code} instance={instance_id} — "
+            f"full remote log: {full_log_hint}\n"
+        )
+    if remote_tail:
+        # Always the tail: SSM's own truncated copy keeps the head, so it
+        # lacks the part that describes the failure.
+        err.write(
+            f"--- remote output tail ({REMOTE_TAIL_BYTES // 1024}KB per "
+            f"stream, read from S3 before teardown) ---\n"
+        )
+        err.write(remote_tail)
+        if not remote_tail.endswith("\n"):
+            err.write("\n")
+    if std_err:
+        err.write(
+            f"--- stderr ({SSM_INLINE_OUTPUT_CAP_BYTES // 1024}KB cap; "
+        )
+        if output_bucket:
+            err.write(
+                f"full: s3://{output_bucket}/{output_key_prefix}/) ---\n"
+            )
+        else:
+            err.write("configure --output-bucket for full log) ---\n")
+        err.write(std_err)
+        if not std_err.endswith("\n"):
+            err.write("\n")
+    err.flush()
+    if diagnostics_bucket and diagnostics_prefix:
+        exit_window_utc = datetime.now(timezone.utc).isoformat(
+            timespec="seconds"
+        )
+        ok, detail = _ship_diagnostics(
+            bucket=diagnostics_bucket,
+            prefix=diagnostics_prefix,
+            status=status,
+            command_id=command_id,
+            description=description,
+            exit_window_utc=exit_window_utc,
+            stdout_tail=_tail_bytes(std_out),
+            stderr_tail=_tail_bytes(std_err),
+            instance_id=instance_id,
+            boto3_client=s3_client,
+            stderr_stream=err,
+            response_code=response_code,
+            classification=classification,
+            kill_line=kill_line,
+            remote_tail=_tail_bytes(remote_tail),
+        )
+        if ok:
+            err.write(
+                f"    [ssm {description}] diagnostics → {detail}\n"
+            )
+            err.flush()
+
+
 def run(
     instance_id: str,
     description: str,
@@ -498,44 +733,18 @@ def run(
             )
             measure_rss = False
 
-    payload = _encode_command_payload(script)
-    send_kwargs: "dict[str, object]" = {
-        "InstanceIds": [instance_id],
-        "DocumentName": "AWS-RunShellScript",
-        "Comment": description[:100],  # SSM Comment cap is 100 chars
-        # TimeoutSeconds limits only the DELIVERY of the command. The runtime
-        # limit is executionTimeout below; without it AWS-RunShellScript kills
-        # every script after its own default of 3600s.
-        "TimeoutSeconds": int(timeout_seconds),
-        "Parameters": {
-            "commands": [payload],
-            "executionTimeout": [str(int(timeout_seconds))],
-        },
-    }
-    if output_bucket:
-        send_kwargs["OutputS3BucketName"] = output_bucket
-    if output_key_prefix:
-        send_kwargs["OutputS3KeyPrefix"] = output_key_prefix
-
-    try:
-        resp = ssm_client.send_command(**send_kwargs)
-    except Exception as exc:
-        print(
-            f"ssm_dispatcher: send_command failed for {description!r}: "
-            f"{type(exc).__name__}: {exc}",
-            file=err,
-        )
+    command_id = _send(
+        ssm_client,
+        script=script,
+        instance_id=instance_id,
+        description=description,
+        timeout_seconds=timeout_seconds,
+        output_bucket=output_bucket,
+        output_key_prefix=output_key_prefix,
+        err=err,
+    )
+    if command_id is None:
         return 1
-
-    command_id = resp.get("Command", {}).get("CommandId")
-    if not command_id:
-        print(
-            f"ssm_dispatcher: send_command returned no CommandId for {description!r}",
-            file=err,
-        )
-        return 1
-
-    print(f"    [ssm {description}] command-id={command_id}", file=err)
 
     start_monotonic = monotonic()
     last_out_len = 0
@@ -606,145 +815,40 @@ def run(
             last_out_len = len(std_out)
 
         if status == SUCCESS_STATUS:
-            if measure_rss:
-                # Success only: a killed process reports no peak RSS, so a
-                # failed run must not overwrite the last real reading.
-                rss_stdout = _recover_rss_stdout(
-                    rss_tail,
-                    output_bucket=output_bucket,
-                    output_key_prefix=output_key_prefix,
-                    command_id=command_id,
-                    s3_client=s3_client,
-                    sleep=sleep,
-                    err=err,
-                    description=description,
-                )
-                body = rss_budget.publish(
-                    # measure_rss is only ever True when diagnostics_bucket is truthy.
-                    bucket=cast(str, diagnostics_bucket),
-                    description=description,
-                    instance_id=instance_id,
-                    stdout=rss_stdout,
-                    correlation_id=os.environ.get("RUN_TOKEN") or None,
-                    s3_client=s3_client,
-                )
-                if body is not None:
-                    err.write(
-                        f"    [ssm {description}] memory budget: "
-                        f"{body['status']} — {body['summary']}\n"
-                    )
-                    err.flush()
-            return 0
-        if status in TERMINAL_NON_SUCCESS:
-            std_err = inv.get("StandardErrorContent", "") or ""
-            response_code = inv.get("ResponseCode")
-            elapsed_seconds = monotonic() - start_monotonic
-            # Read the full output's tail before the launcher tears down the
-            # prefix: the kill line can be past the inline cap.
-            remote_tail = _fetch_remote_output_tail(
-                bucket=output_bucket,
-                key_prefix=output_key_prefix,
+            _publish_memory(
+                status=status,
                 command_id=command_id,
+                description=description,
+                instance_id=instance_id,
+                output_bucket=output_bucket,
+                output_key_prefix=output_key_prefix,
                 s3_client=s3_client,
                 sleep=sleep,
+                err=err,
+                measure_rss=measure_rss,
+                rss_tail=rss_tail,
+                diagnostics_bucket=diagnostics_bucket,
             )
-            kill_line = resource_kill.find_kill_line(
-                remote_tail
-            ) or resource_kill.find_kill_line("\n".join([std_err, std_out]))
-            classification = _classify_terminal_failure(
-                status, response_code, kill_line=kill_line
+            return 0
+        if status in TERMINAL_NON_SUCCESS:
+            _report_failure(
+                inv=inv,
+                status=status,
+                command_id=command_id,
+                description=description,
+                instance_id=instance_id,
+                output_bucket=output_bucket,
+                output_key_prefix=output_key_prefix,
+                diagnostics_bucket=diagnostics_bucket,
+                diagnostics_prefix=diagnostics_prefix,
+                timeout_seconds=timeout_seconds,
+                resource_limit=resource_limit,
+                s3_client=s3_client,
+                sleep=sleep,
+                err=err,
+                start_monotonic=start_monotonic,
+                monotonic=monotonic,
             )
-            # Nested-log location is one copy-paste away rather than three
-            # Always name the S3 prefix of the full output, because a "Killed"
-            # line can be past the inline cap.
-            full_log_hint = (
-                f"s3://{output_bucket}/{output_key_prefix}/"
-                if output_bucket
-                else "no --output-bucket configured; only the 24KB inline capture above is available"
-            )
-            if classification:
-                # The cause names the stage, the limit and the observed value. This
-                # module knows only its execution budget; `resource_limit` adds what
-                # the launcher knows.
-                declared_limit = f"executionTimeout={int(timeout_seconds)}s"
-                if resource_limit:
-                    declared_limit = f"{resource_limit}, {declared_limit}"
-                observed = (
-                    f"{elapsed_seconds:.0f}s elapsed"
-                    if classification == resource_kill.TIMEOUT
-                    else None
-                )
-                err.write(
-                    resource_kill.format_cause(
-                        classification=classification,
-                        stage=description,
-                        returncode=response_code,
-                        kill_line=kill_line,
-                        limit=declared_limit,
-                        observed=observed,
-                    )
-                    # Keep the tokens "SSM step", response_code=, instance= and
-                    # status=: log watchers and consumers' tests search for them.
-                    + f" — SSM step {description!r} terminal status={status} "
-                    f"response_code={response_code} instance={instance_id} — "
-                    f"full remote log: {full_log_hint}\n"
-                )
-            else:
-                err.write(
-                    f"ERROR: SSM step {description!r} terminal status={status} "
-                    f"response_code={response_code} instance={instance_id} — "
-                    f"full remote log: {full_log_hint}\n"
-                )
-            if remote_tail:
-                # Always the tail: SSM's own truncated copy keeps the head, so it
-                # lacks the part that describes the failure.
-                err.write(
-                    f"--- remote output tail ({REMOTE_TAIL_BYTES // 1024}KB per "
-                    f"stream, read from S3 before teardown) ---\n"
-                )
-                err.write(remote_tail)
-                if not remote_tail.endswith("\n"):
-                    err.write("\n")
-            if std_err:
-                err.write(
-                    f"--- stderr ({SSM_INLINE_OUTPUT_CAP_BYTES // 1024}KB cap; "
-                )
-                if output_bucket:
-                    err.write(
-                        f"full: s3://{output_bucket}/{output_key_prefix}/) ---\n"
-                    )
-                else:
-                    err.write("configure --output-bucket for full log) ---\n")
-                err.write(std_err)
-                if not std_err.endswith("\n"):
-                    err.write("\n")
-            err.flush()
-            if diagnostics_bucket and diagnostics_prefix:
-                exit_window_utc = datetime.now(timezone.utc).isoformat(
-                    timespec="seconds"
-                )
-                ok, detail = _ship_diagnostics(
-                    bucket=diagnostics_bucket,
-                    prefix=diagnostics_prefix,
-                    status=status,
-                    command_id=command_id,
-                    description=description,
-                    exit_window_utc=exit_window_utc,
-                    stdout_tail=_tail_bytes(std_out),
-                    stderr_tail=_tail_bytes(std_err),
-                    instance_id=instance_id,
-                    boto3_client=s3_client,
-                    stderr_stream=err,
-                    response_code=response_code,
-                    classification=classification,
-                    kill_line=kill_line,
-                    remote_tail=_tail_bytes(remote_tail),
-                )
-                if ok:
-                    err.write(
-                        f"    [ssm {description}] diagnostics → {detail}\n"
-                    )
-                    err.flush()
             return 1
         if status not in PENDING_STATUSES:
             # Unknown status — treat as a hard failure, log it.
