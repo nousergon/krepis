@@ -65,7 +65,6 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "DLPVerdict",
-    "DLPBlockError",
     "check_request",
     "redact_request",
     "scan_request",
@@ -776,16 +775,6 @@ def redact_request(payload: Dict[str, object], *, ignore: Callable[[_Path], bool
                 continue
             reason += " in a field that can't be changed"
         return DLPVerdict(found.verdict, reason, scan_ms, found.cache_ratio, tuple(sorted(redacted)))
-
-
-class DLPBlockError(RuntimeError):
-    """A DLP scan blocked this request — the request MUST NOT be forwarded."""
-
-    def __init__(self, verdict: DLPVerdict) -> None:
-        super().__init__(
-            f"DLP scan blocked outbound LLM request: {verdict.reason}"
-        )
-        self.verdict = verdict
 
 
 # ── preflight ────────────────────────────────────────────────────────────

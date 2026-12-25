@@ -215,7 +215,6 @@ _CAUSE_RE = re.compile(
 #: replace it. The private names are used by consumers' contract tests.
 _RESOURCE_KILL_RE = resource_kill.KILL_LINE_RE
 _OOM_RETURNCODES = resource_kill.OOM_RETURNCODES
-_TIMEOUT_RETURNCODES = resource_kill.TIMEOUT_RETURNCODES
 #: A killer never writes through the victim's own logging handler, so an
 #: INFO/DEBUG line is never a kill line, even with a kill token in it.
 _STRUCTURED_LOG_LINE_RE = resource_kill.STRUCTURED_LOG_LINE_RE

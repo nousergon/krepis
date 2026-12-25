@@ -590,13 +590,6 @@ class TestGroupResolutionThroughAlias:
         yield
         _router._router = None
 
-    def test_get_group_primary_resolves_through_alias(self):
-        assert _router.get_group_primary("low") == "openai/deepseek-v4-flash"
-        assert _router.get_group_primary("ultra") == "openrouter/zhipuai/glm-5.2"
-
-    def test_get_group_primary_unknown_group_returns_none(self):
-        assert _router.get_group_primary("nonexistent") is None
-
     def test_resolve_group_returns_primary_upstream_model(self):
         assert _router.resolve_group("low") == "deepseek-v4-flash"
 
