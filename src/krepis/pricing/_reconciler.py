@@ -132,20 +132,96 @@ def _fetch_json(url: str) -> Any:
         raise ReconcileError(f"could not load {url}: {exc}") from exc
 
 
+def _read_document(offline: str | None, url: str, source: str) -> Any:  # pyright: ignore[reportExplicitAny] — raw decoded JSON: its shape is whatever the source wrote, and the loaders below are the validators
+    """Return the decoded JSON document for *source*, from disk or over HTTPS.
+
+    An unreadable or undecodable file is a :exc:`ReconcileError` naming the
+    source, exactly as a failed fetch is: the caller must never see a
+    traceback from the offline path where the fetched one reports cleanly.
+    """
+    if not offline:
+        return _fetch_json(url)
+    try:
+        text = Path(offline).read_text()
+    except OSError as exc:
+        raise ReconcileError(f"could not load {source} from {offline}: {exc}") from exc
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise ReconcileError(
+            f"{source} document at {offline} is not valid JSON: {exc}"
+        ) from exc
+
+
 def load_litellm_prices(offline: str | None = None) -> dict:
-    """Return the litellm price database keyed by litellm model name."""
-    if offline:
-        return json.loads(Path(offline).read_text())
-    return _fetch_json(_LITELLM_URL)
+    """Return the litellm price database keyed by litellm model name.
+
+    The document must be a non-empty JSON object of objects (one price card per
+    litellm model name).  Anything else — an empty object, a list, a card that
+    is not an object — raises :exc:`ReconcileError`: reconciling against an
+    empty or malformed catalogue would report "no price differs" on no data.
+    """
+    source = "litellm"
+    document: Any = _read_document(offline, _LITELLM_URL, source)  # pyright: ignore[reportExplicitAny] — raw decoded JSON, validated by the isinstance checks below
+    if not isinstance(document, dict):
+        raise ReconcileError(
+            f"{source} price database must be a JSON object of price cards, "
+            f"got {type(document).__name__}"
+        )
+    doc: dict[str, object] = document  # pyright: ignore[reportUnknownVariableType] — json.loads gives untrusted keys; each value is checked next
+    if not doc:
+        raise ReconcileError(f"{source} price database is empty — no models to reconcile against")
+    not_objects = [key for key, card in doc.items() if not isinstance(card, dict)]
+    if not_objects:
+        raise ReconcileError(
+            f"{source} price database has non-object entries for "
+            f"{not_objects[:5]!r} — every model must map to a price card"
+        )
+    return doc
 
 
 def load_openrouter_models(offline: str | None = None) -> dict:
-    """Return OpenRouter's model catalogue keyed by model id (slug)."""
-    if offline:
-        doc = json.loads(Path(offline).read_text())
-    else:
-        doc = _fetch_json(_OPENROUTER_URL)
-    return {m["id"]: m for m in doc.get("data", []) if "id" in m}
+    """Return OpenRouter's model catalogue keyed by model id (slug).
+
+    The document must be a JSON object whose ``data`` is a non-empty list of
+    JSON objects, each carrying an ``id``.  Anything else — ``{"data": []}``, a
+    top-level list, an entry without ``id`` — raises :exc:`ReconcileError`
+    naming the source instead of yielding an empty catalogue.
+    """
+    source = "openrouter"
+    document: Any = _read_document(offline, _OPENROUTER_URL, source)  # pyright: ignore[reportExplicitAny] — raw decoded JSON, validated by the isinstance checks below
+    if not isinstance(document, dict):
+        raise ReconcileError(
+            f"{source} catalogue must be a JSON object with a 'data' list, "
+            f"got {type(document).__name__}"
+        )
+    doc: dict[str, object] = document  # pyright: ignore[reportUnknownVariableType] — json.loads gives untrusted keys; the 'data' value is checked next
+    raw = doc.get("data")
+    if not isinstance(raw, list):
+        raise ReconcileError(
+            f"{source} catalogue has no 'data' list (got {type(raw).__name__})"
+        )
+    entries: list[object] = raw  # pyright: ignore[reportUnknownVariableType] — json.loads gives an untyped list; each entry is checked below
+    if not entries:
+        raise ReconcileError(f"{source} catalogue 'data' is empty — no models to reconcile against")
+    models: list[dict[str, object]] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ReconcileError(
+                f"{source} catalogue entry at index {index} is not a JSON object "
+                f"(got {type(entry).__name__})"
+            )
+        model: dict[str, object] = dict(entry)  # pyright: ignore[reportUnknownArgumentType] — untrusted keys from json.loads; 'id' is checked next
+        if not model.get("id"):
+            raise ReconcileError(
+                f"{source} catalogue entry at index {index} has no 'id' — "
+                "models are keyed by slug"
+            )
+        models.append(model)
+    catalogue: dict[str, dict[str, object]] = {}
+    for model in models:
+        catalogue[str(model["id"])] = model
+    return catalogue
 
 
 # ── normalisation helpers ───────────────────────────────────────────────────
