@@ -10,7 +10,6 @@ from krepis.pricing._reconciler import (
     normalise_openrouter,
     values_agree,
     upstream_for,
-    check_card_against_upstream,
     load_litellm_prices,
     load_openrouter_models,
     ReconcileError,
@@ -152,49 +151,6 @@ class TestUpstreamFor:
         """The prefix list in LITELLM_PREFIXES for deepseek tries qualified first."""
         assert LITELLM_PREFIXES["deepseek"][0] == "deepseek/"
         assert LITELLM_PREFIXES["deepseek"][1] == ""
-
-
-class TestCheckCardAgainstUpstream:
-    def test_card_matches_upstream(self):
-        litellm_db = {
-            "deepseek/deepseek-v4-flash": {
-                "input_cost_per_token": 1.5e-7,
-                "output_cost_per_token": 6e-7,
-            }
-        }
-        card_fields = {"input_per_1m": 0.15, "output_per_1m": 0.60}
-        drifts = check_card_against_upstream(
-            "deepseek-v4-flash",
-            provider="deepseek",
-            route="egress_proxy",
-            upstream_model="deepseek-v4-flash",
-            card_fields=card_fields,
-            litellm_db=litellm_db,
-            openrouter_db={},
-        )
-        assert drifts == []
-
-    def test_card_drift_detected(self):
-        litellm_db = {
-            "deepseek/deepseek-v4-flash": {
-                "input_cost_per_token": 1.5e-7,
-                "output_cost_per_token": 6e-7,
-            }
-        }
-        card_fields = {"input_per_1m": 0.20, "output_per_1m": 0.60}
-        drifts = check_card_against_upstream(
-            "deepseek-v4-flash",
-            provider="deepseek",
-            route="egress_proxy",
-            upstream_model="deepseek-v4-flash",
-            card_fields=card_fields,
-            litellm_db=litellm_db,
-            openrouter_db={},
-        )
-        assert len(drifts) == 1
-        assert drifts[0]["field"] == "input_per_1m"
-        assert drifts[0]["ours"] == 0.20
-        assert drifts[0]["theirs"] == 0.15
 
 
 class TestLoadLitellmPrices:

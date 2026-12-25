@@ -550,6 +550,18 @@ class TestFlushCostOnExit:
 
         assert handler({}, None) == {"status": "OK"}
 
+    def test_a_flush_that_raises_does_not_reach_the_caller(self, monkeypatch, caplog):
+        _, sink = self._configured(monkeypatch)
+        monkeypatch.setattr(sink, "flush", lambda: 1 / 0)
+
+        @flush_cost_on_exit
+        def handler(event, context):
+            return {"status": "OK"}
+
+        assert handler({}, None) == {"status": "OK"}
+        assert "flush on handler exit failed" in caplog.text
+        reset_default_sink_for_tests()
+
     def test_preserves_the_wrapped_function_identity(self):
         @flush_cost_on_exit
         def handler(event, context):

@@ -59,7 +59,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, cast
 
@@ -70,8 +70,6 @@ from krepis._s3_sink import (
     MAX_RETAINED_MULTIPLE,
     BufferedS3Sink,
     Group,
-    P,
-    R,
     Record,
     S3Client,
     partition_date,
@@ -87,7 +85,6 @@ __all__ = [
     "TraceSinkConfigError",
     "default_trace_sink_from_env",
     "flush_default_trace_sink",
-    "flush_traces_on_exit",
     "reset_default_trace_sink_for_tests",
     "BUCKET_ENV_VAR",
     "PREFIX_ENV_VAR",
@@ -488,13 +485,6 @@ def flush_default_trace_sink() -> int:
     sink is configured; never raises.
     """
     return _DEFAULT.flush()
-
-
-def flush_traces_on_exit(func: Callable[P, R]) -> Callable[P, R]:
-    """Decorator: flush the process-default trace sink when ``func`` returns,
-    including on the exception path. The Lambda-handler form of
-    :func:`flush_default_trace_sink`; never raises."""
-    return _DEFAULT.flush_on_exit(func)
 
 
 def reset_default_trace_sink_for_tests() -> None:
