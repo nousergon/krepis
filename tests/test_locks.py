@@ -47,7 +47,7 @@ def fake_s3():
     to drive end-to-end without botocore stubber boilerplate.
     """
 
-    state: dict = {"body": None}
+    state: dict = {"body": None, "etag": None, "put_count": 0}
 
     client = MagicMock()
 
@@ -58,8 +58,12 @@ def fake_s3():
                 "ResponseMetadata": {"HTTPStatusCode": 412},
             }
             raise ClientError(err_response, "PutObject")
+        state["put_count"] += 1
+        # A fresh ETag per object version, as S3 does: the second
+        # writer's object must not match the first writer's ETag.
+        state["etag"] = f'"etag-{state["put_count"]}"'
         state["body"] = Body
-        return {"ETag": '"fake-etag"'}
+        return {"ETag": state["etag"]}
 
     def _get_object(Bucket, Key, **kwargs):
         if state["body"] is None:
@@ -76,7 +80,21 @@ def fake_s3():
         return {"Body": body}
 
     def _delete_object(Bucket, Key, **kwargs):
+        if_match = kwargs.get("IfMatch")
+        if if_match is not None and state["body"] is not None and if_match != state["etag"]:
+            err_response = {
+                "Error": {"Code": "PreconditionFailed", "Message": "..."},
+                "ResponseMetadata": {"HTTPStatusCode": 412},
+            }
+            raise ClientError(err_response, "DeleteObject")
+        if if_match is not None and state["body"] is None:
+            err_response = {
+                "Error": {"Code": "NoSuchKey", "Message": "..."},
+                "ResponseMetadata": {"HTTPStatusCode": 404},
+            }
+            raise ClientError(err_response, "DeleteObject")
         state["body"] = None
+        state["etag"] = None
         return {}
 
     client.put_object.side_effect = _put_object
@@ -133,7 +151,7 @@ class TestAcquireHappyPath:
         ):
             pass
         fake_s3.delete_object.assert_called_once_with(
-            Bucket=DEFAULT_BUCKET, Key=DEFAULT_LOCK_KEY
+            Bucket=DEFAULT_BUCKET, Key=DEFAULT_LOCK_KEY, IfMatch='"etag-1"'
         )
 
     def test_release_on_exception_in_block(self, fake_s3, frozen_time):
@@ -145,8 +163,111 @@ class TestAcquireHappyPath:
         # The lock MUST be released even when the inner block raised —
         # otherwise the lock leaks until S3 lifecycle purges it.
         fake_s3.delete_object.assert_called_once_with(
-            Bucket=DEFAULT_BUCKET, Key=DEFAULT_LOCK_KEY
+            Bucket=DEFAULT_BUCKET, Key=DEFAULT_LOCK_KEY, IfMatch='"etag-1"'
         )
+
+
+# ── Conditional release (ETag ownership) ─────────────────────────────────
+
+
+class TestConditionalRelease:
+    def test_the_holder_releases_its_own_lock_by_etag(
+        self, fake_s3, frozen_time
+    ):
+        """Acquire keeps the ETag ``put_object`` returned, and release
+        deletes with ``IfMatch`` set to exactly that value."""
+        with universe_writer_lock(
+            writer_id="owner", s3_client=fake_s3
+        ):
+            acquired_etag = fake_s3._state["etag"]
+            assert fake_s3._state["body"] is not None
+
+        release_call = fake_s3.delete_object.call_args
+        assert acquired_etag == '"etag-1"'
+        assert release_call.kwargs["IfMatch"] == acquired_etag
+        assert release_call.kwargs["Bucket"] == DEFAULT_BUCKET
+        assert release_call.kwargs["Key"] == DEFAULT_LOCK_KEY
+        # The delete went through: the lock object is gone.
+        assert fake_s3._state["body"] is None
+
+    def test_a_writer_past_its_ttl_does_not_release_the_next_writers_lock(
+        self, fake_s3, monkeypatch, caplog
+    ):
+        """A writer that outlives its TTL must not delete the lock a
+        newer writer now holds: its stale ``IfMatch`` raises
+        ``PreconditionFailed`` and the newer lock object remains."""
+        import logging
+
+        # Stub delete calls, so the "does not delete" assertion is exact.
+        fake_s3.delete_object.reset_mock()
+
+        def enter(writer_id: str, ttl_seconds: int = 3600):
+            # Drive the generator directly so a writer can stay "alive"
+            # across another writer's whole lock lifetime.
+            cm = universe_writer_lock(
+                writer_id=writer_id, ttl_seconds=ttl_seconds, s3_client=fake_s3
+            )
+            cm.__enter__()  # noqa: PLC2801 - driven on purpose, see above
+            return cm
+
+        # Writer A acquires at t=1000 with a short TTL, then hangs.
+        monkeypatch.setattr(locks, "_now_epoch", lambda: 1_000)
+        writer_a = enter("writer-a", ttl_seconds=10)
+        a_etag = fake_s3._state["etag"]
+
+        # Time runs past A's TTL. Writer B overrides A's stale lock and
+        # is the live holder when A finally exits.
+        monkeypatch.setattr(locks, "_now_epoch", lambda: 5_000)
+        writer_b = enter("writer-b")
+        b_body = fake_s3._state["body"]
+        b_etag = fake_s3._state["etag"]
+        assert b_etag != a_etag
+        fake_s3.delete_object.reset_mock()
+
+        with caplog.at_level(logging.WARNING, logger="krepis.locks"):
+            writer_a.__exit__(None, None, None)
+
+        # A's release was refused on its stale ETag: 412, and B's lock
+        # object is untouched.
+        fake_s3.delete_object.assert_called_once_with(
+            Bucket=DEFAULT_BUCKET, Key=DEFAULT_LOCK_KEY, IfMatch=a_etag
+        )
+        assert fake_s3._state["body"] == b_body
+        assert fake_s3._state["etag"] == b_etag
+        assert json.loads(b_body.decode("utf-8"))["writer_id"] == "writer-b"
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("no longer this writer's" in m for m in messages), messages
+
+        # B's own release, by its own ETag, still works.
+        writer_b.__exit__(None, None, None)
+        assert fake_s3._state["body"] is None
+
+    def test_takeover_records_the_new_etag(self, fake_s3, monkeypatch):
+        """The soft-TTL takeover path records the ETag of the lock it
+        rewrote, and releases with that one."""
+        stale = LockHolder(
+            writer_id="dead-process",
+            started_at="2026-05-27T00:00:00Z",
+            ttl_epoch=1_000_000_000,
+            hostname="dead-host",
+            pid=123,
+        )
+        fake_s3._state["body"] = stale.to_json().encode("utf-8")
+        fake_s3._state["etag"] = '"stale-etag"'
+
+        monkeypatch.setattr(locks, "_now_epoch", lambda: 2_000_000_000)
+        monkeypatch.setattr(
+            locks, "_now_iso", lambda: "2033-01-01T00:00:00Z"
+        )
+
+        with universe_writer_lock(
+            writer_id="recoverer", s3_client=fake_s3
+        ):
+            takeover_etag = fake_s3._state["etag"]
+            assert takeover_etag != '"stale-etag"'
+
+        assert fake_s3.delete_object.call_args.kwargs["IfMatch"] == takeover_etag
+        assert fake_s3._state["body"] is None
 
 
 # ── Contention path ──────────────────────────────────────────────────────
