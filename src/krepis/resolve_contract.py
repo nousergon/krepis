@@ -1,41 +1,16 @@
-"""The resolve contract, as a model — ``resolve_schema.json`` is generated from it.
+"""The answer of the router's ``resolve`` command, as a model.
 
-``model-router-policy.md`` R17 requires the router's answer to "how do I call
-group X" to be a **versioned, schema'd contract, with the schema stored next to
-the producer**. That schema existed, and it was hand-written: a JSON file
-maintained in parallel with the dicts
-:func:`krepis.router.resolve_group_structured` and
-:func:`krepis.router.resolve_model_structured` actually build.
+``resolve_schema.json`` is generated from this module by
+``scripts/gen_resolve_schema.py``; do not edit it by hand. A test fails when the two
+differ. Class docstrings and field descriptions are part of the schema, so a change to
+them needs a new render.
 
-That is the same shape R6/R6a forbids one layer down. Two hand-synchronised
-descriptions of one fact drift, and the drift is invisible until a consumer
-fails validation on a field the producer has been emitting for weeks — or
-worse, passes validation against a schema that no longer describes the wire.
-It had already happened: the committed ``exec_context`` enum listed
-``laptop``/``ec2``/``lambda`` while :data:`krepis.router.EXEC_CONTEXTS` had
-carried ``ci`` since ``alpha-engine-config-I7853``, so a resolution performed
-from a GitHub Actions runner — a supported, declared context — did not
-validate against the contract it satisfies.
+Consumers in other repositories read this contract. To rename a field, add the new one
+as optional, emit both for one release, move the consumers, then remove the old one and
+raise :data:`krepis.router.RESOLVE_SCHEMA_VERSION`.
 
-So the schema is no longer authored. It is **rendered from this module** by
-``scripts/gen_resolve_schema.py`` and committed, and
-``tests/test_resolve_contract_schema.py`` fails the pull request whose
-committed bytes differ from a fresh render. The vocabulary (execution
-contexts, wire formats) is imported from :mod:`krepis.router` rather than
-restated here, so adding a context is one edit plus a regeneration, and
-forgetting the regeneration is a red check rather than a silent divergence.
-
-Evolution stays additive-then-remove (R19): add the new field as optional,
-emit both names for one release, migrate consumers, then remove the old field
-and raise :data:`krepis.router.RESOLVE_SCHEMA_VERSION`. Never a same-commit
-rename — that has broken every consumer twice already
-(``alpha-engine-config-I4453``, and the ``resolve-group`` → ``resolve`` CLI
-rename before it).
-
-This module deliberately does NOT validate at resolve time. It describes the
-contract; the producer builds plain dicts, because a consumer parsing JSON off
-a CLI gets a dict and the thing under test must be the dict that crosses the
-boundary, not an object that happens to serialise to one.
+Nothing is validated at resolve time: the router builds plain dicts, and the tests check
+those dicts against the schema.
 """
 
 from __future__ import annotations
@@ -58,25 +33,21 @@ __all__ = [
     "resolve_json_schema",
 ]
 
-#: ``$id`` of the generated schema. Carries the contract version, so a
-#: consumer pinning a schema by URL pins a version rather than "latest".
+#: ``$id`` of the schema. It has the version, so that a consumer can pin one.
 SCHEMA_ID = (
     f"https://nousergon.dev/schemas/krepis-router-resolve-v{RESOLVE_SCHEMA_VERSION}.json"
 )
 
-#: Routes a resolution may name. Not derived from a router constant because
-#: there is no single one: the router carries no route-keyed table (endpoints
-#: are registry-owned, alpha-engine-config-I6186), and the registry's own
-#: ``route`` field is the authority.
+#: Routes that a resolution can name. The registry's ``route`` field decides.
 ResolveRoute = Literal["litellm_proxy", "egress_proxy", "openrouter", "direct"]
 RESOLVE_ROUTES: Tuple[ResolveRoute, ...] = get_args(ResolveRoute)
 
-#: What KIND of name ``model``/``deployment_id`` carries.
+#: What kind of name ``model`` and ``deployment_id`` carry.
 WireAddressing = Literal["group", "capability_group", "deployment"]
 WIRE_ADDRESSING: Tuple[WireAddressing, ...] = get_args(WireAddressing)
 
-#: Which credential the caller must present. Mirrors the
-#: ``auth_token_type`` -> secret-name table in :mod:`krepis.router`.
+#: Which credential the caller must present. Keep in step with the table of secret
+#: names in :mod:`krepis.router`.
 AuthTokenType = Literal[
     "placeholder",
     "openrouter_key",
@@ -137,19 +108,14 @@ class ResolveContract(BaseModel):
     """The routing decision returned by ``krepis.router.resolve_group_structured()``
     and printed by ``python3 -m krepis.router resolve <group> --json``.
 
-    This is a CROSS-REPO CONTRACT: consumers live in alpha-engine-config (groom
-    driver, groom_run.sh, disposition audit, reviewed-merge sweep) and
-    claude-code-config (the clauder wrapper). Evolve it ADDITIVELY -- emit a new
+    This is a CROSS-REPO CONTRACT: consumers live in other repositories.
+    Evolve it ADDITIVELY -- emit a new
     field alongside the old for one release, migrate consumers, then remove. A
-    same-commit rename has broken every consumer twice
-    (alpha-engine-config-I4453, and the resolve-group->resolve CLI rename before
-    it).
+    same-commit rename has broken every consumer twice.
     """
 
-    # `extra="allow"` on purpose: the deprecated compatibility aliases and any
-    # field a newer producer emits must not fail a consumer validating with an
-    # older copy of this contract. Additive-then-remove is unimplementable
-    # against a closed schema.
+    # Open on purpose: a consumer with an older copy must accept fields that a newer
+    # producer adds.
     model_config = ConfigDict(
         extra="allow",
         json_schema_extra={
@@ -172,8 +138,7 @@ class ResolveContract(BaseModel):
             "from resolve_group_structured() this is a MODEL GROUP -- the bare "
             "group name, or '{group}-cap-{sorted capabilities}' when the caller "
             "declared `requires` -- because a fallback chain is declared on a "
-            "group and addressing a concrete deployment silently opts out of it "
-            "(alpha-engine-config-I10399, reversing config-I6727). From "
+            "group and addressing a concrete deployment silently opts out of it. From "
             "resolve_model_structured() it is the registry entry id, which is a "
             "deliberate pin with no chain. Otherwise the concrete registry model "
             "string."
@@ -226,7 +191,7 @@ class ResolveContract(BaseModel):
             "'capability_group' are names LiteLLM applies a fallback chain to; "
             "'deployment' addresses one concrete entry and has no chain. A "
             "consumer or auditor can tell the two apart without pattern-matching "
-            "the string (alpha-engine-config-I10399). Absent from producers "
+            "the string. Absent from producers "
             "older than that fix."
         ),
     )
@@ -333,7 +298,7 @@ class ResolveContract(BaseModel):
         default=None,
         description=(
             "Registry entries skipped during resolution, with the reason. "
-            "R12/R29: a consumer that discards this cannot tell a fallback from a "
+            "A consumer that discards this cannot tell a fallback from a "
             "primary, and a resolution that dropped the group's declared primary "
             "logs identically to one that did not. Reasons distinguish 'not "
             "reachable from execution context X', 'no <wire>-wire endpoint "
@@ -344,8 +309,8 @@ class ResolveContract(BaseModel):
     exec_context: Optional[Literal[EXEC_CONTEXTS]] = Field(  # type: ignore[valid-type]
         default=None,
         description=(
-            "The execution context this resolution was performed for "
-            "(model-router-policy R29). DECLARED by the caller, never inferred by "
+            "The execution context this resolution was performed for. "
+            "DECLARED by the caller, never inferred by "
             "the resolver. Entries the registry does not mark reachable_from this "
             "context are filtered out and recorded in skipped_entries. Added at "
             "schema_version 2 as an additive field; consumers predating it ignore "
@@ -373,10 +338,8 @@ def resolve_json_schema() -> JsonSchemaValue:
 
 
 def render_resolve_schema() -> str:
-    """The exact bytes ``resolve_schema.json`` must contain.
+    """Return the exact text of ``resolve_schema.json``.
 
-    One function so the generator script and the drift test cannot disagree
-    about formatting — a byte-identity test comparing two different renderers
-    tests the renderers, not the schema.
+    The generator script and the test both call it, so that they format alike.
     """
     return json.dumps(resolve_json_schema(), indent=2) + "\n"

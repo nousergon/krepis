@@ -1,20 +1,14 @@
 """``krepis[flow_doctor]`` must never pull the ``anthropic`` distribution.
 
-alpha-engine-config-I7722: the extra previously read
-``flow-doctor[diagnosis,s3]>=0.8.1,<0.14``. ``flow-doctor[diagnosis]``
-resolved to ``anthropic>=0.40``, so every ``krepis[flow_doctor]`` consumer
-installed the Anthropic SDK transitively — including ``crucible-executor``,
-which had deliberately removed direct LLM exposure as a guardrail
-("executor should not have any llm exposure") five months earlier. Nothing
-detected the reintroduction for ~3 months.
+``flow-doctor[diagnosis]`` requires the Anthropic SDK, so an extra that names
+it would install the SDK in every ``krepis[flow_doctor]`` consumer, including
+those that must not be able to call a model.
 
 ``krepis.logging`` (the only consumer of this extra inside krepis) touches
-exactly two names off the bare ``flow_doctor`` package root —
+exactly two names off the bare ``flow_doctor`` package root,
 ``flow_doctor.FlowDoctor.from_config()`` and
-``flow_doctor.FlowDoctorHandler(...)`` — both base-package exports needing
-no extra. Both tests below read the *live* ``pyproject.toml`` declaration
-rather than a hardcoded copy of it, so a future hand-edit that reintroduces
-a forcing extra is caught here without this file also needing an edit.
+``flow_doctor.FlowDoctorHandler(...)``, and neither needs an extra. Both tests
+below read the *live* ``pyproject.toml`` declaration rather than a copy of it.
 """
 
 from __future__ import annotations
@@ -34,11 +28,7 @@ _PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
 def _flow_doctor_extra_requirement() -> str:
     """Return the literal requirement string(s) declared for the
-    ``flow_doctor`` optional-dependency extra in ``pyproject.toml``.
-
-    Regex, not tomllib — matches the stdlib-free convention already used by
-    ``tests/test_version_pin.py`` for reading this same file.
-    """
+    ``flow_doctor`` optional-dependency extra in ``pyproject.toml``."""
     text = _PYPROJECT.read_text()
     match = re.search(
         r'^flow_doctor\s*=\s*\[\s*"([^"]+)"\s*\]', text, re.MULTILINE
@@ -68,7 +58,7 @@ def test_flow_doctor_extra_declaration_names_no_forcing_sub_extra():
         f"consumer. krepis.logging only needs the bare flow_doctor package "
         f"root; a diagnosis/storage transport is a consumer's own choice "
         f"via their own flow-doctor.yaml, declared in the consumer's own "
-        f"requirements, not here (alpha-engine-config-I7722)."
+        f"requirements, not here."
     )
 
 
@@ -130,10 +120,10 @@ def test_flow_doctor_extra_resolves_without_anthropic():
         assert "anthropic" not in resolved_names, (
             f"krepis[flow_doctor] resolved to include the anthropic "
             f"distribution — full resolved set: {resolved_names}. This is "
-            f"exactly the alpha-engine-config-I7722 regression: a "
+            f"exactly the regression this test guards against: a "
             f"transitive extra silently forcing the Anthropic SDK onto "
             f"every krepis[flow_doctor] consumer, including repos "
-            f"(crucible-executor) that deliberately carry zero LLM "
+            f"that deliberately carry zero LLM "
             f"exposure as a guardrail."
         )
     finally:

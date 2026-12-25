@@ -68,11 +68,11 @@ def connection():
         # One database for every pytest worker: a test waits here until the one before it has closed.
         conn.cursor().execute("SELECT pg_advisory_lock(1)")
         conn.cursor().execute("""
-            DROP SCHEMA IF EXISTS usage CASCADE; DROP TABLE IF EXISTS "LiteLLM_SpendLogs"; CREATE SCHEMA usage;
+            DROP SCHEMA IF EXISTS usage CASCADE; DROP SCHEMA IF EXISTS console CASCADE; DROP TABLE IF EXISTS "LiteLLM_SpendLogs"; CREATE SCHEMA usage;
             SET timezone = 'Asia/Tokyo';
             CREATE TABLE "LiteLLM_SpendLogs" (request_id text, model text, "startTime" timestamp, "endTime" timestamp,
                 status text, prompt_tokens int, completion_tokens int, spend double precision, metadata jsonb,
-                request_tags jsonb, cache_hit text);
+                request_tags jsonb, cache_hit text, custom_llm_provider text);
             CREATE TABLE usage.traces (call_id text, trace_id text, span_id text, started_at timestamptz,
                 duration_ms double precision, callsite text, request_model text, response_model text, status text,
                 tokens_in bigint, tokens_out bigint, tokens_cached bigint, cost_usd_estimate double precision,
@@ -85,11 +85,11 @@ MIDDAY = START + timedelta(hours=5)
 
 
 def router(conn, request_id, *, at=MIDDAY, status="success", tokens=100, out=10, spend=0.5, caller=None, tags=(),
-           cache_hit="", model="model-a", **metadata):
+           cache_hit="", model="model-a", provider="openai", **metadata):
     at = at.replace(tzinfo=None)
-    conn.cursor().execute('INSERT INTO "LiteLLM_SpendLogs" VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', (
+    conn.cursor().execute('INSERT INTO "LiteLLM_SpendLogs" VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)', (
         request_id, model, at, at + timedelta(seconds=2), status, tokens, out, spend,
-        json.dumps({"spend_logs_metadata": caller, **metadata}), json.dumps(list(tags)), cache_hit))
+        json.dumps({"spend_logs_metadata": caller, **metadata}), json.dumps(list(tags)), cache_hit, provider))
 
 
 def trace(conn, span, *, status="success", cost=0.25, edge=None, at=MIDDAY, usage=None, tokens=40, provider="example"):
@@ -211,7 +211,7 @@ def test_a_call_on_two_sides_of_a_boundary_is_counted_once_whenever_its_router_r
     arrives()
     rows, error = run(connection, settings)
     assert (error, counted(rows)) == (None, {day: 1})
-    connection.cursor().execute("DROP TABLE usage.calls_day; DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'straddle'")
+    connection.cursor().execute("DROP TABLE usage.calls_day CASCADE; DELETE FROM \"LiteLLM_SpendLogs\" WHERE request_id = 'straddle'")
 
     rows, error = run(connection, settings)
     assert (error, counted(rows)) == (f"usage unknown for {traced_on}: no complete record from router", {})
@@ -645,6 +645,56 @@ def test_a_router_call_without_a_call_site_is_named_by_its_key(connection, setti
         "drafts": 1, "batch": 2, "reviews": 1, "unattributed": 1}
 
 
+def test_a_console_login_that_reads_only_its_schema_sees_each_apps_calls(connection, settings):
+    """A call site shared by two apps is split by their keys; without a key the configured category names the app."""
+    history(connection)
+    router(connection, "a", tags=["callsite:review.pr"], user_api_key_alias="app-a", spend=1)
+    router(connection, "b", tags=["callsite:review.pr"], user_api_key_alias="app-b", spend=2, status="failure")
+    router(connection, "c", tags=["callsite:review.pr"], spend=4)
+    router(connection, "d", tags=["callsite:other"], user_api_key_alias="ALL", spend=8)
+    trace(connection, "e", cost=16)
+    cursor = connection.cursor()
+    cursor.execute("DROP ROLE IF EXISTS usage_console_read; CREATE ROLE usage_console_read; CREATE SCHEMA console;"
+                   "GRANT USAGE ON SCHEMA console TO usage_console_read;"
+                   "ALTER DEFAULT PRIVILEGES IN SCHEMA console GRANT SELECT ON TABLES TO usage_console_read")
+    connection.commit()
+    for _ in range(2):  # A second run replaces the view and keeps the grant.
+        assert run(connection, settings)[1] is None
+    connection.commit()
+    cursor.execute("SET ROLE usage_console_read")
+    cursor.execute("SELECT app, category, calls, calls_failed, spend_usd FROM console.calls_day "
+                   "WHERE day = %s AND category NOT IN ('ALL', 'beat') ORDER BY spend_usd", (DAY,))
+    seen = cursor.fetchall()
+    with pytest.raises(Exception, match="permission denied"):
+        cursor.execute("SELECT 1 FROM usage.calls_day")
+    connection.rollback()
+    cursor.execute("RESET ROLE; DROP OWNED BY usage_console_read; DROP ROLE usage_console_read")
+    connection.commit()
+    assert seen == [("app-a", "reviews", 1, 0, 1), ("app-b", "reviews", 1, 1, 2), ("reviews", "reviews", 1, 0, 4),
+                    ("unknown", "other", 1, 0, 8), ("drafts", "drafts", 1, 0, 16)]
+
+
+def test_a_table_stored_before_apps_keeps_its_days_and_gains_them(connection, settings):
+    history(connection)
+    router(connection, "a", user_api_key_alias="batch")
+    stored, _ = run(connection, settings)
+    connection.cursor().execute("DROP SCHEMA console CASCADE; ALTER TABLE usage.calls_day DROP app, "
+                                "ADD PRIMARY KEY (day, source, category, model)")
+    connection.commit()
+    rows, error = run(connection, settings, now=NOW + timedelta(days=1))
+    recomputed, kept = str(DAY), str(DAY - timedelta(days=2))
+    assert (error, day_rows(rows)) == (None, day_rows(stored))
+    assert rows[recomputed, "router", "batch", "model-a"]["app"] == "batch"
+    apps = {key[1:3]: row["app"] for key, row in rows.items() if key[0] == kept}
+    assert apps == {("ALL", "ALL"): "ALL", ("router", "ALL"): "ALL", ("trace", "ALL"): "ALL",
+                    ("router", "beat"): "unknown", ("trace", "beat"): "unknown"}
+
+
+def test_a_view_in_place_of_a_table_is_refused(settings):
+    with pytest.raises(ValueError, match="console_schema must not be the schema of the tables"):
+        DailySettings.model_validate({**settings.daily.model_dump(), "console_schema": "usage"})
+
+
 def test_days_skipped_by_a_manual_run_are_still_filled(connection, settings):
     history(connection)
     run(connection, settings)
@@ -659,6 +709,15 @@ def test_empty_and_literal_unknown_models_share_a_row(connection, settings):
     for name, model in {"a": "", "b": "unknown"}.items():
         router(connection, name, model=model)
     assert run(connection, settings)[0][str(DAY), "router", "unattributed", "unknown"]["calls"] == 2
+
+
+def test_a_codex_session_is_not_counted_again_for_each_call_it_makes_through_the_router(connection, settings):
+    history(connection)
+    trace(connection, "session")
+    for number in range(3):
+        router(connection, f"turn-{number}", model="gpt-6-astra", tokens=0, out=0, spend=0, provider="chatgpt")
+    rows, error = run(connection, settings)
+    assert (calls(rows), total(rows)["calls_unpriced"], error) == (1, 0, None)
 
 
 def test_incomplete_trace_usage_is_unknown_not_zero(connection, settings):

@@ -1,27 +1,16 @@
 #!/usr/bin/env python3
-"""Total non-delivery is loud (alpha-engine-config-I9209).
+"""Total non-delivery is loud.
 
-WHAT WENT WRONG
----------------
-On 2026-08-29 both laptop identities were IAM-denied on `sns:Publish`, on
-`events:PutEvents` for the `nousergon-alerts` bus, AND on `s3:PutObject` for
-the `overseer/intake-fallback/` drop zone the primary falls back to. Every
-surface an alert could reach was shut, `publish` returned a result nobody
-read, and the `router-canary` paged hourly for 119 runs about the `ultra`
-class sitting under its prompt-cache floor (alpha-engine-config-I9314) into a
-channel that could not deliver.
+When every surface an alert can reach refuses it, a returned result that nobody
+reads is the same as silence. These tests pin:
 
-WHAT THESE TESTS PIN
---------------------
-1. Total failure RAISES — the caller cannot continue as if it had paged.
-2. PARTIAL failure does not. One channel delivering is the designed behaviour
-   and turning it into an exception would page-storm every transient Telegram
-   blip. This is the test that keeps the fix from over-reaching.
+1. Total failure RAISES, so the caller cannot continue as if it had paged.
+2. PARTIAL failure does not. One channel delivering is the designed behaviour,
+   and an exception for it would page on every short Telegram outage.
 3. The stable marker `NOUSERGON_ALERT_TOTAL_DELIVERY_FAILURE` is in the
-   message, at ERROR level, so a log-scraper can find it and a WARNING filter
-   cannot hide it.
-4. The opt-out exists and works, because a swallow that cannot be expressed at
-   the call site gets expressed as a bare `except` somewhere worse.
+   message, at ERROR level, so a log search can find it.
+4. The opt-out exists and works; without it a caller would write a bare
+   `except`.
 """
 
 from __future__ import annotations
@@ -50,7 +39,7 @@ def _stub_transports(monkeypatch, *, sns_ok: bool, telegram_ok: bool, event_ok: 
     monkeypatch.setattr(alerts, "_fetch_takedown_list", lambda bucket: None)
     monkeypatch.setattr(
         alerts, "_resolve_sns_topic_arn",
-        lambda explicit: "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts",
+        lambda explicit: "arn:aws:sns:us-east-1:123456789012:alpha-engine-alerts",
     )
     monkeypatch.setattr(
         alerts, "_publish_sns",
@@ -85,8 +74,8 @@ def test_one_human_channel_surviving_does_not_raise(monkeypatch):
 def test_the_overseer_event_alone_is_enough_not_to_raise(monkeypatch):
     """Both human channels down but the machine intake got it.
 
-    The Overseer response plane is a real reader, so this is not silence —
-    it is a degraded delivery, and degrading is not the failure this raises on.
+    The event has a real reader, so this is a degraded delivery and not the
+    silence that raises.
     """
     _stub_transports(monkeypatch, sns_ok=False, telegram_ok=False, event_ok=True)
     result = alerts.publish("machine-only", severity="error", source="unit-test")

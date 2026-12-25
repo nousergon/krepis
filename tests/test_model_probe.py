@@ -14,8 +14,9 @@ THINKING = {"wire": "openai", "default": "high", "levels": ["low", "medium", "hi
             "source": "https://example.invalid/thinking"}
 
 
-def _result(text, reasoning=0, level="medium"):
-    usage = SimpleNamespace(output_tokens=40, reasoning_tokens=reasoning)
+def _result(text, output_tokens=3, reasoning=0, level="medium"):
+    # A short reply with no reasoning must not satisfy the hidden-thinking heuristic.
+    usage = SimpleNamespace(output_tokens=output_tokens, reasoning_tokens=reasoning)
     return SimpleNamespace(text=text, model="served", usage=usage, thinking_level=level)
 
 
@@ -94,23 +95,130 @@ def test_a_call_that_raises_names_its_exception_class_not_its_message(monkeypatc
 
 def test_declared_thinking_never_reported_is_not_observed_not_failed(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
-    client = FakeClient([_result("391"), _result("391")])
+    client = FakeClient([_result("391"), _result("391"), _result("401")])
     got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
     assert (got.status, got.thinking) == ("ok", "not_observed")
+    assert len(client.calls) == 3
 
 
-def test_undeclared_model_is_called_once(monkeypatch):
-    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
-    client = FakeClient([_result("391", level="default")])
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered-only", "streaming"])
+@pytest.mark.parametrize("follow", [
+    pytest.param(_result("401", output_tokens=3, reasoning=300), id="reasoning-tokens"),
+    pytest.param(_result("401", output_tokens=500), id="long-output"),
+    pytest.param(_result("401"), id="short-output"),
+    pytest.param(_result("12"), id="wrong-answer"),
+    pytest.param(_result(""), id="empty-answer"),
+    pytest.param(TimeoutError("private provider text about sk-abcdef"), id="timeout"),
+])
+def test_a_model_that_answers_an_easy_question_without_thinking_is_reported_every_day(
+        monkeypatch, streaming, follow):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING, streaming), {}))
+    graded_calls = 2 if streaming else 1
+    # Graded replies with no thinking, then the one follow-up.
+    client = FakeClient([_result("391", output_tokens=3)] * graded_calls + [follow])
     got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
-    assert got.status == "ok" and got.thinking == "not_declared" and len(client.calls) == 1
+
+    assert len(client.calls) == graded_calls + 1, "exactly one extra call after the quiet graded ones"
+    extra = client.calls[-1]
+    assert extra["system"] == mp.STEPS_SYSTEM and extra["user_content"] == mp.STEPS_USER
+    assert extra["stream"] is False and extra["max_tokens"] == 8192 and extra["cache_system"] is False
+    assert extra is not client.calls[0] and extra["system"] != mp.PROMPT_SYSTEM
+
+    assert (got.status, got.reason) == ("ok", None)
+    steps = got.calls[-1]
+    assert len(got.calls) == graded_calls + 1
+    assert steps["question"] == "steps"
+    assert isinstance(steps["elapsed_ms"], int) and steps["elapsed_ms"] >= 0
+    if isinstance(follow, TimeoutError):
+        assert steps["detail"] == "steps: call_timeout"
+        assert "private provider text" not in str(got.calls) and "private provider text" not in got.detail
+        assert got.thinking == "not_observed"
+    else:
+        assert steps["output_tokens"] == follow.usage.output_tokens
+        assert steps["reasoning_tokens"] == follow.usage.reasoning_tokens
+        want = "observed" if (
+            follow.usage.reasoning_tokens > 0
+            or follow.usage.output_tokens > len(follow.text.encode("utf-8")) + 16) else "not_observed"
+        assert got.thinking == want
+
+
+def test_the_thinking_threshold_is_strict_utf8_bytes(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING, False), {}))
+
+    def probe(follow):
+        client = FakeClient([_result("391", output_tokens=3), follow])
+        return mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+
+    text = "401"
+    budget = len(text.encode("utf-8")) + 16
+    assert probe(_result(text, output_tokens=budget)).thinking == "not_observed", "equality is not thinking"
+    assert probe(_result(text, output_tokens=budget + 1)).thinking == "observed"
+    multibyte = "四零一"  # 9 UTF-8 bytes, 3 characters
+    assert probe(_result(multibyte, output_tokens=len(multibyte) + 16)).thinking == "not_observed"
+    assert probe(_result(multibyte, output_tokens=len(multibyte.encode("utf-8")) + 17)).thinking == "observed"
+
+
+def test_no_follow_up_for_undeclared_models_failed_calls_or_thinking_already_seen(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    client = FakeClient([_result("391", output_tokens=3, level="default")] * 2)
+    mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert [c["stream"] for c in client.calls] == [False, True]
+    assert all(c["user_content"] == mp.PROMPT_USER for c in client.calls)
+
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING, False), {}))
+    client = FakeClient([_result("390", output_tokens=3)])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert len(client.calls) == 1 and (got.status, got.reason) == ("fail", "wrong_answer")
+    assert got.thinking == "not_observed"
+
+    client = FakeClient([_result("391", output_tokens=3, reasoning=20)])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert len(client.calls) == 1 and got.thinking == "observed"
+
+
+def test_follow_up_tokens_and_time_enter_the_existing_sums(monkeypatch):
+    import krepis.router_probes.model_probe_host as host
+
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING, False), {}))
+    client = FakeClient([_result("391", output_tokens=3), _result("401", output_tokens=500)])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    rows = host.store_rows(mp.build_record([got])["results"], run_id="ec2/cycle",
+                           ran_at="2026-01-01T00:00:00+00:00", context="ec2")
+    assert len(rows) == 1, "one row per model, as before"
+    row = rows[0]
+    assert len(row) == 14, "the table keeps its shape"
+    assert row[8] == 2, "both calls are counted"
+    assert row[9] == sum(int(c["reasoning_tokens"]) for c in got.calls) == 0
+    assert row[10] == 503
+    assert row[11] == sum(int(c["elapsed_ms"]) for c in got.calls)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_undeclared_thinking_stays_undeclared_in_every_supported_mode(monkeypatch, streaming):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(streaming=streaming), {}))
+    modes = [False, True] if streaming else [False]
+    client = FakeClient([_result("391", level="default")] * len(modes))
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert got.status == "ok" and got.thinking == "not_declared"
+    assert [c["stream"] for c in client.calls] == modes
+    assert [c["stream"] for c in got.calls] == modes
+
+
+def test_a_wrong_streaming_flag_of_a_model_without_thinking_levels_is_never_seen(monkeypatch):
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    client = FakeClient([_result("391", level="default"), ValueError("bad frame")])
+    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    assert (got.status, got.reason) == ("fail", "stream_broken")
+    assert got.detail.startswith("stream:")
+    assert got.thinking == "not_declared"
+    assert [c["stream"] for c in client.calls] == [False, True]
 
 
 def test_native_egress_row_resolves_through_the_native_spec(monkeypatch):
     seen = []
     monkeypatch.setattr(router, "resolve_native_egress_spec",
                         lambda mid, exec_context: seen.append(mid) or (_spec(), {}))
-    client = FakeClient([_result("391")])
+    client = FakeClient([_result("391")] * 2)
     mp.probe_api_model("n1", {"native_egress": True}, exec_context="ec2", client_factory=lambda s: client)
     assert seen == ["n1"]
 
@@ -139,6 +247,13 @@ def test_refused_resolution_is_a_failure(monkeypatch):
 ])
 def test_agent_answer_text(argv, stdout, want):
     assert mp.agent_answer_text(argv, stdout) == want
+
+
+def test_the_probe_command_reads_its_prompt_and_returns_its_output():
+    import sys
+
+    assert mp.run_cli([sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read())"],
+                      b"hello") == b"hello"
 
 
 def test_agent_prompt_travels_on_the_declared_channel(monkeypatch):
@@ -218,7 +333,7 @@ def test_a_refused_call_records_its_status_and_no_provider_text(monkeypatch):
     exc = PermanentContractError("missing upstream header api_key=" + secret + " " + "x" * 250,
                                  status_code=400)
     got = mp.probe_api_model("m1", {}, exec_context="ec2",
-                             client_factory=lambda s: FakeClient([exc]))
+                             client_factory=lambda s: FakeClient([exc] * 2))
     call = got.calls[0]
     assert call["http_status"] == 400
     record = str(mp.build_record([got]))
@@ -269,7 +384,6 @@ def test_probe_grades_429_from_the_primary_provider_once(monkeypatch, message, s
     import httpx
     import openai
 
-    openai_client = openai.OpenAI
     requests = []
 
     def respond(request):
@@ -279,15 +393,19 @@ def test_probe_grades_429_from_the_primary_provider_once(monkeypatch, message, s
             json={"error": {"message": message, "type": "throttling_error", "code": "429"}},
         )
 
-    def make_client(**kwargs):
-        return openai_client(http_client=httpx.Client(transport=httpx.MockTransport(respond)), **kwargs)
+    # Keep OpenAI a class: SDK lazy resource imports can inspect its type.
+    # A factory function here can fail before the first mocked HTTP request.
+    class MockOpenAI(openai.OpenAI):
+        def __init__(self, **kwargs):
+            super().__init__(http_client=httpx.Client(transport=httpx.MockTransport(respond)), **kwargs)
 
-    monkeypatch.setattr(openai, "OpenAI", make_client)
+    monkeypatch.setattr(openai, "OpenAI", MockOpenAI)
     monkeypatch.setenv("X", "test-key")
-    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
+    # This control counts one request, so its route declares only buffered calls.
+    monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(streaming=False), {}))
     got = mp.probe_api_model("m1", {}, exec_context="ec2")
 
-    assert (got.status, got.reason) == (status, reason)
+    assert (got.status, got.reason) == (status, reason), got.detail
     assert got.calls[0]["http_status"] == 429
     assert mp.build_record([got])["status"] == ("attention" if status == "unavailable" else "error")
     assert len(requests) == 1

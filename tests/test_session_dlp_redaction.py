@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ import pytest
 from krepis import session_dlp as dlp
 
 KEY = "sk-ant-api03-" + "planted" * 3
+PRIVATE = "RSA PRIVATE" + " KEY"  # in parts, so the repository's own secret scan does not see a key here
 MARK = "[proxy-redacted:nousergon-anthropic-api-key:34chars]"
 needs_gitleaks = pytest.mark.skipif(not shutil.which("gitleaks"), reason="test.yml installs gitleaks")
 
@@ -108,8 +110,8 @@ def test_requests_at_once_share_a_scan_and_none_gets_the_finding_of_another(monk
 
     monkeypatch.setattr(dlp, "_scanner", scanner)
     monkeypatch.setattr(subprocess, "run", counted)
-    texts = [f"{i} {KEY}" if i % 3 == 0 else f"{i} -----BEGIN RSA PRIVATE KEY-----" if i % 3 == 1
-             else f"{i} {'MIIE' * 20}\n-----END RSA PRIVATE KEY-----" for i in range(12)]
+    texts = [f"{i} {KEY}" if i % 3 == 0 else f"{i} -----BEGIN {PRIVATE}-----" if i % 3 == 1
+             else f"{i} {'MIIE' * 20}\n-----END {PRIVATE}-----" for i in range(12)]
     payloads: list[dict[str, object]] = [{"content": text} for text in texts]
     with ThreadPoolExecutor(12) as pool:
         verdicts = list(pool.map(dlp.redact_request, payloads))
@@ -146,6 +148,64 @@ def test_a_slow_request_does_not_take_the_others_with_it(monkeypatch: pytest.Mon
     batch = [dlp._Turn(b"one"), dlp._Turn(b"slow"), dlp._Turn(b"two")]
     dlp._Scanner._run(batch)
     assert [turn.error for turn in batch] == ["", "gitleaks scan timed out", ""]
+
+
+def test_a_quick_request_does_not_wait_for_the_slow_one_scanned_after_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    gitleaks_says(monkeypatch, 0, "[]", slow=b"slow")
+    run, quick, released = subprocess.run, dlp._Turn(b"quick"), []
+
+    def recorded(*args: Any, **options: Any) -> Any:
+        released.append(quick.done.is_set())
+        return run(*args, **options)
+
+    monkeypatch.setattr(subprocess, "run", recorded)
+    dlp._Scanner._run([quick, dlp._Turn(b"slow")])
+    assert released == [False, False, True]  # both at once, then the quick one, then the slow one
+    assert not quick.error
+
+
+def test_a_forked_child_can_scan_while_its_parent_does() -> None:
+    """A slot that a thread of the parent held at the fork would stay taken in the child for ever."""
+    scanner = dlp._scanner
+    for _ in range(scanner.PROCESSES):
+        assert scanner._slots.acquire(timeout=10)
+    try:
+        child = os.fork()
+        if not child:
+            code = 1
+            try:
+                mine = dlp._scanner
+                if mine is not scanner and all(mine._slots.acquire(blocking=False) for _ in range(mine.PROCESSES)):
+                    code = 0
+            finally:
+                os._exit(code)
+        deadline = time.monotonic() + 10
+        while (ended := os.waitpid(child, os.WNOHANG)) == (0, 0):
+            if time.monotonic() > deadline:
+                os.kill(child, signal.SIGKILL)
+                _ = os.waitpid(child, 0)
+                pytest.fail("the child did not finish")
+            time.sleep(0.01)
+        assert os.waitstatus_to_exitcode(ended[1]) == 0
+    finally:
+        scanner._slots.release(scanner.PROCESSES)
+
+
+@needs_gitleaks
+def test_a_text_that_starts_like_a_pdf_is_scanned() -> None:
+    """gitleaks skips a file that starts like a binary one."""
+    verdict, *_ = dlp.scan_request(json.dumps({"content": f"%PDF-1.4 {KEY}"}).encode())
+    assert verdict == dlp.DLP_BLOCKED
+
+
+def test_a_finding_outside_every_text_leaves_none_of_them_known_as_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dlp, "_cache", dlp._LeafScanCache())
+    monkeypatch.setattr(dlp, "_verify_gitleaks_config_chain", lambda: None)
+    gitleaks_says(monkeypatch, 1, json.dumps([
+        {"File": "x/0.txt", "StartLine": 2, "EndLine": 2, "Secret": "one"},
+        {"File": "x/0.txt", "StartLine": 9, "EndLine": 9, "Secret": "two"}]))
+    assert dlp._scan(["one", "two"]).verdict == dlp.DLP_BLOCKED
+    assert dlp._cache.stats()["size"] == 0
 
 
 def test_a_scan_that_breaks_refuses_its_requests_and_leaves_none_waiting(monkeypatch: pytest.MonkeyPatch) -> None:

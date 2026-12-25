@@ -39,7 +39,7 @@ class TestTierGroupMap:
     def test_unknown_tier_refuses_rather_than_defaulting_to_mid(self):
         """Every table this replaced defaulted an unrecognised tier to `mid`.
 
-        A silent default bills the wrong tier and looks healthy. R20: fail
+        A silent default bills the wrong tier and looks healthy. Fail
         closed.
         """
         with pytest.raises(ValueError) as exc:

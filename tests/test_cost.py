@@ -302,10 +302,8 @@ class TestRecomputeCost:
             recompute_cost(m, self.table, at=date(2026, 3, 15))
 
     def test_default_at_uses_now(self):
-        # No `at=` → now(UTC). The June card should resolve since today is
-        # past 2026-06-01 in this test environment, but this test is
-        # date-of-running-dependent. We just verify the call succeeds and
-        # picks SOME valid card without raising.
+        # No `at=` means now(UTC), so which card resolves depends on the day of
+        # the run. Only check that SOME valid card is picked without raising.
         m = ModelMetadata(model_name="haiku", input_tokens=1000)
         cost = recompute_cost(m, self.table)
         assert cost > 0
@@ -552,8 +550,7 @@ class TestMetadataFromAnthropicMessage:
 
     def test_integrates_with_recompute_cost(self):
         # End-to-end: SDK message → ModelMetadata → recompute against
-        # the packaged default rate card. Locks the seam morning-signal
-        # (and any other raw-SDK consumer) will actually use.
+        # the packaged default rate card.
         msg = _FakeMessage(
             model="claude-sonnet-4-6",
             usage=_FakeUsage(input_tokens=1_000_000, output_tokens=0),
@@ -842,13 +839,11 @@ class TestRecomputeCostWithToolFees:
         assert cost == pytest.approx(3.10)
 
 
-# ── record_anthropic_call (capture chokepoint, v0.33.0) ───────────────────
+# ── record_anthropic_call ────────────────────────────────────────────────────
 
 
 class TestRecordAnthropicCall:
-    """Lock down the lifted capture primitive that morning-signal,
-    alpha-engine-data, and alpha-engine (executor) all consume in their
-    raw-SDK call sites."""
+    """The capture primitive that raw-SDK call sites use."""
 
     def test_returns_priced_jsonl_ready_record(self):
         msg = _FakeMessage(
@@ -951,14 +946,12 @@ class TestRecordAnthropicCall:
             usage=_FakeUsage(input_tokens=1000, output_tokens=0),
         )
         record = record_anthropic_call(msg, at=date(2026, 5, 25))
-        # Whatever the at= date evaluates to, no PriceCardLookupError raised
-        # is the load-bearing assertion — we have a packaged-default card
-        # effective 2026-01-01.
+        # The packaged default cards cover today, so no PriceCardLookupError.
         assert record["cost_usd"] > 0
 
 
 
-# ── 1-hour cache-write rate (config#766) ──────────────────────────────────
+# ── 1-hour cache-write rate ──────────────────────────────────────────────────
 
 
 class TestPriceCardOneHourCacheWrite:
@@ -1171,7 +1164,7 @@ class TestRecordAnthropicCallOneHourField:
         assert record["cache_create_1h_tokens"] == 300
 
 
-# ── cache-miss telemetry (prompt-caching-policy.md §6 / gate G6) ─────────
+# ── cache-miss telemetry ─────────────────────────────────────────────────────
 
 
 class _Details:
@@ -1241,7 +1234,7 @@ def test_record_llm_call_persists_cache_miss():
     )
     assert rec["cache_read_tokens"] == 900
     assert rec["prompt_cache_miss_tokens"] == 100
-    # The rate the policy makes a first-class metric is now computable
+    # The hit rate is computable
     # from the persisted record alone.
     denom = rec["cache_read_tokens"] + rec["prompt_cache_miss_tokens"]
     assert denom and rec["cache_read_tokens"] / denom == 0.9
@@ -1253,12 +1246,9 @@ class _CompletionDetails:
 
 
 def test_openai_metadata_reads_the_reasoning_share():
-    """The quantity a reasoning model's `max_tokens` must clear.
-
-    Recorded nowhere on a SUCCESSFUL call until now — it surfaced only in
-    `krepis.llm._budget_exhausted_error`, i.e. once per outage. Three budget
-    starvation outages in eight days (alpha-engine-config#6396, I6893, I6858)
-    were each remediated with a guessed number for exactly that reason.
+    """The quantity a reasoning model's `max_tokens` must clear. It is recorded on
+    SUCCESSFUL calls too, so that a budget can be set from measurements instead of
+    after an outage.
     """
     md = metadata_from_openai_completion(
         _Completion(_Usage(prompt_tokens=17, completion_tokens=111,
@@ -1274,8 +1264,7 @@ def test_openai_metadata_reads_the_reasoning_share():
 
 def test_openai_metadata_reads_the_reasoning_share_from_a_raw_dict():
     """A proxied provider can deliver this field as raw decoded JSON, and
-    `getattr` on a dict silently returns the default — the exact way
-    `server_tool_use_details` read 0 for weeks (config#1659)."""
+    `getattr` on a dict silently returns the default, so it would read 0."""
     md = metadata_from_openai_completion(
         _Completion(_Usage(prompt_tokens=17, completion_tokens=111,
                            completion_tokens_details={"reasoning_tokens": 108})),
@@ -1293,10 +1282,8 @@ def test_openai_metadata_without_reasoning_details_is_zero_not_error():
 
 
 def test_the_addressed_registry_entry_reaches_the_persisted_record():
-    """In-memory is not measurement. Measured 2026-08-11: two Think Tank tiers
-    on `med` recorded `deepseek-v4-flash` and read as a misroute to `low` for an
-    hour, because the record could not name the entry that was addressed.
-    alpha-engine-config-I6908.
+    """The record names the registry entry that was addressed: several entries can
+    share one upstream model name.
     """
     from krepis.llm import LLMResult, LLMUsage
 

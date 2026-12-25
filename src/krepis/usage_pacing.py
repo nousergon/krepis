@@ -1,37 +1,14 @@
-"""usage_pacing.py — linear-pace short-circuit for a rolling usage quota.
+"""Compare the use of a quota with a straight-line pace through its window.
 
-Answers one question: *given a quota that resets on a fixed cadence (e.g.
-Anthropic's Claude Max weekly reset), is consumption running AHEAD of a
-straight-line pace through the current window?* This is a materially
-different (and earlier-warning) signal than a static ceiling: a fixed
-85%/95%-of-quota threshold only fires once most of the week's budget is
-already gone, so a burst that front-loads the week (e.g. 60% of quota by
-Tuesday) goes uncaught until Thursday/Friday. Comparing ``used_frac`` against
-``elapsed_frac`` (the fraction of the reset window that has passed) catches
-that burst immediately, at any point in the window.
+For a quota that resets at a fixed interval. A pace check warns early in the window; a
+fixed threshold such as 85% warns only when most of the quota is gone::
 
-This module is pure math — no I/O, no AWS, no knowledge of what the quota
-actually measures (tokens, WET, dollars, requests). Callers own: fetching the
-current usage total, expressing it as a fraction of their own ceiling, and
-picking their own reset anchor/period.
-
-Motivating consumer: alpha-engine's backlog-groom pacing gate (a pre-boot
-short-circuit + mid-run wind-down check against Brian's Claude Max weekly
-quota, keyed to the observed reset instant). Originally duplicated between
-that consumer and a dashboard view; lifted here as the shared primitive
-(second-adoption consolidation).
-
-Example::
-
-    from datetime import datetime, timedelta
-    from krepis.usage_pacing import pace_check
-
-    anchor = datetime(2026, 6, 28, 20, 59)   # one observed reset instant
-    period = timedelta(days=7)
+    anchor = datetime(2026, 6, 28, 20, 59)   # one observed reset
     now = datetime(2026, 7, 2, 20, 59)       # 4 days into the window
-    status = pace_check(used_frac=0.70, now=now, anchor=anchor, period=period)
-    status.elapsed_frac   # ~0.571 (4/7 of the window elapsed)
-    status.exceeded       # True — 70% used against ~57% of the window elapsed
+    status = pace_check(used_frac=0.70, now=now, anchor=anchor, period=timedelta(days=7))
+    status.exceeded       # True: 70% used after 57% of the window
+
+Nothing here does I/O; the caller measures the use.
 """
 
 from __future__ import annotations
@@ -41,12 +18,10 @@ from datetime import datetime, timedelta
 
 
 def reset_window(now: datetime, anchor: datetime, period: timedelta) -> tuple[datetime, datetime]:
-    """Return ``(window_start, next_reset)`` for the reset cycle containing ``now``.
+    """Return ``(window_start, next_reset)`` of the window that contains ``now``.
 
-    ``anchor`` is one observed reset instant (need not be the first ever reset —
-    any instant on the cadence works, since resets recur every ``period``).
-    ``now`` and ``anchor`` must share the same awareness (both naive or both
-    tz-aware); this function does no timezone conversion.
+    ``anchor`` is any observed reset. ``now`` and ``anchor`` must both be naive or
+    both have a time zone.
     """
     k = (now - anchor) // period
     start = anchor + k * period
@@ -56,7 +31,7 @@ def reset_window(now: datetime, anchor: datetime, period: timedelta) -> tuple[da
 
 
 def elapsed_fraction(now: datetime, anchor: datetime, period: timedelta) -> float:
-    """Fraction of the current reset window elapsed, clamped to ``[0.0, 1.0]``."""
+    """Return the part of the current window that has passed, from 0.0 to 1.0."""
     start, _ = reset_window(now, anchor, period)
     frac = (now - start) / period
     return max(0.0, min(1.0, frac))
@@ -64,13 +39,10 @@ def elapsed_fraction(now: datetime, anchor: datetime, period: timedelta) -> floa
 
 @dataclass(frozen=True)
 class PaceStatus:
-    """Result of comparing usage against the straight-line pace through a window.
+    """Use of a quota against the straight-line pace.
 
-    ``exceeded`` is ``True`` when ``used_frac > elapsed_frac`` — consumption is
-    running ahead of a linear pace (e.g. would exhaust the quota before the
-    next reset if the current rate holds). ``overrun`` is the signed gap
-    (``used_frac - elapsed_frac``); positive means ahead of pace, negative
-    means under pace (headroom).
+    ``overrun`` is ``used_frac - elapsed_frac``; ``exceeded`` is True when it is
+    positive.
     """
 
     elapsed_frac: float
@@ -80,11 +52,7 @@ class PaceStatus:
 
 
 def pace_check(used_frac: float, now: datetime, anchor: datetime, period: timedelta) -> PaceStatus:
-    """Compare ``used_frac`` (0.0-1.0+ fraction of quota consumed) against the
-    fraction of the current reset window elapsed. Pure / no I/O — the caller
-    is responsible for computing ``used_frac`` from its own usage source and
-    ceiling.
-    """
+    """Compare ``used_frac``, the used part of the quota, with the elapsed time."""
     elapsed = elapsed_fraction(now, anchor, period)
     overrun = used_frac - elapsed
     return PaceStatus(elapsed_frac=elapsed, used_frac=used_frac, overrun=overrun,

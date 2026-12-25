@@ -870,7 +870,7 @@ def _privilege_drop_block(spec: SpotBootstrapSpec) -> str:
         lines += [
             "# Secrets reach the child through a 0600 file it sources and unlinks,",
             "# NOT through argv — `runuser -- env NAME=VALUE` is world-readable in",
-            "# /proc for the life of the process (alpha-engine-config-I4949/I4956).",
+            "# /proc for the life of the process.",
             "umask 077",
             f'_secret_env_file="$(mktemp /tmp/{drop.secret_file_prefix}-XXXXXXXX)"',
             'chmod 600 "$_secret_env_file"',
@@ -977,10 +977,9 @@ fi
 grep -E "^Successfully installed" "$_pip_log" || true
 # A dropped extra is a BROKEN ENVIRONMENT, not a note. pip reports it as a
 # WARNING on a SUCCESSFUL exit, so nothing downstream fails until an import
-# does — in another process, minutes later, with the install log long gone.
-# That is how config#6963 reached production: the training smoke died on
-# `ModuleNotFoundError: No module named 'flow_doctor'` out of
-# krepis.logging.setup_logging, from an install pip had called a success.
+# does — in another process, minutes later, with the install log long gone: a
+# training run has died on `ModuleNotFoundError` for a module the install
+# called a success.
 # AL2023 ships pip 23.2.1, which predates PEP 685 extras normalisation
 # (measured boundary: 23.2.1 drops, 23.3.2 honours), so a stock-AMI bootstrap
 # sits on the broken side by default and cannot rely on the resolver to be
@@ -1168,7 +1167,7 @@ def render_self_starting_user_data(
     rendered = (
         "#!/bin/bash\n"
         "# Rendered by krepis.spot_bootstrap.render_self_starting_user_data\n"
-        "# (alpha-engine-config-I11597). Runs once, at first boot.\n"
+        "# Runs once, at first boot.\n"
         "set -euo pipefail\n"
         f"trap 'echo \"krepis self-start: user-data failed before {unit} started "
         f"- powering off\" >&2; /sbin/shutdown -h now' ERR\n"
@@ -1521,10 +1520,9 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m krepis.spot_bootstrap",
         description=(
             "Render the remote bootstrap script for an EC2 spot workload — "
-            "watchdog, interpreter, clone, staged config. The institutional "
-            "replacement for the Bash heredoc copied into every spot "
-            "launcher repo, which diverged and cost three hand-carried "
-            "fixes in two days (alpha-engine-config-I6922)."
+            "watchdog, interpreter, clone, staged config. Replaces the Bash "
+            "heredoc copied into each spot launcher, which diverged between "
+            "copies and needed the same fix carried by hand more than once."
         ),
     )
     subparsers = parser.add_subparsers(dest="cmd", required=True)
@@ -1656,6 +1654,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"script": script}))  # codeql[py/clear-text-logging-sensitive-data]
     else:
         sys.stdout.write(script)  # codeql[py/clear-text-logging-sensitive-data]
+
     return 0
 
 

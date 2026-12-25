@@ -90,7 +90,7 @@ def manifest_prompts(raw: object) -> tuple[Prompt, ...]:
         row = ctx.mapping(item, "slot.prompts entry")
         text = ctx.text
         case, message, kind = (text(row, key, "slot.prompts entry") for key in ("case", "text", "kind"))
-        if not re.fullmatch(r"[a-z0-9_-]+", case) or kind not in {"talk", "self", "data", "command", "other"}:
+        if not re.fullmatch(r"[a-z0-9_-]+", case) or kind not in {"talk", "self", "data", "lookup", "command", "other"}:
             raise ValueError("invalid slot prompt case or kind")
         prompts.append(Prompt(case, message, kind))
     if len({p.case for p in prompts}) != len(prompts) or len({p.text for p in prompts}) != len(prompts):
@@ -217,32 +217,59 @@ Score = Callable[..., dict[str, object]]
 
 
 def grade(events: Sequence[dict[str, str]], results: Sequence[dict[str, object]], *, brief: str,
-          score: Score) -> list[dict[str, object]]:
+          score: Score, compared: frozenset[str] = frozenset()) -> list[dict[str, object]]:
     """One graded case per scripted event, by the installed reply check. A missing result is
-    a failed case (`answered`), never skipped."""
+    a failed case (`answered`), never skipped. For each case named in `compared` (the data
+    questions), the DM and mention replies must state the same numbers, or both fail `consistent`."""
     by_id = {str(r.get("event_id")): r for r in results}
     cases: list[dict[str, object]] = []
+    replies: list[str | None] = []
     for event in events:
         result = by_id.get(event["event_id"], {})
         delivered = result.get("status") == "delivered"
         reply = result.get("reply") if delivered else None
         seconds = result.get("seconds") if delivered else None
+        steps = result.get("steps")
         scored = score(event["text"], reply if isinstance(reply, str) else None,
-                       float(seconds) if isinstance(seconds, (int, float)) else None, brief=brief)
+                       float(seconds) if isinstance(seconds, (int, float)) else None, brief=brief,
+                       steps=steps if isinstance(steps, int) and not isinstance(steps, bool) else None)
         cases.append({"event_id": event["event_id"], "audience": event["kind"],
                       "case": scored["case"], "passed": scored["passed"], "failed": scored["failed"],
-                      "reasons": scored.get("reasons") or [],
+                      "style": scored.get("style") or [], "reasons": scored.get("reasons") or [],
                       "seconds": scored["seconds"], "status": result.get("status") or "missing",
                       "served": result.get("served"), "error": result.get("error")})
-        if not scored["passed"]:
+        replies.append(reply if isinstance(reply, str) else None)
+    _compare(cases, replies, compared)
+    for event, case, reply in zip(events, cases, replies):
+        if not case["passed"] or case["style"]:
             # The reply goes to the journal only, never into the record: bench prompts are fixed, so
             # it holds no person's conversation, but the S3 and Postgres records carry no reply text.
-            print(json.dumps({"event": "agent_slot_case_failed", "event_id": event["event_id"],
-                              "audience": event["kind"], "case": scored["case"], "failed": scored["failed"],
-                              "reasons": scored.get("reasons") or [], "status": result.get("status") or "missing",
-                              "excerpt": reply[:EXCERPT_CHARS] if isinstance(reply, str) else None},
+            print(json.dumps({"event": "agent_slot_case_failed" if not case["passed"] else "agent_slot_case_style",
+                              "event_id": event["event_id"],
+                              "audience": event["kind"], "case": case["case"], "failed": case["failed"],
+                              "style": case["style"], "reasons": case["reasons"], "status": case["status"],
+                              # A case that passed with a wording miss logs its codes only: the reply stays out.
+                              "excerpt": reply[:EXCERPT_CHARS] if reply is not None and not case["passed"]
+                              else None},
                              sort_keys=True))
     return cases
+
+
+def _compare(cases: list[dict[str, object]], replies: Sequence[str | None], compared: frozenset[str]) -> None:
+    """Fail both audiences of a data question whose two replies state different numbers. A pair
+    with a missing reply already failed `answered`; there is nothing to compare."""
+    seen: dict[str, int] = {}
+    for i, case in enumerate(cases):
+        name = str(case["case"])
+        if name not in compared:
+            continue
+        j = seen.setdefault(name, i)
+        first, second = replies[j], replies[i]
+        if j == i or first is None or second is None or reply_check.consistent(first, second):
+            continue
+        for k in (j, i):
+            cases[k]["failed"] = [*cast(list[str], cases[k]["failed"]), reply_check.PAIR_CHECK]
+            cases[k]["passed"] = False
 
 
 #: How much of a failed reply the slot's log line shows.
@@ -253,12 +280,28 @@ EXCERPT_CHARS = 300
 ROUTER_UNAVAILABLE = frozenset({"router_request_failed"})
 
 
+def style_misses(cases: Sequence[dict[str, object]]) -> int:
+    return sum(len(cast(list[str], c.get("style") or [])) for c in cases)
+
+
+#: Style misses rising over this many benches in a row (each higher than the one before) turns the
+#: slot's check to attention: wording is drifting even though no bench is refused for it.
+STYLE_RISE_RUNS = 3
+
+
+def style_rising(trend: Sequence[int]) -> bool:
+    recent = list(trend)[-(STYLE_RISE_RUNS + 1):]
+    return len(recent) == STYLE_RISE_RUNS + 1 and all(a < b for a, b in zip(recent, recent[1:]))
+
+
 def verdict_of(cases: Sequence[dict[str, object]]) -> tuple[str, str]:
     if not cases:
         return "unknown", "no case was graded"
     bad = [c for c in cases if not c["passed"]]
     if not bad:
-        return "pass", f"{len(cases)}/{len(cases)} cases passed the reply check"
+        misses = style_misses(cases)
+        return "pass", f"{len(cases)}/{len(cases)} cases passed the reply check" + (
+            f" ({misses} style {'miss' if misses == 1 else 'misses'} recorded)" if misses else "")
     unserved = [c for c in bad if c.get("error") in ROUTER_UNAVAILABLE]
     if unserved:
         return "unknown", f"router could not serve {len(unserved)}/{len(cases)} cases ({unserved[0]['error']})"
@@ -405,7 +448,8 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
         _ok(proc if proc.returncode != 0 else subprocess.CompletedProcess(proc.args, 1, "", "no results"),
             "podman run script")
     cases = grade(events, cast(list[dict[str, object]], results_doc),
-                  brief=role.decode(errors="replace"), score=score)
+                  brief=role.decode(errors="replace"), score=score,
+                  compared=frozenset(p.case for p in prompts if p.kind in ("data", "lookup")))
     verdict, reason = verdict_of(cases)
     return {"inputs_sha256": staged["agent_inputs_sha256"], "image": pin.reference,
             "image_digest": pin.digest, "signature": signature["signature"], "verdict": verdict,
@@ -450,14 +494,21 @@ def envelope(record: dict[str, object], cadence_minutes: int) -> dict[str, objec
         status = "error"
     if (record.get("store_error") or record.get("cleanup_error")) and status == "ok":
         status = "attention"
+    if style_rising(cast(list[int], record.get("style_trend") or [])) and status == "ok":
+        status = "attention"
     sha = str(record.get("ops_sha") or "")
     summary = (f"{agent} image at main {sha[:12] or '(none)'}: {record['verdict']}"
                + (" (reused)" if record.get("reused") else "") + f" — {record['reason']}")[:500]
     findings: list[dict[str, object]] = [{"key": k, "detail": str(record[k])} for k in
                                          ("ops_sha", "config_release", "image_digest", "signature", "inputs_sha256",
                                           "runner_version", "reason", "store_error", "cleanup_error") if record.get(k)]
+    if style_rising(cast(list[int], record.get("style_trend") or [])):
+        findings.append({"key": "style_rising", "detail": f"style misses rose {STYLE_RISE_RUNS} benches in a row: "
+                         + ",".join(str(n) for n in cast(list[int], record["style_trend"])[-(STYLE_RISE_RUNS + 1):])})
     for c in cast(list[dict[str, object]], record.get("cases") or []):
         detail = "passed" if c["passed"] else "failed: " + ",".join(cast(list[str], c["failed"]))
+        if c.get("style"):
+            detail += "; style: " + ",".join(cast(list[str], c["style"]))
         findings.append({"key": f"case:{c['audience']}:{c['case']}", "detail": detail})
     return {"schema_version": 1, "check_id": check_id(agent),
             "label": label(agent),
@@ -535,6 +586,9 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
             record.update(verdict="unknown", reason=str(error)[:400])
         except (StepFailed, ValueError, OSError, subprocess.SubprocessError) as error:
             record.update(verdict="unknown", reason=f"{type(error).__name__}: {error}"[:400])
+    previous = cast(list[int], (last or {}).get("style_trend") or [])
+    record["style_trend"] = ((previous + [style_misses(cast(list[dict[str, object]], record.get("cases") or []))])
+                             if executed and record.get("cases") else previous)[-(STYLE_RISE_RUNS + 1):]
     same = not executed and last is not None and all(record.get(k) == last.get(k)
                               for k in ("ops_sha", "config_release", "inputs_sha256", "runner_version", "verdict",
                                         "reason"))
@@ -552,7 +606,7 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
     publish(s3, record, settings)
     remembered = {k: record.get(k) for k in ("agent", "ops_sha", "config_release", "inputs_sha256", "runner_version",
                                             "image", "image_digest", "signature", "verdict", "reason", "cases",
-                                            "run_id", "reused", "reused_from", "build_s", "run_s")}
+                                            "run_id", "reused", "reused_from", "build_s", "run_s", "style_trend")}
     remembered["at"] = reached_at if isinstance(reached_at, (int, float)) else now.timestamp()
     tmp_path = last_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(remembered, sort_keys=True))
@@ -582,7 +636,7 @@ def main(argv: list[str] | None = None) -> int:
                       state_dir=state_dir, run=run_command, settings=settings, now=datetime.now(timezone.utc),
                       cgroup=enter_leaf(own_cgroup(PROC_CGROUP.read_text())), execute_fn=execute,
                       store_fn=partial(metrics.queue_metrics, outbox=outbox),
-                      release_fn=partial(signed.read_release, args.config),
+                      release_fn=partial(signed.read_release, args.config, args.agent),
                       lock=partial(signed.shared_deploy_lock, Path(settings.deploy_root), wait=LOCK_WAIT_S))
     print(json.dumps({k: record.get(k) for k in ("agent", "ops_sha", "verdict", "reason", "reused",
                                                  "image_digest", "unchanged", "store_error")}, sort_keys=True))

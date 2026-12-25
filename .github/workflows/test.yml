@@ -28,6 +28,9 @@ jobs:
         options: --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 0  # the tags: the package reads its version from them
+          filter: blob:none
 
       # Shrink-only guard against hard-coded account / bucket literals (plan
       # S-04, alpha-engine-config-I12492; clause ENV-NO-LITERALS). The shared
@@ -126,35 +129,52 @@ jobs:
           echo "$dlp_preflight"
           grep -qx 'ruleset_matches_packaged: True' <<<"$dlp_preflight"
 
+      # A pull request runs the tests that its change can reach. The merge queue runs everything before it reaches main.
+      # The three smoke steps below are slow, so a pull request that cannot reach their test file leaves them to the queue.
+      - name: Which tests does the change reach
+        id: reach
+        if: github.event_name == 'pull_request'
+        run: |
+          impacted-tests --base-branch=HEAD^1 > "$RUNNER_TEMP/impacted"
+          grep '^/' "$RUNNER_TEMP/impacted" || true
+          for smoke in router_scan_smoke router_probes_smoke; do
+            grep -q "^/.*/$smoke.py$" "$RUNNER_TEMP/impacted" || echo "skip_$smoke=true" >> "$GITHUB_OUTPUT"
+          done
+
       # publish.yml attaches these locks to every release. A requirement that cannot resolve, or
       # install by hash, fails here instead of after the version is out.
-      - name: Host locks compile and install
+      - name: Build the wheel that the locks install
+        id: wheel
+        if: steps.reach.outputs.skip_router_scan_smoke != 'true'
         run: |
           set -euo pipefail
-          pip install --quiet uv==0.11.32
           pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/wheel" .
-          scripts/host_locks.sh " @ file://$(echo "$RUNNER_TEMP"/wheel/*.whl)" "$RUNNER_TEMP/locks"
+          echo "path=$(echo "$RUNNER_TEMP"/wheel/*.whl)" >> "$GITHUB_OUTPUT"
+      - uses: nousergon/nousergon-lib/.github/actions/host-locks@6440177d6292554e044552c01d6bdd06c0567075
+        if: steps.reach.outputs.skip_router_scan_smoke != 'true'
+        with:
+          package: krepis
+          wheel: ${{ steps.wheel.outputs.path }}
+          verify: router/bin/litellm --version
 
       # The suite's own litellm is older and has no proxy, so only this sees a new one lose the scan or a budget.
       - name: The locked router lets no planted secret through and no call past a budget
+        if: steps.reach.outputs.skip_router_scan_smoke != 'true'
         run: |
-          set -euo pipefail
-          uv venv --quiet --python 3.12 "$RUNNER_TEMP/router"
-          uv pip install --quiet --no-config --python "$RUNNER_TEMP/router" --no-deps --require-hashes -r "$RUNNER_TEMP/locks/router-host.lock"
-          "$RUNNER_TEMP/router/bin/python" -I tests/router_tools/router_scan_smoke.py
+          "$RUNNER_TEMP/host-environments/router/bin/python" -I tests/router_tools/router_scan_smoke.py
 
       # Strict typing, BLOCKING (alpha-engine-config-I12607). Errors recorded in
       # `.basedpyright/baseline.json` are tolerated; any new one fails. On a PR the
       # baseline may only shrink: a count that grew for any (file, rule) pair means the baseline was
       # regenerated to absorb new errors, which is refused.
-      # Missing RETURN annotations are not a pyright rule, so ruff's ANN rules run
-      # over every source file the PR adds or changes: touch a file, annotate it.
+      # The lint rules, which add missing annotations, are in pyproject.toml.
       - name: Type check (basedpyright strict, baseline may only shrink)
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           pip install --quiet basedpyright==1.40.2 ruff==0.17.1
+          ruff check
           basedpyright
           if ! git diff --quiet -- .basedpyright/baseline.json; then
             echo "::warning::type errors were fixed but .basedpyright/baseline.json was not shrunk; run basedpyright locally and commit the smaller baseline."
@@ -163,16 +183,12 @@ jobs:
           if [ -n "${BASE_REF}" ]; then
             fetched=0
             for attempt in 1 2 3; do
-              if git fetch --quiet --depth=1 origin "${BASE_REF}"; then fetched=1; break; fi
+              if git fetch --quiet origin "${BASE_REF}"; then fetched=1; break; fi
               sleep 5
             done
             if [ "${fetched}" -ne 1 ]; then
               echo "::error::could not fetch the PR base ${BASE_REF} after 3 tries; the shrink-only baseline check cannot run, so this step fails."
               exit 1
-            fi
-            mapfile -t changed < <(git diff --name-only --diff-filter=AMR FETCH_HEAD HEAD -- 'src/*.py')
-            if [ "${#changed[@]}" -gt 0 ]; then
-              ruff check --select ANN --ignore ANN401 "${changed[@]}"
             fi
             if git cat-file -e "FETCH_HEAD:.basedpyright/baseline.json" 2>/dev/null; then
               git show "FETCH_HEAD:.basedpyright/baseline.json" > /tmp/baseline-base.json
@@ -193,6 +209,7 @@ jobs:
           fi
 
       - name: Smoke-test the installed router tools
+        if: steps.reach.outputs.skip_router_probes_smoke != 'true'
         env:
           AWS_EC2_METADATA_DISABLED: "true"
         run: |
@@ -214,7 +231,7 @@ jobs:
           FLEET_DIR: ${{ github.workspace }}/.fleet
           KREPIS_TEST_DSN: postgresql://postgres:test@localhost:5432/postgres
           COVERAGE_CORE: sysmon  # Python 3.12's own line events: the same lines for a third less time
-        run: python -m pytest -q -n auto --cov=krepis --cov-report=term-missing --cov-fail-under=90
+        run: python -m pytest -q -n auto ${{ github.event_name == 'pull_request' && '--impacted --impacted-base-branch=HEAD^1' || '--cov=krepis --cov-report=term-missing --cov-fail-under=90' }}
 
   # Alert (Telegram) ONLY on genuine post-merge breakage of the default
   # branch. PR-branch reds stay silent. Reusable workflow + transport

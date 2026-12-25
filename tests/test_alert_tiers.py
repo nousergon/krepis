@@ -1,4 +1,4 @@
-"""Delivery-tier resolution — alpha-engine-config-I6751 Phase 1.
+"""Delivery-tier resolution.
 
 These are CONTRACT tests, not value tests: none of them assert that a named
 fleet class carries a named tier (that is the registry's job and it changes on
@@ -13,6 +13,13 @@ import json
 import pytest
 
 from krepis import alert_tiers
+
+_PLACEHOLDER_ACCOUNT = "0" * 12
+
+
+def _topic_arn(name: str) -> str:
+    """A topic ARN in the shape alerts parses, from a placeholder account."""
+    return f"arn:aws:sns:eu-west-1:{_PLACEHOLDER_ACCOUNT}:{name}"
 
 
 def _registry(tmp_path, monkeypatch, entries, *, schema_version=1, muted_topics=None):
@@ -107,13 +114,15 @@ def test_dynamic_row_resolves_from_severity(tmp_path, monkeypatch):
 
 def test_wildcard_row_matches_by_prefix_and_exact_wins(tmp_path, monkeypatch):
     _registry(tmp_path, monkeypatch, [
-        {"class": "broad", "source": "research:*", "tier": "tracked-only",
+        {"class": "broad", "source": "example-repo:*", "tier": "tracked-only",
          "severities": ["warning"]},
-        {"class": "specific", "source": "research:cut_promotion",
+        {"class": "specific", "source": "example-repo:cut_promotion",
          "tier": "page", "severities": ["error"]},
     ])
-    assert alert_tiers.resolve_tier("research:anything", "info").alert_class == "broad"
-    assert alert_tiers.resolve_tier("research:cut_promotion", "info").alert_class == "specific"
+    assert alert_tiers.resolve_tier("example-repo:anything", "info").alert_class == "broad"
+    assert alert_tiers.resolve_tier(
+        "example-repo:cut_promotion", "info"
+    ).alert_class == "specific"
 
 
 def test_longest_wildcard_wins_over_a_broader_one(tmp_path, monkeypatch):
@@ -127,15 +136,15 @@ def test_longest_wildcard_wins_over_a_broader_one(tmp_path, monkeypatch):
 
 
 def test_colliding_rows_take_the_strictest_tier(tmp_path, monkeypatch):
-    # `metron` is knowingly shared by two classes (alpha-engine-config-I8995).
-    # A resolver that picked arbitrarily could silence a real page.
+    # One source may knowingly be shared by two classes; a resolver that
+    # picked arbitrarily could silence a real page.
     _registry(tmp_path, monkeypatch, [
-        {"class": "quiet", "source": "metron", "tier": "tracked-only",
+        {"class": "quiet", "source": "shared-source", "tier": "tracked-only",
          "severities": ["warning"]},
-        {"class": "loud", "source": "metron", "tier": "page",
+        {"class": "loud", "source": "shared-source", "tier": "page",
          "severities": ["error"]},
     ])
-    d = alert_tiers.resolve_tier("metron", "error")
+    d = alert_tiers.resolve_tier("shared-source", "error")
     assert d.tier == alert_tiers.TIER_PAGE
     assert "strictest" in d.reason
 
@@ -157,7 +166,7 @@ def test_page_after_consecutive_is_carried_through(tmp_path, monkeypatch):
 
 
 def test_muted_sibling_topic_name_reads_the_declared_registry_map(tmp_path, monkeypatch):
-    """alpha-engine-config-I10382 — a declared map, not a name convention.
+    """A declared map, not a name convention.
 
     The consumer (`krepis.alert_tiers.muted_sibling_topic_name`) must resolve
     strictly from the published `muted_topics` block: a topic present and
@@ -166,15 +175,15 @@ def test_muted_sibling_topic_name_reads_the_declared_registry_map(tmp_path, monk
     same "keep the caller's topic, warn loudly" outcome either way.
     """
     _registry(tmp_path, monkeypatch, [], muted_topics={
-        "alpha-engine-alerts": "alpha-engine-alerts-muted",
-        "crucible-v2-pages": "crucible-v2-pages-muted",
-        "alpha-engine-alarm-backstop": None,
+        "topic-a": "topic-a-quiet",
+        "topic-b": "topic-b-quiet",
+        "topic-c": None,
     })
-    assert alert_tiers.muted_sibling_topic_name("alpha-engine-alerts") == "alpha-engine-alerts-muted"
-    assert alert_tiers.muted_sibling_topic_name("crucible-v2-pages") == "crucible-v2-pages-muted"
-    # Declared with no sibling yet (alarm-backstop is published to directly
-    # by CloudWatch alarms, not through this chokepoint — see I10382).
-    assert alert_tiers.muted_sibling_topic_name("alpha-engine-alarm-backstop") is None
+    assert alert_tiers.muted_sibling_topic_name("topic-a") == "topic-a-quiet"
+    assert alert_tiers.muted_sibling_topic_name("topic-b") == "topic-b-quiet"
+    # Declared with no sibling yet (a topic a CloudWatch alarm publishes to
+    # directly does not pass through this chokepoint).
+    assert alert_tiers.muted_sibling_topic_name("topic-c") is None
     # Not in the map at all.
     assert alert_tiers.muted_sibling_topic_name("some-other-topic") is None
     assert alert_tiers.muted_sibling_topic_name(None) is None
@@ -184,34 +193,26 @@ def test_muted_sibling_topic_name_reads_the_declared_registry_map(tmp_path, monk
 def test_muted_sibling_topic_name_is_none_without_a_readable_registry(tmp_path, monkeypatch):
     monkeypatch.setenv(alert_tiers.REGISTRY_PATH_ENV, str(tmp_path / "nope.json"))
     alert_tiers.reset_cache()
-    assert alert_tiers.muted_sibling_topic_name("alpha-engine-alerts") is None
+    assert alert_tiers.muted_sibling_topic_name("topic-a") is None
 
 
 def test_muted_topic_arn_rewrites_from_the_declared_registry_map(tmp_path, monkeypatch):
     from krepis import alerts
 
     _registry(tmp_path, monkeypatch, [], muted_topics={
-        "alpha-engine-alerts": "alpha-engine-alerts-muted",
-        "crucible-v2-pages": "crucible-v2-pages-muted",
-        "alpha-engine-alarm-backstop": None,
+        "topic-a": "topic-a-quiet",
+        "topic-b": "topic-b-quiet",
+        "topic-c": None,
     })
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts"
-    ) == f"arn:aws:sns:us-east-1:711398986525:{alert_tiers.MUTED_SNS_TOPIC_NAME}"
-    # Closes-when clause of alpha-engine-config-I10382: a tracked-only
-    # emission passing `sns_topic_arn` for `crucible-v2-pages` must land on
-    # its declared zero-subscriber sibling.
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:crucible-v2-pages"
-    ) == "arn:aws:sns:us-east-1:711398986525:crucible-v2-pages-muted"
-    # Declared with no sibling (alarm-backstop) and an undeclared topic both
-    # keep the caller's own topic rather than dropping the durable record.
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:alpha-engine-alarm-backstop"
-    ) is None
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:some-other-topic"
-    ) is None
+    # Closing clause of the routing guarantee: a tracked-only emission passing
+    # `sns_topic_arn` for a declared topic must land on its declared
+    # zero-subscriber sibling, never on the topic the caller named.
+    assert alerts._muted_topic_arn(_topic_arn("topic-a")) == _topic_arn("topic-a-quiet")
+    assert alerts._muted_topic_arn(_topic_arn("topic-b")) == _topic_arn("topic-b-quiet")
+    # Declared with no sibling and an undeclared topic both keep the caller's
+    # own topic rather than dropping the durable record.
+    assert alerts._muted_topic_arn(_topic_arn("topic-c")) is None
+    assert alerts._muted_topic_arn(_topic_arn("some-other-topic")) is None
     assert alerts._muted_topic_arn(None) is None
 
 
@@ -221,19 +222,16 @@ def test_muted_topic_arn_keeps_the_callers_topic_without_a_readable_registry(tmp
 
     monkeypatch.setenv(alert_tiers.REGISTRY_PATH_ENV, str(tmp_path / "nope.json"))
     alert_tiers.reset_cache()
-    assert alerts._muted_topic_arn(
-        "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts"
-    ) is None
+    assert alerts._muted_topic_arn(_topic_arn("topic-a")) is None
 
 
 def test_episode_override_can_retier_one_episode_of_a_class(tmp_path, monkeypatch):
     """A class that is legitimately two conditions sharing one source.
 
-    Measured cases: the EOD reconciler's scheduled vendor substitution vs a
-    genuinely bad provisional print (alpha-engine-config-I10360), and a
-    crucible-v2 fault-injection replay vs a live failure
-    (alpha-engine-config-I10366). The MECHANISM ships now; no registry row
-    declares an override until each is ruled.
+    A daily reconciler emits both a routine scheduled vendor substitution and
+    a genuinely bad provisional print; a page is either a live failure or a
+    deliberate fault-injection replay. The MECHANISM ships now; no registry
+    row declares an override until each case is ruled.
     """
     _registry(tmp_path, monkeypatch, [
         {"class": "recon", "source": "eod-recon", "tier": "page",
@@ -251,5 +249,5 @@ def test_episode_override_can_retier_one_episode_of_a_class(tmp_path, monkeypatc
     # A partial attribute match must NOT retier — an override is an exact
     # claim about an episode, not a fuzzy one.
     assert alert_tiers.resolve_tier(
-        "eod-recon", "warning", {"close_source": "yfinance"},
+        "eod-recon", "warning", {"close_source": "other-vendor"},
     ).tier == alert_tiers.TIER_PAGE

@@ -1,37 +1,6 @@
 name: cost-gate
 
-# alpha-engine-config-I11228 deliverable 2 — pre-merge cost gate.
-#
-# Runs `nousergon-cost-gate` (nousergon_lib.cost_gate, nousergon-lib
-# v0.124.150) over the PR's diff: a change that adds a billable capability,
-# an always-on resource of an unmapped type, or a schedule with no bounded
-# retry policy fails here rather than after it has spent. Exit 1 = findings,
-# exit 2 = could not grade; both fail the job, because "the gate could not
-# run" must never look like "the gate ran clean".
-#
-# Warn-only, now REMOVED: the initial replay over the last 150 commits on
-# main surfaced one finding — `boto3.client("appconfigdata")` in
-# `src/krepis/router.py`, a service the cost SSoT did not recognise. That
-# was an existing-fleet remedy, not a shape to work around here, and it has
-# landed: `appconfigdata` now sits on the private SSoT's Systems Manager
-# line and reaches this gate through the library's packaged map from
-# v0.124.149. Re-measured 2026-09-22 at v0.124.150 over
-# `origin/main~150..origin/main`: 0 findings, 15 client construction(s) and
-# 1 schedule target graded. This gate now BLOCKS
-# (nousergon/alpha-engine-config#11289).
-#
-# --repo-visibility public: krepis is a public repo, so its Actions crons
-# are free/unlimited minutes and must not be graded as spend.
-#
-# The gate is installed from nousergon-lib in ITS OWN step, pinned to the
-# v0.124.150 tag with --no-deps, deliberately isolated from this repo's own
-# lib pin (held in lockstep by this repo's own guard/tests, if any) — bumping
-# that pin is a separate, guarded change and not part of this PR.
-#
-# Base-SHA resolution is event-aware: `merge_group.base_sha` on merge-queue
-# graduation, `pull_request.base.sha` on a PR, `github.event.before` on a
-# direct push to main. A bare `origin/main` would silently regrade the wrong
-# diff on every event type but the first.
+# Refuses a change that starts something billable without a budget line. A gate that cannot grade fails too.
 
 on:
   pull_request:
@@ -58,55 +27,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve base SHA
-        id: base
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          case "$EVENT_NAME" in
-            merge_group)
-              base="$MERGE_GROUP_BASE_SHA"
-              ;;
-            pull_request)
-              base="$PR_BASE_SHA"
-              ;;
-            push)
-              base="$PUSH_BEFORE_SHA"
-              ;;
-            *)
-              echo "::error::unhandled event_name '$EVENT_NAME' — no base SHA rule for it"
-              exit 1
-              ;;
-          esac
-          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-            base="$(git rev-parse HEAD~1)"
-          fi
-          echo "base=$base" >> "$GITHUB_OUTPUT"
-          echo "resolved base: $base ($EVENT_NAME)"
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
-        with:
-          python-version: '3.12'
-
-      - name: Install cost gate (nousergon-lib v0.124.150, isolated from repo's own lib pin)
-        run: |
-          set -euo pipefail
-          pip install --quiet --no-deps "git+https://github.com/nousergon/nousergon-lib@v0.124.150"
-          pip install --quiet pyyaml
-
-      - name: Run cost gate
-        run: |
-          set -euo pipefail
-          nousergon-cost-gate \
-            --base "${{ steps.base.outputs.base }}" \
-            --head HEAD \
-            --root . \
-            --repo-visibility public
+      - uses: nousergon/nousergon-lib/.github/actions/cost-gate@01bf8e19eb4a316cdf2d3ac474e791d3a84e1726
 
   # Alert (Telegram) on genuine post-merge failure of this workflow on the
   # default branch. Reusable workflow + transport in nousergon-lib. Mirrors

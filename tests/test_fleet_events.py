@@ -1,12 +1,11 @@
 """
-Unit tests for ``krepis.fleet_events`` and the chokepoint instrumentation.
+Unit tests for ``krepis.fleet_events`` and the senders that use it.
 
-Pins the Overseer intake contract (alpha-engine-config-I2822): event shape
-against the shipped v1 schema, transport fallback order (PutEvents → S3 →
-WARNING log, never raises), the test-env guard, severity normalization /
-silent-flag proxying, and — critically — the no-double-emit invariant:
-one ``alerts.publish`` call produces exactly ONE event even though it
-routes through ``telegram.send_message`` internally.
+Pins the event contract: event shape against the shipped v1 schema, transport
+fallback order (PutEvents → S3 → WARNING log, never raises), the test-env
+guard, severity normalization / silent-flag proxying, and the no-double-emit
+invariant: one ``alerts.publish`` call produces exactly ONE event even though
+it routes through ``telegram.send_message`` internally.
 """
 
 from __future__ import annotations
@@ -35,7 +34,7 @@ def fake_events_boto3():
     events_client.put_events.return_value = {"FailedEntryCount": 0, "Entries": [{}]}
     s3_client = MagicMock()
     sts_client = MagicMock()
-    sts_client.get_caller_identity.return_value = {"Account": "711398986525"}
+    sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
     sns_client = MagicMock()
     sns_client.publish.return_value = {"MessageId": "m-1"}
 
@@ -231,7 +230,7 @@ class TestEmitAlertEvent:
 
 
 class TestChokepointIntegration:
-    """The instrumented chokepoints emit exactly one event per alert."""
+    """The instrumented senders emit exactly one event per alert."""
 
     def test_alerts_publish_emits_one_rich_event(self, fake_events_boto3):
         fake, events_client, _ = fake_events_boto3
@@ -249,7 +248,7 @@ class TestChokepointIntegration:
         assert detail["source"] == "probe"
         assert detail["dedup_key"] == "dk"
         assert detail["channels"] == {"sns": True, "telegram": True}
-        # The chokepoint passes the RAW message; formatting stays human-side.
+        # The event carries the RAW message; formatting stays human-side.
         assert detail["body"] == "disk full"
 
     def test_publish_through_real_send_message_does_not_double_emit(
@@ -305,12 +304,12 @@ class TestChokepointIntegration:
             "krepis.telegram.requests.post", return_value=resp
         ), caplog.at_level(logging.WARNING, logger="krepis.telegram"):
             assert telegram.send_message(
-                "fill", severity="info", source="crucible-executor/trade-fill"
+                "fill", severity="info", source="example-repo/trade-fill"
             )
         detail = _emitted_detail(events_client)
         assert detail["severity"] == "info"
         assert detail["severity_raw"] == "info"
-        assert detail["source"] == "crucible-executor/trade-fill"
+        assert detail["source"] == "example-repo/trade-fill"
         assert "deprecated" not in caplog.text
 
     def test_a_non_silent_send_without_severity_records_warning_and_logs_deprecation(

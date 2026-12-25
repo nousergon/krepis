@@ -1,15 +1,10 @@
 """Caching-capability resolution and the optional-parameter gate.
 
-Two defects motivated these, both live on 2026-07-27:
-
-* ``_resolve_group_json`` derived a group's caching capability with ``any()``
-  over the whole fallback chain, so ``ultra`` reported "explicit breakpoints
-  supported" because its 4th entry did — and the CLI emitted Anthropic
-  ``cache_control`` markers at an OpenAI-wire provider
-  (alpha-engine-config-I4463).
-* ``LLMClient.complete()`` silently dropped ``cache_system`` on the LiteLLM
-  transport — the same argument meaning three different things across three
-  transports (alpha-engine-config-I4469).
+* A group's caching capability is that of its PRIMARY, never an ``any()`` over
+  the fallback chain, which would send Anthropic ``cache_control`` markers to
+  a provider that rejects them.
+* ``LLMClient.complete()`` never drops ``cache_system`` silently: the argument
+  means the same on every transport.
 """
 from __future__ import annotations
 
@@ -84,14 +79,12 @@ class TestCachingMechanismEnum:
 
 
 class TestGroupCapabilityComesFromPrimary:
-    """The regression this whole change exists to prevent."""
+    """A fallback's capability must not become the group's."""
 
     def test_a_fallback_with_explicit_caching_does_not_infect_the_group(self):
-        """Reproduces the live `ultra` defect exactly.
-
-        Primary does automatic prefix caching; a later fallback honors
-        explicit breakpoints. Under the old any() the GROUP claimed explicit
-        support and the CLI emitted markers the primary never wanted.
+        """Primary does automatic prefix caching; a later fallback honors
+        explicit breakpoints. The GROUP must not claim explicit support: the
+        primary would get markers it does not accept.
         """
         chain = [AUTOMATIC, NEITHER, EXPLICIT, NEITHER]
         primary_explicit, primary_automatic = _caching_flags(chain[0])

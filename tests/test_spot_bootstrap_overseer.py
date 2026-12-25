@@ -47,7 +47,7 @@ def _pre_extension_spec() -> SpotBootstrapSpec:
         ),
         extra_clones=(
             Clone(
-                repo_url="https://github.com/nousergon/crucible-executor.git",
+                repo_url="https://github.com/nousergon/example-repo.git",
                 checkout="/home/ec2-user/executor",
             ),
         ),
@@ -58,7 +58,7 @@ def _pre_extension_spec() -> SpotBootstrapSpec:
 def _overseer_spec(**kw) -> SpotBootstrapSpec:
     """A full agent playbook, the widest shape."""
     base = dict(
-        checkout="/home/ec2-user/alpha-engine-config",
+        checkout="/home/ec2-user/example-repo",
         clone=False,
         unit_prefix="ci-watch",
         deadman_seconds=25200,
@@ -82,7 +82,7 @@ def _overseer_spec(**kw) -> SpotBootstrapSpec:
         egress_proxy=EgressProxy(
             port=8976,
             stage_dir="/opt/ci-watch-llm-routing",
-            source_dir="/home/ec2-user/alpha-engine-config/infrastructure/groom-llm-routing",
+            source_dir="/home/ec2-user/example-repo/infrastructure/groom-llm-routing",
             upstream_host="api.deepseek.com",
             api_key_env="DEEPSEEK_API_KEY",
             api_key_parameter="/alpha-engine/groom/deepseek_api_key",
@@ -91,10 +91,10 @@ def _overseer_spec(**kw) -> SpotBootstrapSpec:
         ),
         privilege_drop=PrivilegeDrop(
             user="ec2-user",
-            command=("bash", "/home/ec2-user/alpha-engine-config/scripts/ci_watch_run.sh"),
+            command=("bash", "/home/ec2-user/example-repo/scripts/ci_watch_run.sh"),
             env=(("HOME", "/home/ec2-user"), ("CI_REPO", "${CI_REPO:-}")),
             secret_env_vars=("GH_TOKEN",),
-            chown=("/home/ec2-user/alpha-engine-config",),
+            chown=("/home/ec2-user/example-repo",),
         ),
     )
     base.update(kw)
@@ -272,7 +272,7 @@ def test_a_config_runner_shaped_workload_gets_a_log_and_a_kill_record():
     invocation that truncates and expires.
     """
     spec = SpotBootstrapSpec(
-        checkout="/home/ec2-user/alpha-engine-config",
+        checkout="/home/ec2-user/example-repo",
         clone=False,
         unit_prefix="config-runner",
         deadman_seconds=25200,
@@ -661,7 +661,7 @@ def test_a_via_file_secret_is_not_exported_into_the_shell_environment():
 _TABLE = {
     "defaults": {
         "region": "us-east-1",
-        "checkout": "/home/ec2-user/alpha-engine-config",
+        "checkout": "/home/ec2-user/example-repo",
         "clone": False,
         "deadman_seconds": 25200,
         "shutdown_delay_seconds": 60,

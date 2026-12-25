@@ -1,7 +1,6 @@
 """
-Tests for ``krepis.heartbeat`` — §116 rule 5 heartbeat cadence chokepoint.
+Tests for ``krepis.heartbeat``.
 
-Pins the institutional contract:
 * :func:`emit_heartbeat` produces a structured ``HEARTBEAT [{slug}] alive at ...`` message.
 * The interval constant is 300s by default.
 * :func:`emit_heartbeat_if_elapsed` respects the interval and returns the

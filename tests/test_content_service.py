@@ -427,8 +427,8 @@ def test_readiness_rejects_revoked_identity(harness):
 
 
 def test_capacity_unavailable_is_not_reported_for_an_uncertain_attempt_that_never_replays(harness):
-    """An uncertain attempt holds no capacity (one failed send no longer refuses every
-    later request), and its own request is still never replayed."""
+    """An uncertain attempt holds no capacity, and its own request is still
+    never replayed."""
     service, _, calls, _, journal = harness
     def fail(*args):
         raise RuntimeError('ambiguous')

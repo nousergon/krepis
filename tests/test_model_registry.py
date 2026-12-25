@@ -1,4 +1,4 @@
-"""Contract tests for the single registry derivation (model-router-policy R6/R6a).
+"""Contract tests for the single registry derivation.
 
 These are contract tests, not value tests: each asserts a rule the derivation
 must obey for ANY registry, using a fixture that carries the shapes which have
@@ -91,7 +91,7 @@ FIXTURE = textwrap.dedent(
         status: active
         openrouter_provider_pinning:
           order: [anthropic]
-      # R25/R26-conformant shape (alpha-engine-config-I6286): OpenRouter
+      # OpenRouter
       # reached via the egress proxy, not a direct route. Pinning must still
       # apply — it is keyed on the actual upstream, not on `route` alone.
       - id: openrouter-pinned-via-proxy
@@ -127,16 +127,13 @@ def registry(tmp_path: Path) -> mr.Registry:
     return mr.load_registry(p)
 
 
-# ── Status filtering (R4) ────────────────────────────────────────────────
+# ── Status filtering ─────────────────────────────────────────────────────
 
 def test_both_excluded_statuses_are_filtered_not_just_deprecated(registry):
     """`unavailable` is excluded alongside `deprecated`.
 
-    The forked derivations disagreed on exactly this: the proxy generator
-    excluded both, the in-process router excluded neither. Measured against the
-    live registry 2026-08-12, that made five `unavailable` deployments
-    reachable in-process — an R4 violation on one path only, which is the
-    failure R6 predicts.
+    A derivation that skips this filter makes `unavailable` deployments
+    reachable on its path only.
     """
     live = registry.live_models
     assert "dead-deprecated" not in live
@@ -202,7 +199,7 @@ def test_an_egress_entry_declaring_only_the_messages_wire_is_an_anthropic_deploy
 
 
 def test_egress_route_carries_only_a_placeholder_credential(registry):
-    """R25 key isolation: the real key lives in the proxy, never here."""
+    """Key isolation: the real key lives in the proxy, never here."""
     entry = registry.models["live-egress"]
     assert mr.api_key_env(entry) == mr.EGRESS_PLACEHOLDER_ENV
     assert mr.api_key_for(entry, style="value") == mr.EGRESS_PLACEHOLDER_DEFAULT
@@ -266,8 +263,7 @@ def test_openrouter_provider_pinning_is_ignored_off_the_openrouter_route(registr
 
 
 def test_openrouter_provider_pinning_is_injected_when_proxied_to_openrouter(registry):
-    # alpha-engine-config-I6286: route: egress_proxy with upstream_host:
-    # openrouter.ai is the R25/R26-conformant shape. Pinning must still
+    # route: egress_proxy with upstream_host: openrouter.ai. Pinning must still
     # apply — the discriminator is the actual upstream, not `route == "openrouter"`.
     entry = registry.models["openrouter-pinned-via-proxy"]
     assert mr.extra_body(entry) == {
@@ -300,17 +296,52 @@ def test_an_undeclared_tpm_stays_undeclared(registry):
     assert mr.declared_tpm(registry.models["live-egress"], mr.MIN_ADMISSIBLE_TPM) is None
 
 
-# ── Discovery fails closed (R1/R20) ──────────────────────────────────────
+# ── Discovery fails closed ──────────────────────────────────────────────
 
 def test_a_missing_explicit_path_raises_rather_than_falling_back(tmp_path):
     with pytest.raises(mr.RegistryNotFoundError):
         mr.find_registry(tmp_path / "nope.yaml")
 
 
-def test_a_missing_env_path_raises_rather_than_walking_up(tmp_path, monkeypatch):
+def test_a_missing_env_path_raises_rather_than_falling_back(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(tmp_path / "nope.yaml"))
     with pytest.raises(mr.RegistryNotFoundError):
         mr.find_registry()
+
+
+def test_a_registry_in_a_parent_folder_is_never_used(tmp_path, monkeypatch):
+    """A leftover checkout above the working directory cannot supply an old model list."""
+    (tmp_path / "model-list.yaml").write_text(FIXTURE)
+    work = tmp_path / "work" / "nested"
+    work.mkdir(parents=True)
+    monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
+    monkeypatch.chdir(work)
+    with pytest.raises(mr.RegistryNotFoundError, match="LLM_MODEL_REGISTRY_PATH"):
+        mr.find_registry()
+
+
+def test_no_setting_names_the_variable_and_no_repository(tmp_path, monkeypatch):
+    """The error tells the caller what to set, without pointing at any repo."""
+    monkeypatch.delenv("LLM_MODEL_REGISTRY_PATH", raising=False)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(mr.RegistryNotFoundError) as exc:
+        mr.find_registry()
+    assert "LLM_MODEL_REGISTRY_PATH" in str(exc.value)
+    assert "private-docs" not in str(exc.value)
+
+
+def test_an_explicit_path_is_taken_before_the_variable(tmp_path, monkeypatch):
+    explicit = tmp_path / "explicit.yaml"
+    explicit.write_text(FIXTURE)
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(tmp_path / "from-env.yaml"))
+    assert mr.find_registry(explicit) == explicit
+
+
+def test_a_set_variable_names_the_registry_to_use(tmp_path, monkeypatch):
+    registry = tmp_path / "from-env.yaml"
+    registry.write_text(FIXTURE)
+    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(registry))
+    assert mr.find_registry() == registry
 
 
 def test_discovery_failure_is_distinguishable_from_any_other_file_error(tmp_path, monkeypatch):
@@ -328,30 +359,27 @@ def test_a_registry_that_is_not_a_mapping_raises(tmp_path):
         mr.load_registry(p)
 
 
-# ── R6a: the derivation is not forked inside krepis either ───────────────
+# ── The derivation is not forked inside krepis either ───────────────
 
 def test_router_does_not_parse_the_registry_itself():
     """`krepis.router` renders; it must not load YAML.
 
-    The fleet-wide half of this check lives in alpha-engine-config, which is
-    the only repo that can see both producers. This half keeps krepis honest
-    about its own module boundary.
+    This keeps krepis honest about its own module boundary.
     """
     source = (Path(mr.__file__).parent / "router.py").read_text()
     assert "safe_load" not in source, (
         "krepis.router parses YAML again — the derivation belongs in "
-        "krepis.model_registry (model-router-policy R6)"
+        "krepis.model_registry"
     )
 
 
-# ── entry_reachable_from (R28) — the public predicate, alpha-engine-config-I10349 ──
+# ── entry_reachable_from — the public predicate ──────────────────────────
 
 
 class TestEntryReachableFromIsPublic:
-    """`entry_reachable_from` is the single implementation of R28.
+    """`entry_reachable_from` is the single implementation of the rule.
 
-    Public since `alpha-engine-config-I10349` so a second package (crucible's
-    `registry_preflight`) can import it by name instead of reaching for the
+    Public so a second package can import it by name instead of reaching for the
     private `krepis.router._entry_reachable_from`, or worse, re-deriving the
     rule. `krepis.router._entry_reachable_from` stays as a thin alias for
     existing in-module callers; its own tests (`test_router.py`) cover the
@@ -367,13 +395,12 @@ class TestEntryReachableFromIsPublic:
         assert mr.entry_reachable_from(entry, "lambda") is False
 
     def test_missing_field_is_unreachable_from_everywhere(self, caplog):
-        """An absent declaration is not permission (R20, fail closed).
+        """An absent declaration is not permission (fail closed).
 
-        The load-bearing case: on 2026-08-03 a stale, hand-published S3 copy
-        of the registry had no `reachable_from` on the `ultra` chain, and a
-        permissive reading of that silence served `glm-5.2` at openrouter.ai
-        from a Lambda, DLP-unscanned, while logging a healthy route
-        (alpha-engine-config-I6183, model-router-policy R26).
+        The load-bearing case: a stale copy of the registry has no
+        `reachable_from` on a chain, and a permissive reading of that silence
+        serves a direct provider endpoint from a Lambda, DLP-unscanned, while
+        logging a healthy route.
         """
         entry = {"id": "legacy-row"}
         with caplog.at_level("ERROR"):

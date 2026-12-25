@@ -82,5 +82,26 @@
   "Message": "Genesis: krepis — general-purpose primitives for data + LLM pipelines\n\nkrepis (Greek κρηπίς — the foundation course a structure stands on) is a\nsmall, typed library of building blocks for services running on AWS:\nstructured logging, SSM-backed secrets, Telegram/SNS alert routing,\nbounded-backoff HTTP retry, S3 conditional-PUT writer locks, the Anthropic\npayload chokepoint, LLM cost telemetry, and trading-calendar/date helpers.\n\n16 modules + 490 tests, green on Python 3.9–3.14. MIT LICENSE + NOTICE +\nDCO CONTRIBUTING; CI (pytest matrix + failure-notify) and OIDC PyPI publish\nworkflows.\n\nRefs nousergon/alpha-engine-config#1130.\n\nCo-Authored-By: Claude Opus 4.8 (1M context) \u003cnoreply@anthropic.com\u003e\nSigned-off-by: Brian McMahon \u003cbrian@nousergon.ai\u003e",
   "Tags": [],
   "Fingerprint": "0ffa6090ec22dbf5fd2ea3f8ca958c0d06c75def:tests/test_logging.py:generic-api-key:531"
+ },
+ {
+  "RuleID": "private-key",
+  "Description": "Identified a Private Key, which may compromise cryptographic security and sensitive data encryption.",
+  "StartLine": 111,
+  "EndLine": 112,
+  "StartColumn": 53,
+  "EndColumn": 69,
+  "Match": "REDACTED",
+  "Secret": "REDACTED",
+  "File": "tests/test_session_dlp_redaction.py",
+  "SymlinkFile": "",
+  "Commit": "23f75b56021f192da5eaad7c434f53d483dc6207",
+  "Link": "https://github.com/nousergon/krepis/blob/23f75b56021f192da5eaad7c434f53d483dc6207/tests/test_session_dlp_redaction.py#L111-L112",
+  "Entropy": 4.1730027,
+  "Author": "ne-groomer[bot]",
+  "Email": "300654814+ne-groomer[bot]@users.noreply.github.com",
+  "Date": "2026-12-24T01:11:45Z",
+  "Message": "fix(dlp): one gitleaks process for all requests that wait (#481)\n\n* fix(dlp): one gitleaks process for all requests that wait, and the router before batch jobs\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_016WVUhKbcoPmszAh9JScMTu\n\n* test: the reviewed unit has the weight\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_016WVUhKbcoPmszAh9JScMTu\n\n* fix(dlp): a slow text refuses only itself; a scan counts only if every byte was read\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_016WVUhKbcoPmszAh9JScMTu\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+  "Tags": [],
+  "Fingerprint": "23f75b56021f192da5eaad7c434f53d483dc6207:tests/test_session_dlp_redaction.py:private-key:111"
  }
 ]

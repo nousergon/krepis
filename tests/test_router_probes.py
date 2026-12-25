@@ -66,6 +66,7 @@ def _isolated_environ(monkeypatch):
     monkeypatch.setattr(os, "environ", os.environ.copy())
     for module in (dr, fd, host, se):  # it replaces every handler, pytest's included
         monkeypatch.setattr(module, "start_logging", lambda own: None)
+    monkeypatch.setattr(fd, "CONFIRM_AFTER_S", 0)
 
 
 class Recorder:
@@ -635,6 +636,12 @@ def _funded(tmp_path, offered, verdicts, **over):
     return record, code, rec
 
 
+@pytest.mark.parametrize(("needed", "found"), [(1, {"beta"}), (2, {"beta", "group:low"})])
+def test_a_group_with_fewer_providers_than_the_operator_asked_for_goes_unseen(tmp_path, needed, found):
+    _, _, rec = _funded(tmp_path, ["alpha", "beta", "chaos"], {"beta": "not_served"}, group_providers=needed)
+    assert {f["key"] for f in rec.checks[0]["findings"]} == found
+
+
 def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta", "low", "low-alpha", "chaos", "chaos_probe"],
                                 {"beta": "unfunded", "chaos": "not_served"})
@@ -644,6 +651,7 @@ def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
     assert {s["model"] for s in record["skipped"]} == {"low", "low-alpha", "chaos_probe", "credit"}
     assert [g["group"] for g in record["groups"]] == ["low"]  # the chaos group never reads as an empty group
     assert {f["key"] for f in rec.checks[0]["findings"]} == {"beta", "group:low"}
+    assert rec.checks[0]["cadence_minutes"] == 60  # it runs hourly: a missed run turns stale within hours, not days
     assert [(kw["severity"], kw["condition"]) for _, kw in rec.alerts] == [("WARNING", "router-funded-depth:WARNING:beta")]
     insert = rec.sql[-1]
     assert "INSERT INTO praxis.router_funded_depth" in insert[0] and "chaos_probe" in insert[1]
@@ -655,6 +663,24 @@ def test_group_with_no_servable_member_is_critical(tmp_path):
     assert (record["status"], code) == ("error", EXIT_FINDING)
     [(text, sent)] = rec.alerts
     assert sent["condition"] == "router-funded-depth:CRITICAL:beta,low" and "can serve NOTHING" in text and "funding fixes only" in sent["action"]
+
+
+def test_one_refused_call_is_not_reported_as_a_group_that_can_serve_nothing(tmp_path, monkeypatch):
+    asked, waited = [], []
+    monkeypatch.setattr(fd.time, "sleep", waited.append)
+
+    def serve(model):
+        asked.append(model)
+        if model == "beta":
+            return "unfunded", 402
+        return ("servable", 200) if asked.count(model) > 1 else ("cooled_down", 429)
+
+    rec = Recorder()
+    router = fd.RouterIO(list_models=lambda: _offer("alpha", "beta"), serve=serve)
+    record, _ = fd.run(RouterProbeSettings.load(_settings(tmp_path)), rec.io(), router, dry_run=False)
+    assert len(waited) == 1 and (asked.count("alpha"), asked.count("beta")) == (2, 1)
+    assert [g["servable_members"] for g in record["groups"] if g["group"] == "low"] == [["alpha"]]
+    assert [kw["severity"] for _, kw in rec.alerts] == ["WARNING"]  # beta's empty account, not the group
 
 
 def test_an_alert_from_another_host_keeps_the_components_name_which_its_tier_is_declared_for(tmp_path):
@@ -678,10 +704,11 @@ def test_a_model_named_like_a_group_member_is_probed_not_taken_for_an_alias(tmp_
     assert [f["key"] for f in rec.checks[0]["findings"]] == ["low-rogue"] and code == EXIT_FINDING
 
 
-def _request(base_url, *, path, timeout, **_):
-    """The endpoint probe library's contract: a transport failure is status 0, never an exception."""
+def _request(base_url, *, model, key, timeout):
+    """The provider answer's contract: a transport failure is status 0, never an exception."""
     try:
-        with urllib.request.urlopen(base_url + path, timeout=timeout) as resp:
+        with urllib.request.urlopen(base_url + "/chat/completions", timeout=timeout,
+                                    data=b'{"model": "m", "messages": []}') as resp:
             return resp.status, ""
     except OSError as exc:
         return 0, type(exc).__name__
@@ -690,16 +717,18 @@ def _request(base_url, *, path, timeout, **_):
 def test_a_router_that_gives_no_answer_is_unmeasured_not_unable_to_serve(tmp_path, monkeypatch):
     """Through the live adapter, against a closed port."""
     keys = set()
-    monkeypatch.setitem(sys.modules, "nousergon_lib.llm_endpoint_probe",
-                        SimpleNamespace(request=lambda url, **k: keys.add(k["headers"].get("Authorization")) or _request(url, **k),
-                                        classify=lambda status, body: "unreachable"))
+
+    def ask(url, *, model, key, timeout):
+        keys.add(key)
+        return _request(url, model=model, key=key, timeout=timeout)
+    monkeypatch.setattr(fd, "ask", ask)
     rec, cfg = Recorder(), _settings(tmp_path, router_url="https://localhost:1")
     settings = RouterProbeSettings.load(cfg)
     router = dataclasses.replace(fd.live_router(settings, "k"), list_models=lambda: _offer("alpha", "beta"))
     record, code = fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
     assert (record["status"], code, rec.alerts) == ("error", 2, [])
     assert set(record["coverage"]["unmeasured"]) == {"alpha", "beta", "chaos", "group:low"}
-    assert keys == {"Bearer k"}
+    assert keys == {"k"}
     assert fd.main(["--config", str(cfg)], io=rec.io()) == 2  # nor is an offer that never came
 
 
@@ -1286,6 +1315,13 @@ def test_calls_for_a_name_the_router_lacks_are_counted_and_the_callers_text_is_n
     assert "gone-group" not in out and "please answer" not in out
 
 
+def test_codex_calls_with_a_chatgpt_sign_in_do_not_make_the_day_unmeasured(tmp_path):
+    codex = [_spend("chatgpt_served"), _spend("chatgpt_models"), *[_spend("chatgpt_refused")] * 10]
+    payload, code, found, _ = _export(tmp_path, [_spend(), *codex])
+    day = payload["days"][0]
+    assert (code, found, day["chatgpt_calls"], day["calls_read"], day["rejected_requests"]) == (0, {}, 12, 1, 0)
+
+
 @pytest.mark.parametrize(("field", "kept", "refused"), [
     ("callsite_id", ["krepis.model_probe", "research.rank.v1", "a-b/c:d_e"],
      ["jane.doe@example.net", "Prose with spaces", "sk-a1b2c3d4e5f6a7b8", "0af76519-16cd-43dd-8448-eb211c80319c",
@@ -1352,10 +1388,10 @@ def test_calls_that_have_no_price_still_count_in_their_groups_share(tmp_path):
     assert payload["days"][0]["groups"] == {"low": {"calls": 32, "by_fallback": 12}}
     # calls that do not say whether a fallback answered: the group is not graded only where they could change the answer
     silent = _spend(asked="low", meta={"attempted_fallbacks": None})
-    for unknown, alerts in ((12, 0), (1, 1)):
+    for unknown, alerted in ((12, 0), (1, 1)):
         (at := tmp_path / str(unknown)).mkdir()
         _, code, found, rec = _export(at, fallback + [silent] * unknown)
-        assert (code, sorted(found), len(rec.alerts)) == (2, ["calls:2026-12-20", "traffic:low:2026-12-20"], alerts)
+        assert (code, sorted(found), len(rec.alerts)) == (2, ["calls:2026-12-20", "traffic:low:2026-12-20"], alerted)
 
 
 def test_a_spend_that_is_not_a_number_leaves_the_export_valid_json(tmp_path):
@@ -1551,7 +1587,6 @@ def test_a_refused_command_line_is_not_repeated(module, argv, capsys):
 def test_an_offer_that_repeats_its_list_is_refused(tmp_path, monkeypatch):
     """The second list would hide a model that the router offers and nobody declared."""
     import krepis.http_retry
-    monkeypatch.setitem(sys.modules, "nousergon_lib.llm_endpoint_probe", SimpleNamespace())
     body = b'{"data": [{"id": "alpha"}, {"id": "rogue"}], "data": [{"id": "alpha"}]}'
     monkeypatch.setattr(krepis.http_retry, "request_with_retry",
                         lambda *a, **k: SimpleNamespace(content=body, raise_for_status=lambda: None))
@@ -1956,7 +1991,7 @@ def test_an_account_out_of_credit_is_told_from_a_broken_route() -> None:
     ]
     account = _common.Account(logging.getLogger("test"), "run-2", owed=["m-ok", "m-unfunded", "m-broken", "group:short-unfunded", "group:short-broken"])
     fd.account_entries(account, results, pop)
-    fd.account_groups(account, results, pop)
+    fd.account_groups(account, results, pop, 2)
     by_key = {f["key"]: f for f in account.findings()}
     assert by_key["m-unfunded"]["condition"] == "unfunded"
     assert by_key["m-broken"]["condition"] == "upstream_error"

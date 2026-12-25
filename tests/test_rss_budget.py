@@ -235,7 +235,7 @@ def test_envelope_declares_its_thresholds_as_initial_values():
         instance_id="i-1",
     )
     assert "INITIAL VALUES" in body["thresholds_basis"]
-    assert "I7260" in body["thresholds_basis"]
+    assert "not derived from measured peak RSS" in body["thresholds_basis"]
 
 
 def test_a_later_lighter_step_on_the_same_box_never_lowers_the_peak():

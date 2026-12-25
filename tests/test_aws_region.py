@@ -1,14 +1,10 @@
-"""Tests for :mod:`krepis.aws_region` — the single region-resolution chain.
+"""Tests for :mod:`krepis.aws_region`, the single region-resolution chain.
 
-alpha-engine-config-I7428: SSM ``AWS-RunShellScript`` runs with no
-``AWS_REGION``/``AWS_DEFAULT_REGION`` and no per-user boto profile. A bare
-``boto3.client("cloudwatch")`` there raises ``NoRegionError`` — S3 tolerates a
-missing region for most operations, CloudWatch and Step Functions do not,
-which is why this read as an intermittent, service-specific fault. These
-tests reproduce the missing-environment condition directly (clearing both env
-vars) rather than only asserting against the resolver's return value, and a
-source-scan guard prevents a fifth fork of the region-fallback chain or a new
-bare regional-service client from reintroducing the defect.
+SSM ``AWS-RunShellScript`` runs with no ``AWS_REGION``/``AWS_DEFAULT_REGION``
+and no per-user boto profile. S3 tolerates a missing region for most
+operations; CloudWatch and Step Functions raise ``NoRegionError``. These tests
+reproduce the missing environment, and a source scan forbids a second
+region-fallback chain and a regional client without a region.
 """
 
 from __future__ import annotations
@@ -24,7 +20,7 @@ from krepis import aws_region
 SRC_DIR = Path(__file__).resolve().parent.parent / "src" / "krepis"
 
 # S3 is the one AWS service whose client tolerates no region for most
-# operations (per the issue's own root-cause note) — the only exempted
+# operations — the only exempted
 # service name for a bare `boto3.client(...)` call.
 _REGIONLESS_EXEMPT = {"s3"}
 
@@ -49,10 +45,8 @@ def _iter_boto3_client_calls(text: str) -> list[str]:
 
 def test_no_bare_boto3_client_for_a_regional_service() -> None:
     """Every `boto3.client("<service>")` call for a non-S3 service must pass
-    `region_name=` — the exact shape that regressed to a bare
-    `boto3.client("cloudwatch")` in `stage_coverage.py:606` before this fix.
-    A future call site that forgets `region_name=` fails THIS test, not a
-    live SSM run three hours into a weekly pipeline."""
+    `region_name=`, so that a call site that forgets it fails here and not in a
+    live SSM run."""
     violations: list[str] = []
     for path in sorted(SRC_DIR.glob("*.py")):
         if path.name == "aws_region.py":
@@ -69,7 +63,8 @@ def test_no_bare_boto3_client_for_a_regional_service() -> None:
                 violations.append(f"{path.name}: boto3.client({call_args!r})")
     assert not violations, (
         "bare boto3.client(...) for a regional service with no region_name= "
-        "— this is the alpha-engine-config-I7428 defect class:\n"
+        "— a call site that forgets the region raises NoRegionError on a box "
+        "with no AWS_REGION, AWS_DEFAULT_REGION or boto profile:\n"
         + "\n".join(violations)
     )
 
@@ -117,11 +112,9 @@ def test_resolve_region_falls_back_to_imds_when_session_is_empty(
 def test_resolve_region_never_returns_none_on_a_bare_box(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The reproduction of alpha-engine-config-I7428's live failure: no env,
-    no profile, no IMDS (off-EC2 / unreachable) — the exact shape that made
-    `boto3.client("cloudwatch")` raise NoRegionError on every SSM box run.
-    Post-fix this resolves to DEFAULT_REGION rather than propagating an
-    unresolvable state."""
+    """No env, no profile, no IMDS (off-EC2 or unreachable): the shape in
+    which a bare `boto3.client("cloudwatch")` raises NoRegionError. The
+    chain resolves to DEFAULT_REGION."""
     monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
     monkeypatch.setattr(aws_region, "_from_botocore_session", lambda: None)

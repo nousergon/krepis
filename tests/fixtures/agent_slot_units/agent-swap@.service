@@ -9,7 +9,7 @@ ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.promote r
 ExecStopPost=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.promote recover --agent %i --config /srv/example/current/config/agent.yaml
 Environment=HOME=/srv/example/home
 Environment=PATH=/usr/bin:/bin
-StateDirectory=example-agent/assistant
+StateDirectory=example-agent/%i
 StateDirectoryMode=0700
 MemoryHigh=768M
 MemoryMax=1G

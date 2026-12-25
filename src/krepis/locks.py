@@ -81,16 +81,32 @@ import logging
 import os
 import socket
 import time
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Protocol, TypedDict, cast
 from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
 
+
+class _Body(Protocol):
+    def read(self) -> bytes: ...
+
+
+class _S3Object(TypedDict):
+    Body: _Body
+
+
+class _S3Client(Protocol):
+    def get_object(self, *, Bucket: str, Key: str) -> _S3Object: ...
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, IfNoneMatch: str, ContentType: str) -> object: ...
+    def delete_object(self, *, Bucket: str, Key: str) -> object: ...
+
+
 DEFAULT_BUCKET = "alpha-engine-research"
 DEFAULT_LOCK_KEY = "locks/universe-writer.lock"
 
-#: Declared S3 surface (``krepis.s3_surface``, alpha-engine-config-I8156).
+#: Declared S3 surface (``krepis.s3_surface``).
 #: Conditional-put mutex objects live under the default key's top-level
 #: ``locks`` namespace; acquire and release both write, and a stale-lock probe
 #: reads. Callers passing their own ``key=`` own that prefix themselves, which
@@ -103,6 +119,13 @@ S3_SURFACE = (
     ),
 )
 DEFAULT_TTL_SECONDS = 3600
+
+
+def _as_int(value: object) -> int:
+    """``int(value)`` for a decoded JSON value."""
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    raise TypeError(f"not a number: {value!r}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,13 +150,16 @@ class LockHolder:
 
     @classmethod
     def from_json(cls, payload: str) -> "LockHolder":
-        d = json.loads(payload)
+        decoded: object = json.loads(payload)
+        if not isinstance(decoded, dict):
+            raise TypeError("the lock record is not a JSON object")
+        d = cast("dict[str, object]", decoded)  # the keys of a JSON object are strings
         return cls(
             writer_id=str(d["writer_id"]),
             started_at=str(d["started_at"]),
-            ttl_epoch=int(d["ttl_epoch"]),
+            ttl_epoch=_as_int(d["ttl_epoch"]),
             hostname=str(d["hostname"]),
-            pid=int(d["pid"]),
+            pid=_as_int(d["pid"]),
         )
 
 
@@ -145,7 +171,7 @@ class LockHeldByAnotherWriterError(RuntimeError):
     caller can log/render it without re-reading S3.
     """
 
-    def __init__(self, holder: LockHolder, lock_uri: str):
+    def __init__(self, holder: LockHolder, lock_uri: str) -> None:
         self.holder = holder
         self.lock_uri = lock_uri
         super().__init__(
@@ -176,7 +202,7 @@ def _build_holder(writer_id: str, ttl_seconds: int) -> LockHolder:
 
 
 def _read_existing_holder(
-    s3_client, bucket: str, key: str
+    s3_client: _S3Client, bucket: str, key: str
 ) -> LockHolder | None:
     """Read + parse the current lock body, or None if absent / malformed.
 
@@ -188,14 +214,15 @@ def _read_existing_holder(
     fails cleanly).
     """
     try:
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
     except ImportError:  # pragma: no cover - botocore is a hard dep
         raise
 
     try:
         obj = s3_client.get_object(Bucket=bucket, Key=key)
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") in (
+        # botocore leaves it unannotated; its "Error" member maps strings to strings.
+        if cast("Mapping[str, Mapping[str, str]]", exc.response).get("Error", {}).get("Code") in (
             "NoSuchKey",
             "404",
         ):
@@ -204,7 +231,7 @@ def _read_existing_holder(
     body = obj["Body"].read().decode("utf-8")
     try:
         return LockHolder.from_json(body)
-    except (json.JSONDecodeError, KeyError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         logger.warning(
             "Malformed lock body at s3://%s/%s — treating as absent: %s",
             bucket,
@@ -215,12 +242,12 @@ def _read_existing_holder(
 
 
 def _try_conditional_put(
-    s3_client, bucket: str, key: str, holder: LockHolder
+    s3_client: _S3Client, bucket: str, key: str, holder: LockHolder
 ) -> bool:
     """Attempt ``put_object(IfNoneMatch='*')``. Return True on acquired,
     False on PreconditionFailed (lock now held by someone else).
     """
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
 
     try:
         s3_client.put_object(
@@ -232,7 +259,8 @@ def _try_conditional_put(
         )
         return True
     except ClientError as exc:
-        code = exc.response.get("Error", {}).get("Code")
+        # botocore leaves it unannotated; its "Error" member maps strings to strings.
+        code = cast("Mapping[str, Mapping[str, str]]", exc.response).get("Error", {}).get("Code")
         # S3 returns "PreconditionFailed" on If-None-Match conflict;
         # legacy mocks / older boto3 surface "412" as the bare HTTP
         # status — accept both.
@@ -248,8 +276,8 @@ def universe_writer_lock(
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     bucket: str = DEFAULT_BUCKET,
     lock_key: str = DEFAULT_LOCK_KEY,
-    s3_client=None,
-) -> Iterator[LockHolder]:
+    s3_client: _S3Client | None = None,
+) -> Generator[LockHolder, None, None]:
     """Acquire the universe-writer lock; release on context exit.
 
     Yields the :class:`LockHolder` so the caller can log it / surface it.
@@ -269,9 +297,9 @@ def universe_writer_lock(
         and its soft TTL has not elapsed.
     """
     if s3_client is None:
-        import boto3
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-        s3_client = boto3.client("s3")
+        s3_client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
 
     lock_uri = f"s3://{bucket}/{lock_key}"
     holder = _build_holder(writer_id=writer_id, ttl_seconds=ttl_seconds)

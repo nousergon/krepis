@@ -4,6 +4,8 @@ name: Gitleaks scan
 # there, not here: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml
 
 on:
+  # On pull requests too: a match found only after the merge leaves main red.
+  pull_request:
   push:
     branches: [main]
   schedule:

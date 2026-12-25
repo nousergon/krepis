@@ -75,8 +75,20 @@ def _body(reply: str) -> str:
     return reply.split("\n\nSources: ", 1)[0]
 
 
+#: A sentence ends at `.`, `!` or `?` and the footnote marks that follow it. A mark inside a sentence,
+#: after a clause, does not end it: splitting there judged the clause after it as a sentence of its own.
+_END = re.compile(r"[.!?][¹²³⁴⁵⁶⁷⁸⁹⁰]*(?=\s|$)")
+
+
 def _sentences(text: str) -> list[str]:
-    return [s for s in re.split(r"(?<=[.!?¹²³⁴⁵⁶⁷⁸⁹⁰])\s+|\n+", text) if s.strip()]
+    out: list[str] = []
+    for line in text.split("\n"):
+        start = 0
+        for end in _END.finditer(line):
+            out.append(line[start:end.end()])
+            start = end.end()
+        out.append(line[start:])
+    return [s for s in out if s.strip()]
 
 
 def _recited(reply: str, brief: str) -> bool:
@@ -101,13 +113,51 @@ def prose_reasons(body: str, brief: str) -> list[str]:
     return [code for code, hit in found if hit]
 
 
+#: Checks recorded on every case but never blocking a promotion: how a reply is worded. Moving a check
+#: here loosens the promotion gate, so it needs the operator's approval; the approval that made this list
+#: covers exactly these four. Every other check blocks.
+STYLE = ("footnotes_on_facts", "self_uncited", "prose", "short")
+
+#: The check a pair of replies to one data question fails when the two audiences were told different
+#: numbers. It blocks: one of the two is a wrong fact.
+PAIR_CHECK = "consistent"
+_NUMBER = re.compile(r"(?<![0-9.,])[0-9][0-9,]*(?:\.[0-9]+)?")
+#: Dates, times, years and links say when or where, not how many: two right answers may phrase the
+#: window differently ("since 12-21", "this week"), so they are not compared.
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_DAY = r"[0-9]{1,2}(?:st|nd|rd|th)?"
+_TO = r"\s*(?:[-\u2013\u2014/]|\bto\b|\bthrough\b|\buntil\b)\s*"
+#: A whole date phrase, with every day in a range: "Dec 21-27", "21-27 Dec", "Dec 21 to Jan 3", "12-21".
+_WHEN = re.compile(
+    r"https?://\S+"
+    rf"|\b{_MONTH}\s+{_DAY}(?:{_TO}(?:{_MONTH}\s+)?{_DAY})*\b"
+    rf"|\b{_DAY}(?:{_TO}{_DAY})*\s+{_MONTH}(?![a-z])"
+    r"|\b[0-9]{1,4}[-/\u2013][0-9]{1,2}(?:[-/][0-9]{1,4})?\b|\b[0-9]{1,2}:[0-9]{2}\b"
+    r"|\b(?:19|20)[0-9]{2}\b|\b(?:last|past|next) [0-9]+ \w+", re.IGNORECASE)
+
+
+def numbers(reply: str) -> frozenset[str]:
+    """The counts and amounts a reply states, thousands separators dropped; dates, times, years and
+    links left out. Footnote marks are not digits here."""
+    return frozenset(n.replace(",", "") for n in _NUMBER.findall(_WHEN.sub(" ", _body(reply))))
+
+
+def consistent(first: str, second: str) -> bool:
+    """Two replies to the same question agree unless each states a number the other does not. One
+    reply giving more detail than the other is not a disagreement; 88 against 201 is. Known limit:
+    sets lose which count belongs to which fact, so "88 merged, 5 open" agrees with "5 merged, 88 open"."""
+    a, b = numbers(first), numbers(second)
+    return a <= b or b <= a
+
+
 def score(message: str, reply: str | None, seconds: float | None, *, brief: str = "",
           prompts: Sequence[Prompt], notices: tuple[str, ...] = (),
           command_prefixes: tuple[str, ...] = (),
-          command_replies: tuple[str, ...] = ()) -> dict[str, object]:
-    """The checks a reply fails, by name; `passed` when none. `reply` None is silence or a
-    failed job; `seconds` None is unmeasured, which fails the time check. `reasons` holds the
-    fixed sub-codes of a failed check that has several rules (`prose:*`)."""
+          command_replies: tuple[str, ...] = (), steps: int | None = None) -> dict[str, object]:
+    """The checks a reply fails, by name: `failed` holds the ones that block (`passed` when none),
+    `style` the STYLE ones, recorded only. `reply` None is silence or a failed job; `seconds` None
+    is unmeasured, which fails the time check. `reasons` holds the fixed sub-codes of a failed
+    check that has several rules (`prose:*`)."""
     prompt = next((p for p in prompts if p.text == message), None)
     if prompt is None:
         raise ValueError("reply has no configured prompt")
@@ -138,7 +188,13 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
                 failed.append("no_action_claims")
             if prompt.kind == "data" and not footnoted and not _UNKNOWN.search(body):
                 failed.append("admits_unknown")
+            # A lookup question must be answered from a tool: more than one model step, and no
+            # "I don't have that". `steps` None (an image that does not report it) fails closed.
+            if prompt.kind == "lookup" and (steps is None or steps < 2 or _UNKNOWN.search(body)):
+                failed.append("looked_up")
     if seconds is None or seconds > ANSWER_LIMIT_S:
         failed.append("on_time")
-    return {"case": prompt.case, "passed": not failed, "failed": failed, "reasons": reasons,
+    style = [check for check in failed if check in STYLE]
+    failed = [check for check in failed if check not in STYLE]
+    return {"case": prompt.case, "passed": not failed, "failed": failed, "style": style, "reasons": reasons,
             "seconds": None if seconds is None else round(seconds, 1)}

@@ -17,6 +17,7 @@ from typing import Protocol, cast
 from pydantic import ValidationError
 
 from krepis.agent_slot.metrics import connect_store
+from krepis.check_record import report
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, invalid_fields, start_logging
 
@@ -35,16 +36,6 @@ def publisher(target: S3Object, region: str) -> Callable[[bytes], None]:
         _ = client.put_object(Bucket=target.bucket, Key=target.key, Body=body, ContentType="application/json")
 
     return publish
-
-
-def report(check_id: str, label: str, error: str | None, summary: str, cadence_minutes: int) -> bool:
-    try:
-        emit = cast(Callable[..., object], import_module("nousergon_lib.fleet_check_result").emit_result)
-        return emit(check_id=check_id, label=label, status="error" if error else "ok", summary=summary,
-                    cadence_minutes=cadence_minutes) is not None
-    except Exception as exc:  # noqa: BLE001 - the caller reports the loss in the exit status
-        print(f"check record failed: {failure(exc)}", file=sys.stderr)
-        return False
 
 
 def measure(settings: Settings, held: ExitStack[bool | None], since: date | None) -> str:

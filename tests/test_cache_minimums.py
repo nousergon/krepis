@@ -52,9 +52,8 @@ class TestPublishedValues:
         )
 
     def test_regression_the_two_values_that_were_wrong_in_the_wild(self):
-        """crucible-research/scripts/measure_cache_prefixes.py carried
-        opus-4-7 as 4096 and sonnet-4-6 as 2048 — both too high, which
-        suppressed caching rollout on three call sites."""
+        """A minimum that is too high suppresses caching without any error, so
+        the values of these two models are pinned."""
         assert cache_minimum("claude-opus-4-7") == 2048, "was wrongly 4096"
         assert cache_minimum("claude-sonnet-4-6") == 1024, "was wrongly 2048"
 

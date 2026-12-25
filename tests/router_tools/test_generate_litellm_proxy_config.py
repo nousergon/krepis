@@ -199,7 +199,7 @@ def test_unavailable_primary_does_not_become_the_group_alias(tmp_path):
 
 
 def test_live_registry_emits_no_unavailable_models():
-    """The four members marked unavailable on 2026-08-09 stay unreachable"""
+    """Members marked unavailable stay unreachable"""
     cfg = g.generate(REGISTRY_PATH)
     doc = yaml.safe_load(REGISTRY_PATH.read_text())
     unavailable = {m["id"] for m in doc["models"] if m.get("status") == "unavailable"}
@@ -352,7 +352,7 @@ def test_no_config_producer_parses_the_registry_itself():
             offenders.append(rel)
     assert not offenders, (
         f"these files parse the registry themselves instead of importing "
-        f"krepis.model_registry — model-router-policy R6/R6a: {offenders}"
+        f"krepis.model_registry: {offenders}"
     )
 
 
@@ -370,7 +370,7 @@ def test_the_excluded_status_set_is_not_redefined_locally():
 
 
 def test_deriving_twice_from_one_registry_gives_the_same_config():
-    """Same registry in, same config out (R7)."""
+    """Same registry in, same config out."""
     first = g.generate(REGISTRY_PATH)
     second = g.generate(REGISTRY_PATH)
     for cfg in (first, second):
@@ -379,7 +379,7 @@ def test_deriving_twice_from_one_registry_gives_the_same_config():
 
 
 def test_provenance_stamps_the_generator_as_well_as_the_registry():
-    """R8: the derived config is a function of the registry AND this code."""
+    """The derived config is a function of the registry AND this code."""
     prov = g.generate(REGISTRY_PATH)["general_settings"]["x_registry_provenance"]
     assert prov["registry_sha256"]
     assert prov["generator_sha256"]

@@ -4,15 +4,14 @@
 The egress proxy is a **localhost** HTTP gateway (``127.0.0.1:8990``) that
 scans outbound LLM request bodies before forwarding them upstream. It covers
 the laptop and dashboard-box paths, but Lambda cannot reach ``127.0.0.1``,
-and no Lambda is configured to reach a proxy anywhere else
-(``alpha-engine-config-I4927``).
+and no Lambda is configured to reach a proxy anywhere else.
 
 This module extracts the scan logic into a **caller-side hook** that runs
 inside the same process — no network hop, no separate service, works on
-Lambda without a VPC. It is the *in-process* tier of DLP enforcement
-(``llm-egress-proxy-policy`` §2a: voluntary tier — the caller hooks itself
-rather than being network-compelled) and pairs with the existing CI guard
-tests that catch call-sites bypassing the shared client (config#4459).
+Lambda without a VPC. It is the *in-process* tier of DLP enforcement: a
+voluntary tier, where the caller hooks itself rather than being
+network-compelled. It pairs with the existing CI guard tests that catch
+call-sites bypassing the shared client.
 
 **Coverage:** this module scans request bodies that pass through
 :class:`krepis.llm.LLMClient`, which refuses one that holds a secret, and those that
@@ -32,16 +31,14 @@ runner, a laptop, a container. An operator-managed directory still wins
 when one exists: ``$KREPIS_GITLEAKS_DIR``, then
 ``/opt/{llm,groom,drain}-llm-routing``, then the packaged copy.
 
-Until 2026-09-09 there was no packaged copy, so the resolver's last resort
-was the string ``/opt/llm-routing`` whether or not anything was there, and
-any context without that directory failed CLOSED on **every** outbound LLM
-call. That was filed four times against four substrates
-(``alpha-engine-config-I7913`` laptop, ``-I7719`` CI runner, ``-I9972``
-crucible-v2 spot box, ``-I9407`` backtester tests), fixed on none, and ran
-for 27 days undetected on the data-collector flow-doctor diagnosis path.
-Provisioning a directory per substrate is a control that has to be
-re-installed everywhere the code can run; packaging it is a control that
-cannot be missing.
+Until recently there was no packaged copy, so the resolver's last resort was
+the string ``/opt/llm-routing`` whether or not anything was there, and any
+context without that directory failed CLOSED on **every** outbound LLM call.
+That was filed four times against four substrates — a laptop, a CI runner, a
+spot box and backtester tests — fixed on none, and ran for 27 days undetected
+on the data-collector flow-doctor diagnosis path. Provisioning a directory per
+substrate is a control that has to be re-installed everywhere the code can
+run; packaging it is a control that cannot be missing.
 
 The gitleaks **binary** is still an environment dependency — a Go binary
 krepis cannot ship in a wheel. Call :func:`preflight` at startup (or
@@ -134,7 +131,7 @@ def packaged_gitleaks_dir() -> Optional[str]:
     with a message naming the missing config — the same fail-closed outcome as
     any other unusable ruleset, never a silent skip.
     """
-    candidates = []
+    candidates: List[str] = []
     try:
         from importlib.resources import files as _files
 
@@ -254,6 +251,9 @@ _UUID_RE = re.compile(
 
 # ── leaf cache ───────────────────────────────────────────────────────────
 
+#: Path, modification time and size of each file of the gitleaks config chain.
+_ConfigSig = Tuple[Tuple[str, Optional[int], Optional[int]], ...]
+
 
 class _LeafScanCache:
     """LRU set of string-leaf digests already scanned clean.
@@ -265,15 +265,15 @@ class _LeafScanCache:
 
     def __init__(self, capacity: int = 100_000) -> None:
         self._capacity = capacity
-        self._clean: OrderedDict = OrderedDict()
+        self._clean: OrderedDict[bytes, bool] = OrderedDict()
         self._lock = threading.Lock()
-        self._config_sig: Optional[tuple] = None
+        self._config_sig: Optional[_ConfigSig] = None
         self.hits = 0
         self.misses = 0
 
     @staticmethod
-    def _config_signature() -> tuple:
-        sig = []
+    def _config_signature() -> _ConfigSig:
+        sig: List[Tuple[str, Optional[int], Optional[int]]] = []
         paths = [GITLEAKS_CONFIG]
         try:
             with open(GITLEAKS_CONFIG, encoding="utf-8", errors="replace") as f:
@@ -284,18 +284,14 @@ class _LeafScanCache:
             pass
         # Resolve every extend target against GITLEAKS_DIR before stat-ing it.
         #
-        # THE SECOND INSTANCE OF I8267's CLASS, IN THE SAME FILE, AND SILENT.
         # `[extend].path` is relative BY CONTRACT (see the toml's header), and
         # `os.stat` resolves a relative path against the process cwd exactly
-        # as gitleaks does. PR183 gave the SCAN its `cwd=GITLEAKS_DIR`; this
-        # read never got one, so off the routing directory every extend target
-        # fell into the `except OSError` below and was recorded as
+        # as gitleaks does. The scan runs gitleaks with `cwd=GITLEAKS_DIR`, but
+        # this read used to have no such cwd, so off the routing directory every
+        # extend target fell into the `except OSError` below and was recorded as
         # `(path, None, None)`.
         #
-        # Measured 2026-08-25 from `/tmp` at v0.59.35, with the scan itself
-        # healthy: `('./gitleaks-custom.toml', None, None)`.
-        #
-        # It degrades in the one direction this cache must never degrade. The
+        # It degrades in the one direction this cache must never degrade: the
         # signature then cannot change when `gitleaks-custom.toml` does — and
         # that is the file holding every fleet-specific secret shape — so
         # TIGHTENING A RULE would not invalidate the leaf cache, and content
@@ -303,10 +299,6 @@ class _LeafScanCache:
         # a cached verdict. A stale ALLOW, reported by nothing: the scan goes
         # on returning `ok`, quickly, which is exactly what a healthy cache
         # looks like.
-        #
-        # The loud half of this class was fixed and the quiet half was left,
-        # which is the ordinary shape of a partial fix — the instance that
-        # announces itself gets the patch.
         paths = [
             path if os.path.isabs(path)
             else os.path.normpath(os.path.join(GITLEAKS_DIR, path))
@@ -344,7 +336,7 @@ class _LeafScanCache:
             self.misses += 1
             return False
 
-    def mark_clean(self, digests: list) -> None:
+    def mark_clean(self, digests: List[bytes]) -> None:
         with self._lock:
             for d in digests:
                 self._clean[d] = True
@@ -352,7 +344,7 @@ class _LeafScanCache:
             while len(self._clean) > self._capacity:
                 self._clean.popitem(last=False)
 
-    def stats(self) -> dict:
+    def stats(self) -> Dict[str, int]:
         with self._lock:
             return {
                 "size": len(self._clean),
@@ -539,9 +531,7 @@ class _Scanner:
                     # resolved against the process CWD — not against the config
                     # file's own directory. Every consumer must run gitleaks from
                     # the config's directory or the extend chain silently fails
-                    # to load (alpha-engine-config-I8267; the exact condition
-                    # that blocked 100% of outbound traffic on the dashboard box
-                    # in alpha-engine-config-I4451 / -I4511).
+                    # to load, and every outbound call in the fleet is blocked.
                     cwd=GITLEAKS_DIR,
                 )
             except subprocess.TimeoutExpired:
@@ -553,6 +543,7 @@ class _Scanner:
             if result is None:  # one of them may be the cause, so each gets the time for itself
                 for turn in batch:
                     cls._run([turn])
+                    turn.done.set()  # its own result is final, so it does not wait for the others
                 return
             if result.returncode not in (0, 1):
                 return failed(f"gitleaks scan errored (exit {result.returncode})")
@@ -650,12 +641,9 @@ def _scan(leaves: List[str]) -> _Scan:
     for f in findings:
         f_start = int(cast(int, f.get("StartLine", 1)))
         f_end = int(cast(int, f.get("EndLine", f_start)))
-        for i, (first, last) in enumerate(leaf_line_ranges):
-            if first <= f_end and last >= f_start:
-                dirty_leaf_idx.add(i)
-                hits.append(_Hit(new_leaves[i], str(f.get("Secret") or ""), str(f.get("RuleID", "unknown"))))
-    if not dirty_leaf_idx:  # nothing says which leaf it is
-        dirty_leaf_idx = set(range(len(new_leaves)))
+        found_in = [i for i, (first, last) in enumerate(leaf_line_ranges) if first <= f_end and last >= f_start]
+        hits.extend(_Hit(new_leaves[i], str(f.get("Secret") or ""), str(f.get("RuleID", "unknown"))) for i in found_in)
+        dirty_leaf_idx.update(found_in or range(len(new_leaves)))  # in none: nothing says which leaf it is
     _cache.mark_clean(
         [d for i, d in enumerate(new_digests) if i not in dirty_leaf_idx]
     )
@@ -809,10 +797,9 @@ class DLPPreflight:
     Every field here was previously discoverable only by making a real
     outbound LLM call and reading the exception — which is why a missing
     ruleset ran for 27 days on the data-collector diagnosis path before a
-    human happened to read the failure text inside an alert body
-    (2026-08-13 last success .. 2026-09-09; the DLP cause from 2026-09-01).
-    A control whose readiness can only be learned by tripping it is a
-    control nothing can monitor.
+    human happened to read the failure text inside an alert body. A control
+    whose readiness can only be learned by tripping it is a control nothing
+    can monitor.
     """
 
     __slots__ = (
@@ -851,8 +838,8 @@ class DLPPreflight:
         Administratively disabled is NOT ready. ``KREPIS_DLP_DISABLED`` is one
         environment entry away from turning the fleet's only Lambda-path DLP
         control off, and a process running with it off is otherwise
-        indistinguishable from one scanning cleanly (alpha-engine-config-I10001).
-        Reporting that state as ready would preserve exactly that blindness.
+        indistinguishable from one scanning cleanly. Reporting that state as
+        ready would preserve exactly that blindness.
         """
         return self.enabled and self.config_error is None and self.binary_error is None
 
@@ -862,14 +849,14 @@ class DLPPreflight:
 
         ``None`` when either side could not be hashed. A ``False`` here is the
         observable form of ruleset divergence between the operator directory
-        and the shipped copy (alpha-engine-config-I9712), which until now
-        changed detection strength with nothing reporting it.
+        and the shipped copy: detection strength changed with nothing
+        reporting it.
         """
         if self.ruleset_sha256 is None or self.packaged_sha256 is None:
             return None
         return self.ruleset_sha256 == self.packaged_sha256
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> Dict[str, object]:
         return {
             "ready": self.ready,
             "enabled": self.enabled,
@@ -910,7 +897,7 @@ def _hash_config_chain(config_dir: str) -> Optional[str]:
     """
     entry = os.path.join(config_dir, _ENTRY_CONFIG_FILENAME)
     h = hashlib.sha256()
-    seen = set()
+    seen: Set[str] = set()
     queue = [entry]
     while queue:
         path = queue.pop(0)

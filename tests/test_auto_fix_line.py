@@ -1,8 +1,6 @@
-"""Every Telegram alert carries an ``Auto-fix:`` line (Brian, 2026-10-23).
+"""Every Telegram alert carries an ``Auto-fix:`` line.
 
-Rule: nous-ergon-ops observability-policy.md § Notification — auto-fix line.
-The transport guarantees the line, so a sender cannot leave it out; these
-tests are the guard that keeps it that way.
+The transport guarantees the line, so a sender cannot leave it out.
 """
 
 from __future__ import annotations
@@ -103,9 +101,9 @@ class TestSendMessage:
         assert len(sent) <= tg.TELEGRAM_MESSAGE_MAX_CHARS
 
     def test_callers_line_at_the_tail_survives_truncation(self, post):
-        tg.send_message("z" * 9000 + "\nAuto-fix: filed as aec#1", parse_mode=None)
+        tg.send_message("z" * 9000 + "\nAuto-fix: filed as example-repo#1", parse_mode=None)
         sent = _sent(post)
-        assert sent.endswith("Auto-fix: filed as aec#1")
+        assert sent.endswith("Auto-fix: filed as example-repo#1")
         assert len(sent) <= tg.TELEGRAM_MESSAGE_MAX_CHARS
 
     def test_bus_event_body_carries_the_line(self, post):
@@ -163,7 +161,7 @@ class TestPublish:
         assert tg_text.endswith(tg.DEFAULT_AUTO_FIX)
 
     def test_info_has_no_footer(self, publish_env):
-        """Brian 2026-11-04: boilerplate under a report is noise."""
+        """A report carries no boilerplate lines."""
         sns_text, tg_text = _publish(message="report", source="x", severity="info")
         assert tg_text == "[INFO] x: report"
         assert sns_text == "[INFO] x: report"
@@ -214,7 +212,7 @@ class TestPublish:
 
 
 class TestBriefWithDetailsUrl:
-    """Brian, 2026-11-04: Telegram gets 2-3 sentences plus a console link."""
+    """Telegram gets 2-3 sentences plus a console link."""
 
     LONG = (
         "Budget at 112% of the month. AWS is the driver. Spend jumped on 11-03. "
@@ -285,8 +283,8 @@ def test_details_line_html_escapes():
 
 
 def test_markdown_details_link_survives_default_transport_escaping(post):
-    """codex 0b3bffbfa99290ce: ``[text](url)`` came out of send_message as
-    ``\\[Details on console\\](url)`` — literal text, no link."""
+    """Escaping a Markdown link in send_message yields literal text
+    instead of a clickable console link."""
     brief = tg.brief_alert("Router fell back.", "https://c/page/x", auto_fix="retries")
     tg.send_message(brief, auto_fix="retries")
     sent = post.call_args.kwargs["json"]["text"]
@@ -300,8 +298,8 @@ def test_markdown_details_link_survives_default_transport_escaping(post):
     "x" * 300 + ' <a href="https://c/' + "p" * 40 + '">link</a>',  # char cut inside a tag
 ])
 def test_html_brief_headline_closes_what_it_cuts(message):
-    """codex a788de1c87608cdd: tag-blind brief truncation left unclosed or
-    partial tags, which Telegram rejects for the whole message."""
+    """Tag-blind brief truncation leaves unclosed or partial tags,
+    which Telegram rejects for the whole message."""
     out = tg.brief_headline(message, tg.PARSE_MODE_HTML)
     assert len(out) <= tg.BRIEF_MAX_CHARS
     assert tg._open_tags(out) == []

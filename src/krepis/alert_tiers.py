@@ -1,38 +1,33 @@
 """Delivery tier resolution for :mod:`krepis.alerts` — by SOURCE, not by severity.
 
-alpha-engine-config-I6751 Phase 1 (subsumes alpha-engine-config-I6293).
-
 THE DEFECT THIS CLOSES
 ----------------------
 :func:`krepis.alerts.resolve_destination` decides delivery from the *severity
-string* a call site chose. Measured (alpha-engine-config-I7857, restated in
-that module's own docstring): SNS delivery is byte-identical at every severity,
-and all three SNS topics that email cipher813@gmail.com carry
-``FilterPolicy: null`` (measured 2026-09-09). So **every publish emails Brian,
-whatever severity it names** — 261 messages in the seven days to 2026-09-09
-across ``alpha-engine-alerts`` (194), ``crucible-v2-pages`` (54) and
-``alpha-engine-alarm-backstop`` (13); ~37/day, never below 13 on any of the
-last 14 days.
+string* a call site chose. Measured, and restated in that module's own
+docstring: SNS delivery is byte-identical at every severity, and every SNS
+topic that emails the operator carries ``FilterPolicy: null``. So **every
+publish emails the operator, whatever severity it names** — hundreds of
+messages a week across the fleet's topics, never a quiet day.
 
-Severity is the wrong key regardless of the plumbing. Brian's direction
-(2026-08-09): *"I only want to be alerted of issues that require addressing
-(because something is broken, not generating optimal results)."* That is a
+Severity is the wrong key regardless of the plumbing. The operator's
+direction: only issues that require addressing should raise an alert —
+something broken, not results that are merely less than optimal. That is a
 statement about **actionability**, and actionability is a property of the
 alert CLASS, not of a string a call site picked. This module makes the class
 registry the routing authority; severity survives as diagnostic metadata.
 
 WHERE THE REGISTRY LIVES, AND WHY IT IS NOT IN THIS FILE
 --------------------------------------------------------
-``nousergon-data/infrastructure/overseer/playbooks.yaml::alert_classes`` — 92
-rows, each now carrying ``tier:``. This library does NOT vendor a copy of that
-table. A hand-kept twin of a source that could be read is a recorded fleet bug
-class: ``alpha-engine-config-I10121``, where ``iam-drift-check`` needed a
-hand-written allowlist twin of CloudFormation templates it could have parsed,
-and reddened ``main`` four times in three days until the twin was deleted.
+The alert classes and their tiers live in the playbooks table the response
+plane already maintains, each row now carrying ``tier:``. This library does
+NOT vendor a copy of that table. A hand-kept twin of a source that could be
+read is a recorded fleet bug class: a check needed a hand-written allowlist
+twin of machine-readable infrastructure definitions it could have parsed, and
+reddened ``main`` four times in three days until the twin was deleted.
 
-Instead ``nousergon-data`` publishes the distilled routing document to
-``s3://alpha-engine-research/overseer/alert_tier_registry.json`` on merge and
-re-asserts it on a schedule, and this module reads that object. The bucket is
+Instead the registry owner publishes the distilled routing document at
+:data:`REGISTRY_OBJECT` in :data:`REGISTRY_BUCKET` on merge and re-asserts it
+on a schedule, and this module reads that object. The bucket is
 the one :mod:`krepis.alerts` already reads and writes on every deduped publish
 (``_alerts/_dedup/``), so no identity needs a new grant to route correctly.
 
@@ -44,8 +39,7 @@ Every unknown resolves to :data:`TIER_PAGE`:
   :attr:`TierDecision.registry_drift` so the finding is countable;
 * an unreachable, unparseable, or unknown-``schema_version`` registry;
 * colliding rows for one source — the STRICTEST of the colliding tiers wins
-  (``metron`` is knowingly shared by two classes,
-  ``alpha-engine-config-I8995``).
+  (one source may knowingly be claimed by two classes).
 
 The failure mode this ordering forbids is the one that matters: a routing
 layer that goes quiet when it breaks is indistinguishable from a fleet with
@@ -55,12 +49,11 @@ WHY NOT AN SNS FILTER POLICY
 ----------------------------
 A message-attribute filter policy on the email subscription is cheaper and was
 rejected: SNS does **not** match a message that lacks the filtered attribute,
-so every one of the ~170 unmigrated ``dedup_key=`` call sites across 12 repos
+so every one of the many unmigrated ``dedup_key=`` call sites across the fleet
 would have been dropped from email the moment the policy went on — a silent,
-unbounded loss, arriving through the door marked "we fixed the noise"
-(observability-policy.md §7.2a). Topic-level routing fails the other way: a
-publisher this module cannot classify keeps today's behaviour and reaches
-Brian.
+unbounded loss, arriving through the door marked "we fixed the noise". Topic
+level routing fails the other way: a publisher this module cannot classify
+keeps today's behaviour and reaches the operator.
 """
 
 from __future__ import annotations
@@ -76,30 +69,28 @@ from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
 
-#: IAM contract for consumers (alpha-engine-config-I8156). This module reads
-#: the published tier registry under `overseer/` and reads/writes the
-#: consecutive-detection markers under `_alerts/`, both in
-#: `alpha-engine-research`. A consumer whose role cannot read `overseer/` still
-#: alerts — it just routes everything to PAGE, loudly.
+#: IAM contract for consumers. This module reads the published tier registry
+#: under `overseer/` and reads/writes the consecutive-detection markers under
+#: `_alerts/`, both in :data:`REGISTRY_BUCKET`. A consumer whose role cannot
+#: read `overseer/` still alerts — it just routes everything to PAGE, loudly.
 S3_SURFACE = (
     s3_surface.literal("overseer", mode=s3_surface.MODE_READ),
     s3_surface.literal("_alerts"),
 )
 
-# ── The three tiers (alpha-engine-config-I6751's approved matrix) ───────────
+# ── The three tiers (the approved tiering matrix) ───────────────────────────
 #: Broken now; action cannot wait for the next console look. Email + Telegram
 #: phone push, exactly as every alert behaves today.
 TIER_PAGE: Final[str] = "page"
-#: Degraded or suboptimal results, or a lifecycle notice under Brian's
-#: 2026-08-03 ruling. Telegram without the buzz; no email.
+#: Degraded or suboptimal results, or a lifecycle notice. Telegram without the
+#: buzz; no email.
 TIER_NOTIFY_SILENT: Final[str] = "notify-silent"
 #: Hygiene / conformance / drift — backlog work, nothing broken. Zero
-#: notification. The drain's disposition issue IS the remediation path
-#: (observability-policy.md §7.4).
+#: notification. The drain's disposition issue IS the remediation path.
 TIER_TRACKED_ONLY: Final[str] = "tracked-only"
 #: Registry-only: the row's seriousness genuinely varies with the observed
 #: facts, so the tier is resolved per emission from the runtime severity
-#: (§7.1 — derived where derivable). Never a resolved tier.
+#: (derived where derivable). Never a resolved tier.
 TIER_DYNAMIC: Final[str] = "dynamic"
 
 TIERS: Final[tuple[str, ...]] = (TIER_PAGE, TIER_NOTIFY_SILENT, TIER_TRACKED_ONLY)
@@ -110,8 +101,8 @@ _STRICTNESS: Final[dict[str, int]] = {
 }
 
 # ── Where the published registry lives ─────────────────────────────────────
-#: Must match `nousergon-data/infrastructure/overseer/
-#: publish_alert_tier_registry.py::REGISTRY_BUCKET` / `REGISTRY_OBJECT`.
+#: Must match the constants in the publisher script that writes the tier
+#: registry alongside the playbooks table.
 REGISTRY_BUCKET: Final[str] = "alpha-engine-research"
 REGISTRY_OBJECT: Final[str] = "overseer/alert_tier_registry.json"
 #: Refused with a fallback to PAGE when the published document declares
@@ -119,28 +110,25 @@ REGISTRY_OBJECT: Final[str] = "overseer/alert_tier_registry.json"
 #: guessed at.
 SUPPORTED_SCHEMA_VERSION: Final[int] = 1
 
-#: Local-file override. Set by the nousergon-data test suite and by any box
-#: that stages the object at boot; a readable path here skips S3 entirely.
+#: Local-file override. Set by the registry publisher's test suite and by any
+#: box that stages the object at boot; a readable path here skips S3 entirely.
 REGISTRY_PATH_ENV: Final[str] = "KREPIS_ALERT_TIER_REGISTRY_PATH"
 #: In-process cache lifetime. The registry changes on merge; 15 minutes bounds
 #: how long a just-merged re-route takes to reach a long-lived daemon while
 #: costing at most four GETs an hour per process.
 CACHE_TTL_SEC: Final[int] = 900
 
-#: The SNS topic the fleet-default `alpha-engine-alerts` publisher redirects
-#: non-`page` emissions to. Measured 2026-09-09: it exists in
-#: 711398986525/us-east-1 and has ZERO subscriptions, so it is a durable
-#: record with no delivery — which is precisely what "suppress the
-#: notification, keep the recording" means (§7.2a). The record is NOT
-#: dropped: the message still lands on a topic, and the §7.3 bus event is
-#: emitted unchanged.
+#: The SNS topic the fleet-default alerts publisher redirects non-`page`
+#: emissions to. The operator created it with no subscription, so it is a
+#: durable record with no delivery — which is precisely what "suppress the
+#: notification, keep the recording" means. The record is NOT dropped: the
+#: message still lands on a topic, and the bus event is emitted unchanged.
 #:
-#: DOCUMENTATION ONLY as of alpha-engine-config-I10382 — the actual routing
-#: decision is :func:`muted_sibling_topic_name`, which reads the published
-#: `muted_topics` block rather than this name convention. A hand-kept
-#: `<topic>-muted` guess is the recorded fleet bug class
-#: `alpha-engine-config-I10121` (a hand-written twin of something readable
-#: went stale and reddened `main` four times in three days).
+#: DOCUMENTATION ONLY — the actual routing decision is
+#: :func:`muted_sibling_topic_name`, which reads the published `muted_topics`
+#: block rather than this name convention. A hand-kept `<topic>-muted` guess
+#: is the recorded fleet bug class above: a hand-written twin of something
+#: readable went stale and reddened `main` four times in three days.
 MUTED_SNS_TOPIC_NAME: Final[str] = "alpha-engine-alerts-muted"
 
 #: Streak markers for `page_after_consecutive`. Same bucket and shape as the
@@ -153,9 +141,8 @@ STREAK_MARKER_PREFIX: Final[str] = "_alerts/_streak"
 _DYNAMIC_LADDER: Final[dict[str, str]] = {
     "critical": TIER_PAGE,
     "alarm": TIER_PAGE,
-    # observability-policy.md §7.2b (Brian, 2026-11-06): a dynamic row reaches
-    # the chat only at critical/alarm. An `error` is recorded and drained by the
-    # nightly sweep, never sent.
+    # A dynamic row reaches the chat only at critical/alarm. An `error` is
+    # recorded and drained by the nightly sweep, never sent.
     "error": TIER_TRACKED_ONLY,
     "warning": TIER_TRACKED_ONLY,
     "warn": TIER_TRACKED_ONLY,
@@ -170,14 +157,13 @@ class TierDecision:
     #: One of :data:`TIERS`. Never ``dynamic`` — that is a registry value.
     tier: str
     #: Human-readable derivation, recorded on the PublishResult and on the
-    #: §7.3 bus event so a routed delivery can be told from a fallback one.
+    #: bus event so a routed delivery can be told from a fallback one.
     reason: str
     #: The matched row's class name, or ``None`` when nothing matched.
     alert_class: str | None = None
     #: True when the source had no registry row, or the registry could not be
     #: read. Both resolve to PAGE; this flag is what makes the gap COUNTABLE
-    #: rather than merely survivable (observability-policy.md §2.2 —
-    #: coverage is derived, never hand-listed).
+    #: rather than merely survivable (coverage is derived, never hand-listed).
     registry_drift: bool = False
     #: True only when the registry itself could not be read (missing or
     #: unreadable file/object, bad JSON, unsupported schema_version). A
@@ -243,7 +229,7 @@ def _load_registry() -> _RegistryDoc | None:
     failure mode swallowed is "registry unreadable", and its recording surface
     is the ERROR log line below plus
     :attr:`TierDecision.registry_drift` on every affected emission
-    (``~/Development/CLAUDE.md``, *Fail loud and fast*).
+    (*fail loud and fast*).
     """
     now = time.monotonic()
     if _cache["doc"] is not None and now - float(_cache["fetched_at"]) < CACHE_TTL_SEC:
@@ -275,8 +261,8 @@ def _load_registry() -> _RegistryDoc | None:
                 "alert_tiers: could not read the delivery-tier registry at "
                 "s3://%s/%s (%s). EVERY alert routes to PAGE until this is "
                 "fixed — that is the intended failure direction, not a "
-                "healthy state. Publisher: nousergon-data "
-                "infrastructure/overseer/publish_alert_tier_registry.py",
+                "healthy state. Publisher: the tier registry publisher in "
+                "the registry owner's infrastructure/overseer directory",
                 REGISTRY_BUCKET, REGISTRY_OBJECT, exc,
             )
             return None
@@ -324,21 +310,19 @@ def reset_cache() -> None:
 def muted_sibling_topic_name(topic_name: str | None) -> str | None:
     """The declared muted sibling for an SNS topic NAME, or ``None``.
 
-    alpha-engine-config-I10382. Reads the ``muted_topics`` block of the SAME
-    published registry document :func:`resolve_tier` reads — a top-level
-    dict of ``{topic_name: muted_sibling_name | None}`` written by
-    ``nousergon-data infrastructure/overseer/publish_alert_tier_registry.py``
-    — rather than a name convention. A hand-kept `<topic>-muted` guess is the
-    recorded fleet bug class `alpha-engine-config-I10121`: a hand-written
-    twin of a table this code could instead read went stale and reddened
-    `main` four times in three days before the twin was deleted.
+    Reads the ``muted_topics`` block of the SAME published registry document
+    :func:`resolve_tier` reads — a top-level dict of
+    ``{topic_name: muted_sibling_name | None}`` written by the registry
+    publisher — rather than a name convention. A hand-kept `<topic>-muted`
+    guess is the recorded fleet bug class above: a hand-written twin of a
+    table this code could instead read went stale and reddened `main` four
+    times in three days before the twin was deleted.
 
     Every "cannot answer" case collapses to ``None`` identically — no topic
     name, an unreadable/unparseable/wrong-schema registry (see
     :func:`_load_registry`'s own ERROR logging), a topic absent from
     ``muted_topics`` entirely, or a topic explicitly mapped to ``null``
-    (declared, but no sibling exists yet, e.g. `alpha-engine-alarm-backstop`
-    as of I10382 — see that issue for why). The caller
+    (declared, but no sibling exists yet). The caller
     (:func:`krepis.alerts._muted_topic_arn`) treats every ``None`` alike:
     keep the emission on its original topic and log a WARNING. Losing the
     durable SNS record to a topic nothing declares would be worse than one
@@ -393,22 +377,19 @@ def resolve_tier(
         ``dynamic``, and to name the reason.
     :param attributes: PER-EPISODE facts the emitter knows and the class does
         not. Some classes are legitimately two conditions sharing one source:
-        the EOD reconciler emits both a routine scheduled vendor substitution
-        (35 records, 20 of the last 20 sessions, median 3.80bp — measured
-        2026-09-09, alpha-engine-config-I10360) and a genuinely bad
-        provisional print; a crucible-v2 page is either a live failure or a
-        deliberate fault-injection replay (`synthetic`, crucible-PR188). A
-        tier bound only to the class would either page on all of them or
-        silence the real ones.
+        a reconciler emits both a routine scheduled vendor substitution (a
+        steady, expected baseline across almost every session) and a
+        genuinely bad provisional print; a page is either a live failure or a
+        deliberate fault-injection replay (`synthetic`). A tier bound only to
+        the class would either page on all of them or silence the real ones.
 
         A registry row may therefore carry ``episode_overrides``: an ordered
         list of ``{"when": {attr: value, ...}, "tier": ...}``. The FIRST whose
         every key matches ``attributes`` exactly wins; nothing matching leaves
         the row's own tier. The mechanism ships with ZERO overrides declared —
-        adding one is a routing decision, and the two known candidates
-        (`synthetic`, alpha-engine-config-I10366; `close_source`
-        substitution, already fixed at the producer in crucible-executor-PR553)
-        are on the Decision Queue rather than assumed here.
+        adding one is a routing decision, so the known candidates
+        (`synthetic`; `close_source` substitution, already fixed at the
+        producer) are on the Decision Queue rather than assumed here.
     """
     if not source:
         return TierDecision(
@@ -434,8 +415,8 @@ def resolve_tier(
             tier=TIER_PAGE,
             reason=(
                 f"source={source!r} has no row in the alert-class registry — "
-                f"paging, and recording registry drift. Add the row to "
-                f"nousergon-data infrastructure/overseer/playbooks.yaml"
+                f"paging, and recording registry drift. Add the row to the "
+                f"alert-class table the registry publisher reads"
             ),
             registry_drift=True,
         )
@@ -489,11 +470,10 @@ def resolve_tier(
 
 # ── The consecutive-detection gate (cadence-derived, not per-timer) ─────────
 # A single failed run of an HOURLY job that its own next run repairs is not
-# actionable-now: the retry lands before a human could have acted. Measured
-# 2026-09-09 — `metron-deploy-drift` failed once at 18:07 (git ls-remote exit
-# 128) and succeeded at 19:07, and box-health paged CRITICAL then
-# INFO-RESOLVED for a condition that self-healed in 59 minutes with no action
-# available to Brian. The 2026-08-28 episode was the same shape at n=5.
+# actionable-now: the retry lands before a human could have acted. A drift
+# check that failed once and succeeded on its next hourly run paged CRITICAL
+# then INFO-RESOLVED for a condition that self-healed in under an hour with no
+# action available to the operator.
 #
 # The gate is NOT a per-timer allowlist. The registry derives
 # `page_after_consecutive` from the emitting job's cadence against a

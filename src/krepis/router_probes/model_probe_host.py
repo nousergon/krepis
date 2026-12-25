@@ -45,7 +45,6 @@ from __future__ import annotations
 import logging
 import os
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -453,16 +452,6 @@ def _version() -> str:
     return version("krepis")
 
 
-def _run_supervised(argv: list[str], stdin: bytes) -> bytes:  # pragma: no cover - live CLI
-    from krepis.native_cli import run_supervised
-
-    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryFile() as handle:
-        _ = handle.write(stdin)
-        _ = handle.seek(0)
-        return run_supervised(argv, cwd=Path(work), environment=dict(os.environ), stdin=handle.fileno(),
-                              deadline=time.monotonic() + mp.AGENT_DEADLINE_S, cancelled=lambda: False, markers=())
-
-
 def _native_client(lane: NativeLane) -> NativeClient:  # pragma: no cover - live socket
     if str(lane.client_root) not in sys.path:
         sys.path.insert(0, str(lane.client_root))
@@ -500,7 +489,7 @@ def main(argv: Sequence[str] | None = None, *, io: HostIO | None = None,
             lane = cast(Optional[str], args.agent_id) or ""
             if lane not in settings.cli_lanes:
                 raise Unmeasured("the agent id is not a configured cli lane")
-            run = run_cli or _run_supervised
+            run = run_cli or mp.run_cli
             result = run_lane(settings, lane, lambda q: ask_cli(q, settings.cli_lanes[lane], run))
         else:
             native_lane = settings.native_lane

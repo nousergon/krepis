@@ -1,15 +1,11 @@
 """
 Unit tests for ``krepis.alerts``.
 
-Pins the failure-surveillance fan-out contract: per-channel independence
-(SNS failure doesn't block Telegram and vice-versa), severity-to-push
+Pins the fan-out contract that shell callers rely on: per-channel independence
+(SNS failure doesn't block Telegram and vice versa), severity-to-push
 mapping (error/critical push, info/warning silent), CLI exit codes
 (0 if any channel succeeded, 1 only if both failed), and message
 formatting (``[SEVERITY] source: body``).
-
-Designed so the Bash dispatcher consumers — spot_backtest.sh's cleanup
-trap, the L117 Lambda-deploying repos' canary-rollback branches — can
-rely on stable contract semantics across lib versions.
 """
 
 from __future__ import annotations
@@ -28,7 +24,7 @@ from krepis import alerts
 def fake_boto3():
     """boto3 stub that returns mocked SNS + STS clients keyed by service."""
     sts_client = MagicMock()
-    sts_client.get_caller_identity.return_value = {"Account": "711398986525"}
+    sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
     sns_client = MagicMock()
     sns_client.publish.return_value = {"MessageId": "test-msg-id-abc123"}
 
@@ -67,7 +63,7 @@ class TestResolveSnsTopicArn:
         with patch.object(alerts, "__name__", alerts.__name__):
             with patch.dict("sys.modules", {"boto3": fake}):
                 result = alerts._resolve_sns_topic_arn(None)
-        assert result == "arn:aws:sns:us-east-1:711398986525:alpha-engine-alerts"
+        assert result == "arn:aws:sns:us-east-1:123456789012:alpha-engine-alerts"
         sts.get_caller_identity.assert_called_once()
 
     def test_returns_none_when_sts_fails(self, monkeypatch):
@@ -116,16 +112,9 @@ class TestPublish:
 
     def test_both_failures(self, fake_boto3):
         """Both human channels down. Under `raise_on_total_failure=False` the
-        structured result is still returned and still reports the failure.
-
-        REVERSED 2026-08-29 (alpha-engine-config-I9209). This test used to
-        assert the default path returned quietly. It cannot: on the default
-        path, both human channels failing AND the Overseer intake failing now
-        raises `AlertDeliveryError` — see
-        `tests/test_alert_total_delivery_failure.py`. The opt-out is what
-        preserves the shape this test was written to pin, and pinning it here
-        keeps the structured-result contract asserted for the callers that
-        legitimately use it.
+        structured result is returned and reports the failure. The default path
+        raises `AlertDeliveryError`; `tests/test_alert_total_delivery_failure.py`
+        covers it.
         """
         fake, _sts, sns = fake_boto3
         sns.publish.side_effect = RuntimeError("nope")
@@ -176,12 +165,9 @@ class TestPublish:
                     assert silent_kwarg is expect_silent, f"severity={sev}: expected silent={expect_silent} got {silent_kwarg}"
 
     def test_non_push_severity_still_delivers_to_telegram(self, fake_boto3):
-        """Pins the corrected contract (alpha-engine-config-I7857): a
-        severity outside SEVERITY_PHONE_PUSH is NOT a delivery gate. Both
-        SNS and Telegram must still be invoked — the message reaches the
-        chat and the SNS-subscribed inbox exactly as at 'error', only
-        without a phone buzz. Regressing this back to "info/warning don't
-        publish" is the exact bug this issue fixed."""
+        """A severity outside SEVERITY_PHONE_PUSH is NOT a delivery gate. Both
+        SNS and Telegram are invoked exactly as at 'error', only without a phone
+        buzz."""
         fake, _sts, sns = fake_boto3
         from krepis import telegram as tg_mod
 
@@ -198,7 +184,7 @@ class TestPublish:
                 # No-push, not no-send: disable_notification=True, message sent.
                 assert send.call_args.kwargs.get("disable_notification") is True
                 sent_text = send.call_args.args[0] if send.call_args.args else send.call_args.kwargs.get("message")
-                # Informational sends carry no footer (Brian 2026-11-04).
+                # Informational sends carry no footer.
                 assert sent_text == (
                     f"[{sev.upper()}] test: x"
                     if sev.lower() in {"info", "debug", "notice"}
@@ -209,7 +195,7 @@ class TestPublish:
                 )
 
     def test_declared_resolution_reaches_every_channel(self, fake_boto3):
-        """Brian 2026-10-24: every alert names the issue that resolves it."""
+        """Every alert names the issue that resolves it."""
         fake, _sts, sns = fake_boto3
         from krepis import telegram as tg_mod
 
@@ -218,15 +204,15 @@ class TestPublish:
                 alerts.publish(
                     "x", severity="error", source="test",
                     auto_fix="retry at 06:10",
-                    resolution="alpha-engine-config#123 — widen the window",
+                    resolution="example-repo#123 — widen the window",
                 )
         sent = send.call_args.args[0]
         assert sent.endswith(
             "*Auto-fix:* retry at 06:10\n"
-            "*Resolution:* alpha-engine-config#123 — widen the window\n"
+            "*Resolution:* example-repo#123 — widen the window\n"
             "*You:* nothing."
         )
-        assert "Resolution: alpha-engine-config#123" in sns.publish.call_args.kwargs["Message"].replace("*", "")
+        assert "Resolution: example-repo#123" in sns.publish.call_args.kwargs["Message"].replace("*", "")
 
     def test_severity_phone_push_alias_matches_canonical(self):
         """SEVERITY_PUSH is a deprecated alias (CONTRIBUTING.md additive-only
@@ -244,30 +230,13 @@ class TestPublish:
         assert "\n" not in subject
 
     def test_never_raises_on_a_TRANSPORT_exception(self, fake_boto3):
-        """A transport blowing up is caught; only TOTAL non-delivery raises.
+        """An exception thrown by a transport never escapes as itself.
 
-        RENAMED AND NARROWED 2026-08-29 (alpha-engine-config-I9209). The old
-        name asserted "``publish`` must NEVER raise", which is no longer the
-        contract and was the property that let a fleet of laptop detectors emit
-        into an IAM-denied channel and report success for months. What survives
-        — and what this test now pins — is the half that was always right: an
-        exception thrown by a transport must never escape as itself. A
-        `RuntimeError` out of boto3 is still turned into a structured
-        `ChannelResult`. The deliberate raise on total non-delivery is exercised
-        under `raise_on_total_failure=False` here so the two properties stay
-        independently tested.
+        It becomes a structured `ChannelResult`. The deliberate raise on total
+        non-delivery is a separate property, so this test opts out of it.
 
-        Surfaced 2026-05-21 (post-v0.24.0 dedup PR): the prior version of
-        this test ran with no mocks at all, claiming "no creds + no
-        mocks" — but on a laptop with real AWS creds it actually
-        published to the live ``alpha-engine-alerts`` SNS topic, firing
-        a real ``[ERROR] test: boom`` email to the operator every time
-        ``pytest tests/test_alerts.py`` ran. Same defect class as the
-        2026-05-13 1015 USD cost-spike and the cost_report storm Brian
-        flagged earlier this session — test fixtures leaking into
-        production alert channels. The test still verifies the
-        never-raises contract, just with explicit boto3 + telegram
-        stubs that simulate the "both channels fail" case.
+        The boto3 and telegram stubs are required: on a machine with real
+        credentials an unmocked call would publish to the live topic.
         """
         fake, _sts, sns = fake_boto3
         sns.publish.side_effect = RuntimeError("simulated SNS unreachable")
@@ -365,7 +334,7 @@ def fake_boto3_with_s3():
     from botocore.exceptions import ClientError
 
     sts_client = MagicMock()
-    sts_client.get_caller_identity.return_value = {"Account": "711398986525"}
+    sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
     sns_client = MagicMock()
     sns_client.publish.return_value = {"MessageId": "test-msg-id-abc123"}
 
@@ -893,12 +862,8 @@ class TestPublishWithDedup:
             ):
                 result = alerts.publish("anomaly", source="x")  # no dedup_key
         assert result.dedup_skipped is False
-        # No DEDUP MARKER activity. Narrowed from `get_object.assert_not_called()`
-        # by alpha-engine-config-I6751: `publish` now also reads the delivery-tier
-        # registry object on every emission, so "no S3 calls at all" stopped
-        # being the contract this test means. What it means — and what a dedup
-        # regression would break — is that nothing under the marker prefix was
-        # read or written.
+        # No DEDUP MARKER activity. Other S3 reads are allowed: `publish` also
+        # reads the delivery-tier registry on every emission.
         marker_reads = [
             c for c in s3.get_object.call_args_list
             if alerts.DEDUP_MARKER_PREFIX in str(c.kwargs.get("Key", ""))
@@ -918,9 +883,8 @@ class TestPublishWithDedup:
             ):
                 result = alerts.publish(
                     "anomaly", source="x", dedup_key="no-marker-on-fail",
-                    # I9209: the default now raises on total non-delivery.
-                    # This test is about the MARKER, not the raise — opting
-                    # out keeps it testing the one property it names.
+                    # This test is about the MARKER, so it opts out of the raise
+                    # on total non-delivery.
                     raise_on_total_failure=False,
                 )
         assert result.any_ok is False
@@ -1021,9 +985,8 @@ class TestCliDedup:
 
 class TestTestEnvGuard:
     """The ``PYTEST_CURRENT_TEST`` guard short-circuits real fan-out from
-    inside any test process unless ``ALPHA_ENGINE_ALLOW_TEST_ALERTS`` is set
-    (L4566). This is the cross-repo chokepoint that stops a consumer suite
-    (e.g. alpha-engine's optimizer-shadow tests) from paging the operator."""
+    inside any test process unless ``ALPHA_ENGINE_ALLOW_TEST_ALERTS`` is set,
+    so that no consumer's test suite can page the operator."""
 
     def test_suppressed_in_test_env_without_optin(self, monkeypatch):
         # The autouse conftest sets the escape hatch for the whole lib suite;
@@ -1061,11 +1024,8 @@ class TestTestEnvGuard:
 
 
 class TestDryRun:
-    """``dry_run=True`` (config-I6759) — verify a call site's argument
-    shape without sending anything. Motivated by PR165: a delivery
-    verification call site paged Brian with a synthetic ERROR because
-    ``publish()`` previously only suppressed fan-out under
-    ``PYTEST_CURRENT_TEST``."""
+    """``dry_run=True`` verifies a call site's argument shape without sending
+    anything, also outside a test process."""
 
     def test_never_constructs_boto3_client(self, monkeypatch):
         monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
@@ -1180,13 +1140,10 @@ def test_publish_reads_no_mute_list(fake_boto3):
     assert not hasattr(alerts, "DEFAULT_MUTE_SSM_PARAM")
 
 
-# ── Condition lifecycle: the open/clear pair (alpha-engine-config-I8105) ─────
+# ── Condition lifecycle: the open/clear pair ─────────────────────────────────
 #
-# Before this, every publisher here was write-once: it emitted on detection and
-# emitted nothing when the condition ended, so a page and a live outage were
-# indistinguishable downstream. These tests pin the three things that make a
-# clear usable rather than decorative — it is PAIRABLE (identity_key), it is
-# MACHINE-READABLE (state on the event), and it NEVER PUSHES.
+# A clear has to be PAIRABLE (identity_key), MACHINE-READABLE (state on the
+# event), and must NEVER PUSH.
 
 
 class TestDiffConditions:
@@ -1213,7 +1170,7 @@ class TestDiffConditions:
         assert cleared == ["m", "z"]
 
     def test_direction_is_not_symmetric(self):
-        # The regression this guards: a call site reading the difference
+        # A call site reading the difference
         # backwards emits a clear for a condition that just STARTED.
         _opened, _still, cleared = alerts.diff_conditions(["was"], ["now"])
         assert cleared == ["was"]
@@ -1367,9 +1324,7 @@ class TestPublishTelegramSilent:
         # `silent=False` is an EXPLICIT push override, symmetric with
         # `silent=True`, not a synonym for `None`. A daily digest that must be
         # seen is a legitimate `info`-severity push; severity stays the
-        # routing key, `silent` is the push key (alpha-engine-config-I9916 —
-        # crucible's accountability report passed `silent=False` and arrived
-        # silent because this used to read `if silent:`).
+        # routing key, `silent` is the push key.
         assert sent["disable_notification"] is False
 
     def test_silent_none_keeps_the_severity_default_at_non_pushing_severity(
@@ -1418,8 +1373,8 @@ class TestPublishClear:
     def test_clear_never_pushes_even_if_info_starts_pushing(
         self, fake_boto3, monkeypatch
     ):
-        # Guards the future change that would otherwise make every all-clear
-        # in the fleet buzz a phone: widening SEVERITY_PHONE_PUSH.
+        # Guards against widening SEVERITY_PHONE_PUSH, which would make every
+        # all-clear buzz a phone.
         monkeypatch.setenv("ALPHA_ENGINE_ALLOW_TEST_ALERTS", "1")
         monkeypatch.setenv("AWS_REGION", "us-east-1")
         monkeypatch.setattr(
@@ -1488,11 +1443,10 @@ class TestCliLifecycle:
         assert captured["identity_key"] == "id-9"
 
 
-# ── Delivery DESTINATION tier (alpha-engine-config-I7857) ───────────────────
+# ── Delivery DESTINATION tier ────────────────────────────────────────────────
 # These assert the DESTINATION and the delivery decision, never the message
-# text. A test that pins the string cannot catch a wrong tier: the same body
-# is correct in the operator chat and in the log chat, and the whole defect
-# class this tier fixes is a correct message in the wrong channel.
+# text: the same body is correct in the operator chat and in the log chat, so a
+# test that pins the string cannot catch a wrong tier.
 
 
 class TestResolveDestination:
@@ -1763,9 +1717,8 @@ class TestPublishDestinationRouting:
     def test_neither_configured_falls_back_to_the_operator_chat_loudly(
         self, routed_publish, caplog
     ):
-        # THE invariant (alpha-engine-config-I7857). An unconfigured fleet
-        # behaves exactly as it did before this tier existed — noisy, and
-        # never silent.
+        # THE invariant: without configuration nothing is routed away from the
+        # operator chat. Noisy, and never silent.
         run, sends, _sns = routed_publish
         with caplog.at_level("WARNING"):
             result = run(log_chat=(None, None), severity="warning")
@@ -2043,12 +1996,9 @@ class TestDestinationReasonLeaksNoChatId:
     """Routing telemetry must be safe to serialize into a run log.
 
     `PublishResult.destination_reason`, `PublishResult.telegram.detail` and
-    every log record this module emits are shipped to journald, CloudWatch
-    and S3 run logs. A Telegram chat id addresses a channel the bot token can
-    post into — credential-adjacent, and `~/Development/CLAUDE.md` ("CLI
-    output safety") forbids putting it on those surfaces. CodeQL flagged 4
-    high alerts on krepis-PR193 for exactly this class; these pin the fix
-    rather than the alert.
+    every log record of this module end up in shipped logs. A Telegram chat id
+    addresses a channel that the bot token can post into, so it must not appear
+    there.
 
     The fake ids below are deliberately distinctive so a passing assertion
     means the value is genuinely absent, not that a substring happened not

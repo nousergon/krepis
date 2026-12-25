@@ -1,12 +1,12 @@
 """
-Structured fleet alert-event emission — the Nousergon Overseer intake feed.
+Structured fleet alert-event emission — the overseer intake feed.
 
 Every operator alert the fleet sends (SNS email, Telegram push/silent) is
 human-facing and fire-and-forget: once delivered, nothing owns follow-through.
 This module adds a machine-readable side-channel: the two alert chokepoints
 (:func:`krepis.alerts.publish` and :func:`krepis.telegram.send_message`) also
 emit a versioned, structured **alert event** onto an EventBridge custom bus,
-where the Overseer response plane (alpha-engine-config-I2821) consumes it.
+where the overseer response plane consumes it.
 Emission is purely additive — delivery behavior of the human channels is
 byte-identical whether or not emission succeeds.
 
@@ -21,8 +21,7 @@ byte-identical whether or not emission succeeds.
   ``NOUSERGON_ALERT_EVENT_EMIT_FAILED`` is logged at **ERROR** and
   ``False`` is returned; the alert's human delivery is unaffected, but
   ``alerts.publish`` raises :class:`~krepis.alerts.AlertDeliveryError` when
-  that return coincides with every human channel having failed too
-  (alpha-engine-config-I9209).
+  that return coincides with every human channel having failed too.
 - :func:`suppress_emission` — context manager used by ``alerts.publish`` so
   its nested ``telegram.send_message`` call does not double-emit; the publish
   call emits one rich event itself.
@@ -69,7 +68,7 @@ FALLBACK_BUCKET_ENV: Final[str] = "NOUSERGON_ALERTS_FALLBACK_BUCKET"
 DEFAULT_FALLBACK_BUCKET: Final[str] = "alpha-engine-research"
 FALLBACK_PREFIX: Final[str] = "overseer/intake-fallback"
 
-#: Declared S3 surface (``krepis.s3_surface``, alpha-engine-config-I8156).
+#: Declared S3 surface (``krepis.s3_surface``).
 #: The EventBridge-intake fallback writes ``overseer/intake-fallback/...``
 #: whenever the bus put fails, so any process emitting fleet events needs
 #: ``overseer`` granted readwrite even though the happy path never touches S3.
@@ -203,19 +202,18 @@ def _build_detail(
         "severity_raw": severity_raw,
         "body": body[:MAX_BODY_CHARS],
         "dedup_key": dedup_key,
-        # Condition lifecycle (alpha-engine-config-I8105). Optional and
-        # additive: origins with no lifecycle concept (direct Telegram sends)
-        # carry null, which is exactly "this producer does not track a
-        # condition", not "the condition is open".
+        # Condition lifecycle. Optional and additive: origins with no
+        # lifecycle concept (direct Telegram sends) carry null, which is
+        # exactly "this producer does not track a condition", not "the
+        # condition is open".
         "state": state,
         "identity_key": identity_key,
         "channels": channels,
-        # Delivery tier (alpha-engine-config-I6751). Carried onto the bus so
-        # the response plane and the Phase-4 notifications/incidents ratio can
-        # count deliveries BY TIER without parsing prose, and so a
-        # `registry_drift` emission — a source with no alert_classes row,
-        # which pages as the fail-upward default — is countable rather than
-        # merely survivable (observability-policy.md §2.2).
+        # Delivery tier. Carried onto the bus so the response plane and the
+        # notifications/incidents ratio can count deliveries BY TIER without
+        # parsing prose, and so a `registry_drift` emission — a source with no
+        # alert-class row, which pages as the fail-upward default — is
+        # countable rather than merely survivable.
         "delivery_tier": delivery_tier,
         "alert_class": alert_class,
         "registry_drift": registry_drift,
@@ -348,7 +346,7 @@ def emit_alert_event(
     send: Optional[str] = None,
     send_rule: Optional[str] = None,
 ) -> bool:
-    """Emit one structured alert event to the Overseer intake. Never raises.
+    """Emit one structured alert event to the overseer intake. Never raises.
 
     Transport order: EventBridge ``PutEvents`` → S3 drop-zone fallback →
     WARNING log. Returns ``True`` when either transport accepted the event
@@ -372,7 +370,7 @@ def emit_alert_event(
     :param state: Condition lifecycle — ``opened`` / ``still_open`` /
         ``cleared``, or ``None`` when the origin tracks no condition. This is
         what lets a consumer tell a live outage from a page whose condition
-        already ended (alpha-engine-config-I8105).
+        already ended.
     :param identity_key: Stable identity of the condition, carried by both a
         page and its later clear so the two correlate onto one incident.
     """
@@ -407,7 +405,7 @@ def emit_alert_event(
     except Exception as exc:
         # Swallowed by design: emission is a side-channel and must never
         # block or fail the human alert path. Recording surface: the S3
-        # fallback write below (drained by the Overseer alongside the queue).
+        # fallback write below (drained by the overseer alongside the queue).
         logger.warning("fleet_events: PutEvents failed, using S3 fallback: %s", exc)
 
     try:
@@ -415,24 +413,23 @@ def emit_alert_event(
         return True
     except Exception as exc:
         # Still swallowed here — this IS the side channel, and it must not
-        # be able to fail the human alert path. What changed
-        # (alpha-engine-config-I9209) is the level and who acts on it.
+        # be able to fail the human alert path. What changed is the level and
+        # who acts on it.
         #
         # WHY ERROR, NOT WARNING. For the whole time both transports were
-        # IAM-denied on this laptop, this exact line was written at WARNING
-        # every run, in a log file, and read by nobody. A WARNING is the
-        # level this failure wore while it was invisible.
+        # IAM-denied on the operator's laptop, this exact line was written at
+        # WARNING every run, in a log file, and read by nobody. A WARNING is
+        # the level this failure wore while it was invisible.
         #
-        # RECORDING SURFACE (the thing a swallow owes, per
-        # `~/Development/CLAUDE.md`): two, now, not just this marker.
+        # RECORDING SURFACE (the thing a swallow owes): two, now, not just
+        # this marker.
         # 1. `alerts.publish` reads this function's False return and raises
         #    `AlertDeliveryError` when the human channels ALSO failed — so a
         #    caller can no longer continue as if it had paged.
-        # 2. `claude-code-config/laptop-checks/alert_transport_liveness.py`
-        #    emits a real synthetic event on a schedule and verifies it
-        #    ARRIVED at the intake rule, publishing a check envelope whose
-        #    absence the console renders MISSED. That is the detector; this
-        #    marker is only the evidence it points at.
+        # 2. A scheduled liveness probe emits a real synthetic event and
+        #    verifies it ARRIVED at the intake rule, publishing a check
+        #    envelope whose absence the console renders MISSED. That is the
+        #    detector; this marker is only the evidence it points at.
         logger.error(
             "fleet_events: emission failed on both transports "
             "[NOUSERGON_ALERT_EVENT_EMIT_FAILED]: %s",

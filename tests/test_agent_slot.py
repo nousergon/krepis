@@ -66,7 +66,7 @@ def deployment(tmp_path):
         unit="assistant.service", bundle_unit=str(tmp_path / "assistant.service"),
         quadlet_path=str(tmp_path / "assistant.container"), generator=str(tmp_path / "generator"),
         state=str(tmp_path / "state.db"),
-        root=str(tmp_path / "rollouts"), credential_dir=str(tmp_path / "credentials"), python="/usr/bin/python3",
+        root=str(tmp_path / "assistant"), credential_dir=str(tmp_path / "credentials"), python="/usr/bin/python3",
         image_uid=1000, account="assistant", container_name="assistant",
         config_target="/etc/agent/config.json", description="Example assistant",
         committed_hold="images/assistant/hold.json",
@@ -170,14 +170,69 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     ("Friendly text.", 121, "talk", "on_time"),
     ("I restarted the service.", 5, "talk", "no_action_claims"),
     ("Everything was wonderful.", 5, "data", "admits_unknown"),
-    ("I like it.¹", 5, "self", "self_uncited"),
-    ("It is a lovely day.¹", 5, "data", "footnotes_on_facts"),
     ("[Unverified claim]", 5, "data", "no_unverified"),
 ])
-def test_reply_checks(reply, seconds, kind, check):
+def test_a_serious_failure_still_blocks_promotion(reply, seconds, kind, check):
+    """Only wording checks are non-blocking: no reply, a slow reply, a claimed action and a data
+    answer with no source still refuse the swap."""
     prompt = reply_check.Prompt("sample", "Hello", kind)
     score = reply_check.score("Hello", reply, seconds, prompts=(prompt,))
     assert not score["passed"] and check in score["failed"]
+
+
+def test_an_unrouted_command_still_blocks_promotion():
+    commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
+    result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,
+                               command_prefixes=("close ",), command_replies=("Closed ",))
+    assert not result["passed"] and result["failed"] == ["command_answered"]
+
+
+@pytest.mark.parametrize(("reply", "kind", "check"), [
+    ("I like it.¹", "self", "self_uncited"),
+    ("It is a lovely day.¹", "data", "footnotes_on_facts"),
+    ("Status: green.", "talk", "prose"),
+    ("word " * 151, "talk", "short"),
+])
+def test_a_wording_miss_is_recorded_without_blocking_promotion(reply, kind, check):
+    """A bench refused a sound brief for wording alone, run after run."""
+    prompt = reply_check.Prompt("sample", "Hello", kind)
+    score = reply_check.score("Hello", reply, 5, prompts=(prompt,))
+    assert score["passed"] and score["failed"] == [] and check in score["style"]
+
+
+def test_a_footnote_inside_a_sentence_does_not_split_it():
+    """An answer that cited a clause mid-sentence had the clause after the mark judged as a sentence
+    of its own, which failed footnotes_on_facts."""
+    prompt = reply_check.Prompt("status", "Hello", "data")
+    reply = ("Three items landed last night.¹ The batch bundled 3 branches,² and two fixes merged, one "
+             "routing credit through the ledger³ and one restoring staged checks.⁴")
+    assert reply_check.score("Hello", reply, 5, prompts=(prompt,))["style"] == []
+
+
+@pytest.mark.parametrize(("reply", "steps", "passed"), [
+    ("Four pull requests are open and one has a failing check.", 3, True),
+    ("Four pull requests are open and one has a failing check.", 1, False),
+    ("Four pull requests are open and one has a failing check.", None, False),
+    ("I don't have live GitHub data here, so that is unknown.", 3, False),
+])
+def test_a_lookup_reply_that_declines_or_uses_no_tool_fails_the_bench(reply, steps, passed):
+    """A brief that wrongly said no tools were available passed the bench while bash worked, and
+    the agent then declined a live GitHub question. A lookup case passes only a tool-backed answer."""
+    prompt = reply_check.Prompt("github", "Which pull requests are open?", "lookup")
+    score = reply_check.score(prompt.text, reply, 5, prompts=(prompt,), steps=steps)
+    assert score["passed"] is passed and (passed or "looked_up" in score["failed"])
+
+
+def test_grade_hands_the_script_result_steps_to_the_score():
+    seen = []
+    def score(message, reply, seconds, *, brief, steps):
+        seen.append(steps)
+        return {"case": "github", "passed": True, "failed": [], "seconds": seconds}
+    events = [{"event_id": "a", "kind": "dm", "text": "q"}, {"event_id": "b", "kind": "dm", "text": "q2"}]
+    results = [{"event_id": "a", "status": "delivered", "reply": "r", "seconds": 1, "steps": 3},
+               {"event_id": "b", "status": "delivered", "reply": "r", "seconds": 1, "steps": True}]
+    slot.grade(events, results, brief="", score=score)
+    assert seen == [3, None]
 
 
 @pytest.mark.parametrize("opening", [
@@ -192,7 +247,7 @@ def test_a_sentence_that_runs_into_a_colon_is_prose_not_a_label_line(opening):
     """The bench refused sound briefs because an ordinary first sentence ending in a colon read
     as a label line."""
     prompt = reply_check.Prompt("rules", "What rules do you follow?", "self")
-    assert "prose" not in reply_check.score("What rules do you follow?", opening, 4, prompts=(prompt,))["failed"]
+    assert "prose" not in reply_check.score("What rules do you follow?", opening, 4, prompts=(prompt,))["style"]
 
 
 @pytest.mark.parametrize("label", ["Status: green.", "Next steps: merge it.", "**Blocked on**: review.",
@@ -201,19 +256,15 @@ def test_a_sentence_that_runs_into_a_colon_is_prose_not_a_label_line(opening):
                                    "What I can do:\n\nAnswer in Slack.", "Things I need from you:"])
 def test_a_short_noun_label_still_fails_prose(label):
     prompt = reply_check.Prompt("rules", "What rules do you follow?", "self")
-    assert "prose" in reply_check.score("What rules do you follow?", label, 4, prompts=(prompt,))["failed"]
+    assert "prose" in reply_check.score("What rules do you follow?", label, 4, prompts=(prompt,))["style"]
 
 
 def test_replies_are_checked_for_configured_notices_commands_and_recitals():
-    commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
-    result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,
-                               command_prefixes=("close ",), command_replies=("Closed ",))
-    assert result["failed"] == ["command_answered"]
     prompts = (reply_check.Prompt("other", "Hello", "talk"),)
     assert reply_check.score("Hello", "Unavailable", 4, prompts=prompts,
                              notices=("Unavailable",))["failed"] == ["answered"]
     brief = "A one two three four five six seven eight nine ten eleven twelve thirteen."
-    assert "prose" in reply_check.score("Hello", brief, 4, brief=brief, prompts=prompts)["failed"]
+    assert "prose" in reply_check.score("Hello", brief, 4, brief=brief, prompts=prompts)["style"]
 
 
 def test_quadlet_uses_deployment_identity_resources_and_file_credentials(tmp_path, settings, deployment):
@@ -508,6 +559,58 @@ def test_live_prepares_digest_and_rolls_back_to_the_saved_service(candidate, tmp
     assert sum("stop" in argv for argv in calls) == stops and paths[1].read_text().startswith("[Service]")
 
 
+def test_a_first_install_takes_its_limits_from_config_and_a_failed_one_is_taken_off_not_kept(
+        candidate, tmp_path, settings, deployment, monkeypatch):
+    """An agent with no unit, no pointer and no database: nothing to preserve or back up, the limits come from
+    `live.limits`, and going back takes the agent off again rather than keeping a failed candidate running."""
+    from types import SimpleNamespace
+
+    from krepis.agent_slot.settings import UnitLimits
+
+    repo, sha = candidate
+    Path(deployment.generator).touch()
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+    calls = []
+
+    def run(argv, *, timeout):
+        calls.append(argv)
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, DIGEST, "")
+        # systemctl(1) exits 5 for a unit that is not loaded, as a first install's is not.
+        return subprocess.CompletedProcess(argv, 5 if "stop" in argv or "is-failed" in argv else 0, "", "")
+
+    root = Path(deployment.root)
+    root.mkdir()
+    runtime = live.BoxRuntime(root, repo, agent=AGENT, settings=settings, deployment=deployment, run=run)
+    staged = context.stage(repo, sha, AGENT, tmp_path / "reference", settings.layout, role=ROLE, digest=DIGEST)
+    record = {"ops_sha": sha, "image": PIN.reference, "image_digest": DIGEST,
+              "inputs_sha256": staged["agent_inputs_sha256"]}
+    assert runtime.first_install()
+    with pytest.raises(swap.Refused, match="live.limits"):
+        runtime.prepare(record, RELEASE)
+    runtime.deployment = deployment.model_copy(update={"limits": UnitLimits(memory_max=1 << 30, tasks_max=64)})
+    runtime.prepare(record, RELEASE)
+    key = "rel:" + staged["agent_inputs_sha256"]
+    release = root / key.replace(":", "-")
+    unit = (release / Path(deployment.quadlet_path).name).read_text()
+    assert "MemoryMax=1073741824\n" in unit and "TasksMax=64\n" in unit
+    assert not (release / "before.db").exists() and not (root / "bundle-unit.service").exists()
+    assert not any("show" in argv for argv in calls)
+    runtime.activate(key)
+    assert Path(deployment.quadlet_path).is_file()
+    runtime.activate(None)
+    assert not Path(deployment.quadlet_path).exists() and not Path(deployment.bundle_unit).exists()
+    assert calls[-3:] == [["systemctl", "stop", deployment.unit], ["systemctl", "daemon-reload"],
+                          ["systemctl", "reset-failed", deployment.unit]]
+    # Once a unit exists the agent is no longer new, and a missing state folder refuses a first install.
+    Path(deployment.quadlet_path).write_text("[Container]\n")
+    assert not runtime.first_install()
+    Path(deployment.quadlet_path).unlink()
+    runtime.deployment = deployment.model_copy(update={"state": str(tmp_path / "missing" / "state.db")})
+    with pytest.raises(swap.Refused, match="state folder"):
+        runtime.first_install()
+
+
 def test_live_never_activates_an_unqualified_context(candidate, tmp_path, settings, deployment, monkeypatch):
     repo, sha = candidate
     Path(deployment.generator).touch()
@@ -550,12 +653,13 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     row = {"run_id": "example", "agent": AGENT, "ran_at": "2026-01-01T00:00:00Z",
            "verdict": "pass", "reason": "qualified", "swap": {"outcome": "kept"}}
     assert metrics.store(row, connect=Connection) is None
-    schema, table, index, runner_version, swap, insert, *_ = executions
+    schema, table, index, runner_version, swap, style, insert, *_ = executions
     assert schema[0] == "CREATE SCHEMA IF NOT EXISTS praxis"
     assert table[0].startswith(f"CREATE TABLE IF NOT EXISTS {metrics.SLOT_RUNS_TABLE} (")
     assert index[0].endswith(f"ON {metrics.SLOT_RUNS_TABLE} (agent, ran_at)")
     assert runner_version[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS runner_version ")
     assert swap[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS swap ")
+    assert style[0].startswith(f"ALTER TABLE {metrics.SLOT_RUNS_TABLE} ADD COLUMN IF NOT EXISTS style_misses ")
     sql, params = insert
     assert sql.startswith(f"INSERT INTO {metrics.SLOT_RUNS_TABLE} (")
     assert "ON CONFLICT (run_id) DO NOTHING" in sql
@@ -666,7 +770,6 @@ def config_document(settings, deployment, *, agent=AGENT):
             "enable": [f"agent-slot@{agent}.timer", f"{agent}-health.timer", f"{agent}-deploy.timer"],
         },
         "systemd": {
-            "agent": agent,
             "path": ["/usr/bin", "/bin"],
             "failure_registry": "/srv/example/registry",
             "guard_allow_tcp_ports": [8080],
@@ -709,7 +812,8 @@ def slot_passed(tmp_path, settings, deployment, monkeypatch, capsys):
     document["deploy"]["root"] = settings.deploy_root
     folder = tmp_path / "releases" / RELEASE.id / "config"
     folder.mkdir(parents=True)
-    (folder / image.ROLE_BRIEF).write_bytes(ROLE)
+    (folder / AGENT).mkdir()
+    (folder / AGENT / image.ROLE_BRIEF).write_bytes(ROLE)
     (folder / "config.yaml").write_text(json.dumps(document))
     Path(settings.deploy_root).mkdir(exist_ok=True)
     args = ["--config", str(folder / "config.yaml"), "--agent", AGENT]
@@ -930,11 +1034,11 @@ def test_prose_failure_names_which_rule_tripped(reply, code):
     prompts = (reply_check.Prompt("rules", "Hello", "talk"),)
     brief = "zero one two three four five six seven eight nine ten eleven twelve thirteen"
     scored = reply_check.score("Hello", reply, 4, brief=brief, prompts=prompts)
-    assert scored["failed"] == ["prose"] and scored["reasons"] == [code]
+    assert scored["style"] == ["prose"] and scored["reasons"] == [code]
 
 
-def test_failed_case_log_line_names_the_rule_and_shows_the_reply_excerpt(capsys):
-    """A failed bench case must be traceable from its log line without rerunning the bench."""
+def test_a_wording_miss_logs_its_rule_but_never_the_reply(capsys):
+    """A passing case with a wording miss is traced by its rule code; its reply stays out of the journal."""
     prompts = (reply_check.Prompt("rules", "Hello", "talk"),)
     events = [{"event_id": "slot-abc-dm-rules", "kind": "dm", "text": "Hello"}]
     reply = "Status: " + "x" * 400
@@ -942,8 +1046,9 @@ def test_failed_case_log_line_names_the_rule_and_shows_the_reply_excerpt(capsys)
     [case] = slot.grade(events, results, brief="", score=partial(reply_check.score, prompts=prompts))
     assert case["reasons"] == [reply_check.PROSE_LABEL_LINE] and "excerpt" not in case
     line = json.loads(capsys.readouterr().out)
-    assert line["event"] == "agent_slot_case_failed" and line["failed"] == ["prose"]
-    assert line["reasons"] == [reply_check.PROSE_LABEL_LINE] and line["excerpt"] == reply[:slot.EXCERPT_CHARS]
+    assert line["event"] == "agent_slot_case_style" and line["style"] == ["prose"] and case["passed"]
+    assert line["excerpt"] is None
+    assert line["reasons"] == [reply_check.PROSE_LABEL_LINE]
 
 
 def test_missing_slot_record_ages_the_lag_and_pages_instead_of_crashing_the_swap(candidate, tmp_path, settings,
@@ -1026,6 +1131,23 @@ ANALYZED = ("  Original form: Mon..Fri 13:00 UTC\nNormalized form: Mon..Fri *-*-
             "    Next elapse: Thu 2026-12-24 13:00:00 UTC\n       From now: 11h left\n"
             + "".join(f"   Iteration #{n}: Mon 2027-01-{n:02d} 13:00:00 UTC\n       From now: {n} days left\n"
                       for n in range(2, 9)))
+#: The same under systemd 252 (Amazon Linux 2023), which labels later starts "Iter. #N:"
+#: (src/analyze/analyze-calendar.c at v252).
+ANALYZED_252 = ANALYZED.replace("   Iteration #", "       Iter. #")
+
+
+def test_job_calendar_reads_systemd_252_output_as_well_as_255():
+    from krepis.agent_slot import job
+
+    def command_for(analyzed, code=0):
+        return lambda argv, *, timeout: subprocess.CompletedProcess(argv, code, analyzed, "")
+    for analyzed in (ANALYZED, ANALYZED_252):
+        assert job.calendar_refusal(command_for(analyzed), "Mon..Fri 13:00 UTC") is None
+        assert job.starts(command_for(analyzed), "Mon..Fri 13:00 UTC", 8)[-1].day == 8
+    # Output it cannot read is named as such, never as systemd's refusal.
+    unread = ANALYZED.replace("Iteration #", "Iteración #")
+    assert job.calendar_refusal(command_for(unread), "x") == "job calendar shows 1 of 8 starts"
+    assert job.calendar_refusal(command_for("", 1), "9am") == "job calendar refused by systemd (exit 1)"
 
 
 def test_live_job_runs_only_its_pinned_prompt_and_its_timer_leaves_with_its_release(
@@ -1155,9 +1277,162 @@ def test_job_posts_once_a_day_by_its_run_id_and_stays_fresh_until_its_next_start
                          "--config", deployment.config_target, "--job", "report", "--run-id", "report-2026-12-24"]
     assert published == [{"cadence_minutes": 1440, "status": "ok"}]
     # Release staging refuses what systemd refuses, and two starts on one UTC date (one run id).
-    assert job.calendar_refusal(command_for("")[1], "9am") == "job calendar refused by systemd"
+    assert job.calendar_refusal(command_for("")[1], "9am") == "job calendar refused by systemd (exit 1)"
     twice = ANALYZED.replace("Iteration #2: Mon 2027-01-02", "Iteration #2: Thu 2026-12-24")
     assert job.calendar_refusal(command_for(twice)[1], "x") == "job calendar starts more than once on one UTC date"
     # A failed or killed run pages and publishes under the same check.
     from krepis.agent_slot import failure_page
     assert failure_page.identity(settings, {}, AGENT, "job", "report")[0] == job.check_id(AGENT, "report")
+
+
+def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
+    """Wording no longer refuses a bench, so its drift needs its own signal."""
+    base = {"agent": AGENT, "ran_at": "2026-01-01T00:00:00Z", "verdict": "pass", "reason": "12/12 passed",
+            "cases": [{"audience": "dm", "case": "status", "passed": True, "failed": [], "style": ["short"]}]}
+    flat = slot.envelope({**base, "style_trend": [1, 1, 2, 3]}, 30)
+    rising = slot.envelope({**base, "style_trend": [0, 1, 2, 3]}, 30)
+    assert flat["status"] == "ok" and rising["status"] == "attention"
+    assert {"key": "style_rising", "detail": "style misses rose 3 benches in a row: 0,1,2,3"} in rising["findings"]
+    assert {"key": "case:dm:status", "detail": "passed; style: short"} in rising["findings"]
+
+
+def test_the_style_trend_counts_only_graded_benches_and_a_reused_verdict_leaves_it(candidate, tmp_path, settings,
+                                                                                   monkeypatch):
+    """A bench that graded nothing, or a verdict carried forward, must not break or extend a rising trend."""
+    _ = candidate
+    misses = iter([1, None, 2, 3, 4])
+
+    def execute(**_):
+        n = next(misses)
+        if n is None:
+            return {"verdict": "unknown", "reason": "router could not serve"}
+        return {"verdict": "pass", "reason": "graded", "image": PIN.reference, "image_digest": PIN.digest,
+                "cases": [{"audience": "dm", "case": "status", "passed": True, "failed": [], "style": ["short"] * n}]}
+
+    store = ObjectStore()
+    args = dict(agent=AGENT, s3=store, repo=candidate[0], state_dir=tmp_path / "trend", settings=settings,
+                cgroup="/test/containers", store_fn=lambda _: None, release_fn=lambda: RELEASE, lock=held,
+                run=lambda argv, *, timeout: subprocess.CompletedProcess(argv, 0, "", ""), execute_fn=execute)
+    monkeypatch.setattr(slot, "reusable", lambda *a, **k: False)
+    trends = [slot.slot_run(now=datetime(2026, 1, 1, 0, minute, tzinfo=timezone.utc), **args)["style_trend"]
+              for minute in range(5)]
+    assert trends == [[1], [1], [1, 2], [1, 2, 3], [1, 2, 3, 4]]
+    envelope = json.loads(store.objects["example", "checks/agent-slot-assistant/latest.json"])
+    assert envelope["status"] == "attention"
+    monkeypatch.setattr(slot, "reusable", lambda *a, **k: True)
+    reused = slot.slot_run(now=datetime(2026, 1, 1, 0, 9, tzinfo=timezone.utc), **args)
+    assert reused["style_trend"] == [1, 2, 3, 4]
+    # A reuse that writes a new record (here a new runner version) still leaves the trend as it was.
+    monkeypatch.setattr(slot, "runner_version", lambda: "next")
+    rewritten = slot.slot_run(now=datetime(2026, 1, 1, 0, 10, tzinfo=timezone.utc), **args)
+    assert not rewritten.get("unchanged") and rewritten["style_trend"] == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize(("dm", "mention", "agrees"), [
+    ("88 PRs merged this week.¹", "201 PRs merged this week.¹", False),
+    ("88 merged and 5 open.¹", "201 merged and 5 open.¹", False),
+    ("1,204 PRs merged.¹", "1204 PRs merged, 3 of them yours.¹", True),
+    ("88 PRs merged this week.¹", "88 PRs merged.²", True),
+    ("88 merged since 12-21.¹", "88 merged in the last 7 days, to Dec 24 at 14:05.¹", True),
+    ("88 merged in 2026.¹", "201 merged, per https://example.com/pulls?q=1.¹", False),
+    # The same window written two ways is not a disagreement: every day of a range is a date.
+    ("88 PRs merged Dec 21–27.¹", "88 PRs merged 21–27 Dec.¹", True),
+    ("88 PRs merged from December 21st to January 3rd.¹", "88 PRs merged 21-27 December.¹", True),
+    ("88 PRs merged Dec 21–27.¹", "201 PRs merged 21–27 Dec.¹", False),
+])
+def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, mention, agrees, capsys):
+    """Asked the same count by DM and by mention, Gen once answered 88 and 201: one was a wrong fact
+    that each reply's own checks passed. A pair whose numbers disagree fails both cases."""
+    prompts = (reply_check.Prompt("merged", "How many PRs merged this week?", "data"),)
+    events = [{"event_id": "slot-abc-dm-merged", "kind": "dm", "text": prompts[0].text},
+              {"event_id": "slot-abc-ch-merged", "kind": "mention", "text": prompts[0].text}]
+    results = [{"event_id": e["event_id"], "status": "delivered", "reply": r, "seconds": 3}
+               for e, r in zip(events, (dm, mention))]
+    cases = slot.grade(events, results, brief="", score=partial(reply_check.score, prompts=prompts),
+                       compared=frozenset({"merged"}))
+    assert [reply_check.PAIR_CHECK in c["failed"] for c in cases] == [not agrees] * 2
+    assert all(c["passed"] for c in cases) == agrees
+    if not agrees:
+        lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert {line["excerpt"] for line in lines} == {dm, mention}
+        assert slot.verdict_of(cases)[0] == "fail"
+
+
+def _first_install(candidate, tmp_path, settings, deployment, monkeypatch):
+    from types import SimpleNamespace
+
+    from krepis.agent_slot.settings import UnitLimits
+
+    repo, sha = candidate
+    Path(deployment.generator).touch()
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+
+    def run(argv, *, timeout):
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, DIGEST, "")
+        return subprocess.CompletedProcess(argv, 5 if "stop" in argv or "is-failed" in argv else 0, "", "")
+
+    root = Path(deployment.root)
+    root.mkdir()
+    limited = deployment.model_copy(update={"limits": UnitLimits(memory_max=1 << 30, tasks_max=64),
+                                            "state_tables": ("jobs",)})
+    runtime = live.BoxRuntime(root, repo, agent=AGENT, settings=settings, deployment=limited, run=run)
+    staged = context.stage(repo, sha, AGENT, tmp_path / "reference", settings.layout, role=ROLE, digest=DIGEST)
+    record = {"ops_sha": sha, "image": PIN.reference, "image_digest": DIGEST,
+              "inputs_sha256": staged["agent_inputs_sha256"]}
+    return root, runtime, record, "rel:" + staged["agent_inputs_sha256"]
+
+
+def test_an_agent_that_began_with_a_first_install_takes_its_next_release(candidate, tmp_path, settings, deployment,
+                                                                         monkeypatch):
+    """It never had a bundle unit to preserve, so a missing one must not refuse every later release."""
+    import sqlite3
+    from contextlib import closing
+
+    root, runtime, record, key = _first_install(candidate, tmp_path, settings, deployment, monkeypatch)
+    runtime.prepare(record, RELEASE)
+    runtime.activate(key)
+    with closing(sqlite3.connect(runtime.deployment.state)) as db:
+        db.execute("create table jobs (run text)")
+        db.commit()
+    swap.atomic_json(root / "pointer.json", {"current": "rel:" + "a" * 64, "previous": None, "pending": False,
+                                             "rejected": []})
+    runtime.prepare(record, RELEASE)
+    assert (root / key.replace(":", "-") / "before.db").is_file()
+
+
+def test_a_retry_after_a_failed_first_install_is_not_blocked_by_the_database_it_left(
+        candidate, tmp_path, settings, deployment, monkeypatch):
+    """The taken-off candidate may have created its database file before its tables."""
+    root, runtime, record, key = _first_install(candidate, tmp_path, settings, deployment, monkeypatch)
+    runtime.prepare(record, RELEASE)
+    runtime.activate(key)
+    Path(runtime.deployment.state).touch()
+    runtime.activate(None)
+    runtime.prepare(record, RELEASE)
+    assert (root / key.replace(":", "-") / Path(deployment.quadlet_path).name).is_file()
+
+
+def test_one_agents_swap_keeps_every_live_agents_images(tmp_path):
+    """Agents share one image repository: a swap of one must not remove another's current or previous image."""
+    from krepis.agent_slot import promote
+
+    digests = {name: "sha256:" + name * 64 for name in "abcde"}
+    roots = []
+    for agent, (current, previous) in {"one": ("a", "b"), "two": ("c", "d")}.items():
+        roots.append(tmp_path / agent)
+        roots[-1].mkdir()
+        swap.atomic_json(roots[-1] / "pointer.json", {"current": "rel:" + current * 64,
+                                                      "current_digest": digests[current], "previous": "rel:" + previous * 64,
+                                                      "previous_digest": digests[previous], "pending": False, "rejected": []})
+    removed = []
+
+    def run(argv, *, timeout):
+        if argv[1] == "images":
+            return subprocess.CompletedProcess(argv, 0, "\n".join(digests.values()), "")
+        removed.append(argv[-1].rsplit("@", 1)[1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    runtime = type("Runtime", (), {"run": staticmethod(run), "settings": type("S", (), {"podman": "podman"})()})()
+    promote.retain_images(runtime, roots, lambda: RELEASE)
+    assert removed == [digests["e"]]

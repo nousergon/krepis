@@ -1,4 +1,4 @@
-"""Contract tests for the spot-teardown evidence chokepoint (I7442).
+"""Contract tests for the spot-teardown evidence chokepoint.
 
 The load-bearing property: a failure's staging prefix — which holds SSM's own
 upload of the full remote stdout/stderr — is never deleted while handling that
@@ -43,8 +43,8 @@ class FakeS3:
         return {}
 
 
-STAGING = "s3://alpha-engine-research/tmp/spot_predictor-backtest/20260815T123311Z-i-08a4371deec28ef07"
-PREFIX = "tmp/spot_predictor-backtest/20260815T123311Z-i-08a4371deec28ef07"
+STAGING = "s3://alpha-engine-research/tmp/spot_predictor-backtest/20260815T123311Z-i-0123456789abcdef0"
+PREFIX = "tmp/spot_predictor-backtest/20260815T123311Z-i-0123456789abcdef0"
 
 # The exact key shape SSM writes under OutputS3KeyPrefix, and the exact prefix
 # the 2026-08-15 teardown emptied.
@@ -83,7 +83,7 @@ class TestFailedRun:
         assert result["deleted"] is True
         durable = (
             "_spot_evidence/predictor-backtest/2026-08-15/"
-            "20260815T123311Z-i-08a4371deec28ef07"
+            "20260815T123311Z-i-0123456789abcdef0"
         )
         preserved = [k for k in s3.objects if k.startswith(durable)]
         assert any(k.endswith("/stdout") for k in preserved)
@@ -298,7 +298,7 @@ NOW = datetime(2026, 8, 15, tzinfo=timezone.utc)
 
 
 class TestRetentionSweep:
-    """Retires crucible-backtester#675's per-repo bash prune (config-I7396)."""
+    """Retires the per-repo bash prune."""
 
     def _objects_with_history(self):
         objects = _objects()

@@ -359,8 +359,7 @@ def classify(
         return (
             ENVELOPE_ATTENTION,
             f"{label}. Below the {WARN_HEADROOM_FLOOR * 100:.0f}% early-warning "
-            "floor. Alarming on the trend, not on the kill "
-            "(sf-pipeline-policy §1.2).",
+            "floor. Alarming on the trend, not on the kill.",
         )
     if trend is not None and trend[0] < WARN_HEADROOM_FLOOR:
         return (
@@ -481,10 +480,10 @@ def build_envelope(
         "hard_headroom_floor": HARD_HEADROOM_FLOOR,
         "warn_headroom_floor": WARN_HEADROOM_FLOOR,
         "thresholds_basis": (
-            "INITIAL VALUES, not derived from measured peak RSS — see "
-            "krepis.rss_budget module docstring and alpha-engine-config-I7260 "
-            "step 4, which re-derives both these floors and the instance "
-            "floors once surviving-run readings exist."
+            "INITIAL VALUES, not derived from measured peak RSS — see the "
+            "krepis.rss_budget module docstring. Both these floors and the "
+            "instance floors are to be derived again once enough "
+            "surviving-run peak readings exist."
         ),
         "history": history,
         "trend_median_headroom": None,
@@ -652,9 +651,8 @@ def main(argv: "Optional[list[str]]" = None) -> int:
         prog="python -m krepis.rss_budget",
         description=(
             "Per-stage peak-RSS budget: the measurement behind every weekly-SF "
-            "RAM floor (alpha-engine-config-I7260). This CLI is the rehearsal "
-            "surface; the measurement itself runs automatically inside "
-            "krepis.ssm_dispatcher."
+            "RAM floor. This CLI is the rehearsal surface; the measurement "
+            "itself runs automatically inside krepis.ssm_dispatcher."
         ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True)

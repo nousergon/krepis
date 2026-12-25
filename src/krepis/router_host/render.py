@@ -32,12 +32,15 @@ def render(deployment: Deployment, directory: Path) -> None:
     router, unit = deployment.router, deployment.systemd
     command = f"{router.venv}/bin/python -I -m krepis.router_host"
     config = f"--config {unit.config_path}"
+    needs = " ".join(("network-online.target", *([router.local_database.unit] if router.local_database else ())))
     # No start limit: after an outage of the secret store the router comes back without anyone acting.
     # A crash loop still shows, because the deployer reports a worker that does not stay up.
+    # KillMode=mixed: at a stop litellm writes the spend it holds, through its database engine, a child process. systemd
+    # ends every process at once by default, the engine too, and then the write fails.
     proxy = f"""[Unit]
 Description=LiteLLM model router proxy (port {router.listen.port})
-After=network-online.target
-Wants=network-online.target
+After={needs}
+Wants={needs}
 StartLimitIntervalSec=0
 
 [Service]
@@ -50,6 +53,7 @@ ExecStartPost={command} ready {config}
 Restart=always
 RestartSec={unit.restart_s}
 TimeoutStartSec={unit.timeout_start_s}
+KillMode=mixed
 TimeoutStopSec={unit.timeout_stop_s}
 CPUWeight={CPU_WEIGHT}
 {_restart_metric(deployment)}

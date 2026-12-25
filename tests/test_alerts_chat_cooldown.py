@@ -1,4 +1,4 @@
-"""One chat message per condition per 24 hours (Brian, 2026-11-30)."""
+"""One chat message per condition per 24 hours."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from krepis import alerts
 pytestmark = pytest.mark.chat_cooldown
 
 _BOX = (
-    "dashboard EC2 (i-09b539c844515d549) health alert:\n"
+    "dashboard EC2 (i-0123456789abcdef1) health alert:\n"
     " - timer job failing: emit-service-memory.timer (last run result=exit-code, "
     "driver=unattributed, failing run started Mon 2026-11-30 {t} UTC)"
 )
@@ -34,7 +34,7 @@ def run(monkeypatch):
     sns_client = MagicMock()
     sns_client.publish.return_value = {"MessageId": "m"}
     sts_client = MagicMock()
-    sts_client.get_caller_identity.return_value = {"Account": "711398986525"}
+    sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
     fake = MagicMock()
     fake.client.side_effect = lambda service, **kw: {"sns": sns_client, "sts": sts_client}[service]
     monkeypatch.setenv("AWS_REGION", "us-east-1")

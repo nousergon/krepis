@@ -19,7 +19,7 @@ from .settings import HealthPublishSettings
 MIGRATIONS = Path(__file__).with_name("sql")
 SLOT_RUNS_TABLE = "praxis.agent_slot_runs"
 STORE_COLUMNS = ("run_id", "agent", "ops_sha", "inputs_sha256", "image_digest", "verdict", "reason",
-                 "reused", "cases", "passed", "build_s", "run_s", "ran_at", "runner_version")
+                 "reused", "cases", "passed", "build_s", "run_s", "ran_at", "runner_version", "style_misses")
 
 
 def store_row(record: dict[str, object]) -> tuple[object, ...]:
@@ -27,7 +27,8 @@ def store_row(record: dict[str, object]) -> tuple[object, ...]:
     return (record["run_id"], record["agent"], record.get("ops_sha") or "", record.get("inputs_sha256") or "",
             record.get("image_digest") or "", record["verdict"], str(record["reason"])[:400],
             bool(record.get("reused")), len(cases), sum(1 for c in cases if c["passed"]),
-            record.get("build_s"), record.get("run_s"), record["ran_at"], record.get("runner_version") or "")
+            record.get("build_s"), record.get("run_s"), record["ran_at"], record.get("runner_version") or "",
+            sum(len(cast(list[str], c.get("style") or [])) for c in cases))
 
 
 def migration_statements(directory: Path) -> list[str]:
@@ -131,12 +132,17 @@ def metrics_write_window(now: datetime) -> datetime | None:
 
 
 def connect_store(parameter: str, *, region: str, application_name: str = "agent_slot") -> _Connection:
-    """Read the DSN on demand and keep connection diagnostics free of credentials."""
-    driver = import_module("psycopg2")
+    """Read the DSN on demand and connect to it."""
     try:
         dsn = ssm_secret(parameter, region=region)
     except Exception:
         raise RuntimeError("could not read metrics DSN from SSM") from None
+    return connect_dsn(dsn, application_name=application_name)
+
+
+def connect_dsn(dsn: str, *, application_name: str) -> _Connection:
+    """Keep connection diagnostics free of credentials."""
+    driver = import_module("psycopg2")
     if "-pooler." in dsn:
         raise ValueError("metrics DSN must use the direct PostgreSQL endpoint")
     try:

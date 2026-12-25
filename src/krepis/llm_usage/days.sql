@@ -19,6 +19,7 @@ WITH closed AS (
 ), seen AS (
     SELECT source, width_bucket(at, (SELECT array_agg(day_start ORDER BY day) FROM closed)) AS nth, count(*) AS seen
     FROM (SELECT 'router' AS source, "startTime" AT TIME ZONE 'UTC' AS at FROM "LiteLLM_SpendLogs"
+          WHERE custom_llm_provider IS DISTINCT FROM 'chatgpt'
           UNION ALL SELECT 'trace', started_at FROM {trace_table}) starts
     GROUP BY 1, 2
 ), grown AS MATERIALIZED (
@@ -41,7 +42,8 @@ WHERE due OR (held AND EXISTS (SELECT 1 FROM grown WHERE abs(grown.day - closed.
 -- with fewer router rows than answers is `unrecorded`: each of its attempts that was answered has a row of its own, and
 -- one that did not fail was answered at least once. LiteLLM stores UTC in columns without a zone. Both sources store 0
 -- for a figure they lack, so tokens count as reported only when some are not zero, and a zero price only on a cache hit
--- or beside reported tokens in a trace.
+-- or beside reported tokens in a trace. A call with a ChatGPT sign-in, such as Codex makes, is left out of the router's:
+-- LiteLLM gives it no tokens and no price, and the program that ran the session traces the session.
 CREATE TEMP TABLE usage_calls ON COMMIT DROP AS
 WITH router AS MATERIALIZED (
     SELECT *, "startTime" AT TIME ZONE 'UTC' AS started_at,
@@ -49,6 +51,7 @@ WITH router AS MATERIALIZED (
     FROM "LiteLLM_SpendLogs"
     WHERE "startTime" >= (SELECT min(read_from) FROM usage_days) AT TIME ZONE 'UTC'
       AND "startTime" < (SELECT max(read_to) FROM usage_days) AT TIME ZONE 'UTC'
+      AND custom_llm_provider IS DISTINCT FROM 'chatgpt'
 ), calls AS (
     SELECT 'router' AS source, started_at, true AS counted, false AS unrecorded,
            coalesce(nullif(caller ->> 'callsite_id', ''), (
@@ -56,6 +59,7 @@ WITH router AS MATERIALIZED (
                    CASE jsonb_typeof(request_tags) WHEN 'array' THEN request_tags ELSE '[]' END) tag
                WHERE tag LIKE 'callsite:%%' LIMIT 1),
                metadata ->> 'user_api_key_alias') AS callsite,
+           metadata ->> 'user_api_key_alias' AS key_name,
            model,
            CASE status WHEN 'success' THEN true WHEN 'failure' THEN false END AS ok,
            caller ->> 'run_id' AS run_id,
@@ -70,7 +74,7 @@ WITH router AS MATERIALIZED (
     SELECT 'trace', started_at, provider IS DISTINCT FROM %(edge)s AND routed.span IS NULL AND NOT identified,
            provider = %(edge)s AND greatest(answered, identified::int)
                < greatest((record #>> '{krepis,usage,attempts}')::int, (ok IS NOT false)::int),
-           callsite, coalesce(nullif(response_model, ''), nullif(request_model, '')), ok, run_id,
+           callsite, NULL, coalesce(nullif(response_model, ''), nullif(request_model, '')), ok, run_id,
            (record #>> '{krepis,route,fallback_used}')::boolean,
            coalesce((record #>> '{krepis,usage,usage_unknown}')::boolean, false), tokens_in, tokens_out, tokens_cached,
            duration_ms, cost_usd_estimate, true
@@ -90,11 +94,13 @@ SELECT day, source, started_at, counted, unrecorded, coalesce(nullif(model, ''),
        CASE WHEN reported THEN input_tokens END AS input_tokens,
        CASE WHEN reported THEN output_tokens END AS output_tokens,
        CASE WHEN reported THEN cached_tokens END AS cached_tokens, latency_ms,
-       CASE WHEN spend_usd <> 0 OR (free AND reported) THEN spend_usd END AS spend_usd, coalesce(
-    (SELECT rule ->> 0 FROM jsonb_array_elements(%(categories)s::jsonb) WITH ORDINALITY rules (rule, position)
-     WHERE callsite ~* (rule ->> 1) ORDER BY position LIMIT 1),
-    nullif(nullif(callsite, ''), 'ALL'), 'unattributed') AS category
+       CASE WHEN spend_usd <> 0 OR (free AND reported) THEN spend_usd END AS spend_usd,
+       coalesce(configured, nullif(nullif(callsite, ''), 'ALL'), 'unattributed') AS category,
+       coalesce(nullif(nullif(key_name, ''), 'ALL'), configured, 'unknown') AS app
 FROM calls
+CROSS JOIN LATERAL (SELECT (
+    SELECT rule ->> 0 FROM jsonb_array_elements(%(categories)s::jsonb) WITH ORDINALITY rules (rule, position)
+    WHERE callsite ~* (rule ->> 1) ORDER BY position LIMIT 1) AS configured) c
 CROSS JOIN LATERAL (SELECT NOT usage_unknown AND coalesce(input_tokens, 0) + coalesce(output_tokens, 0) > 0 AS reported) r
 LEFT JOIN usage_days ON started_at >= day_start AND started_at < day_end;
 
@@ -130,14 +136,15 @@ DELETE FROM usage_states WHERE day IN (SELECT day FROM usage_kept);
 
 DELETE FROM {table} WHERE day IN (SELECT day FROM usage_states);
 INSERT INTO {table} (
-    day, state, day_start, day_end, source, category, model, calls_elsewhere, calls, calls_failed, calls_unknown, calls_unpriced,
+    day, state, day_start, day_end, source, category, model, app, calls_elsewhere, calls, calls_failed, calls_unknown, calls_unpriced,
     calls_fallback, runs, input_tokens, output_tokens, cached_tokens, input_tokens_p50, input_tokens_p95,
     input_tokens_max, output_tokens_p95, latency_ms_p50, latency_ms_p95, spend_usd)
--- Three levels: each category and model, each source's total (always written: it carries the source's state), the day.
+-- Three levels: each category, model and app, each source's total (always written: it carries the source's state), the day.
 SELECT s.day, CASE WHEN bool_and(s.state = 'complete') THEN 'complete' ELSE 'partial' END, day_start, day_end,
        coalesce(s.source, 'ALL'),
        CASE GROUPING(category) WHEN 1 THEN 'ALL' ELSE category END,
        CASE GROUPING(model) WHEN 1 THEN 'ALL' ELSE model END,
+       CASE GROUPING(app) WHEN 1 THEN 'ALL' ELSE app END,
        CASE WHEN GROUPING(s.source) = 0 AND GROUPING(category) = 1 THEN max(elsewhere) END,
        CASE WHEN max(seen) > 0 THEN count(c.source) END,
        CASE WHEN max(seen) > 0 THEN count(*) FILTER (WHERE NOT ok) END,
@@ -154,7 +161,7 @@ SELECT s.day, CASE WHEN bool_and(s.state = 'complete') THEN 'complete' ELSE 'par
        percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE ok),
        sum(spend_usd)
 FROM usage_states s LEFT JOIN usage_calls c ON c.day = s.day AND c.source = s.source AND counted
-GROUP BY GROUPING SETS ((s.day, day_start, day_end, s.source, category, model),
+GROUP BY GROUPING SETS ((s.day, day_start, day_end, s.source, category, model, app),
                         (s.day, day_start, day_end, s.source), (s.day, day_start, day_end))
 HAVING GROUPING(category) = 1 OR category IS NOT NULL;
 
