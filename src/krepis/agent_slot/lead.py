@@ -4,7 +4,8 @@ The rendered `agent-lead-<agent>@<op>.service` runs this: `check` on its timer, 
 or by the executor. The container runs the live container's own image (by its image id) with the live config and
 state directory, plus the lead's credentials on a ramfs mounted at LEAD_MOUNT. The live container never mounts that
 directory, so the Agens process that calls the model, and its sandbox, cannot read the routine token: Agens refuses
-to start `serve` while it can. The credentials are written before the run and removed after it, whatever the outcome.
+to start `serve` while it can. The credentials are written before the run and removed after it, whatever the outcome; if the process is killed,
+the unit's stop hook removes them.
 Success publishes an `ok` envelope; a failure prints one structured line with a fixed reason and exits non-zero, and
 the unit's `failure_page` stop hook pages."""
 from __future__ import annotations
@@ -44,6 +45,13 @@ def check_id(agent: str) -> str:
 
 def label(agent: str) -> str:
     return f"Agent {agent}: track leads"
+
+
+def credential_dir(root: str, op: str) -> Path:
+    """The lead credential ramfs of one unit instance (`check` or `fire-<n>`)."""
+    if OP.fullmatch(op) is None:
+        raise ValueError("lead operation refused")
+    return Path(root) / op
 
 
 def lead_args(op: str) -> list[str]:
@@ -90,7 +98,9 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
             or state_dir not in sources or deployment.config_target not in sources:
         return failed("container_not_running")
     uid, gid = (identity or _account)(deployment.account)
-    directory = Path(leads.credential_dir)
+    # One ramfs per unit instance: systemd never runs two copies of one instance, so a check and a fire can never
+    # unmount each other's credentials mid-write, and the instance's own stop hook empties only its own.
+    directory = credential_dir(leads.credential_dir, op)
     try:
         secret_files.write(directory, leads.secrets, resolve, uid=uid, gid=gid, mounts=mounts, mount=mount)
     except secret_files.Refused as error:

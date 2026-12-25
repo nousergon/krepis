@@ -1345,11 +1345,14 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
             calls.append(argv)
             if "inspect" in argv:
                 return subprocess.CompletedProcess(argv, 0, f'"sha256:abc"\t["node", "cli.js"]\t{binds}\n', "")
-            seen.append((credentials / "ROUTINE_TOKEN").read_text())
+            seen.append((credentials / op_dir[0] / "ROUTINE_TOKEN").read_text())
             return subprocess.CompletedProcess(argv, exit_code, '{"outcome": "refused", "reason": "busy"}\n', "")
         return calls, seen, command
 
+    op_dir = ["fire-42"]
+
     def run(command, op="fire-42"):
+        op_dir[0] = op
         return lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment, command=command,
                         resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=Store(),
                         build=lambda **kwargs: {"status": kwargs["status"]}, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
@@ -1358,19 +1361,19 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     calls, seen, command = command_for(0)
     status, line = run(command)
     assert (status, line["outcome"], published) == (0, "ok", [{"status": "ok"}])
-    assert seen == ["value-of-/example/routine-token"] and not credentials.exists()
+    assert seen == ["value-of-/example/routine-token"] and not (credentials / "fire-42").exists()
     argv = calls[-1]
     assert argv[:3] == ["podman", "run", "--rm"]
     assert argv[argv.index("sha256:abc") + 1:] == ["lead", "fire", "--track", "42", "--config", deployment.config_target]
     volumes = [part for part in argv if part.startswith("--volume=")]
     assert volumes == [f"--volume=/srv/state:{state_dir}:rw", f"--volume=/srv/config.json:{deployment.config_target}:ro",
-                       f"--volume={credentials}:{lead.LEAD_MOUNT}:ro"]
+                       f"--volume={credentials / 'fire-42'}:{lead.LEAD_MOUNT}:ro"]
     assert '--entrypoint=["node", "cli.js"]' in argv and "--cap-drop=all" in argv
 
     calls, seen, command = command_for(3)
     status, line = run(command, op="check")
     assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"outcome": "refused", "reason": "busy"})
-    assert calls[-1][-3:] == ["check", "--config", deployment.config_target] and not credentials.exists()
+    assert calls[-1][-3:] == ["check", "--config", deployment.config_target] and not (credentials / "check").exists()
 
     with pytest.raises(ValueError, match="refused"):
         run(command_for(0)[2], op="fire-1;rm")
@@ -1378,9 +1381,14 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     # The units: a check timer and a template service, both paging through the same check id.
     units = render.lead_units(5, agent=AGENT, python="/usr/bin/python3 -I", config="--config /etc/agent.yaml",
                               path="PATH=/usr/bin", failure_page="/usr/bin/python3 -I -m krepis.agent_slot.failure_page",
-                              registry="/etc/pages", limits=Memory(high="96M", max="128M"))
+                              registry="/etc/pages", limits=Memory(high="96M", max="128M"),
+                              credential_dir="/run/lead", umount="/usr/bin/umount")
     names = dict(units)
     assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.failure_page lead --config /etc/agent.yaml --agent {AGENT}" \
         in names[f"agent-lead-{AGENT}@.service"]
+    # A killed run's stop hook empties only its own instance's ramfs; two instances never share one.
+    assert "ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.secret_files remove /run/lead/%i /usr/bin/umount\n" \
+        in names[f"agent-lead-{AGENT}@.service"]
+    assert lead.credential_dir("/run/lead", "check") != lead.credential_dir("/run/lead", "fire-42")
     assert f"Unit=agent-lead-{AGENT}@check.service" in names[f"agent-lead-{AGENT}-check.timer"]
     assert failure_page.identity(settings, {AGENT: deployment}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))

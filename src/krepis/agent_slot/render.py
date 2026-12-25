@@ -250,7 +250,8 @@ WantedBy=timers.target
     ]
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=unit.agent, python=python, config=config, path=path,
-                            failure_page=failure_page, registry=unit.failure_registry, limits=unit.health_memory)
+                            failure_page=failure_page, registry=unit.failure_registry, limits=unit.health_memory,
+                            credential_dir=agent.leads.credential_dir, umount=deployment.slot.umount)
     if agent.state_backup is not None:
         units += state_backup_units(agent.state_backup, agent=unit.agent, python=python, config=config,
                                     failure_page=failure_page, registry=unit.failure_registry,
@@ -261,19 +262,22 @@ WantedBy=timers.target
 
 
 def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
-               registry: str, limits: Memory) -> list[tuple[str, str]]:
+               registry: str, limits: Memory, credential_dir: str, umount: str) -> list[tuple[str, str]]:
     """`agent-lead-<agent>@check` on its timer, and `@fire-<track>` started by hand: each runs `agens lead` in its own
-    container with the lead's credentials (`krepis.agent_slot.lead`), and pages through `failure_page` on failure."""
+    container with the lead's credentials (`krepis.agent_slot.lead`), and pages through `failure_page` on failure.
+    Its stop hook removes the instance's credential ramfs, so a killed run leaves none behind."""
     service = f"""[Unit]
 Description=Agent {agent}: track lead %i
 Wants=network-online.target
-After=network-online.target
+After=network-online.target {network.GUARD_UNIT}
+BindsTo={network.GUARD_UNIT}
 
 [Service]
 Type=oneshot
 ExecStart={python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i
 Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
 Environment={path}
+ExecStopPost=-{python} -m krepis.agent_slot.secret_files remove {credential_dir}/%i {umount}
 ExecStopPost=-{failure_page} lead {config} --agent {agent}
 TimeoutStartSec={lead.RUN_TIMEOUT_S + 2 * 60}
 {memory(limits)}
