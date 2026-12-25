@@ -1687,7 +1687,7 @@ class Declared:
     def __init__(self, tmp_path, monkeypatch):
         for name, value in {"KREPIS_DLP_DISABLED": "1", "LITELLM_MASTER_KEY": SENTINEL, "ALPHA_ENGINE_SECRETS_SOURCE": "env"}.items():
             monkeypatch.setenv(name, value)
-        self.tmp_path = tmp_path
+        self.tmp_path, self.settings = tmp_path, {}
         self.edge, self.proxy, self.failing = Server(), Server(upstream="up.example.com"), Server(health=503)
         row = {"status": "active", "route": "egress_proxy", "reachable_from": ["ec2"], "api_base": self.proxy.url,
                "upstream_host": "up.example.com", "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}
@@ -1701,7 +1701,7 @@ class Declared:
     def run(self, rec=None, **kw):
         """``(exit code, {finding key: detail}, recorder)``."""
         registry = {"schema_version": 1, "models": [self.tool, self.json, self.chaos], "model_groups": self.groups}
-        settings = RouterProbeSettings.load(_settings(self.tmp_path, registry, router_credential_secret="LITELLM_MASTER_KEY"))
+        settings = RouterProbeSettings.load(_settings(self.tmp_path, registry, router_credential_secret="LITELLM_MASTER_KEY", **self.settings))
         rec = rec or Recorder()
         code = dr.run(settings.model_copy(update={"router_url": self.edge.url}), rec.io(), now=NOW, **kw)
         return code, {f["key"]: f["detail"] for f in rec.checks[-1]["findings"]} if rec.checks else {}, rec
@@ -1837,6 +1837,15 @@ def test_a_route_given_where_the_registry_declares_none_is_found(declared, monke
     assert code == EXIT_FINDING and sorted(found) == sorted(
         [f"refusal:{group}:{context}" for group in ("low", "med", "high") for context in ("lambda", "ci")] + ["refusal:high:laptop"])
     assert len(declared.proxy.asked) == 3  # and nothing was sent there
+
+
+def test_a_host_without_direct_routes_is_healthy_when_every_group_refuses_and_only_then(declared):
+    declared.settings["direct_routes"] = False
+    code, found, _ = declared.run()
+    assert code == EXIT_FINDING and set(found) == {f"refusal:{group}:ec2" for group in declared.groups if group != "chaos_probe"}
+    assert not declared.proxy.asked  # a route that must not exist gets no prompt
+    declared.proxy.stop()
+    assert declared.run()[:2] == (0, {})
 
 
 def test_a_weekly_check_that_was_not_stored_is_not_ok(declared):
