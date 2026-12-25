@@ -178,9 +178,11 @@ def health_record_row(sample: dict[str, object], updated: datetime, *,
     jobs = cast(dict[str, object], details).get("jobs") if isinstance(details, dict) else None
     counters = cast(dict[str, object], jobs) if isinstance(jobs, dict) else {}
     delivered, failed = counters.get("delivered"), counters.get("failed")
+    tools = cast(dict[str, object], details).get("tool_failures") if isinstance(details, dict) else None
     return (
         f"{health.run_id_prefix}{at.date().isoformat()}", health.run_key, health.run_key, health.run_name,
-        json.dumps({"failed": failed if type(failed) is int else None}),
+        json.dumps({"failed": failed if type(failed) is int else None,
+                    "tool_failures": tools if type(tools) is int else None}),
         at, at, at, at, str(sample.get("state") or "unobserved"), str(sample.get("state_reason") or "")[:300],
         delivered if type(delivered) is int else None, health.run_source, updated,
     )
