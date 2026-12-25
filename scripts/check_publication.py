@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Refuse deployment identifiers: real AWS ids in any file, every shape in the host deploy packages.
+"""Refuse every shape of a deployment identifier in the host deploy packages.
 
-And a reference to an issue that a reader of this repository can't open."""
+The shared Gitleaks scan (.github/workflows/gitleaks.yml) refuses real AWS ids and private references in any file."""
 from __future__ import annotations
 
 import re
@@ -20,16 +20,6 @@ PATTERNS = {
     "deployment checkout or software path": r"/(?:home|opt)/[A-Za-z0-9_.-]+",
 }
 
-# Any file. AWS's example account, a repeated digit and i-0123456789abcdef* are the ids to write in a test.
-REAL_IDS = {
-    "AWS account identifier": r"(?<![\w.-])(?!(\d)\1{11}|123456789012)\d{12}(?![\w.-])",
-    "EC2 instance identifier": r"\bi-(?!0123456789abcdef)[0-9a-f]{17}\b",
-}
-
-# Other repositories compare their copy of these files byte for byte: a changed comment here turns them red.
-COPIED_ELSEWHERE = (":!src/krepis/dlp_config/gitleaks-custom.toml",)
-PRIVATE_ISSUE = {"private issue number": r"(?:\bI|\b(?:ops|aec|config)#)\d{3,5}\b"}
-
 
 def scan(pathspec: tuple[str, ...], patterns: dict[str, str]) -> set[tuple[str, int, str]]:
     listed = subprocess.check_output(["git", "ls-files", "-z", "--", *pathspec]).decode().split("\0")
@@ -42,8 +32,7 @@ def scan(pathspec: tuple[str, ...], patterns: dict[str, str]) -> set[tuple[str, 
 
 
 def main() -> int:
-    findings = scan((".", ":!*.lock"), REAL_IDS) | scan(
-        ("src", "tests", "pyproject.toml", "README.md", *COPIED_ELSEWHERE), PRIVATE_ISSUE) | scan((
+    findings = scan((
         "src/krepis/agent_slot", "tests/test_agent_slot*.py",
         "src/krepis/host_cli.py", "src/krepis/router_host", "tests/test_router_host*.py",
         "tests/fixtures/router_host_units",
