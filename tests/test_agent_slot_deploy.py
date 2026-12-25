@@ -152,3 +152,33 @@ def test_every_live_agent_gets_its_own_health_and_job_units_and_shares_the_swap(
     second["root"] = "/var/lib/elsewhere/second"
     with pytest.raises(ValueError, match="<one folder>/<its name>"):
         Deployment.model_validate(document)
+
+
+@pytest.mark.parametrize("drift", [None, "state_path", "health_path"])
+def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_from_live(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
+    drift: str | None,
+) -> None:
+    """A backup or health check that reads another file than the agent writes still looks sound, so the two homes of
+    each path must agree before a release is activated."""
+    agent = test_agent_slot.AGENT
+    document = test_agent_slot.config_document(settings, deployment)
+    document["layout"] = {"agents_dir": "host"}
+    document["deploy"]["source"]["config"] = "host/config.yaml"
+    folder = tmp_path / "host"
+    (folder / agent).mkdir(parents=True)
+    config = folder / "config.yaml"
+    config.write_text(yaml.safe_dump(document))
+    live = document["live"][agent]
+    own = {"state_path": live["state"], "health_path": live["health_path"]}
+    if drift:
+        own[drift] = "/var/lib/elsewhere/file"
+    (folder / agent / "agent.yaml").write_text(f"name: {agent}\nslot:\n  config: host/{agent}/agens.json\n")
+    (folder / agent / "agens.json").write_text(json.dumps(own))
+    if drift is None:
+        assert main(["config", "check", "--config", str(config)]) == 0
+        return
+    with pytest.raises(SystemExit) as error:
+        main(["config", "check", "--config", str(config)])
+    assert error.value.code == 2
+    assert f"{drift} in its agent config differs from live.{agent}" in capsys.readouterr().err
