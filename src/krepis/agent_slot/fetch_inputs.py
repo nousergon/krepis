@@ -4,12 +4,18 @@ The agent's sandbox reaches only its allowed hosts and holds no cloud credential
 from (another program's published check, for example) are copied here, by the host's own role, to
 `<state folder>/inputs/<file name>` (the names are the config's), each replaced atomically. The agent's config lists that folder in
 `bash.read_paths`. A record that is missing or unreadable fails the run with a fixed reason, keeps the
-last good copy, and the unit's `failure_page` stop hook pages."""
+last good copy, and the unit's `failure_page` stop hook pages.
+
+`pages` copies a loopback page list as text too (a console's pages, for example): each listed page goes to
+`inputs/<folder>/<name>.txt`, and a page the list no longer names is removed, so the folder mirrors the list."""
 from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
+import urllib.request
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -19,10 +25,61 @@ from krepis.safe_arguments import ArgumentParser
 from . import slot
 from .backup_state import error_code
 from .publish_agens_health import BuildEnvelope, load_builder, publish_envelope
-from .settings import InputSettings, LiveSettings, Settings
+from .settings import InputSettings, LiveSettings, PageSource, Settings
 
 #: The largest record copied; a bigger one is refused, not truncated.
 MAX_BYTES = 8 << 20
+
+
+#: A page name, as the index lists it: also its file name, so a copy never leaves its folder.
+PAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+#: Fetches one loopback URL's body, at most MAX_BYTES + 1 bytes.
+Fetch = Callable[[str], bytes]
+
+
+def http_get(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=20) as response:  # noqa: S310 - settings allow loopback http only
+        return cast(bytes, response.read(MAX_BYTES + 1))
+
+
+def write(target: Path, name: str, data: bytes) -> None:
+    handle, temp = tempfile.mkstemp(dir=target, prefix=".fetch-")
+    with os.fdopen(handle, "wb") as stream:
+        _ = stream.write(data)
+    os.chmod(temp, 0o644)
+    os.replace(temp, target / name)
+
+
+def copy_pages(pages: PageSource, target: Path, fetch: Fetch, copied: list[dict[str, object]],
+               failed: list[dict[str, object]]) -> int:
+    """Copies each page the index lists; returns how many it lists. A failed index keeps every last copy."""
+    folder_path = target / pages.folder
+    folder_path.mkdir(mode=0o755, exist_ok=True)
+    try:
+        listed = fetch(pages.index).decode("utf-8").split()
+    except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+        failed.append({"key": pages.index, "reason": "read_failed", "error_code": type(error).__name__})
+        return 0
+    names = [name for name in listed if PAGE.fullmatch(name)]
+    if len(names) != len(listed) or len(set(names)) != len(names):
+        failed.append({"key": pages.index, "reason": "bad_index"})
+        return len(listed)
+    for name in names:
+        url = f"{pages.index}/{name}"
+        try:
+            data = fetch(url)
+        except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+            failed.append({"key": url, "reason": "read_failed", "error_code": type(error).__name__})
+            continue
+        if len(data) > MAX_BYTES:
+            failed.append({"key": url, "reason": "too_large"})
+            continue
+        write(folder_path, f"{name}.txt", data)
+        copied.append({"key": url, "file": f"{pages.folder}/{name}.txt", "bytes": len(data)})
+    for old in folder_path.glob("*.txt"):
+        if old.stem not in names:
+            old.unlink()
+    return len(names)
 
 
 def folder(deployment: LiveSettings) -> Path:
@@ -31,7 +88,8 @@ def folder(deployment: LiveSettings) -> Path:
 
 
 def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: InputSettings,
-        s3: slot.ObjectStore, build: BuildEnvelope, now: datetime) -> tuple[int, dict[str, object]]:
+        s3: slot.ObjectStore, build: BuildEnvelope, now: datetime,
+        fetch: Fetch = http_get) -> tuple[int, dict[str, object]]:
     """One copy run: its exit status and the structured line `main` prints."""
     event: dict[str, object] = {"event": "agent_inputs", "agent": agent, "check_id": inputs.check_id,
                                 "run_id": f"{inputs.check_id}:{now.strftime('%Y-%m-%dT%H:%M')}"}
@@ -41,7 +99,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: Inp
     failed: list[dict[str, object]] = []
     for name, key in inputs.files.items():
         try:
-            body = cast(BinaryIO, s3.get_object(Bucket=inputs.bucket, Key=key)["Body"])
+            body = cast(BinaryIO, s3.get_object(Bucket=cast(str, inputs.bucket), Key=key)["Body"])
             try:
                 data = body.read(MAX_BYTES + 1)
             finally:
@@ -49,21 +107,20 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: Inp
             if len(data) > MAX_BYTES:
                 failed.append({"key": key, "reason": "too_large"})
                 continue
-            handle, temp = tempfile.mkstemp(dir=target, prefix=".fetch-")
-            with os.fdopen(handle, "wb") as stream:
-                _ = stream.write(data)
-            os.chmod(temp, 0o644)
-            os.replace(temp, target / name)
+            write(target, name, data)
             copied.append({"key": key, "file": name, "bytes": len(data)})
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
             failed.append({"key": key, "reason": "read_failed", "error_code": error_code(error) or type(error).__name__})
+    expected = len(inputs.files)
+    if inputs.pages is not None:
+        expected += copy_pages(inputs.pages, target, fetch, copied, failed)
     event.update(copied=len(copied), failed=failed)
     status = "error" if failed else "ok"
     findings: list[dict[str, str]] = [{"key": str(row["key"]), "detail": f"{row['bytes']} bytes"} for row in copied]
     findings += [{"key": str(row["key"]), "detail": str(row["reason"])} for row in failed]
     try:
         envelope = build(check_id=inputs.check_id, label=inputs.label, status=status,
-                         summary=f"{inputs.label}: {len(copied)} of {len(inputs.files)} records copied",
+                         summary=f"{inputs.label}: {len(copied)} of {expected} records copied",
                          cadence_minutes=inputs.every_minutes, findings=findings, now=now, grace_minutes=None)
         publish_envelope(s3, settings, inputs.check_id, envelope)
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text

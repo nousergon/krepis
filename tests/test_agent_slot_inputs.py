@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from krepis.agent_slot import failure_page, fetch_inputs, live
-from krepis.agent_slot.settings import InputSettings, Settings
+from krepis.agent_slot.settings import InputSettings, PageSource, Settings
 from tests import test_agent_slot
 from tests.test_agent_slot_state_backup import NOW, ClientError, Store, build
 
@@ -76,3 +76,37 @@ def test_input_units_render_only_when_configured(tmp_path: Path, settings: Setti
     # A failed copy pages under the run's own check id and cadence.
     assert failure_page.identity(settings, {"assistant": deployment.model_copy(update={"inputs": INPUTS})},
                                  "assistant", "inputs") == ("sample_inputs", 15, "Sample agent records")
+
+
+def test_listed_pages_are_copied_as_text_and_a_page_no_longer_listed_is_removed(
+        settings: Settings, deployment: live.LiveSettings) -> None:
+    index = "http://127.0.0.1:5190/next/text"
+    inputs = InputSettings(check_id="sample_inputs", label="Sample agent records",
+                           pages=PageSource(index=index, folder="console"))
+    served = {index: b"home\nruns\n", f"{index}/home": b"# Home", f"{index}/runs": b"# Runs"}
+
+    def fetch(url: str) -> bytes:
+        if url not in served:
+            raise OSError("refused")
+        return served[url]
+
+    def once(store: Store) -> tuple[int, dict[str, object]]:
+        return fetch_inputs.run(settings=settings, agent="assistant", deployment=deployment, inputs=inputs,
+                                s3=store, build=build, now=NOW, fetch=fetch)
+
+    assert once(Store())[0] == 0
+    pages = Path(deployment.state).parent / "inputs" / "console"
+    assert sorted(p.name for p in pages.iterdir()) == ["home.txt", "runs.txt"]
+    served[index] = b"home\n"
+    served[f"{index}/home"] = b"# Home v2"
+    assert once(Store())[0] == 0
+    assert [p.name for p in pages.iterdir()] == ["home.txt"] and (pages / "home.txt").read_bytes() == b"# Home v2"
+    # A broken index, or a name that could leave the folder, keeps every last copy and fails the run.
+    for body in (None, b"../etc\n"):
+        if body is None:
+            del served[index]
+        else:
+            served[index] = body
+        status, line = once(Store())
+        assert status == 1 and line["copied"] == 0
+        assert (pages / "home.txt").read_bytes() == b"# Home v2"
