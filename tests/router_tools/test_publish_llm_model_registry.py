@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -111,8 +110,6 @@ def world(monkeypatch, tmp_path):
         it.publisher = Publisher(it.client)
         monkeypatch.setattr(mod.boto3, "client", it.client)
         monkeypatch.setattr(mod, "_publisher", lambda: it.publisher)
-        # A run gives the root logger a handler, which would write to a closed stream in later tests.
-        monkeypatch.setattr(logging.root, "handlers", logging.root.handlers[:])
         yield it
 
 
