@@ -41,6 +41,10 @@ def _api_keys(monkeypatch):
     # when gitleaks is unavailable.  Disable DLP here so the LLM transport
     # unit tests don't all block on a missing gitleaks binary.
     monkeypatch.setenv("KREPIS_DLP_DISABLED", "1")
+    # The disabled-DLP warning fires once per process, on whichever test calls
+    # first. Under xdist that is any test, and those asserting "no warning"
+    # failed by order. Mark it already given; the DLP-disabled tests reset it.
+    monkeypatch.setattr(_llm, "_DLP_DISABLED_WARNED", True, raising=True)
 
 
 def _text_block(text):
