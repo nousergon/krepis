@@ -14,8 +14,8 @@ Weekly, and stateless. Two questions, both asked by the client that consumers us
   registry's always-failing endpoint (a ``chaos_probe`` row's) for the router, resolves every
   production group and sends one question to the direct route it is given, which must answer with
   text: once per group, because groups that share a model still send different settings. For every
-  other context where the registry declares no direct member, resolving must refuse. The router
-  keeps running.
+  other context where the registry declares no direct member, and on a host whose settings say
+  that it has no direct routes, resolving must refuse. The router keeps running.
 
 An answer without the declared shape, a refusal (400 or 422) of a capability, any refusal by a
 fallback and a wrong resolution are findings. Whatever else stops an answer leaves its item
@@ -224,7 +224,7 @@ def ask_fallback(group: str, context: str, expected: bool, settings: RouterProbe
     if route["route"] == "litellm_proxy":
         raise Unmeasured("the endpoint that must fail passed for a healthy router")
     if not expected:
-        raise Finding("given a direct route that the registry does not declare")
+        raise Finding("given a direct route that is not declared")
     try:
         text = ask(spec, QUESTION, timeout=settings.request_timeout_s).text
     except Exception as exc:
@@ -248,7 +248,7 @@ def examine(settings: RouterProbeSettings, run_id: str, stop: float) -> tuple[Ac
         chaos = {mid for mid, row in registry.models.items() if row.get("chaos_probe") is True}
         for group in (g for g, members in registry.groups.items() if not set(members) <= chaos):
             for context in router.EXEC_CONTEXTS:
-                expected = has_direct_route(registry, group, context)
+                expected = has_direct_route(registry, group, context) and (settings.direct_routes or context != here)
                 if expected and context != here:
                     elsewhere.append(f"{group}:{context}")
                 else:
