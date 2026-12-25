@@ -113,7 +113,7 @@ class _S3Client(Protocol):
 
     def delete_objects(
         self, *, Bucket: str, Delete: Mapping[str, object]
-    ) -> object: ...
+    ) -> Mapping[str, object]: ...
 
 
 class StagingUriError(ValueError):
@@ -237,18 +237,43 @@ def _delete_prefix(s3: _S3Client, bucket: str, prefix: str) -> tuple[bool, str]:
     if not keys:
         return True, "nothing to delete"
     deleted = 0
+    failed = 0
+    first_error = ""
     for chunk_start in range(0, len(keys), 1000):
         chunk = keys[chunk_start : chunk_start + 1000]
         try:
-            s3.delete_objects(
+            resp = s3.delete_objects(
                 Bucket=bucket,
                 Delete={"Objects": [{"Key": k} for k in chunk], "Quiet": True},
             )
-            deleted += len(chunk)
         except Exception as exc:
             return False, "delete failed after {}/{} objects: {}: {}".format(
                 deleted, len(keys), type(exc).__name__, exc
             )
+        # ``DeleteObjects`` answers HTTP 200 even when it refuses individual
+        # keys, listing them under ``Errors`` — so the response, not the status,
+        # decides what was deleted. Anything not listed as an error was deleted.
+        raw_errors = resp.get("Errors", [])
+        errors = cast("list[Mapping[str, str]]", raw_errors or [])
+        refused = {str(e.get("Key", "")) for e in errors}
+        chunk_deleted = sum(1 for k in chunk if k not in refused)
+        deleted += chunk_deleted
+        if errors:
+            failed += len(errors)
+            if not first_error:
+                first = errors[0]
+                first_error = "first error Code={} Key={}".format(
+                    first.get("Code", "?"), first.get("Key", "?")
+                )
+        if failed:
+            # Further chunks are pointless and would bury the first error; the
+            # count so far is what the caller needs, and it excludes the keys
+            # the service refused.
+            break
+    if failed:
+        return False, "delete refused for {} of {} object(s) ({}); deleted {}".format(
+            failed, len(keys), first_error, deleted
+        )
     return True, "deleted {} object(s)".format(deleted)
 
 
