@@ -1462,9 +1462,19 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert not (credentials / AGENT / "check").exists() and (credentials / AGENT).is_dir()
     with pytest.raises(SystemExit):
         lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"])
+    # And after a deploy removed the agent itself, while another stays live: the hook reads no agent settings.
+    (credentials / AGENT / "check").mkdir()
+    (credentials / AGENT / "check" / "ROUTINE_TOKEN").write_text("left by a killed run")
+    doc["live"]["other"] = doc["live"].pop(AGENT)
+    config.write_text(json.dumps(doc))
+    assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check", "--cleanup"]) == 0
+    assert not (credentials / AGENT / "check").exists()
+    with pytest.raises(SystemExit):
+        lead.main(["--config", str(config), "--agent", "Bad/agent", "--op", "check", "--cleanup"])
+    doc["live"][AGENT] = doc["live"].pop("other")
     doc["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
     # The container goes before its credentials, by its fixed name, even when its client was killed.
-    assert removed == [["podman", "rm", "--force", "--ignore", "--time=0", f"agent-lead-{AGENT}-check"]]
+    assert removed == [["podman", "rm", "--force", "--ignore", "--time=0", f"agent-lead-{AGENT}-check"]] * 2
 
     # The units: a check timer and a template service, both paging through the same check id.
     units = render.lead_units(5, agent=AGENT, python="/usr/bin/python3 -I", config="--config /etc/agent.yaml",
@@ -1499,7 +1509,9 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     # The state file's own folder is what the container binds: a state file directly in /run binds all of /run.
     for field, overlapping in (("state", f"{root}/gen/state.db"), ("state", "/run/state.db"),
                                ("credential_dir", root), ("credential_dir", "/run"),
-                               ("health_publish.metrics_outbox", f"{root}/outbox")):
+                               ("health_publish.metrics_outbox", f"{root}/outbox"),
+                               # Written another way, the same folders: `..` and repeated slashes are resolved first.
+                               ("credential_dir", f"/var/../{root.lstrip('/')}//x"), ("state", f"//run/../{root.lstrip('/')}/s.db")):
         bad = json.loads(json.dumps(doc))
         *parents, key = field.split(".")
         target = bad["live"][AGENT]
@@ -1522,6 +1534,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert not failure_page.fresh(Latest("ok"), settings, lead.check_id(AGENT), at)
     assert failure_page.fresh(Latest("error"), settings, lead.check_id(AGENT), at)
     assert failure_page.identity(settings, {AGENT: deployment}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
+    # A lead stopped after a deploy removed its leads, or its agent, still pages under its fixed check id.
+    assert failure_page.identity(settings, {}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
 
 
 def _first_install(candidate, tmp_path, settings, deployment, monkeypatch):

@@ -171,6 +171,7 @@ def _account(name: str) -> tuple[int, int]:
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:
+    from . import context as ctx
     from . import slot
     from .publish_agens_health import load_builder
     from .settings import Settings
@@ -183,14 +184,12 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
                         help="the unit's stop hook: remove this instance's credential ramfs, even after a killed run")
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
-    deployment = agents.get(args.agent)
-    if deployment is None or not OP.fullmatch(args.op):
-        parser.refuse("a live agent and a lead operation are required")
-    # Cleanup needs no `leads`: the root is fixed, so a stop hook still empties its ramfs after a deploy removed them.
-    if not args.cleanup and deployment.leads is None:
-        parser.refuse("a live agent with leads is required")
+    # The instance name reaches this command unchecked by systemd: only a valid agent and operation name a directory.
+    if not ctx.AGENT.fullmatch(args.agent) or not OP.fullmatch(args.op):
+        parser.refuse("an agent name and a lead operation are required")
+    # Cleanup reads nothing of the agent's settings: the container name and the credential root are fixed, so a stop
+    # hook still removes both after a deploy took the agent, or its leads, out of the config the unit names.
     if args.cleanup:
-        # The instance name reaches this hook unchecked by systemd: only a validated operation names a directory.
         # The container goes first, so nothing holds the credentials when they are removed.
         failed = [] if remove_container(slot.run_command, settings.podman, container(args.agent, args.op)) \
             else ["the lead container was not removed"]
@@ -199,6 +198,9 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
         print(json.dumps({"event": "agent_lead_cleanup", "agent": args.agent, "op": args.op,
                           "outcome": "failed" if failed else "ok", "reasons": failed}, sort_keys=True))
         return 1 if failed else 0
+    deployment = agents.get(args.agent)
+    if deployment is None or deployment.leads is None:
+        parser.refuse("a live agent with leads is required")
     status, line = run(settings=settings, agent=args.agent, op=args.op, deployment=deployment,
                        command=slot.run_command, resolve=partial(secret_files.ssm_secret, region=settings.region),
                        mount=partial(secret_files.mount_ramfs, binary=settings.mount),

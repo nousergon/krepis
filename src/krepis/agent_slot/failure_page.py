@@ -23,7 +23,7 @@ from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document, yaml_document
 
 from . import backup_state, job, lead, slot
-from .settings import LiveSettings, Settings, StrictModel
+from .settings import LeadSettings, LiveSettings, Settings, StrictModel
 
 #: Results that are not failures: success, and an ExecCondition= skip (systemd.service(5)).
 NOT_FAILED = frozenset({"success", "exec-condition"})
@@ -59,10 +59,11 @@ def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str,
         return job.check_id(agent, job_name), job.FAILED_CADENCE_MINUTES, job.label(agent, job_name)
     deployment = agents.get(agent)
     if unit == "lead":
+        # A lead run stopped after a deploy took its leads out of the config still pages under its fixed check id, at
+        # the default cadence then.
         leads = deployment.leads if deployment is not None else None
-        if leads is None:
-            raise ValueError("agent has no lead settings")
-        return lead.check_id(agent), leads.check_minutes, lead.label(agent)
+        minutes = leads.check_minutes if leads is not None else LeadSettings.model_fields["check_minutes"].default
+        return lead.check_id(agent), minutes, lead.label(agent)
     if unit == "state-backup":
         backup = deployment.state_backup if deployment is not None else None
         if backup is None:

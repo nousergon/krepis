@@ -2,6 +2,7 @@
 `deploy` section that `nousergon_lib.host_deploy` reads (from the agent-slot-host extra)."""
 from __future__ import annotations
 
+import posixpath
 import re
 from pathlib import Path, PurePosixPath
 from typing import Annotated, cast
@@ -64,9 +65,10 @@ class Deployment(StrictModel):
         # recursively, so a live path inside that root, or around it, would carry a mounted lead ramfs into the
         # live container. Every absolute path any live agent's settings name is checked, not a chosen few.
         # The state file's folder is what the container binds, so it is checked too.
-        if any(PurePosixPath(path).is_relative_to(LEAD_ROOT) or PurePosixPath(LEAD_ROOT).is_relative_to(path)
+        # Compared after normalising `..` and repeated slashes, which a path setting may hold.
+        if any(_normal(path).is_relative_to(LEAD_ROOT) or PurePosixPath(LEAD_ROOT).is_relative_to(_normal(path))
                for agent in self.live.values()
-               for path in [*_absolute_paths(agent.model_dump()), str(PurePosixPath(agent.state).parent)]):
+               for path in [*_absolute_paths(agent.model_dump()), str(_normal(agent.state).parent)]):
             raise ValueError(f"no live agent path may overlap the lead credential root {LEAD_ROOT}")
         # The host installs only units it is told to enable, so `live.<agent>.leads` and its check timer in
         # `deploy.enable` come and go together: either without the other is refused here, not at install.
@@ -79,6 +81,11 @@ class Deployment(StrictModel):
     @classmethod
     def load(cls, path: Path) -> Deployment:
         return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))
+
+
+def _normal(path: str) -> PurePosixPath:
+    """The path with `.`, `..` and repeated slashes resolved lexically, as the kernel would walk it without symlinks."""
+    return PurePosixPath("/" + posixpath.normpath(path).lstrip("/"))
 
 
 def _absolute_paths(value: object) -> list[str]:
