@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import dataclass
-from typing import Any, Dict, Final, Iterable, List, Mapping, Optional, Tuple
+from types import ModuleType
+from typing import Dict, Final, Iterable, List, Mapping, Optional, Tuple
 
 __all__ = [
     "ATTRIBUTE",
@@ -47,8 +48,8 @@ KIND_CALLER_SUPPLIED: Final[str] = "caller_supplied"
 MODE_READ: Final[str] = "read"
 MODE_READWRITE: Final[str] = "readwrite"
 
-_KINDS: Final[frozenset] = frozenset({KIND_LITERAL, KIND_ENV, KIND_CALLER_SUPPLIED})
-_MODES: Final[frozenset] = frozenset({MODE_READ, MODE_READWRITE})
+_KINDS: Final[frozenset[str]] = frozenset({KIND_LITERAL, KIND_ENV, KIND_CALLER_SUPPLIED})
+_MODES: Final[frozenset[str]] = frozenset({MODE_READ, MODE_READWRITE})
 
 
 @dataclass(frozen=True)
@@ -130,7 +131,7 @@ def _top_segment(value: str) -> str:
     return value.strip().strip("/").split("/", 1)[0]
 
 
-def _import(module: str) -> Any:
+def _import(module: str) -> ModuleType:
     dotted = module if module.startswith("krepis") else f"krepis.{module}"
     try:
         return importlib.import_module(dotted)
@@ -140,6 +141,17 @@ def _import(module: str) -> Any:
             "S3 surface. Answering 'no prefixes' for an unimportable module "
             "would render a broken scan as a clean bill of health."
         ) from exc
+
+
+def _declared(module: ModuleType) -> Iterable[object]:
+    """The ``S3_SURFACE`` attribute of ``module``, or nothing when absent.
+
+    ``getattr`` on a module yields an unknown type to the checker; the declared
+    return type states the only thing callers here rely on, that the attribute
+    is an iterable of entries.
+    """
+    entries: Iterable[object] = getattr(module, ATTRIBUTE, ()) or ()
+    return entries
 
 
 def declarations_for(modules: Iterable[str]) -> "Dict[str, Tuple[SurfaceEntry, ...]]":
@@ -152,7 +164,9 @@ def declarations_for(modules: Iterable[str]) -> "Dict[str, Tuple[SurfaceEntry, .
     out: "Dict[str, Tuple[SurfaceEntry, ...]]" = {}
     for name in modules:
         mod = _import(name)
-        out[mod.__name__] = tuple(getattr(mod, ATTRIBUTE, ()) or ())
+        out[mod.__name__] = tuple(
+            entry for entry in _declared(mod) if isinstance(entry, SurfaceEntry)
+        )
     return out
 
 
@@ -194,5 +208,7 @@ def prefixes_for(
 
 def module_declares_surface(module: str) -> bool:
     """Return True if ``module`` has a non-empty declaration."""
-    entries: "List[SurfaceEntry]" = list(getattr(_import(module), ATTRIBUTE, ()) or [])
+    entries: "List[SurfaceEntry]" = [
+        entry for entry in _declared(_import(module)) if isinstance(entry, SurfaceEntry)
+    ]
     return bool(entries)

@@ -19,13 +19,23 @@ is shown as ``attention`` with the reason, never as ``ok``.
 from __future__ import annotations
 
 import base64
+import importlib
 import json
 import logging
 import re
 import statistics
 from collections.abc import Iterable
 from datetime import datetime, timezone
-from typing import Final, Optional, Protocol, SupportsIndex, SupportsInt, TypedDict, cast
+from typing import (
+    Final,
+    Optional,
+    Protocol,
+    SupportsIndex,
+    SupportsInt,
+    TypeGuard,
+    TypedDict,
+    runtime_checkable,
+)
 from krepis import rehearsal as rehearsal_ns
 from krepis import s3_surface
 
@@ -40,6 +50,7 @@ class _GetObjectResponse(TypedDict):
     Body: _StreamingBody
 
 
+@runtime_checkable
 class _S3RowClient(Protocol):
     """The boto3 S3 client methods :func:`publish` calls (boto3 ships no stubs)."""
 
@@ -50,18 +61,74 @@ class _S3RowClient(Protocol):
     ) -> object: ...
 
 
+@runtime_checkable
+class _Boto3Module(Protocol):
+    """The one ``boto3`` name this module calls (boto3 ships no stubs)."""
+
+    def client(self, service_name: str) -> object: ...
+
+
+def _boto3_row_client() -> _S3RowClient:
+    """A boto3 S3 client, typed as the protocol :func:`publish` calls.
+
+    boto3 ships no stubs, so the module is loaded through ``importlib`` and both
+    it and the client it hands back are checked against the protocols that name
+    the attributes used here. A missing or unexpected shape raises
+    ``ImportError``, which :func:`publish` records like any other failure.
+    """
+    module = importlib.import_module("boto3")
+    if not isinstance(module, _Boto3Module):
+        raise ImportError("boto3 exposes no client() factory")
+    client = module.client("s3")
+    if not isinstance(client, _S3RowClient):
+        raise ImportError("the boto3 client exposes no get_object/put_object")
+    return client
+
+
+def _row_client(value: object) -> _S3RowClient:
+    """``value`` as the S3 surface this module calls.
+
+    A caller's client (boto3, moto, a stand-in in a test) is checked for the two
+    methods :func:`publish` uses, so the untyped object becomes a protocol
+    without a cast. A value without them raises ``TypeError``, which
+    :func:`publish` records like any other failure.
+    """
+    if isinstance(value, _S3RowClient):
+        return value
+    raise TypeError(
+        "the S3 client must provide get_object(Bucket=..., Key=...) and "
+        "put_object(Bucket=..., Key=..., Body=..., ContentType=...)"
+    )
+
+
+def _is_object_mapping(value: object) -> "TypeGuard[dict[object, object]]":
+    """Whether ``value`` is a mapping, typed so the items read as ``object``."""
+    return isinstance(value, dict)
+
+
+def _is_object_iterable(value: object) -> "TypeGuard[Iterable[object]]":
+    """Whether ``value`` is iterable, typed so the items read as ``object``."""
+    return isinstance(value, Iterable)
+
+
 def _json_object(value: object) -> "Optional[dict[str, object]]":
-    """``value`` when it is a dict (a JSON object), else ``None``."""
-    if isinstance(value, dict):
-        # Rows and readings are JSON objects, so the keys are str.
-        return cast("dict[str, object]", value)
-    return None
+    """``value`` when it is a dict (a JSON object), else ``None``.
+
+    A JSON object's keys are always ``str``; nothing is renamed or dropped.
+    """
+    if not _is_object_mapping(value):
+        return None
+    mapping: "dict[str, object]" = {}
+    for key, item in value.items():
+        if isinstance(key, str):
+            mapping[key] = item
+    return mapping
 
 
 def _json_iter(value: object) -> "Iterable[object]":
     """``value`` for iteration; a non-iterable raises ``TypeError`` as ``for`` would."""
-    if isinstance(value, Iterable):
-        return cast("Iterable[object]", value)
+    if _is_object_iterable(value):
+        return value
     raise TypeError(f"{type(value).__name__!r} object is not iterable")
 
 
@@ -542,13 +609,9 @@ def publish(
             envelope_key(stage, prefix), rehearsal_ns.rehearsal_token(correlation_id)
         )
 
-        if s3_client is None:
-            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-
-            s3_client = boto3.client("s3")
-        # boto3 ships no stubs; the client is used only through the methods
-        # _S3RowClient names.
-        s3 = cast("_S3RowClient", s3_client)
+        # boto3 ships no stubs; the client a caller passes is used only through
+        # the two methods _S3RowClient names.
+        s3 = _boto3_row_client() if s3_client is None else _row_client(s3_client)
 
         previous: object = None
         try:
@@ -622,9 +685,9 @@ def _selftest() -> int:
         )
         return 0 if proc.returncode == 0 else 1
     status, summary = classify(reading, [])
-    # The harness writes both fields as ints.
-    peak_kb = cast(int, reading["peak_rss_kb"])
-    total_kb = cast(int, reading["mem_total_kb"])
+    # The harness writes both fields as ints; `_json_int` states that here.
+    peak_kb = _json_int(reading["peak_rss_kb"])
+    total_kb = _json_int(reading["mem_total_kb"])
     print(f"headroom       : {headroom(peak_kb, total_kb):.4f}")
     print(f"verdict        : {status} — {summary}")
     return 0 if proc.returncode == 0 else 1

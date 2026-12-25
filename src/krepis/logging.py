@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import importlib
 import json
 import logging
 import os
@@ -25,14 +26,18 @@ import sys
 import threading
 from collections.abc import Generator
 from datetime import datetime, timezone
-from typing import Callable, Optional, Protocol, TypedDict, TypeVar, cast
+from typing import (
+    Callable,
+    Optional,
+    Protocol,
+    TypedDict,
+    TypeVar,
+    runtime_checkable,
+)
 
 # ``${VAR}`` tokens in a flow-doctor yaml. flow-doctor reads them from
 # ``os.environ`` while it is constructed.
 _FD_VAR_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
-
-# Set by setup_logging(). Typed as ``object``, because flow_doctor is optional.
-_fd_instance: Optional[object] = None
 
 _R = TypeVar("_R")
 
@@ -51,6 +56,7 @@ class _FlowDoctorFactory(Protocol):
     ) -> _FlowDoctorLike: ...
 
 
+@runtime_checkable
 class _FlowDoctorModule(Protocol):
     """The two ``flow_doctor`` names this module uses."""
 
@@ -65,6 +71,11 @@ class _FlowDoctorModule(Protocol):
         level: int = ...,
         exclude_patterns: list[str] = ...,
     ) -> logging.Handler: ...
+
+
+# Set by setup_logging(). None until flow-doctor is attached: the type names the
+# two methods this module calls, so an absent flow_doctor is simply None here.
+_fd_instance: Optional[_FlowDoctorLike] = None
 
 
 class _HandlerKwargs(TypedDict, total=False):
@@ -255,7 +266,7 @@ def guard_entrypoint() -> Generator[None, None, None]:
             _alert_handler.uncaught(exc)
             raise
         return
-    fd = cast("Optional[_FlowDoctorLike]", _fd_instance)
+    fd = _fd_instance
     if fd is None:
         yield
         return
@@ -274,7 +285,7 @@ def monitor_handler(func: Callable[..., _R]) -> Callable[..., _R]:
         if _alert_handler is not None:
             with guard_entrypoint():
                 return func(*args, **kwargs)
-        fd = cast("Optional[_FlowDoctorLike]", _fd_instance)  # see guard_entrypoint
+        fd = _fd_instance  # see guard_entrypoint
         if fd is None:
             return func(*args, **kwargs)
         try:
@@ -383,7 +394,11 @@ def _attach_flow_doctor(
     _log = logging.getLogger("krepis.logging")
 
     try:
-        import flow_doctor
+        flow_doctor = importlib.import_module("flow_doctor")
+        if not isinstance(flow_doctor, _FlowDoctorModule):
+            raise ImportError(
+                "flow_doctor exposes neither FlowDoctor nor FlowDoctorHandler"
+            )
     except ImportError as exc:
         msg = (
             # The hyphen in `[flow-doctor]` matters: pip before 23.3 does not
@@ -405,10 +420,9 @@ def _attach_flow_doctor(
         _log.warning("flow-doctor inactive (dev): %s", msg)
         return
 
-    module = cast("_FlowDoctorModule", flow_doctor)
     _seed_flow_doctor_secrets(yaml_path)
     try:
-        _fd_instance = module.FlowDoctor.from_config(
+        _fd_instance = flow_doctor.FlowDoctor.from_config(
             config_path=yaml_path, strict=strict, flow_name=flow_name
         )
     except Exception as exc:  # noqa: BLE001 - strict re-raise below
@@ -420,7 +434,7 @@ def _attach_flow_doctor(
     handler_kwargs: _HandlerKwargs = {"level": logging.ERROR}
     if exclude_patterns:
         handler_kwargs["exclude_patterns"] = exclude_patterns
-    handler = module.FlowDoctorHandler(_fd_instance, **handler_kwargs)
+    handler = flow_doctor.FlowDoctorHandler(_fd_instance, **handler_kwargs)
     logging.getLogger().addHandler(handler)
 
 
