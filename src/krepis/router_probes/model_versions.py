@@ -14,11 +14,11 @@ from typing import NamedTuple, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from krepis.llm_config import PROVIDER_REGISTRY
 from krepis.model_registry import Keyword, Registry
 
 from ._common import Account, Unmeasured, cause
 
-OFFERS_URL = "https://openrouter.ai/api/v1/models"
 #: The short name of the finding, by which a reader of the check raises one alert.
 NEWER = "newer_model_version"
 
@@ -52,7 +52,7 @@ class Newer(NamedTuple):
 def fetch_offers() -> list[Mapping[str, object]]:
     from krepis.http_retry import request_with_retry
 
-    response = request_with_retry(OFFERS_URL, timeout=30, label="public model list")
+    response = request_with_retry(f"{PROVIDER_REGISTRY['openrouter'].base_url}/models", timeout=30, label="public model list")
     if response.status_code != 200:
         raise Unmeasured(f"the public model list answered HTTP {response.status_code}")
     return cast("list[Mapping[str, object]]", response.json()["data"])
