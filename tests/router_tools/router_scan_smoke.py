@@ -2,7 +2,7 @@
 provider, and spend that provider's budget.
 
 A new litellm that moves the hook, or a route past it, would send secrets on without an error, and one that
-counts cost under another name would go on past a budget. Neither shows elsewhere: the test suite's own
+counts cost under another name would go on past a budget. None of it shows elsewhere: the test suite's own
 environment has an older litellm without its proxy.
 """
 import atexit

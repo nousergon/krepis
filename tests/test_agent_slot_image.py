@@ -17,6 +17,7 @@ from tests import test_agent_slot as base
 
 candidate = base.candidate
 settings = base.settings
+deployment = base.deployment
 PIN = base.PIN
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 PULL_STDERR = ("Error: initializing source docker://registry.example/agent@" + base.DIGEST
@@ -273,10 +274,11 @@ def test_a_release_config_that_is_not_yaml_is_config_release_unreadable(tmp_path
     release.mkdir(parents=True)
     config = release / "config.yaml"
     config.write_text("a: [", encoding="utf-8")
-    (release / image.ROLE_BRIEF).write_bytes(base.ROLE)
+    (release / base.AGENT).mkdir()
+    (release / base.AGENT / image.ROLE_BRIEF).write_bytes(base.ROLE)
 
     with pytest.raises(image.ImageRefused) as refused:
-        image.read_release(config)
+        image.read_release(config, base.AGENT)
 
     assert refused.value.code == "config_release_unreadable"
     assert str(refused.value) == "config_release_unreadable: ParserError"
@@ -284,7 +286,7 @@ def test_a_release_config_that_is_not_yaml_is_config_release_unreadable(tmp_path
 
 def test_unreadable_release_is_a_reason_code_without_its_text(candidate, tmp_path, settings):
     def unreadable():
-        return image.read_release(tmp_path / "missing" / "config.yaml")
+        return image.read_release(tmp_path / "missing" / "config.yaml", base.AGENT)
 
     store = base.ObjectStore()
     record = slot.slot_run(agent=base.AGENT, s3=store, repo=candidate[0], state_dir=tmp_path / "state",
@@ -298,3 +300,16 @@ def test_unreadable_release_is_a_reason_code_without_its_text(candidate, tmp_pat
 def test_image_ref_with_a_tag_is_refused_so_only_the_digest_selects(ref):
     with pytest.raises(ValueError):
         PIN.model_validate({**PIN.model_dump(), "ref": ref})
+
+
+def test_each_agent_reads_its_own_role_brief_from_the_release(tmp_path, settings, deployment):
+    """Two agents in one release: each gets `<agent>/CONTEXT.md`, never the other's brief."""
+    release = tmp_path / "releases" / "release-id" / "agents"
+    release.mkdir(parents=True)
+    config = release / "config.yaml"
+    config.write_text(json.dumps(base.config_document(settings, deployment)), encoding="utf-8")
+    for agent in ("gen", "neo"):
+        (release / agent).mkdir()
+        (release / agent / image.ROLE_BRIEF).write_bytes(f"I am {agent}.".encode())
+    roles = {agent: image.read_release(config, agent).role for agent in ("gen", "neo")}
+    assert roles == {"gen": b"I am gen.", "neo": b"I am neo."}

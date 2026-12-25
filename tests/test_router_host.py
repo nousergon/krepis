@@ -523,7 +523,9 @@ def test_the_real_litellm_must_accept_every_deployment(
 ) -> None:
     """The proxy starts without a deployment it refuses, and without every alias of it."""
     programs(litellm=0, python=0)
-    (tmp_path / "bin" / "python").write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    # The suite's litellm has no proxy: router_scan_smoke.py loads the config with the one that is released.
+    (tmp_path / "bin" / "python").write_text(
+        f'#!/bin/sh\ncase "$3" in *ProxyConfig*) exit 0;; esac\nexec {sys.executable} "$@"\n')
     config = release(tmp_path)
     damage(config.parent)
     assert main(["qualify", "--config", str(config)]) == code
@@ -553,33 +555,6 @@ def test_the_scan_switch_adds_the_scan_and_nothing_else_and_a_broken_scanner_is_
     programs(litellm=0, python=0)
     (tmp_path / "bin" / "python").write_text('#!/bin/sh\ncase "$*" in *request_scan*) exit 1;; esac\n')
     assert [main(["qualify", "--config", str(config)]) for config in (off, on)] == [0, 1]
-
-
-@pytest.fixture
-def callbacks(tmp_path: Path) -> Callable[..., object]:
-    """The callbacks of the generated config for a document, without a broken scanner."""
-    made = 0
-
-    def callbacks(doc: dict[str, object]) -> object:
-        nonlocal made
-        made += 1
-        router, folder = loaded(release(tmp_path / f"release-{made}", doc))
-        settings = yaml.safe_load(host.proxy_config(router, folder)).get("litellm_settings") or {}
-        return settings.get("callbacks")
-
-    return callbacks
-
-
-def test_the_router_with_a_key_store_flushes_its_spend(callbacks: Callable[..., object]) -> None:
-    """litellm writes its spend on a timer: without this callback a stop drops what waits between two."""
-    flush = "krepis.router_host.spend_flush.flush"
-    assert callbacks(document()) is None  # no key store: nothing waits to be written
-    assert callbacks(KEY_STORE) == [flush]
-    assert callbacks(_set("router", scan_requests=True)) == ["krepis.router_host.request_scan.scan"]
-    scanned = _set("router", scan_requests=True,
-                   secrets={"master_key": "/example/router/master-key", "database_url": "/example/router/dsn"})
-    # The scan keeps its place first: litellm calls the callbacks in this order.
-    assert callbacks(scanned) == ["krepis.router_host.request_scan.scan", flush]
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])

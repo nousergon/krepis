@@ -11,7 +11,7 @@ from . import job, lead, network
 
 if TYPE_CHECKING:
     from .deployment import Deployment
-    from .settings import StateBackupSettings
+    from .settings import LiveSettings, StateBackupSettings
 
 
 class RenderRefused(ValueError):
@@ -47,15 +47,13 @@ def render(deployment: Deployment, directory: Path) -> None:
     from nousergon_lib.host_release import BUSY, Deployer
 
     unit = deployment.systemd
-    agent = deployment.live[unit.agent]
-    health = agent.health_publish
-    assert health is not None  # Deployment validates the selected agent.
     calendar = f"*-*-* *:{unit.timer_offset_minutes:02d}/{deployment.slot.slot_cadence}:00 UTC"
     release = deployment.deploy  # nousergon_lib.host_deploy reads the same section
     home = f"HOME={release.home}"
     path = "PATH=" + ":".join(unit.path)
     slot_state = state_directory(deployment.slot.state_root)
-    swap_state = state_directory(agent.root)
+    # One swap template for every agent: each agent's root is `<one folder>/<agent>` (Deployment checks it).
+    swap_state = state_directory(str(PurePosixPath(next(iter(deployment.live.values())).root).parent)) / "%i"
     # Every unit runs the active release's own interpreter and configuration copy.
     current = PurePosixPath(release.root) / "current"
     interpreter = current / "venv/bin/python"
@@ -66,7 +64,6 @@ def render(deployment: Deployment, directory: Path) -> None:
     promote = f"{python} -m krepis.agent_slot.promote"
     # Pages a failed run with the operator's registry text (UNIT_FAILURE_ALERT_REGISTRY).
     failure_page = f"{python} -m krepis.agent_slot.failure_page"
-    publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {unit.agent}"
     allow = "".join(f" --allow-tcp-port {port}" for port in unit.guard_allow_tcp_ports)
     # Loaded before any agent container starts; the agent units bind to it (network.GUARD_UNIT).
     guard_service = f"""[Unit]
@@ -153,52 +150,6 @@ RestartPreventExitStatus=2
 StandardOutput=journal
 StandardError=journal
 """
-    health_base = f"{unit.agent}-health"
-    health_service_name = f"{health_base}.service"
-    health_service = f"""[Unit]
-Description=Publish {health.label}
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart={publish}
-Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
-ExecStopPost=-{failure_page} health {config} --agent {unit.agent}
-TimeoutStartSec={HEALTH_PUBLISH_S + network.PROBE_BUDGET_S}
-{memory(unit.health_memory)}
-StandardOutput=journal
-StandardError=journal
-"""
-    health_timer = f"""[Unit]
-X-RouterWriteWindow=hourly-utc
-Description=Republish {health.label} every {deployment.slot.slot_cadence} minutes
-X-DeadManStaleness={duration(health.stale_after_s)}
-
-[Timer]
-OnCalendar={calendar}
-AccuracySec=30s
-Unit={health_service_name}
-
-[Install]
-WantedBy=timers.target
-"""
-    # Started by the live release's own timers (agent.yaml `live.jobs`, installed on activation).
-    job_service = f"""[Unit]
-Description=Agent {unit.agent}: scheduled job %i in the live container
-After={agent.unit}
-
-[Service]
-Type=oneshot
-ExecStart={python} -m krepis.agent_slot.job {config} --agent {unit.agent} --job %i
-Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
-Environment={path}
-ExecStopPost=-{failure_page} job {config} --agent {unit.agent} --job %i
-TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
-{memory(unit.health_memory)}
-StandardOutput=journal
-StandardError=journal
-"""
     deploy_base = f"{release.product}-deploy"
     deploy_service = f"""[Unit]
 Description=Reconcile {release.product} with its configuration repository and pinned host release
@@ -244,21 +195,80 @@ WantedBy=timers.target
         ("agent-slot@.service", slot_service),
         ("agent-slot@.timer", slot_timer),
         ("agent-swap@.service", swap_service),
-        (health_service_name, health_service),
-        (f"{health_base}.timer", health_timer),
-        (f"agent-job-{unit.agent}@.service", job_service),
     ]
-    if agent.leads is not None:
-        units += lead_units(agent.leads.check_minutes, agent=unit.agent, python=python, config=config, path=path,
-                            failure_page=failure_page, registry=unit.failure_registry, limits=unit.health_memory,
-                            credential_dir=agent.leads.credential_dir, umount=deployment.slot.umount)
-    if agent.state_backup is not None:
-        units += state_backup_units(agent.state_backup, agent=unit.agent, python=python, config=config,
-                                    failure_page=failure_page, registry=unit.failure_registry,
-                                    limits=unit.health_memory)
+    for name, agent in sorted(deployment.live.items()):
+        units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
+                             cadence=deployment.slot.slot_cadence, failure_page=failure_page,
+                             registry=unit.failure_registry, limits=unit.health_memory,
+                             umount=deployment.slot.umount)
     directory.mkdir(parents=True, exist_ok=True)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
+
+
+def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
+                failure_page: str, registry: str, limits: Memory, umount: str) -> list[tuple[str, str]]:
+    """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
+    and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
+    health = agent.health_publish
+    assert health is not None  # Deployment validates every live agent.
+    publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {name}"
+    health_base = f"{name}-health"
+    health_service_name = f"{health_base}.service"
+    health_service = f"""[Unit]
+Description=Publish {health.label}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={publish}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+ExecStopPost=-{failure_page} health {config} --agent {name}
+TimeoutStartSec={HEALTH_PUBLISH_S + network.PROBE_BUDGET_S}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    health_timer = f"""[Unit]
+X-RouterWriteWindow=hourly-utc
+Description=Republish {health.label} every {cadence} minutes
+X-DeadManStaleness={duration(health.stale_after_s)}
+
+[Timer]
+OnCalendar={calendar}
+AccuracySec=30s
+Unit={health_service_name}
+
+[Install]
+WantedBy=timers.target
+"""
+    # Started by the live release's own timers (agent.yaml `live.jobs`, installed on activation).
+    job_service = f"""[Unit]
+Description=Agent {name}: scheduled job %i in the live container
+After={agent.unit}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.job {config} --agent {name} --job %i
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{failure_page} job {config} --agent {name} --job %i
+TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
+             (f"agent-job-{name}@.service", job_service)]
+    if agent.leads is not None:
+        units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
+                            failure_page=failure_page, registry=registry, limits=limits,
+                            credential_dir=agent.leads.credential_dir, umount=umount)
+    if agent.state_backup is not None:
+        units += state_backup_units(agent.state_backup, agent=name, python=python, config=config,
+                                    failure_page=failure_page, registry=registry, limits=limits)
+    return units
 
 
 def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path: str, failure_page: str,

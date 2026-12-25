@@ -2566,7 +2566,7 @@ class LLMClient:
         idle_timeout: float = 0.0,
         total_timeout: Optional[float] = None,
     ) -> StructuredResult:
-        tool = {
+        tool: dict[str, object] = {
             "name": schema_name,
             "description": f"Emit the {schema_name} payload.",
             "input_schema": schema_dict,
@@ -2583,7 +2583,11 @@ class LLMClient:
             },
         )
         self._add_anthropic_thinking(base_payload)
-        messages = list(base_payload["messages"])
+        produced = base_payload["messages"]
+        # build_messages_payload puts a list there, and this extra replaces only tools and tool_choice.
+        if not isinstance(produced, list):
+            raise TypeError(f"build_messages_payload returned messages of type {type(produced).__name__}")
+        messages = list(cast("list[object]", produced))
         usage = LLMUsage()
         last_error: Optional[Exception] = None
         client = self._transport_client()
