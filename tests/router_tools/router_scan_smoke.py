@@ -148,6 +148,18 @@ with tempfile.TemporaryDirectory() as folder:
         status = requests.post(f"{address}/backend-api/codex/responses", data=FORM % name, timeout=60,
                                headers={**CHATGPT, "Content-Type": kind.decode()}).status_code
         check(status == 415, f"Codex with {kind.decode()} and {name.decode()}: {status}")
+    # The router as its own proxy: the request line then holds the whole address, as from a client in a sandbox.
+    with requests.Session() as sandboxed:
+        sandboxed.trust_env = False
+        sandboxed.proxies = {"http": address}
+        for path, body, headers, _secrets in SENT[:1] + SENT[4:5]:
+            received.clear()
+            answer = sandboxed.post(address + path, json=body, headers=headers, timeout=60)
+            check(answer.ok and len(received) == 1 and SECRET not in received[0], f"{path} by its whole address is redacted and sent")
+        received.clear()
+        path, body, status = REFUSED[-1]
+        check(sandboxed.post(address + path, json=body, headers=MASTER, timeout=60).status_code == status and not received,
+              f"{path} by its whole address: {status}")
     query = requests.get(f"{address}/openai/v1/models", params={"q": SECRET}, headers=MASTER, timeout=60)
     check(query.status_code == 403 and not received, "nothing that was refused reached the provider")
     models = requests.get(f"{address}/backend-api/codex/models", params={"client_version": "1"}, headers=CHATGPT, timeout=60)
