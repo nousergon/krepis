@@ -107,6 +107,20 @@ class StateBackupSettings(StrictModel):
     stale_after_s: Annotated[int, Field(strict=True, ge=86460, multiple_of=60)]
 
 
+class InputSettings(StrictModel):
+    """Records the agent judges from, copied by the host into `<state folder>/inputs/` every `every_minutes`
+    (`fetch_inputs`): the agent's sandbox has no cloud credentials, and the host's own role reads them."""
+
+    bucket: S3BucketName
+    #: File name in the inputs folder -> S3 key. A plain file name, so a copy never leaves the folder.
+    files: dict[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")],
+                Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")]] = Field(
+        min_length=1)
+    check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
+    label: UnitLabel
+    every_minutes: TimerMinutes = 15
+
+
 class SlotSettings(StrictModel):
     bucket: str
     check_prefix: str
@@ -229,6 +243,7 @@ class LiveSettings(StrictModel):
     health_publish: HealthPublishSettings | None = None
     state_backup: StateBackupSettings | None = None
     leads: LeadSettings | None = None
+    inputs: InputSettings | None = None
 
 
 class DeploySource(BaseModel):

@@ -11,7 +11,7 @@ from . import job, lead, network
 
 if TYPE_CHECKING:
     from .deployment import Deployment
-    from .settings import LiveSettings, StateBackupSettings
+    from .settings import InputSettings, LiveSettings, StateBackupSettings
 
 
 class RenderRefused(ValueError):
@@ -266,7 +266,45 @@ StandardError=journal
     if agent.state_backup is not None:
         units += state_backup_units(agent.state_backup, agent=name, python=python, config=config,
                                     failure_page=failure_page, registry=registry, limits=limits)
+    if agent.inputs is not None:
+        units += input_units(agent.inputs, agent=name, python=python, config=config, failure_page=failure_page,
+                             registry=registry, limits=limits)
     return units
+
+
+def input_units(inputs: InputSettings, *, agent: str, python: str, config: str, failure_page: str, registry: str,
+                limits: Memory) -> list[tuple[str, str]]:
+    """`{agent}-inputs.service` and its timer (`fetch_inputs`): the records the agent reads, copied in by the host."""
+    base = f"{agent}-inputs"
+    service = f"""[Unit]
+Description=Copy in the records {agent} reads ({inputs.label})
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.fetch_inputs {config} --agent {agent}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+ExecStopPost=-{failure_page} inputs {config} --agent {agent}
+TimeoutStartSec=5min
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description=Copy in the records {agent} reads every {inputs.every_minutes} minutes
+X-DeadManStaleness={duration(3 * inputs.every_minutes * 60)}
+
+[Timer]
+OnCalendar=*:0/{inputs.every_minutes}
+Persistent=true
+AccuracySec=30s
+Unit={base}.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return [(f"{base}.service", service), (f"{base}.timer", timer)]
 
 
 def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
