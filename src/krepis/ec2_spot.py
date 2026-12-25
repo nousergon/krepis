@@ -23,12 +23,29 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Sequence
+from typing import TYPE_CHECKING, Final, Sequence, cast
 
 from botocore.exceptions import ClientError
 
 if TYPE_CHECKING:
     import boto3
+    from mypy_boto3_ec2.client import EC2Client
+    # The Literal aliases live in `literals`; `type_defs` only re-exports them
+    # through a star import, which the checker does not follow.
+    from mypy_boto3_ec2.literals import (
+        InstanceTypeType,
+        ShutdownBehaviorType,
+        VolumeTypeType,
+    )
+    from mypy_boto3_ec2.type_defs import (
+        BlockDeviceMappingTypeDef,
+        DescribeInstancesRequestTypeDef,
+        DescribeSpotInstanceRequestsRequestTypeDef,
+        EbsBlockDeviceTypeDef,
+        RunInstancesRequestTypeDef,
+        TagSpecificationTypeDef,
+        TagTypeDef,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -218,13 +235,17 @@ def find_by_idempotency_key(
     import boto3
 
     tokens = _all_tokens(idempotency_key, instance_types, subnets)
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    # reason: boto3 is untyped; the value is the EC2 client the published
+    # stubs describe.
+    ec2: EC2Client = (session or boto3).client("ec2", region_name=region)  # pyright: ignore[reportUnknownMemberType, reportAssignmentType, reportUnknownVariableType]
     ordered = sorted(tokens)
     for start in range(0, len(ordered), _PROBE_CHUNK):
         chunk = ordered[start : start + _PROBE_CHUNK]
         next_token: str | None = None
         while True:
-            call: dict = {"Filters": [{"Name": "client-token", "Values": chunk}]}
+            call: DescribeInstancesRequestTypeDef = {
+                "Filters": [{"Name": "client-token", "Values": chunk}]
+            }
             if next_token:
                 call["NextToken"] = next_token
             resp = ec2.describe_instances(**call)
@@ -235,11 +256,15 @@ def find_by_idempotency_key(
                         continue
                     market = tokens.get(inst.get("ClientToken", ""))
                     if market is None:
-                        tags = {
-                            t.get("Key"): t.get("Value")
-                            for t in inst.get("Tags", []) or []
-                        }
-                        market = tags.get(LAUNCH_MARKET_TAG, "unknown")
+                        tags_by_key: dict[str, str] = {}
+                        for tag in inst.get("Tags", []) or []:
+                            if "Key" not in tag:
+                                continue
+                            tags_by_key[tag["Key"]] = tag.get("Value", "")
+                        # A tag present without a value reads as "unknown",
+                        # exactly like a missing tag. EC2 always returns the
+                        # value, so no real launch reaches this.
+                        market = tags_by_key.get(LAUNCH_MARKET_TAG) or "unknown"
                     return iid, market
             next_token = resp.get("NextToken")
             if not next_token:
@@ -434,23 +459,32 @@ def _build_run_instances_kwargs(
     extra_tags: dict[str, str] | None = None,
     user_data: str | None = None,
     client_token: str | None = None,
-) -> dict:
-    kwargs: dict = {
+) -> RunInstancesRequestTypeDef:
+    root_ebs: EbsBlockDeviceTypeDef = {
+        "VolumeSize": volume_size_gb,
+        # Same str parameter, narrowed to the package's Literal type.
+        "VolumeType": cast("VolumeTypeType", volume_type),
+    }
+    root_volume: BlockDeviceMappingTypeDef = {
+        "DeviceName": "/dev/xvda",
+        "Ebs": root_ebs,
+    }
+    kwargs: RunInstancesRequestTypeDef = {
         "ImageId": image_id,
-        "InstanceType": instance_type,
+        # The instance type is a plain str parameter, narrowed to the Literal
+        # type of the package for this boundary only. `cast` evaluates its
+        # type argument at run time, so the stub name is imported here rather
+        # than under `TYPE_CHECKING`.
+        "InstanceType": cast("InstanceTypeType", instance_type),
         "KeyName": key_name,
         "SecurityGroupIds": security_group_ids,
         "SubnetId": subnet_id,
         "IamInstanceProfile": {"Name": iam_instance_profile},
         "MinCount": 1,
         "MaxCount": 1,
-        "InstanceInitiatedShutdownBehavior": shutdown_behavior,
-        "BlockDeviceMappings": [
-            {
-                "DeviceName": "/dev/xvda",
-                "Ebs": {"VolumeSize": volume_size_gb, "VolumeType": volume_type},
-            }
-        ],
+        # Same str parameter, narrowed to the package's Literal type.
+        "InstanceInitiatedShutdownBehavior": cast("ShutdownBehaviorType", shutdown_behavior),
+        "BlockDeviceMappings": [root_volume],
     }
     if spot:
         kwargs["InstanceMarketOptions"] = {
@@ -463,7 +497,7 @@ def _build_run_instances_kwargs(
     # Tags go in the RunInstances call, not in a later create_tags, so the box
     # is never visible untagged to deduplication or cleanup. AWS applies the
     # last of two equal keys, so extra_tags wins over Name.
-    tags = []
+    tags: list[TagTypeDef] = []
     if tag_name:
         tags.append({"Key": "Name", "Value": tag_name})
     if extra_tags:
@@ -471,16 +505,11 @@ def _build_run_instances_kwargs(
     if tags:
         # The volume needs its own entry, otherwise it stays out of cost
         # allocation by tag.
-        kwargs["TagSpecifications"] = [
-            {
-                "ResourceType": "instance",
-                "Tags": tags,
-            },
-            {
-                "ResourceType": "volume",
-                "Tags": tags,
-            },
+        tag_specs: list[TagSpecificationTypeDef] = [
+            {"ResourceType": "instance", "Tags": tags},
+            {"ResourceType": "volume", "Tags": tags},
         ]
+        kwargs["TagSpecifications"] = tag_specs
     if user_data is not None:
         # boto3 base64-encodes UserData itself; pass it raw.
         kwargs["UserData"] = user_data
@@ -544,7 +573,9 @@ def launch(
 
     import boto3
 
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    # reason: boto3 is untyped; the value is the EC2 client the published
+    # stubs describe.
+    launch_ec2: EC2Client = (session or boto3).client("ec2", region_name=region)  # pyright: ignore[reportUnknownMemberType, reportAssignmentType, reportUnknownVariableType]
     sg_ids = list(security_group_ids)
 
     capacity_attempts: list[str] = []
@@ -576,7 +607,7 @@ def launch(
                 ),
             )
             try:
-                resp = ec2.run_instances(**kwargs)
+                resp = launch_ec2.run_instances(**kwargs)
             except ClientError as exc:
                 err = exc.response.get("Error", {})
                 code = err.get("Code", "UnknownError")
@@ -622,7 +653,7 @@ def launch(
                     f"{code} ({instance_type}@{subnet_id}): {msg}"
                 ) from exc
 
-            instance_id = resp["Instances"][0]["InstanceId"]
+            instance_id = resp["Instances"][0]["InstanceId"]  # pyright: ignore[reportTypedDictNotRequiredAccess] - reason: EC2 always returns Instances[].InstanceId on a successful RunInstances; a missing field still raises
             logger.info(
                 "ec2_spot: launched %s as %s in %s",
                 instance_type,
@@ -669,7 +700,7 @@ def classify_termination(
     """
     import boto3
 
-    ec2 = (session or boto3).client("ec2", region_name=region)
+    ec2: EC2Client = (session or boto3).client("ec2", region_name=region)  # pyright: ignore[reportUnknownMemberType, reportAssignmentType, reportUnknownVariableType] - reason: boto3 is untyped; the value is the EC2 client the published stubs describe.
     result = {
         "classification": "unknown",
         "state": "",
@@ -681,9 +712,10 @@ def classify_termination(
     # 1. The Spot Instance Request, which stays queryable after the instance is
     #    gone. On-demand instances have none; on an error, use the checks below.
     try:
-        sir = ec2.describe_spot_instance_requests(
-            Filters=[{"Name": "instance-id", "Values": [instance_id]}]
-        )
+        sir_call: DescribeSpotInstanceRequestsRequestTypeDef = {
+            "Filters": [{"Name": "instance-id", "Values": [instance_id]}]
+        }
+        sir = ec2.describe_spot_instance_requests(**sir_call)
         reqs = sir.get("SpotInstanceRequests") or []
         if reqs:
             result["sir_code"] = (reqs[0].get("Status") or {}).get("Code", "") or ""
