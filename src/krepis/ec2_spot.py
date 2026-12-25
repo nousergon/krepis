@@ -462,7 +462,6 @@ def _build_run_instances_kwargs(
 ) -> RunInstancesRequestTypeDef:
     root_ebs: EbsBlockDeviceTypeDef = {
         "VolumeSize": volume_size_gb,
-        # Same str parameter, narrowed to the package's Literal type.
         "VolumeType": cast("VolumeTypeType", volume_type),
     }
     root_volume: BlockDeviceMappingTypeDef = {
@@ -471,10 +470,8 @@ def _build_run_instances_kwargs(
     }
     kwargs: RunInstancesRequestTypeDef = {
         "ImageId": image_id,
-        # The instance type is a plain str parameter, narrowed to the Literal
-        # type of the package for this boundary only. `cast` evaluates its
-        # type argument at run time, so the stub name is imported here rather
-        # than under `TYPE_CHECKING`.
+        # The casts narrow a plain str to the Literal type of the stubs. Their
+        # names are quoted, because the stubs are not installed at run time.
         "InstanceType": cast("InstanceTypeType", instance_type),
         "KeyName": key_name,
         "SecurityGroupIds": security_group_ids,
@@ -482,7 +479,6 @@ def _build_run_instances_kwargs(
         "IamInstanceProfile": {"Name": iam_instance_profile},
         "MinCount": 1,
         "MaxCount": 1,
-        # Same str parameter, narrowed to the package's Literal type.
         "InstanceInitiatedShutdownBehavior": cast("ShutdownBehaviorType", shutdown_behavior),
         "BlockDeviceMappings": [root_volume],
     }
