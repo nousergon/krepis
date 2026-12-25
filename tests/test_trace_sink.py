@@ -400,48 +400,6 @@ class TestDefaultSink:
         sink = ts.default_trace_sink_from_env(s3_client=FakeS3())
         assert sink.status_key == STATUS
 
-    def test_the_decorator_flushes_on_success_and_on_error(self, monkeypatch):
-        monkeypatch.setenv(ts.BUCKET_ENV_VAR, "bucket")
-        monkeypatch.setenv(ts.PREFIX_ENV_VAR, "p")
-        s3 = FakeS3()
-        sink = ts.default_trace_sink_from_env(s3_client=s3)
-
-        @ts.flush_traces_on_exit
-        def ok():
-            sink(_row(), {})
-            return "done"
-
-        @ts.flush_traces_on_exit
-        def boom():
-            sink(_row(), {})
-            raise RuntimeError("handler failed")
-
-        assert ok() == "done"
-        with pytest.raises(RuntimeError, match="handler failed"):
-            boom()
-        assert len(s3.rows()) == 2
-
-    def test_the_decorator_is_a_no_op_without_a_sink(self):
-        @ts.flush_traces_on_exit
-        def handler():
-            return 1
-
-        assert handler() == 1
-
-    def test_the_decorator_swallows_a_flush_crash(self, monkeypatch, caplog):
-        monkeypatch.setenv(ts.BUCKET_ENV_VAR, "bucket")
-        monkeypatch.setenv(ts.PREFIX_ENV_VAR, "p")
-        sink = ts.default_trace_sink_from_env(s3_client=FakeS3())
-        monkeypatch.setattr(sink, "flush", lambda: 1 / 0)
-
-        @ts.flush_traces_on_exit
-        def handler():
-            return 1
-
-        assert handler() == 1
-        assert "flush on handler exit failed" in caplog.text
-
-
 def test_the_sink_declares_its_s3_surface_as_the_variable():
     from krepis import s3_surface
 

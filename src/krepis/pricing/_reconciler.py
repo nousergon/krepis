@@ -67,18 +67,6 @@ _HTTP_TIMEOUT = 30
 _REL_TOL = 1e-9                # exact comparison (limits)
 _PRICE_REL_TOL = 0.02          # 2% band (FX-denominated upstream prices)
 
-# Canonical price-field names (what the normalisers produce).
-_PRICE_FIELDS = (
-    "input_per_1m",
-    "output_per_1m",
-    "cache_read_per_1m",
-)
-_LIMIT_FIELDS = (
-    "max_context_tokens",
-    "max_output_tokens",
-)
-_RECONCILED_FIELDS = _PRICE_FIELDS + _LIMIT_FIELDS
-
 # Provider → litellm key prefixes to try, in order.
 LITELLM_PREFIXES = {
     "deepseek": ("deepseek/", ""),
@@ -320,66 +308,3 @@ def upstream_for(
         if card is not None:
             return "litellm", key, normalise_litellm(card)
     return None, None, None
-
-
-# ── pricing-file comparison (for krepis CI) ─────────────────────────────────
-
-
-def check_card_against_upstream(
-    model_name: str,
-    *,
-    provider: str,
-    route: str,
-    upstream_model: str,
-    card_fields: dict,
-    litellm_db: dict,
-    openrouter_db: dict,
-) -> list[dict]:
-    """Compare one rate card's prices against upstream.
-
-    *card_fields* is a dict of price/limit values using canonical field names
-    (``input_per_1m``, ``output_per_1m``, …). Returns a list of drift dicts
-    (one per disagreeing field), or an empty list when the card agrees with
-    upstream.
-
-    Each drift dict has ``model_name``, ``field``, ``ours``, ``theirs``,
-    ``source``, and ``key``.
-
-    The card is matched against upstream using ``(provider, upstream_model,
-    route)`` — *provider* and *route* are how the card is catalogued in the
-    registry; for krepis-packaged cards (no registry entry), the caller
-    supplies the metadata it would have carried in the registry.
-    """
-    try:
-        source, key, upstream = upstream_for(
-            provider, upstream_model, route, litellm_db, openrouter_db,
-        )
-    except UnknownOpenRouterModel:
-        return [{
-            "model_name": model_name,
-            "field": "_upstream",
-            "ours": "model_pricing.yaml entry",
-            "theirs": "NOT IN OPENROUTER CATALOGUE",
-            "source": "openrouter",
-            "key": upstream_model,
-        }]
-    if upstream is None:
-        return []  # hand-maintained, no upstream to compare against
-
-    drifts = []
-    for field in _PRICE_FIELDS + _LIMIT_FIELDS:
-        ours = card_fields.get(field)
-        theirs = upstream.get(field)
-        if values_agree(ours, theirs, price_field=field in _PRICE_FIELDS):
-            continue
-        if theirs is None:
-            continue  # upstream doesn't publish this field
-        drifts.append({
-            "model_name": model_name,
-            "field": field,
-            "ours": ours,
-            "theirs": theirs,
-            "source": source,
-            "key": key,
-        })
-    return drifts

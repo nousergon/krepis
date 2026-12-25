@@ -158,13 +158,3 @@ def is_fresh_in_trading_days(
     writing. 1 also accepts data from a provider that publishes a day later.
     """
     return trading_days_stale(last_date, reference) <= max_stale
-
-
-def session_for_timestamp(ts: datetime) -> str:
-    """Return the newest NYSE session that had closed at ``ts``, as an ISO string.
-
-    For rows that have only a timestamp. A naive ``ts`` is taken as UTC.
-    """
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return last_closed_trading_day(ts).isoformat()

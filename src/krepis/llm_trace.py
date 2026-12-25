@@ -38,7 +38,6 @@ from typing import (
     Sequence,
     Tuple,
     Union,
-    cast,
 )
 
 from krepis.llm_config import ROUTER_EDGE_PROVIDER
@@ -48,7 +47,6 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "TRACE_SCHEMA_VERSION",
     "EXTENSION_NAMESPACE",
-    "row_extension",
     "TRACE_ID_ENV_VAR",
     "TRACEPARENT_ENV_VAR",
     "CAPTURE_ENV_VAR",
@@ -777,10 +775,3 @@ def build_trace_record(
         EXTENSION_NAMESPACE: extension,
     }
     return row, blobs
-
-
-def row_extension(row: Mapping[str, object]) -> Mapping[str, object]:
-    """The ``krepis`` extension object of a row (empty if absent)."""
-    ext = row.get(EXTENSION_NAMESPACE)
-    # A row is a JSON object, so the keys of an object in it are strings.
-    return cast("Mapping[str, object]", ext) if isinstance(ext, Mapping) else {}
