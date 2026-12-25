@@ -59,8 +59,8 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, inputs: Inp
             failed.append({"key": key, "reason": "read_failed", "error_code": error_code(error) or type(error).__name__})
     event.update(copied=len(copied), failed=failed)
     status = "error" if failed else "ok"
-    findings = [{"key": row["key"], "detail": f"{row['bytes']} bytes"} for row in copied] + [
-        {"key": row["key"], "detail": str(row["reason"])} for row in failed]
+    findings: list[dict[str, str]] = [{"key": str(row["key"]), "detail": f"{row['bytes']} bytes"} for row in copied]
+    findings += [{"key": str(row["key"]), "detail": str(row["reason"])} for row in failed]
     try:
         envelope = build(check_id=inputs.check_id, label=inputs.label, status=status,
                          summary=f"{inputs.label}: {len(copied)} of {len(inputs.files)} records copied",
