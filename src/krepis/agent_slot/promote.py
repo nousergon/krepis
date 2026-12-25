@@ -230,15 +230,17 @@ SWAP_LOCK_WAIT_S = 15 * 60
 RECOVER_LOCK_WAIT_S = 150
 
 
-def retain_images(runtime: live.BoxRuntime, root: Path, release: Callable[[], Release]) -> None:
-    """Keep the current, previous and pinned images of the pinned repository; remove the rest."""
+def retain_images(runtime: live.BoxRuntime, roots: list[Path], release: Callable[[], Release]) -> None:
+    """Keep the pinned image and every live agent's current and previous images (agents share one image
+    repository); remove the rest. An unreadable pointer of any agent removes nothing."""
     try:
-        state = read_pointer(root)
+        states = [read_pointer(root) for root in roots]
         pin = release().pin
     except (Refused, image.ImageRefused) as error:  # retention never changes the promotion's outcome
         print(json.dumps({"event": "agent_swap_retain", "outcome": "error", "reason": type(error).__name__}))
         return
-    keep = frozenset(d for d in (digest_of(state, "current"), digest_of(state, "previous"), pin.digest) if d)
+    keep = frozenset(d for d in (pin.digest, *(digest_of(state, which) for state in states
+                                                for which in ("current", "previous"))) if d)
     failed = image.retain(runtime.run, podman=runtime.settings.podman, ref=pin.ref, keep=keep)
     print(json.dumps({"event": "agent_swap_retain", "outcome": "error" if failed else "ok", "failed": failed}))
 
@@ -305,7 +307,7 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
                 return False, None
             result = step()
             if result is not None and result.get("outcome") in ("kept", "rolled_back", ROLLBACK_FAILED):
-                retain_images(runtime, root, release)
+                retain_images(runtime, [Path(agent.root) for agent in agents.values()], release)
             return True, result
 
     gate = live.object_file(root / "gate.json")

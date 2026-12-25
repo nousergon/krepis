@@ -1,6 +1,7 @@
 """Podman and systemd adapter for health-gated promotion of the pinned, signed agent image."""
 from __future__ import annotations
 
+import json
 import os
 import pwd
 import re
@@ -260,7 +261,10 @@ class BoxRuntime:
                                       "--property=MemoryMax,TasksMax"]).splitlines()
             limits = dict(line.split("=", 1) for line in caps if "=" in line)
             memory_max, tasks_max = int(limits["MemoryMax"]), int(limits["TasksMax"])
-        identity = pwd.getpwnam(self.deployment.account)
+        try:
+            identity = pwd.getpwnam(self.deployment.account)
+        except KeyError:
+            raise swap.Refused("the agent's account does not exist on this host") from None
         parameter_refs = {**manifest.secrets, **manifest.live_secrets}
         # Names only: the unit's ExecStartPre reads the values from SSM onto a ramfs.
         refs = image_dir / "secrets.json"
@@ -276,12 +280,23 @@ class BoxRuntime:
                           deployment=self.deployment, umount=self.settings.umount, image_spec=spec, refs=refs, targets=list(parameter_refs),
                           proc_unmask=manifest.proc_unmask)
         atomic_text(image_dir / Path(self.deployment.quadlet_path).name, content)
+        bundle, retained = Path(self.deployment.bundle_unit), self.root / "bundle-unit.service"
+        # An agent that began with a first install never had a bundle: once it has a current release and neither
+        # unit exists, there is nothing to preserve. Without a current release a missing bundle still refuses.
+        never_bundled = swap.read_pointer(self.root).get("current") is not None and not bundle.exists() \
+            and not retained.exists()
+        if not first and not never_bundled:
+            preserve_bundle(self.root, bundle)
         if not first:
-            preserve_bundle(self.root, Path(self.deployment.bundle_unit))
-        # A first install has no database yet, unless an earlier first install that was taken off again made one.
-        if not first or Path(self.deployment.state).exists():
-            backup_state(Path(self.deployment.state), image_dir / "before.db",
-                         self.deployment.state_tables)
+            backup_state(Path(self.deployment.state), image_dir / "before.db", self.deployment.state_tables)
+        elif Path(self.deployment.state).exists():
+            # Left by an earlier first install that was taken off again; it may have stopped before its tables.
+            # No release was ever kept, so a copy that cannot be made is no reason to refuse the next try.
+            try:
+                backup_state(Path(self.deployment.state), image_dir / "before.db", self.deployment.state_tables)
+            except (ValueError, sqlite3.Error) as error:
+                print(json.dumps({"event": "agent_first_install_backup", "outcome": "skipped",
+                                  "reason": type(error).__name__}))
 
     def first_install(self) -> bool:
         """Whether the agent has never run here: no promoted release, and no unit of any kind. Its state folder must
@@ -348,6 +363,8 @@ class BoxRuntime:
         self._stop()
         Path(self.deployment.quadlet_path).unlink(missing_ok=True)
         _checked(self.run, ["systemctl", "daemon-reload"])
+        # Best effort: systemd keeps listing a removed unit that failed, which would read as a live failure.
+        _ = self.run(["systemctl", "reset-failed", self.deployment.unit], timeout=60)
 
     def _start(self) -> None:
         # daemon-reload can unload the stopped unit. ResetFailedUnit deliberately

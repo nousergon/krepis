@@ -600,7 +600,8 @@ def test_a_first_install_takes_its_limits_from_config_and_a_failed_one_is_taken_
     assert Path(deployment.quadlet_path).is_file()
     runtime.activate(None)
     assert not Path(deployment.quadlet_path).exists() and not Path(deployment.bundle_unit).exists()
-    assert calls[-2:] == [["systemctl", "stop", deployment.unit], ["systemctl", "daemon-reload"]]
+    assert calls[-3:] == [["systemctl", "stop", deployment.unit], ["systemctl", "daemon-reload"],
+                          ["systemctl", "reset-failed", deployment.unit]]
     # Once a unit exists the agent is no longer new, and a missing state folder refuses a first install.
     Path(deployment.quadlet_path).write_text("[Container]\n")
     assert not runtime.first_install()
@@ -1355,3 +1356,83 @@ def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, me
         lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
         assert {line["excerpt"] for line in lines} == {dm, mention}
         assert slot.verdict_of(cases)[0] == "fail"
+
+
+def _first_install(candidate, tmp_path, settings, deployment, monkeypatch):
+    from types import SimpleNamespace
+
+    from krepis.agent_slot.settings import UnitLimits
+
+    repo, sha = candidate
+    Path(deployment.generator).touch()
+    monkeypatch.setattr(live.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=40, pw_gid=41))
+
+    def run(argv, *, timeout):
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, DIGEST, "")
+        return subprocess.CompletedProcess(argv, 5 if "stop" in argv or "is-failed" in argv else 0, "", "")
+
+    root = Path(deployment.root)
+    root.mkdir()
+    limited = deployment.model_copy(update={"limits": UnitLimits(memory_max=1 << 30, tasks_max=64),
+                                            "state_tables": ("jobs",)})
+    runtime = live.BoxRuntime(root, repo, agent=AGENT, settings=settings, deployment=limited, run=run)
+    staged = context.stage(repo, sha, AGENT, tmp_path / "reference", settings.layout, role=ROLE, digest=DIGEST)
+    record = {"ops_sha": sha, "image": PIN.reference, "image_digest": DIGEST,
+              "inputs_sha256": staged["agent_inputs_sha256"]}
+    return root, runtime, record, "rel:" + staged["agent_inputs_sha256"]
+
+
+def test_an_agent_that_began_with_a_first_install_takes_its_next_release(candidate, tmp_path, settings, deployment,
+                                                                         monkeypatch):
+    """It never had a bundle unit to preserve, so a missing one must not refuse every later release."""
+    import sqlite3
+    from contextlib import closing
+
+    root, runtime, record, key = _first_install(candidate, tmp_path, settings, deployment, monkeypatch)
+    runtime.prepare(record, RELEASE)
+    runtime.activate(key)
+    with closing(sqlite3.connect(runtime.deployment.state)) as db:
+        db.execute("create table jobs (run text)")
+        db.commit()
+    swap.atomic_json(root / "pointer.json", {"current": "rel:" + "a" * 64, "previous": None, "pending": False,
+                                             "rejected": []})
+    runtime.prepare(record, RELEASE)
+    assert (root / key.replace(":", "-") / "before.db").is_file()
+
+
+def test_a_retry_after_a_failed_first_install_is_not_blocked_by_the_database_it_left(
+        candidate, tmp_path, settings, deployment, monkeypatch):
+    """The taken-off candidate may have created its database file before its tables."""
+    root, runtime, record, key = _first_install(candidate, tmp_path, settings, deployment, monkeypatch)
+    runtime.prepare(record, RELEASE)
+    runtime.activate(key)
+    Path(runtime.deployment.state).touch()
+    runtime.activate(None)
+    runtime.prepare(record, RELEASE)
+    assert (root / key.replace(":", "-") / Path(deployment.quadlet_path).name).is_file()
+
+
+def test_one_agents_swap_keeps_every_live_agents_images(tmp_path):
+    """Agents share one image repository: a swap of one must not remove another's current or previous image."""
+    from krepis.agent_slot import promote
+
+    digests = {name: "sha256:" + name * 64 for name in "abcde"}
+    roots = []
+    for agent, (current, previous) in {"one": ("a", "b"), "two": ("c", "d")}.items():
+        roots.append(tmp_path / agent)
+        roots[-1].mkdir()
+        swap.atomic_json(roots[-1] / "pointer.json", {"current": "rel:" + current * 64,
+                                                      "current_digest": digests[current], "previous": "rel:" + previous * 64,
+                                                      "previous_digest": digests[previous], "pending": False, "rejected": []})
+    removed = []
+
+    def run(argv, *, timeout):
+        if argv[1] == "images":
+            return subprocess.CompletedProcess(argv, 0, "\n".join(digests.values()), "")
+        removed.append(argv[-1].rsplit("@", 1)[1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    runtime = type("Runtime", (), {"run": staticmethod(run), "settings": type("S", (), {"podman": "podman"})()})()
+    promote.retain_images(runtime, roots, lambda: RELEASE)
+    assert removed == [digests["e"]]
