@@ -50,6 +50,26 @@ def test_health_refuses_missing_stale_or_degraded_heartbeat(tmp_path: Path, body
     assert expected in record["worker"]["reasons"]
 
 
+@pytest.mark.parametrize(("failed", "last", "red"), [(2, "github_token_failed", False), (3, "github_token_failed", True),
+                                                   (5, "not a code; with text", True)])
+def test_tool_calls_that_cannot_run_turn_health_red_at_the_limit(tmp_path: Path, failed: int, last: str,
+                                                                 red: bool) -> None:
+    """A teammate that answers but cannot run its tools (no sandbox, no GitHub token) is not healthy: it pages."""
+    path = tmp_path / "heartbeat.json"
+    path.write_text(json.dumps({"updated": NOW.timestamp(), "connected": True, "inference_available": True,
+                                "tools": {"failed": failed, "window_s": 3600, "last": last}}))
+    record = publish_agens_health.health_record(path, NOW, 60, 300, "worker", isolation=ISOLATED,
+                                                tool_failure_limit=HealthPublishSettings.model_fields[
+                                                    "tool_failure_limit"].default)
+    assert record["worker"]["tool_failures"] == failed
+    assert (record["state"], record["tools_failing"], publish_agens_health.failing(record)) == (
+        ("degraded", True, True) if red else ("healthy", False, False))
+    if red:
+        # Only a fixed code reaches the reason; anything else reads as "other".
+        assert record["state_reason"] == f"{failed} tool calls could not run in the last hour (last: " \
+            f"{last if last.isidentifier() else 'other'})"
+
+
 def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_path: Path,
                                                                         settings: Settings) -> None:
     outbox = tmp_path / "outbox"
