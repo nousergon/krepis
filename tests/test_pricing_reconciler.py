@@ -1,5 +1,6 @@
 """Tests for krepis.pricing._reconciler — upstream fetchers, normalisers, comparison."""
 
+import json
 
 import pytest
 
@@ -10,6 +11,9 @@ from krepis.pricing._reconciler import (
     values_agree,
     upstream_for,
     check_card_against_upstream,
+    load_litellm_prices,
+    load_openrouter_models,
+    ReconcileError,
     UnknownOpenRouterModel,
     LITELLM_PREFIXES,
 )
@@ -191,6 +195,60 @@ class TestCheckCardAgainstUpstream:
         assert drifts[0]["field"] == "input_per_1m"
         assert drifts[0]["ours"] == 0.20
         assert drifts[0]["theirs"] == 0.15
+
+
+class TestLoadLitellmPrices:
+    def test_rejects_empty_object(self, tmp_path):
+        """An empty litellm object must not read as "no price differs" on no data."""
+        path = tmp_path / "litellm.json"
+        path.write_text("{}")
+        with pytest.raises(ReconcileError, match="litellm"):
+            load_litellm_prices(offline=str(path))
+
+    def test_rejects_non_object_document(self, tmp_path):
+        path = tmp_path / "litellm.json"
+        path.write_text("[1, 2]")
+        with pytest.raises(ReconcileError, match="litellm"):
+            load_litellm_prices(offline=str(path))
+
+    def test_rejects_non_object_cards(self, tmp_path):
+        path = tmp_path / "litellm.json"
+        path.write_text(json.dumps({"deepseek/deepseek-v4-flash": 1.0}))
+        with pytest.raises(ReconcileError, match="litellm"):
+            load_litellm_prices(offline=str(path))
+
+    def test_valid_document_is_returned_unchanged(self, tmp_path):
+        db = {"deepseek/deepseek-v4-flash": {"input_cost_per_token": 1.5e-7}}
+        path = tmp_path / "litellm.json"
+        path.write_text(json.dumps(db))
+        assert load_litellm_prices(offline=str(path)) == db
+
+
+class TestLoadOpenRouterModels:
+    def test_rejects_empty_data_list(self, tmp_path):
+        """``{"data": []}`` used to reconcile silently to an empty catalogue."""
+        path = tmp_path / "openrouter.json"
+        path.write_text(json.dumps({"data": []}))
+        with pytest.raises(ReconcileError, match="openrouter"):
+            load_openrouter_models(offline=str(path))
+
+    def test_rejects_top_level_list(self, tmp_path):
+        """A list document used to raise a bare AttributeError."""
+        path = tmp_path / "openrouter.json"
+        path.write_text(json.dumps([{"id": "deepseek/deepseek-v4-flash"}]))
+        with pytest.raises(ReconcileError, match="openrouter"):
+            load_openrouter_models(offline=str(path))
+
+    def test_rejects_entry_without_id(self, tmp_path):
+        path = tmp_path / "openrouter.json"
+        path.write_text(json.dumps({"data": [{"name": "no id here"}]}))
+        with pytest.raises(ReconcileError, match="openrouter"):
+            load_openrouter_models(offline=str(path))
+
+    def test_valid_document_is_keyed_by_id(self, tmp_path):
+        path = tmp_path / "openrouter.json"
+        path.write_text(json.dumps({"data": [{"id": "deepseek/deepseek-v4-flash", "pricing": {}}]}))
+        assert set(load_openrouter_models(offline=str(path))) == {"deepseek/deepseek-v4-flash"}
 
 
 class TestLitellmPrefixes:
