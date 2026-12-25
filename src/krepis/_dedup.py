@@ -103,7 +103,7 @@ def check_marker(
     if not last_at_str:
         return False, "marker missing timestamp"
     try:
-        last_at = datetime.fromisoformat(last_at_str.replace("Z", "+00:00"))
+        last_at = datetime.fromisoformat(str(last_at_str))
     except ValueError:
         return False, f"marker timestamp unparseable: {last_at_str!r}"
 
@@ -239,7 +239,7 @@ def _held(
     else:
         last = payload.get("last_published_at") or payload.get("first_published_at") or ""
         try:
-            elapsed = now - datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+            elapsed = now - datetime.fromisoformat(str(last))
         except ValueError:
             elapsed = timedelta(minutes=dedup_window_min)
         if elapsed < timedelta(minutes=dedup_window_min):
