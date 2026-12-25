@@ -403,3 +403,28 @@ class TestFindByIdempotencyKey:
         ec2.describe_raises = RuntimeError("boom")
         with pytest.raises(RuntimeError):
             find_by_idempotency_key("req-1", _TYPES, _SUBNETS)
+
+    def test_a_market_tag_without_a_value_reads_unknown(self):
+        """A ``LaunchMarket`` tag with no value is not a market, and the
+        function promises a ``str``. It reads as ``unknown``, the same as a
+        missing tag; EC2 always returns the value, so no real launch reaches
+        this."""
+        client = MagicMock()
+        client.describe_instances.return_value = {
+            "Reservations": [
+                {
+                    "Instances": [
+                        {
+                            "InstanceId": "i-unknown",
+                            "ClientToken": "a-token-this-rotation-never-makes",
+                            "Tags": [{"Key": "LaunchMarket"}],
+                        }
+                    ]
+                }
+            ]
+        }
+        boto3 = MagicMock()
+        boto3.client.return_value = client
+        with patch.dict("sys.modules", {"boto3": boto3}):
+            found = find_by_idempotency_key("req-1", _TYPES, _SUBNETS)
+        assert found == ("i-unknown", "unknown")

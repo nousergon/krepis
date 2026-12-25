@@ -135,6 +135,14 @@ dev = [
     # full runtime swap was rejected (pulls numpy/pandas onto every consumer,
     # including Lambdas that install krepis for unrelated primitives).
     "exchange_calendars>=4.0",
+    # The published type stubs of the boto3 EC2 client. Only the type checker
+    # reads them: `krepis.ec2_spot` imports `EC2Client` and the request type
+    # definitions under `if TYPE_CHECKING:` and nothing at runtime does. They
+    # are the types of the client `boto3` already provides, so they add no
+    # behaviour and no runtime dependency. Not `boto3-stubs`: its all-services
+    # package would type every other boto3 client site in the package too, and
+    # this issue changes `krepis.ec2_spot` alone.
+    "mypy-boto3-ec2>=1.43",
 ]
 
 [tool.setuptools_scm]
