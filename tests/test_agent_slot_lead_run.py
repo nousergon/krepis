@@ -170,3 +170,24 @@ def test_a_run_refuses_without_the_bot_or_an_out_path_the_host_reads(folder, con
     config.write_text(json.dumps({"leads": {"tracks": TRACKS, "run": {"out_path": "/var/lib/agent/elsewhere"}}}))
     with pytest.raises(lead_run.Refused, match="lead_out_path_refused"):
         finish(folder, config, setup_run(folder)[1], [])
+
+
+def test_the_lead_brief_and_run_folder_are_pinned_by_the_host_never_named_in_the_committed_config(tmp_path):
+    from krepis.agent_slot import slot
+
+    role = tmp_path / "role"
+    (role / "jobs").mkdir(parents=True)
+    (role / "CONTEXT.md").write_text("brief")
+    committed = {"state_path": "/var/lib/agent/state.db", "leads": {"tracks": TRACKS[:1], "run": {"model": "m"}}}
+    with pytest.raises(ValueError, match="live.lead_brief"):
+        slot.pin_role(committed, role)
+    (role / "lead-brief.md").write_text("work one item")
+    run = slot.pin_role(committed, role)["leads"]["run"]
+    assert run["brief_path"] == f"{slot.ROLE_DIR}/lead-brief.md" and len(run["brief_sha256"]) == 64
+    assert run["out_path"] == f"/var/lib/agent/{lead_run.RUNS}"
+    assert slot.slot_config(committed, role)["leads"]["run"]["out_path"] == f"{slot.SLOT_MOUNT}/state/{lead_run.RUNS}"
+    for named in ({"out_path": "/elsewhere"}, {"brief_path": "/x"}):
+        with pytest.raises(ValueError, match="takes its brief"):
+            slot.pin_role({**committed, "leads": {"run": {"model": "m", **named}}}, role)
+    with pytest.raises(ValueError, match="needs config leads.run"):
+        slot.pin_role({"state_path": "/s/state.db"}, role)

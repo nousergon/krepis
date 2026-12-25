@@ -22,6 +22,7 @@ from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document
 
 from . import context as ctx
+from . import lead_run
 from . import image as signed
 from . import metrics, network, reply_check, secret_files
 from .image import Runner
@@ -188,14 +189,30 @@ def pin_role(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
         config["jobs"] = {name: {**ctx.mapping(row, "config job"),
                                  **dict(zip(("prompt_path", "prompt_sha256"), pinned(f"jobs/{name}.md"), strict=True))}
                           for name, row in jobs.items()}
-    return config
+    return pin_leads(config, (role_dir / ctx.LEAD_BRIEF).is_file() and pinned(ctx.LEAD_BRIEF) or None)
+
+
+def pin_leads(config: dict[str, object], brief: tuple[str, str] | None) -> dict[str, object]:
+    """API track leads (`leads.run`) get the staged brief by path and hash, and the run folder under the state
+    directory that the host reads (`lead_run.RUNS`): the committed config names neither, so neither can drift."""
+    leads = ctx.mapping(config.get("leads") or {}, "config leads")
+    if "run" not in leads:
+        if brief is not None:
+            raise ValueError("agent.yaml live.lead_brief needs config leads.run")
+        return config
+    run = ctx.mapping(leads["run"], "config leads.run")
+    if brief is None or {"brief_path", "brief_sha256", "out_path"} & set(run):
+        raise ValueError("config leads.run takes its brief from agent.yaml live.lead_brief, and its out_path from state_path")
+    out = f"{Path(str(config['state_path'])).parent}/{lead_run.RUNS}"
+    return {**config, "leads": {**leads, "run": {**run, "brief_path": brief[0], "brief_sha256": brief[1], "out_path": out}}}
 
 
 def slot_config(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
     """Enable the committed config for the bench with fresh state and pinned role files. The bash
     tool's workdir moves into the run directory too: the bench's root filesystem is read-only, and
     a bench must not see the live agent's files."""
-    config = {**pin_role(committed, role_dir), "enabled": True, "state_path": f"{SLOT_MOUNT}/state/state.db"}
+    config = pin_role({**committed, "state_path": f"{SLOT_MOUNT}/state/state.db"}, role_dir)
+    config = {**config, "enabled": True}
     if "bash" in config:
         config["bash"] = {**ctx.mapping(config["bash"], "config bash"), "workdir": f"{SLOT_MOUNT}/work"}
     return config
