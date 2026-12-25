@@ -255,6 +255,122 @@ class LambdaEnvMergeError(RuntimeError):
     """Raised when a Lambda environment merge could not be completed."""
 
 
+# Bounded optimistic-lock retries for an environment read-change-write. Lambda's
+# optimistic lock is ``RevisionId``: an update carrying the revision a reader
+# read fails with ``PreconditionFailedException`` once another writer has landed
+# in between, so the reader re-reads, re-applies its change and retries. Small
+# and fixed — each attempt is a full read + write round trip, and a function
+# this contended is a caller bug, not something to outwait.
+LAMBDA_ENV_MAX_ATTEMPTS = 5
+
+# The boto error code Lambda returns when the ``RevisionId`` sent on an update
+# is not the current one (or is not the ``$LATEST`` revision).
+_PRECONDITION_FAILED = "PreconditionFailedException"
+
+
+class _EnvLambdaClient(Protocol):
+    """The two ``lambda`` calls an environment read-change-write needs.
+
+    A structural type over the duck-typed client: boto3's own client satisfies
+    it, and so does every stub in the tests. The response shapes are
+    deliberately loose (``object``) because botocore's typing for
+    ``get_function_configuration`` is not narrowed here — the values are
+    validated where they are used.
+    """
+
+    def get_function_configuration(self, *, FunctionName: str) -> "dict[str, object]": ...
+
+    def update_function_configuration(
+        self,
+        *,
+        FunctionName: str,
+        Environment: "dict[str, dict[str, str]]",
+        RevisionId: "str | None" = None,
+    ) -> "dict[str, object]": ...
+
+
+def _is_precondition_failed(exc: "BaseException") -> bool:
+    """Whether *exc* is Lambda's optimistic-lock rejection.
+
+    Duck-typed on the ``ClientError`` envelope rather than importing botocore,
+    so a stubbed client and a real one are judged the same way, and
+    :mod:`krepis.aws` keeps its stdlib + boto3 import surface.
+    """
+    response = cast("dict[str, object] | None", getattr(exc, "response", None))
+    error = cast("dict[str, object] | None", (response or {}).get("Error"))
+    return (error or {}).get("Code") == _PRECONDITION_FAILED
+
+
+def _merge_env_with_revision(
+    client: _EnvLambdaClient,
+    function_name: str,
+    apply_change: "Callable[[dict[str, str]], None]",
+    *,
+    write_failure: str,
+    logger: "_logging.Logger | None" = None,
+) -> "dict[str, str]":
+    """Read the live environment, let *apply_change* mutate a copy, write it back.
+
+    The one implementation of the read-change-write loop both
+    :func:`merge_lambda_environment` and :func:`remove_lambda_environment_keys`
+    use. The write carries the ``RevisionId`` of the read it came from, so a
+    write that raced another writer is rejected by Lambda instead of silently
+    deleting that writer's keys; a rejection re-reads (picking up the other
+    writer's change) and re-applies, up to :data:`LAMBDA_ENV_MAX_ATTEMPTS`.
+
+    ``apply_change`` receives a mutable copy of the freshly read variables and
+    mutates it in place; it is called once per attempt, on the freshly re-read
+    map, so a change is never applied to a stale copy. ``write_failure`` is the
+    human half of the error message for a non-race write failure. Returns the
+    variables as written.
+    """
+    log = logger or _DEFAULT_LOGGER
+    for attempt in range(1, LAMBDA_ENV_MAX_ATTEMPTS + 1):
+        try:
+            raw = client.get_function_configuration(FunctionName=function_name)
+        except Exception as exc:  # noqa: BLE001 — duck-typed boto errors
+            raise LambdaEnvMergeError(
+                f"could not read the current environment of {function_name}: {exc}"
+            ) from exc
+        live = cast("dict[str, object] | None", raw.get("Environment"))
+        variables = cast("dict[str, str]", (live or {}).get("Variables") or {})
+        variables = dict(variables)
+        revision = cast("str | None", raw.get("RevisionId"))
+        apply_change(variables)
+        try:
+            # The RevisionId is the optimistic lock: it is the revision this
+            # change was computed against, so a concurrent write since the
+            # read makes Lambda reject rather than accept a stale map.
+            client.update_function_configuration(
+                FunctionName=function_name,
+                Environment={"Variables": variables},
+                RevisionId=revision,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if _is_precondition_failed(exc) and attempt < LAMBDA_ENV_MAX_ATTEMPTS:
+                log.debug(
+                    "%s changed since it was read (attempt %d/%d) — re-reading "
+                    "so the concurrent write is kept",
+                    function_name,
+                    attempt,
+                    LAMBDA_ENV_MAX_ATTEMPTS,
+                )
+                continue
+            if _is_precondition_failed(exc):
+                raise LambdaEnvMergeError(
+                    f"{write_failure} for {function_name}: still changing after "
+                    f"{attempt} attempt(s) ({_PRECONDITION_FAILED}) — a concurrent "
+                    f"writer keeps winning the revision, so this change was not "
+                    f"applied"
+                ) from exc
+            raise LambdaEnvMergeError(f"{write_failure} for {function_name}: {exc}") from exc
+        return variables
+    # Unreachable: the loop returns on success or raises on the last attempt.
+    raise LambdaEnvMergeError(  # pragma: no cover
+        f"could not write the merged environment of {function_name}"
+    )
+
+
 def merge_lambda_environment(
     function_name: str,
     updates: "dict[str, str]",
@@ -310,24 +426,12 @@ def merge_lambda_environment(
         #     does bite.
         _DEFAULT_LOGGER.debug("function_updated waiter skipped for %s: %s", function_name, exc)
 
-    try:
-        config = client.get_function_configuration(FunctionName=function_name)
-    except Exception as exc:  # noqa: BLE001
-        raise LambdaEnvMergeError(
-            f"could not read the current environment of {function_name}: {exc}"
-        ) from exc
-    variables = dict((config.get("Environment") or {}).get("Variables") or {})
-    variables.update(updates)
-
-    try:
-        client.update_function_configuration(
-            FunctionName=function_name,
-            Environment={"Variables": variables},
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise LambdaEnvMergeError(
-            f"could not write the merged environment of {function_name}: {exc}"
-        ) from exc
+    variables = _merge_env_with_revision(
+        cast("_EnvLambdaClient", client),
+        function_name,
+        lambda current: current.update(updates),
+        write_failure="could not write the merged environment",
+    )
     try:
         client.get_waiter("function_updated").wait(FunctionName=function_name)
     except Exception as exc:  # noqa: BLE001 — same rationale as above
@@ -430,24 +534,17 @@ def remove_lambda_environment_keys(
             "function_updated waiter skipped for %s: %s", function_name, exc
         )
 
-    try:
-        config = client.get_function_configuration(FunctionName=function_name)
-    except Exception as exc:  # noqa: BLE001
-        raise LambdaEnvMergeError(
-            f"could not read the current environment of {function_name}: {exc}"
-        ) from exc
-    variables = dict((config.get("Environment") or {}).get("Variables") or {})
-
-    absent = sorted(k for k in names if k not in variables)
-    if absent and not missing_ok:
-        raise LambdaEnvMergeError(
-            f"refusing to remove keys that are not set on {function_name}: "
-            f"{', '.join(absent)} — the caller's model of this function is "
-            f"wrong, and a no-op reported as a removal is how a credential "
-            f"stays live somewhere nobody is looking"
-        )
-    for key in names:
-        variables.pop(key, None)
+    def _apply_removal(variables: "dict[str, str]") -> None:
+        absent = sorted(k for k in names if k not in variables)
+        if absent and not missing_ok:
+            raise LambdaEnvMergeError(
+                f"refusing to remove keys that are not set on {function_name}: "
+                f"{', '.join(absent)} — the caller's model of this function is "
+                f"wrong, and a no-op reported as a removal is how a credential "
+                f"stays live somewhere nobody is looking"
+            )
+        for key in names:
+            variables.pop(key, None)
 
     if promote_aliases is not None and defer_publish:
         raise LambdaEnvMergeError(
@@ -495,15 +592,12 @@ def remove_lambda_environment_keys(
             f"{', '.join(unknown)}"
         )
 
-    try:
-        client.update_function_configuration(
-            FunctionName=function_name,
-            Environment={"Variables": variables},
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise LambdaEnvMergeError(
-            f"could not write the reduced environment of {function_name}: {exc}"
-        ) from exc
+    variables = _merge_env_with_revision(
+        cast("_EnvLambdaClient", client),
+        function_name,
+        _apply_removal,
+        write_failure="could not write the reduced environment",
+    )
     try:
         client.get_waiter("function_updated").wait(FunctionName=function_name)
     except Exception as exc:  # noqa: BLE001 — same rationale as above

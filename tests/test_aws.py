@@ -10,6 +10,7 @@ import pytest
 from krepis.aws import (
     DEFAULT_RETRYABLE_INVOKE_CODES,
     InvokeResult,
+    LAMBDA_ENV_MAX_ATTEMPTS,
     LambdaEnvMergeError,
     LambdaInvokeError,
     invoke_lambda_with_retry,
@@ -201,6 +202,10 @@ def _passthrough_using(fake_client):
     return _inner
 
 
+def _precondition_failed():
+    return _client_error("PreconditionFailedException", "RevisionId mismatch")
+
+
 class FakeWaiter:
     def __init__(self, log, name):
         self.log, self.name = log, name
@@ -210,15 +215,34 @@ class FakeWaiter:
 
 
 class FakeLambda:
-    """Duck-typed boto3 lambda client with a declared starting environment."""
+    """Duck-typed boto3 lambda client with a declared starting environment.
 
-    def __init__(self, variables=None, read_error=None, write_error=None):
+    ``dirty_reads`` models a concurrent writer whose change is already in place
+    before a read, so the read that follows carries a new ``RevisionId``;
+    ``revision_conflicts`` is how many updates the optimistic lock rejects with
+    ``PreconditionFailedException``, and ``on_conflict`` lands a writer's change
+    at the moment of such a rejection.
+    """
+
+    def __init__(
+        self,
+        variables=None,
+        read_error=None,
+        write_error=None,
+        *,
+        revision_conflicts=0,
+        dirty_reads=None,
+    ):
         self.variables = dict(variables or {})
         self.read_error = read_error
         self.write_error = write_error
         self.calls = []
         self.aliases: "list[dict]" = []
         self.next_version = "518"
+        self.revision = 1
+        self.revision_conflicts = revision_conflicts
+        self.dirty_reads = list(dirty_reads or [])
+        self.on_conflict = None
 
     def get_waiter(self, name):
         return FakeWaiter(self.calls, name)
@@ -227,13 +251,31 @@ class FakeLambda:
         if self.read_error:
             raise self.read_error
         self.calls.append(("read", FunctionName))
-        return {"Environment": {"Variables": dict(self.variables)}}
+        nxt = self.dirty_reads.pop(0) if self.dirty_reads else None
+        if nxt is not None:
+            self.variables.update(nxt)
+        return {
+            "Environment": {"Variables": dict(self.variables)},
+            "RevisionId": f"rev-{self.revision}",
+        }
 
-    def update_function_configuration(self, FunctionName, Environment):  # noqa: N803
+    def update_function_configuration(
+        self, FunctionName, Environment, RevisionId=None  # noqa: N803
+    ):
+        self.calls.append(("write", FunctionName, RevisionId))
         if self.write_error:
             raise self.write_error
-        self.calls.append(("write", FunctionName))
+        if self.revision_conflicts > 0:
+            self.revision_conflicts -= 1
+            self.revision += 1
+            if self.on_conflict is not None:
+                self.on_conflict()
+            raise _precondition_failed()
+        assert RevisionId == f"rev-{self.revision}", (
+            f"wrote {RevisionId!r} but the function is at rev-{self.revision}"
+        )
         self.variables = dict(Environment["Variables"])
+        self.revision += 1
 
     # ── alias / version surface (remove_lambda_environment_keys) ──────────
     def list_aliases(self, FunctionName):  # noqa: N803
@@ -274,12 +316,23 @@ class TestMergeLambdaEnvironment:
 
     def test_absent_environment_block_is_not_a_crash(self):
         class Bare(FakeLambda):
+            """A client with no RevisionId on its read — the update then omits
+            the optimistic lock rather than inventing one."""
+
             def get_function_configuration(self, FunctionName):  # noqa: N803
+                self.calls.append(("read", FunctionName))
                 return {}
+
+            def update_function_configuration(
+                self, FunctionName, Environment, RevisionId="absent"  # noqa: N803
+            ):
+                self.calls.append(("write", FunctionName, RevisionId))
+                self.variables = dict(Environment["Variables"])
 
         client = Bare()
         merge_lambda_environment("f", {"A": "1"}, client=client)
         assert client.variables == {"A": "1"}
+        assert ("write", "f", None) in client.calls
 
     @pytest.mark.parametrize("value", ["", None])
     def test_empty_value_is_refused(self, value):
@@ -302,6 +355,45 @@ class TestMergeLambdaEnvironment:
         client = FakeLambda(write_error=RuntimeError("conflict"))
         with pytest.raises(LambdaEnvMergeError):
             merge_lambda_environment("f", {"A": "1"}, client=client)
+
+    def test_a_concurrent_write_between_read_and_update_is_kept(self):
+        """Two writers racing must not delete each other's keys. The update
+        carries the RevisionId of the read it came from, Lambda rejects it when
+        another writer landed in between, and the merge re-reads — keeping the
+        other writer's variable — before writing its own."""
+        client = FakeLambda(
+            {"ANTHROPIC_API_KEY": "live-only"}, revision_conflicts=1
+        )
+
+        def _other_writer_lands():
+            client.variables["FMP_API_KEY"] = "other-writer"
+
+        client.on_conflict = _other_writer_lands
+        total = merge_lambda_environment(
+            "f", {"KREPIS_COST_SINK_BUCKET": "bucket"}, client=client
+        )
+        assert client.variables["FMP_API_KEY"] == "other-writer"
+        assert client.variables["KREPIS_COST_SINK_BUCKET"] == "bucket"
+        assert client.variables["ANTHROPIC_API_KEY"] == "live-only"
+        assert total == 3
+        reads = [c for c in client.calls if c[0] == "read"]
+        writes = [c for c in client.calls if c[0] == "write"]
+        assert len(reads) == 2
+        assert len(writes) == 2
+        assert writes[0][2] == "rev-1"  # the rejected attempt carried the stale read
+        assert writes[1][2] == "rev-2"  # the retry carried the fresh one
+
+    def test_a_function_that_keeps_changing_raises_after_the_last_attempt(self):
+        client = FakeLambda({"A": "1"})
+        client.revision_conflicts = LAMBDA_ENV_MAX_ATTEMPTS
+        with pytest.raises(LambdaEnvMergeError) as ei:
+            merge_lambda_environment("alpha-fn", {"B": "2"}, client=client)
+        message = str(ei.value)
+        assert "alpha-fn" in message
+        assert f"{LAMBDA_ENV_MAX_ATTEMPTS} attempt" in message
+        writes = [c for c in client.calls if c[0] == "write"]
+        assert len(writes) == LAMBDA_ENV_MAX_ATTEMPTS
+        assert "B" not in client.variables
 
 
 class TestMergeLambdaEnvCli:
@@ -536,6 +628,28 @@ class TestRemoveLambdaEnvironmentKeys:
         client.write_error = RuntimeError("conflict")
         with pytest.raises(LambdaEnvMergeError):
             remove_lambda_environment_keys("f", ["GITHUB_TOKEN"], client=client)
+
+    def test_a_concurrent_write_between_read_and_update_is_kept(self):
+        """A removal racing another writer's addition keeps the addition: the
+        rejected update re-reads, re-applies the removal, and writes both."""
+        client = self._unpinned({"GITHUB_TOKEN": "dead", "FMP_API_KEY": "x"})
+
+        def _other_writer_lands():
+            client.variables["NEW_FLAG"] = "1"
+
+        client.revision_conflicts = 1
+        client.on_conflict = _other_writer_lands
+        remaining, published = remove_lambda_environment_keys(
+            "f", ["GITHUB_TOKEN"], client=client
+        )
+        assert "GITHUB_TOKEN" not in client.variables
+        assert client.variables["NEW_FLAG"] == "1"
+        assert client.variables["FMP_API_KEY"] == "x"
+        assert (remaining, published) == (2, None)
+        writes = [c for c in client.calls if c[0] == "write"]
+        assert len(writes) == 2
+        assert writes[0][2] == "rev-1"
+        assert writes[1][2] == "rev-2"
 
 
 class TestRemoveLambdaEnvCli:
