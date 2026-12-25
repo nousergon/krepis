@@ -50,14 +50,15 @@ def ensure_image(record: dict[str, object], run: slot.Runner, *, settings: Setti
 def process_health(path: Path, *, since: float, now: float, failed_before: int, freshness: int) -> str | None:
     row = object_file(path)
     at = row.get("updated")
+    # Readings a shared dependency's restart can cause, or a slow start, are judged by how long they last (swap).
     if not isinstance(at, (float, int)) or at < since or now - at > freshness:
-        return None if now - since < 60 else "no fresh health from candidate"
+        return swap.Transient("no fresh health from candidate")
     if row.get("recovery_fenced"):
         return "candidate recovery is fenced"
     if row.get("connected") is not True:
-        return None if now - since < 60 else "candidate disconnected"
+        return swap.Transient("candidate disconnected")
     if row.get("inference_available") is not True:
-        return None if now - since < 60 else "candidate inference unavailable"
+        return swap.Transient("candidate inference unavailable")
     jobs = cast(dict[str, object], row.get("jobs") or {})
     failed = jobs.get("failed")
     if not isinstance(failed, int):

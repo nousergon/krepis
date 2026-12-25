@@ -355,3 +355,39 @@ def test_a_candidate_that_cannot_start_keeps_the_transaction_open_for_the_next_r
     assert result is not None and result["outcome"] == swap.ROLLBACK_FAILED
     assert pointer(tmp_path)["pending"] is False and runtime.starts == [NEW, NEW]
     assert json.loads((tmp_path / "last-swap.json").read_text())["outcome"] == swap.ROLLBACK_FAILED
+
+
+class Readings(Runtime):
+    """Health readings from a script, one per poll; the last repeats."""
+
+    def __init__(self, readings: list[str | None]) -> None:
+        super().__init__()
+        self.readings = readings
+
+    def health(self, since: float) -> str | None:
+        return self.readings.pop(0) if len(self.readings) > 1 else self.readings[0]
+
+
+def test_a_shared_dependency_restart_does_not_condemn_a_release(tmp_path: Path) -> None:
+    # The router away for about a minute (six polls), then back: the release is kept, and the outage is recorded.
+    away = swap.Transient("candidate inference unavailable")
+    result = run(tmp_path, Readings([None] * 3 + [away] * 6 + [None]))
+    assert result["outcome"] == "kept" and result["transient_s"] == 50.0
+    assert pointer(tmp_path)["current"] == NEW and NEW not in pointer(tmp_path)["rejected"]
+
+
+def test_a_dependency_reading_that_lasts_condemns_the_release(tmp_path: Path) -> None:
+    result = run(tmp_path, Readings([None, swap.Transient("candidate inference unavailable")]))
+    assert result["outcome"] == "rolled_back" and result["reason"] == "candidate inference unavailable for 300 s"
+    assert result["transient_s"] == swap.TRANSIENT_S and NEW in pointer(tmp_path)["rejected"]
+
+
+def test_an_outage_open_at_the_end_of_the_window_is_watched_until_it_clears(tmp_path: Path) -> None:
+    polls = swap.WINDOW_S // swap.POLL_S
+    result = run(tmp_path, Readings([None] * (polls - 2) + [swap.Transient("candidate disconnected")] * 10 + [None]))
+    assert result["outcome"] == "kept" and result["watch_s"] > swap.WINDOW_S and result["transient_s"] == 90.0
+    # A hard failure still rolls back at once, whatever came before.
+    root = tmp_path / "hard"
+    root.mkdir()
+    result = run(root, Readings([swap.Transient("candidate disconnected"), "candidate failed a live job"]))
+    assert result["outcome"] == "rolled_back" and result["reason"] == "candidate failed a live job"
