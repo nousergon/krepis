@@ -148,11 +148,20 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--op", required=True)
+    parser.add_argument("--cleanup", action="store_true",
+                        help="the unit's stop hook: remove this instance's credential ramfs, even after a killed run")
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
     deployment = agents.get(args.agent)
-    if deployment is None or not OP.fullmatch(args.op):
-        parser.refuse("a live agent and a lead operation are required")
+    if deployment is None or deployment.leads is None or not OP.fullmatch(args.op):
+        parser.refuse("a live agent with leads and a lead operation are required")
+    if args.cleanup:
+        # The instance name reaches this hook unchecked by systemd: only a validated operation names a directory.
+        failed = secret_files.remove(credential_dir(deployment.leads.credential_dir, args.op),
+                                     release=partial(secret_files.unmount, binary=settings.umount))
+        print(json.dumps({"event": "agent_lead_cleanup", "agent": args.agent, "op": args.op,
+                          "outcome": "failed" if failed else "ok", "reasons": failed}, sort_keys=True))
+        return 1 if failed else 0
     status, line = run(settings=settings, agent=args.agent, op=args.op, deployment=deployment,
                        command=slot.run_command, resolve=partial(secret_files.ssm_secret, region=settings.region),
                        mount=partial(secret_files.mount_ramfs, binary=settings.mount),

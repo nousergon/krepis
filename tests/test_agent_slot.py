@@ -1430,17 +1430,32 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     with pytest.raises(ValueError, match="refused"):
         run(command_for(0)[2], op="fire-1;rm")
 
+    # The stop hook: systemd hands it any instance name, so only a valid operation names a directory to remove.
+    doc = config_document(settings, deployment, agent=AGENT)
+    doc["live"][AGENT]["leads"] = {"credential_dir": str(credentials), "secrets": {"ROUTINE_TOKEN": "/example/x"}}
+    config = tmp_path / "lead-config.json"
+    config.write_text(json.dumps(doc))
+    (credentials / "check").mkdir(parents=True)
+    (credentials / "check" / "ROUTINE_TOKEN").write_text("left by a killed run")
+    sibling = tmp_path / "unrelated"
+    sibling.mkdir()
+    for op in ("..", "check/..", ""):
+        with pytest.raises(SystemExit):
+            lead.main(["--config", str(config), "--agent", AGENT, "--op", op, "--cleanup"])
+    assert sibling.is_dir() and (credentials / "check" / "ROUTINE_TOKEN").exists()
+    assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check", "--cleanup"]) == 0
+    assert not (credentials / "check").exists() and credentials.is_dir()
+
     # The units: a check timer and a template service, both paging through the same check id.
     units = render.lead_units(5, agent=AGENT, python="/usr/bin/python3 -I", config="--config /etc/agent.yaml",
                               path="PATH=/usr/bin", failure_page="/usr/bin/python3 -I -m krepis.agent_slot.failure_page",
-                              registry="/etc/pages", limits=Memory(high="96M", max="128M"),
-                              credential_dir="/run/lead", umount="/usr/bin/umount")
+                              registry="/etc/pages", limits=Memory(high="96M", max="128M"))
     names = dict(units)
     assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.failure_page lead --config /etc/agent.yaml --agent {AGENT}" \
         in names[f"agent-lead-{AGENT}@.service"]
     # A killed run's stop hook empties only its own instance's ramfs; two instances never share one.
-    assert "ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.secret_files remove /run/lead/%i /usr/bin/umount\n" \
-        in names[f"agent-lead-{AGENT}@.service"]
+    assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.lead --config /etc/agent.yaml --agent {AGENT} " \
+        "--op %i --cleanup\n" in names[f"agent-lead-{AGENT}@.service"]
     assert lead.credential_dir("/run/lead", "check") != lead.credential_dir("/run/lead", "fire-42")
     assert f"Unit=agent-lead-{AGENT}@check.service" in names[f"agent-lead-{AGENT}-check.timer"]
     assert failure_page.identity(settings, {AGENT: deployment}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))

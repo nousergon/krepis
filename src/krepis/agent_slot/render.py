@@ -199,15 +199,14 @@ WantedBy=timers.target
     for name, agent in sorted(deployment.live.items()):
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
-                             registry=unit.failure_registry, limits=unit.health_memory,
-                             umount=deployment.slot.umount)
+                             registry=unit.failure_registry, limits=unit.health_memory)
     directory.mkdir(parents=True, exist_ok=True)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
-                failure_page: str, registry: str, limits: Memory, umount: str) -> list[tuple[str, str]]:
+                failure_page: str, registry: str, limits: Memory) -> list[tuple[str, str]]:
     """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
     and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
     health = agent.health_publish
@@ -263,8 +262,7 @@ StandardError=journal
              (f"agent-job-{name}@.service", job_service)]
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
-                            failure_page=failure_page, registry=registry, limits=limits,
-                            credential_dir=agent.leads.credential_dir, umount=umount)
+                            failure_page=failure_page, registry=registry, limits=limits)
     if agent.state_backup is not None:
         units += state_backup_units(agent.state_backup, agent=name, python=python, config=config,
                                     failure_page=failure_page, registry=registry, limits=limits)
@@ -272,7 +270,7 @@ StandardError=journal
 
 
 def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
-               registry: str, limits: Memory, credential_dir: str, umount: str) -> list[tuple[str, str]]:
+               registry: str, limits: Memory) -> list[tuple[str, str]]:
     """`agent-lead-<agent>@check` on its timer, and `@fire-<track>` started by hand: each runs `agens lead` in its own
     container with the lead's credentials (`krepis.agent_slot.lead`), and pages through `failure_page` on failure.
     Its stop hook removes the instance's credential ramfs, so a killed run leaves none behind."""
@@ -287,7 +285,7 @@ Type=oneshot
 ExecStart={python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i
 Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
 Environment={path}
-ExecStopPost=-{python} -m krepis.agent_slot.secret_files remove {credential_dir}/%i {umount}
+ExecStopPost=-{python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i --cleanup
 ExecStopPost=-{failure_page} lead {config} --agent {agent}
 TimeoutStartSec={lead.RUN_TIMEOUT_S + 2 * 60}
 {memory(limits)}
