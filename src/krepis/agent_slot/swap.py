@@ -19,6 +19,10 @@ from .settings import PLACEHOLDER_DIGEST, ImagePin
 
 WINDOW_S = 15 * 60
 POLL_S = 10
+#: How long a dependency reading (no fresh heartbeat, Slack disconnected, no inference) must stay bad, without one good
+#: reading between, before it condemns the candidate. Measured: a shared router restart left inference away for about
+#: 50 s (2026-12-25); the backstop is six times that. A start counts too, so a slow first heartbeat is judged the same way.
+TRANSIENT_S = 5 * 60
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 RELEASE = re.compile(r"(?:rel|sha256):[0-9a-f]{64}")
 INPUTS = re.compile(r"[0-9a-f]{64}")
@@ -27,6 +31,11 @@ INPUTS = re.compile(r"[0-9a-f]{64}")
 LIVE_UNIT_RESTARTED = "live_unit_restarted"
 LIVE_IMAGE_RESTORED = "live_image_restored"
 LIVE_UNIT_NOT_RUNNING = "live_unit_not_running"
+
+
+class Transient(str):
+    """A health reading about a dependency the candidate shares (its heartbeat, Slack, the model router), which a
+    restart of that dependency can produce. It condemns the candidate only when it lasts TRANSIENT_S."""
 
 
 class Refused(ValueError):
@@ -124,7 +133,8 @@ def digest_of(state: dict[str, object], which: str) -> str | None:
     return release if isinstance(release, str) and release.startswith("sha256:") else None
 
 
-def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: str) -> dict[str, object]:
+def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: str, *,
+              transient_s: float | None = None) -> dict[str, object]:
     failed, failed_digest = str(state["current"]), digest_of(state, "current")
     previous, previous_digest = cast("str | None", state.get("previous")), digest_of(state, "previous")
     # Do not clear pending until restoring the old runtime succeeds. A failed rollback is
@@ -139,6 +149,8 @@ def _rollback(root: Path, runtime: Runtime, state: dict[str, object], reason: st
     result = {"outcome": "rolled_back", "reason": reason, "release": failed, "image_digest": failed_digest,
               "previous_release": previous, "previous_digest": previous_digest,
               "slot_run_id": state.get("slot_run_id")}
+    if transient_s is not None:
+        result["transient_s"] = round(transient_s, 1)
     atomic_json(root / "last-swap.json", result)
     atomic_json(root / "pointer.json", state)
     return result
@@ -213,20 +225,32 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
     atomic_json(root / "pointer.json", state)
     try:
         runtime.activate(key)
+        bad_since: float | None = None
+        longest = 0.0
         while True:
             failure = runtime.health(started)
-            if failure:
-                return _rollback(root, runtime, state, failure)
-            if clock() - started >= WINDOW_S:
+            now = clock()
+            if isinstance(failure, Transient):
+                bad_since = now if bad_since is None else bad_since
+                longest = max(longest, now - bad_since)
+                if now - bad_since >= TRANSIENT_S:
+                    return _rollback(root, runtime, state, f"{failure} for {round(now - bad_since)} s",
+                                     transient_s=longest)
+            elif failure:
+                return _rollback(root, runtime, state, failure, transient_s=longest)
+            else:
+                bad_since = None
+            # The window ends on a good reading: an outage still open at its end is watched until it clears or lasts.
+            if now - started >= WINDOW_S and bad_since is None:
                 break
-            sleep(min(POLL_S, WINDOW_S - (clock() - started)))
+            sleep(POLL_S if bad_since is not None else min(POLL_S, WINDOW_S - (now - started)))
     except Exception as exc:  # noqa: BLE001 - every watch/start fault must restore the previous runtime
         return _rollback(root, runtime, state, f"{type(exc).__name__}: {exc}"[:300])
     state["pending"] = False
     result = {"outcome": "kept", "reason": "health watch passed", "release": key, "image_digest": digest,
               "previous_release": state.get("previous"), "previous_digest": state.get("previous_digest"),
               "slot_run_id": gate["run_id"],
-              "watch_s": round(clock() - started, 1)}
+              "watch_s": round(clock() - started, 1), "transient_s": round(longest, 1)}
     atomic_json(root / "last-swap.json", result)
     atomic_json(root / "pointer.json", state)
     return result

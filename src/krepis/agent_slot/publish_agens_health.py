@@ -7,6 +7,7 @@ record reads `not_installed`, which needs attention but does not page."""
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
@@ -52,7 +53,8 @@ def tool_failures(heartbeat: dict[str, object]) -> tuple[int, str] | None:
 
 def _stale_detail(age: float | None, started: object, now: float) -> str:
     """Why a beat is stale: a restart that has not beaten yet, or a process up but not beating."""
-    if age is None or isinstance(started, bool) or not isinstance(started, (int, float)) or not started <= now:
+    if (age is None or isinstance(started, bool) or not isinstance(started, (int, float))
+            or not math.isfinite(started) or not started <= now):
         return ""
     uptime = int(now - started)
     if uptime < age:
@@ -60,10 +62,14 @@ def _stale_detail(age: float | None, started: object, now: float) -> str:
     return f": no beat for {int(age)} s; process up {uptime} s, so it stopped beating"
 
 
-def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
+def health_record(path: Path, clock: Callable[[], datetime], freshness: int, stale_after: int,
                   details_key: str, *, isolation: network.Isolation,
                   tool_failure_limit: int | None = None) -> dict[str, object]:
     heartbeat = live.object_file(path)
+    # The clock is read after the heartbeat, so a beat written while the record was being built
+    # (the network probe takes seconds) is never newer than `now`. A beat from the future then
+    # means the clocks disagree, which is reported as that, not as a stale beat.
+    now = clock()
     reasons: list[str] = [*isolation.failed, *isolation.degraded]
     tools = tool_failures(heartbeat)
     # Past the limit the agent cannot do its work even while it answers: red, like a down agent.
@@ -78,7 +84,9 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
     else:
         age = (timestamp - updated if not isinstance(updated, bool) and isinstance(updated, (int, float))
                else None)
-        if age is None or not 0 <= age <= freshness:
+        if age is not None and age < 0:
+            reasons.append(f"Agens heartbeat clock wrong: beat {-age:.1f} s in the future")
+        elif age is None or age > freshness:
             reasons.append("Agens heartbeat stale" + _stale_detail(age, heartbeat.get("started"), timestamp))
         down = age is None or not 0 <= age <= stale_after
         if heartbeat.get("connected") is not True:
@@ -96,7 +104,7 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
     if not isinstance(updated, bool) and isinstance(updated, (int, float)) and float("-inf") < updated < float("inf"):
         details["updated"] = updated
     started = heartbeat.get("started")
-    if not isinstance(started, bool) and isinstance(started, (int, float)) and float("-inf") < started < float("inf"):
+    if not isinstance(started, bool) and isinstance(started, (int, float)) and math.isfinite(started):
         details["started"] = started
     jobs = heartbeat.get("jobs")
     if isinstance(jobs, dict):
@@ -179,15 +187,15 @@ def main(argv: list[str] | None = None) -> int:
     if not deployment.health_path:
         parser.refuse("heartbeat path is required")
     connect = partial(metrics.connect_store, settings.metrics_dsn_parameter, region=settings.region)
-    now = datetime.now(timezone.utc)
     if live.never_installed(Path(deployment.root), deployment):
-        record = not_installed_record(now, health.stale_after_s, health.details_key)
+        record = not_installed_record(datetime.now(timezone.utc), health.stale_after_s, health.details_key)
     else:
         isolation = network.probe(slot.run_command, podman=settings.podman, container=deployment.container_name,
                                   config=deployment.config_target)
-        record = health_record(Path(deployment.health_path), now, deployment.health_fresh_seconds,
-                               health.stale_after_s, health.details_key, isolation=isolation,
-                               tool_failure_limit=health.tool_failure_limit)
+        record = health_record(Path(deployment.health_path), partial(datetime.now, timezone.utc),
+                               deployment.health_fresh_seconds, health.stale_after_s, health.details_key,
+                               isolation=isolation, tool_failure_limit=health.tool_failure_limit)
+    now = datetime.now(timezone.utc)
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
             build=load_builder(), write_window=metrics.metrics_write_window,
             write_health=partial(metrics.write_health_record, connect=connect, health=health))

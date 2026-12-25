@@ -255,11 +255,11 @@ def test_breached_isolation_fails_the_health_record_and_its_unit(tmp_path: Path)
     heartbeat = tmp_path / "heartbeat.json"
     heartbeat.write_text(json.dumps({"updated": now.timestamp(), "connected": True, "inference_available": True}))
     breached = network.Isolation(failed=(network.GUARD_MISSING,))
-    record = publish_agens_health.health_record(heartbeat, now, 60, 300, "agent", isolation=breached)
+    record = publish_agens_health.health_record(heartbeat, lambda: now, 60, 300, "agent", isolation=breached)
     assert record["breached"] is True and record["down"] is False
     assert record["state"] == "degraded" and record["state_reason"] == network.GUARD_MISSING
     unverified = network.Isolation(degraded=(network.PROBE_FAILED,), details={"probed": 3})
-    record = publish_agens_health.health_record(heartbeat, now, 60, 300, "agent", isolation=unverified)
+    record = publish_agens_health.health_record(heartbeat, lambda: now, 60, 300, "agent", isolation=unverified)
     assert record["breached"] is False and record["agent"]["network"] == {"probed": 3}  # type: ignore[index]
     assert record["state_reason"] == network.PROBE_FAILED
 
