@@ -39,7 +39,7 @@ def resolved_deployment(monkeypatch, fallback_marker):
 
 
 @pytest.mark.parametrize("served", ["low-primary-fixture", "vendor/primary-model"],
-                         ids=["litellm-echo", "native-egress-upstream"])
+                         ids=["litellm-echo", "upstream-model"])
 def test_deployment_addressed_call_to_its_own_upstream_is_not_a_fallback(
     resolved_deployment, served,
 ):

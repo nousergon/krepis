@@ -27,7 +27,6 @@ __all__ = [
     "MIN_CATEGORIES",
     "Clone",
     "ConfigCopy",
-    "EgressProxy",
     "InlineBootstrap",
     "PrivilegeDrop",
     "RunLog",
@@ -136,39 +135,6 @@ class SsmSecret:
 
 
 @dataclass(frozen=True)
-class EgressProxy:
-    """A local content-scanning LLM proxy, staged and health-checked per run.
-
-    Port and staging directory are per workload: two workloads on one host
-    that share them would read each other's upstream.
-
-    A missing scanner binary or an unhealthy proxy aborts the bootstrap, so a
-    workload never reaches its upstream unscanned.
-    """
-
-    port: int
-    stage_dir: str
-    #: Directory on the box holding the proxy's own files, staged by the clone
-    #: or a config copy. The consumer owns the proxy implementation.
-    source_dir: str
-    upstream_host: str
-    #: Environment variable the proxy reads its upstream credential from.
-    api_key_env: str
-    #: SSM parameter holding that credential.
-    api_key_parameter: str
-    upstream_prefix: str = ""
-    files: "tuple[str, ...]" = ("llm_egress_proxy.py",)
-    health_path: str = "/__proxy_health__"
-    log_path: "str | None" = None
-    #: Variables set to ``http://127.0.0.1:<port>`` once the proxy is healthy.
-    base_url_envs: "tuple[str, ...]" = ("ANTHROPIC_BASE_URL",)
-    #: Binaries that must be present before the proxy may start. Absent ⇒ abort.
-    required_binaries: "tuple[str, ...]" = ()
-    health_attempts: int = 10
-    extra_args: "tuple[str, ...]" = ()
-
-
-@dataclass(frozen=True)
 class PrivilegeDrop:
     """Run the workload as a non-root user with an EXPLICIT env allow-list.
 
@@ -253,8 +219,6 @@ class SpotBootstrapSpec:
     #: SSM parameters fetched on the box. Order is preserved.
     secrets: "tuple[SsmSecret, ...]" = ()
 
-    egress_proxy: "EgressProxy | None" = None
-
     privilege_drop: "PrivilegeDrop | None" = None
 
     #: Delay before the EXIT trap powers the box off. An immediate shutdown
@@ -268,8 +232,8 @@ class SpotBootstrapSpec:
     #: shutdown is scheduled. ``rc`` is in scope.
     finish_hook: "str | None" = None
 
-    #: Extra shell that runs as root after the clone, config copies, secrets and
-    #: egress proxy, and immediately before the privilege drop. Rendered
+    #: Extra shell that runs as root after the clone, config copies and secrets,
+    #: and immediately before the privilege drop. Rendered
     #: verbatim under ``set -eo pipefail``, so a failing hook aborts the
     #: bootstrap. For root-side setup such as a venv for the dropped user.
     pre_exec_hook: "str | None" = None
@@ -781,71 +745,6 @@ def _secrets_block(spec: SpotBootstrapSpec) -> str:
     return "\n".join(lines)
 
 
-def _egress_proxy_block(spec: SpotBootstrapSpec) -> str:
-    proxy = spec.egress_proxy
-    assert proxy is not None
-    url = f"http://127.0.0.1:{int(proxy.port)}"
-    log_path = proxy.log_path or f"/var/log/{spec.unit_prefix}-egress-proxy.log"
-    lines: list[str] = [
-        "# Per-workload port and staging dir — co-tenants on one host collide",
-        "# otherwise, and a collision reads as one workload using another's",
-        "# upstream. Fail-closed on both edges: no scanner and no healthy proxy",
-        "# each abort the run, because reaching the upstream ungated is the",
-        "# outcome this proxy exists to prevent.",
-    ]
-    for binary in proxy.required_binaries:
-        lines += [
-            f"if ! command -v {binary} >/dev/null 2>&1; then",
-            f'  echo "ERROR: {binary} unavailable — refusing to run ungated '
-            '(fail-closed)" >&2',
-            "  exit 1",
-            "fi",
-        ]
-    lines.append(f"mkdir -p {_quote(proxy.stage_dir)}")
-    for name in proxy.files:
-        lines.append(
-            f"cp {_quote(proxy.source_dir.rstrip('/') + '/' + name)} "
-            f"{_quote(proxy.stage_dir.rstrip('/') + '/' + name)}"
-        )
-    entry = proxy.stage_dir.rstrip("/") + "/" + proxy.files[0]
-    lines += [
-        f'_proxy_key="$(get_secret {_quote(proxy.api_key_parameter)})" || true',
-        'if [ -z "$_proxy_key" ]; then',
-        f'  echo "ERROR: {proxy.api_key_parameter} missing from SSM — the egress '
-        'proxy cannot start" >&2',
-        "  exit 1",
-        "fi",
-        f'echo "launching egress proxy on 127.0.0.1:{int(proxy.port)} -> {proxy.upstream_host}"',
-        f'{proxy.api_key_env}="$_proxy_key" nohup {PYTHON} {_quote(entry)} \\',
-        f"    --port {int(proxy.port)} --upstream-host {_quote(proxy.upstream_host)} \\",
-        f"    --api-key-env {_quote(proxy.api_key_env)}"
-        + (f" --upstream-prefix {_quote(proxy.upstream_prefix)}" if proxy.upstream_prefix else "")
-        + ("".join(f" {_quote(a)}" for a in proxy.extra_args))
-        + " \\",
-        f"    > {_quote(log_path)} 2>&1 &",
-        "_proxy_pid=$!",
-        "unset _proxy_key",
-        "_proxy_healthy=false",
-        f"for _ in $(seq 1 {int(proxy.health_attempts)}); do",
-        f'  if curl -fsS "{url}{proxy.health_path}" >/dev/null 2>&1; then',
-        "    _proxy_healthy=true",
-        "    break",
-        "  fi",
-        "  sleep 1",
-        "done",
-        'if [ "$_proxy_healthy" != "true" ]; then',
-        f'  echo "ERROR: egress proxy failed its health check on {url}{proxy.health_path} '
-        '— refusing to run ungated" >&2',
-        '  kill "$_proxy_pid" 2>/dev/null || true',
-        "  exit 1",
-        "fi",
-        f'echo "egress proxy healthy (pid=$_proxy_pid) — tail {log_path} on failure"',
-    ]
-    for name in proxy.base_url_envs:
-        lines.append(f'export {name}="{url}"')
-    return "\n".join(lines)
-
-
 def _pre_exec_block(spec: SpotBootstrapSpec) -> str:
     assert spec.pre_exec_hook
     return "\n".join(
@@ -944,10 +843,8 @@ def render_bootstrap(spec: SpotBootstrapSpec) -> str:
     config = _config_block(spec)
     if config:
         blocks.append(config)
-    if spec.secrets or spec.egress_proxy is not None:
+    if spec.secrets:
         blocks.append(_secrets_block(spec))
-    if spec.egress_proxy is not None:
-        blocks.append(_egress_proxy_block(spec))
     if spec.pre_exec_hook:
         blocks.append(_pre_exec_block(spec))
     if spec.privilege_drop is not None:
@@ -1332,7 +1229,6 @@ _NESTED = {
     "extra_clones": Clone,
     "secrets": SsmSecret,
     "run_log": RunLog,
-    "egress_proxy": EgressProxy,
     "privilege_drop": PrivilegeDrop,
 }
 _TUPLE_FIELDS = {"config_copies", "extra_clones", "secrets"}

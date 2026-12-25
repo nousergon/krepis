@@ -1,14 +1,7 @@
-"""In-process DLP scan for request bodies — the Lambda-safe counterpart to
-``llm_egress_proxy.py``.
+"""In-process DLP scan for request bodies.
 
-The egress proxy is a **localhost** HTTP gateway (``127.0.0.1:8990``) that
-scans outbound LLM request bodies before forwarding them upstream. It covers
-the laptop and dashboard-box paths, but Lambda cannot reach ``127.0.0.1``,
-and no Lambda is configured to reach a proxy anywhere else.
-
-This module extracts the scan logic into a **caller-side hook** that runs
-inside the same process — no network hop, no separate service, works on
-Lambda without a VPC. It is the *in-process* tier of DLP enforcement: a
+The scan is a **caller-side hook** that runs inside the same process — no
+network hop, no separate service, works on Lambda without a VPC. It is the *in-process* tier of DLP enforcement: a
 voluntary tier, where the caller hooks itself rather than being
 network-compelled. It pairs with the existing CI guard tests that catch
 call-sites bypassing the shared client.
@@ -237,7 +230,7 @@ def _verify_gitleaks_config_chain() -> Optional[str]:
     return _verify_gitleaks_config_chain_at(GITLEAKS_DIR)
 
 
-# ── content substitution (mirrors llm_egress_proxy.py) ────────────────────
+# ── content substitution ──────────────────────────────────────────────────
 
 # Large base64 blobs dominate scan time; replaced in the scan copy only.
 _BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/_-]{2000,}={0,2}")

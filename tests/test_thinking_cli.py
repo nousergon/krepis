@@ -19,7 +19,7 @@ def test_resolve_target_cli_distinguishes_omitted_level_from_provider_default(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     arguments: list[str], level: str, params: dict[str, str],
 ) -> None:
-    row = {"id": "thinking-fixture", "native_egress": True,
+    row = {"id": "thinking-fixture",
            "provider": "gemini", "route": "egress_proxy", "status": "active",
            "reachable_from": ["ec2"], "model": "fixture",
            "upstream_host": "provider.example",
@@ -33,13 +33,14 @@ def test_resolve_target_cli_distinguishes_omitted_level_from_provider_default(
     def load_registry(path: str) -> SimpleNamespace:
         return SimpleNamespace(models={"thinking-fixture": row}, groups={}, doc={})
 
-    def probe_egress(url: str) -> bool:
-        return True
+    def admitted() -> tuple[bool, str, list[str]]:
+        return True, "https://router.example:8443", []
 
     monkeypatch.setattr(model_registry, "load_registry", load_registry)
-    monkeypatch.setattr(router, "_probe_egress_proxy", probe_egress)
+    monkeypatch.setattr(router, "_litellm_edge_admission", admitted)
     monkeypatch.setattr(sys, "argv", ["krepis.router", "resolve-target",
-                                     "thinking-fixture", "--exec-context", "ec2", *arguments])
+                                     "thinking-fixture", "--exec-context", "ec2", "--wire", "openai",
+                                     *arguments])
     router._cli()  # pyright: ignore[reportPrivateUsage] - exercise the actual module entry point
     answer = json.loads(capsys.readouterr().out)
     assert answer["thinking"] == {"level": level, "params": params}

@@ -162,7 +162,7 @@ def declared(registry: Registry, context: str) -> list[tuple[str, str]]:
     """Every ``(capability, model)`` the registry declares of a model the router serves from here."""
     out: list[tuple[str, str]] = []
     for mid, row in registry.live_models.items():
-        if (row.get("chaos_probe") is True or row.get("native_egress") is True or entry_transport(row) != "api"
+        if (row.get("chaos_probe") is True or entry_transport(row) != "api"
                 or not entry_reachable_from(row, context)):
             continue
         params = cast("Mapping[str, object]", row.get("params") or {})

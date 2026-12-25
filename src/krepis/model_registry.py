@@ -392,7 +392,6 @@ class Registry:
             for mid, entry in self.models.items()
             if entry.get("status") not in EXCLUDED_STATUSES
             and entry_transport(entry) == transport
-            and entry.get("native_egress") is not True
         }
 
     def live_group_ids(
@@ -453,9 +452,6 @@ class Registry:
                 continue
             if entry_transport(entry) != transport:
                 yield mid, f"execution transport is {entry_transport(entry)!r}, requested {transport!r}"
-                continue
-            if entry.get("native_egress") is True:
-                yield mid, "native egress requires explicit named resolution"
                 continue
             status = entry.get("status")
             if status in EXCLUDED_STATUSES:
@@ -645,7 +641,6 @@ class ModelRow(Strict):
     params: RequestParams
     capabilities: Capabilities
     execution_transport: Optional[Literal["api"]] = None
-    native_egress: Optional[bool] = None
     chaos_probe: Optional[bool] = None
     api_key_env: Optional[Name] = None
     api_base: Optional[Url] = None

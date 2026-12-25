@@ -744,22 +744,6 @@ class TestCLI:
 # are a deployment fact and survive, so they are pinned here against it.
 
 class TestEndpointEnvOverrides:
-    def test_egress_proxy_env_override_wins(self):
-        """KREPIS_DEEPSEEK_EGRESS_URL overrides the declared endpoint."""
-        entry = {"route": "egress_proxy", "provider": "deepseek", "id": "test-ds",
-                 "endpoints": {"anthropic": "http://127.0.0.1:8971"}}
-        with mock.patch.dict(os.environ, {"KREPIS_DEEPSEEK_EGRESS_URL": "http://127.0.0.1:9999"}):
-            result = _router._entry_endpoint(entry, "anthropic")
-        assert result == "http://127.0.0.1:9999"
-
-    def test_egress_proxy_env_override_empty_string_ignored(self):
-        """An empty override is treated as unset — the declared endpoint wins."""
-        entry = {"route": "egress_proxy", "provider": "deepseek", "id": "test-ds",
-                 "endpoints": {"anthropic": "http://127.0.0.1:8971"}}
-        with mock.patch.dict(os.environ, {"KREPIS_DEEPSEEK_EGRESS_URL": ""}):
-            result = _router._entry_endpoint(entry, "anthropic")
-        assert result == "http://127.0.0.1:8971"
-
     def test_openrouter_env_override_catchall_any_provider(self):
         """KREPIS_OPENROUTER_API_URL applies to any provider on the openrouter route."""
         entry = {"route": "openrouter", "provider": "unknown", "id": "test-or2",

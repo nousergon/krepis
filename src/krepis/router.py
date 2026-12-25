@@ -184,10 +184,9 @@ LITELLM_PROXY_URL_ENV = "KREPIS_LITELLM_PROXY_URL"
 # resolution time from (env var → default constant), so a box-level bootstrap
 # can export the override alongside its --port without krepis needing a config
 # file or code change.
-_ENV_OVERRIDE_MAP: dict[tuple[str, str | None], str] = {
-    ("egress_proxy", "deepseek"): "KREPIS_DEEPSEEK_EGRESS_URL",
-    ("openrouter", None):         "KREPIS_OPENROUTER_API_URL",
-    ("litellm_proxy", None):      LITELLM_PROXY_URL_ENV,
+_ENV_OVERRIDE_MAP: dict[str, str] = {
+    "openrouter": "KREPIS_OPENROUTER_API_URL",
+    "litellm_proxy": LITELLM_PROXY_URL_ENV,
 }
 
 # ── Execution context ────────────────────────────────────────────────────
@@ -319,7 +318,7 @@ def _entry_reachable_from(entry: RegistryMapping, exec_context: str) -> bool:
     return _mr.entry_reachable_from(entry, exec_context)
 
 
-def _entry_endpoint(entry: dict, wire: str) -> str:
+def _entry_endpoint(entry: RegistryMapping, wire: str) -> str:
     """Return *entry*'s declared base URL for the *wire* format.
 
     The registry owns endpoints, so this reads them rather than deciding them:
@@ -340,12 +339,11 @@ def _entry_endpoint(entry: dict, wire: str) -> str:
     provider = entry.get("provider", "")
 
     # 1. Env override — deployment fact, wins over the declared default.
-    for key in ((route, provider), (route, None)):
-        env_var = _ENV_OVERRIDE_MAP.get(key)
-        if env_var:
-            override = os.environ.get(env_var)
-            if override:
-                return override
+    env_var = _ENV_OVERRIDE_MAP.get(route)
+    if env_var:
+        override = os.environ.get(env_var)
+        if override:
+            return override
 
     # 2. Declared per-wire endpoint.
     endpoints = entry.get("endpoints")
@@ -1662,15 +1660,6 @@ def _resolve_group_json(
             })
             continue
 
-        # The same exclusion `live_group_ids` makes.
-        if entry.get("native_egress") is True:
-            skips.append({
-                "registry_id": mid,
-                "provider": entry.get("provider", ""),
-                "reason": "native egress requires explicit named resolution",
-            })
-            continue
-
         # A deprecated or unavailable entry MUST NOT be reachable at runtime:
         # not in a group and not callable by name. Without this filter a dead
         # entry ahead of a live one in the chain would be handed to the caller
@@ -2521,8 +2510,6 @@ def _resolve_model_json(
         )
 
     _mr.require_api_entry(entry)
-    if entry.get("native_egress") is True:
-        raise ValueError("native-only entry requires resolve_native_egress_spec; no general edge deployment")
     status = entry.get("status")
     if status in _mr.EXCLUDED_STATUSES:
         # The derivation layer filters these out of the proxy config, so the
@@ -2645,87 +2632,6 @@ def resolve_model_structured(
     )
 
 
-def _native_egress_route(model_id: str, *, exec_context: str) -> tuple[RegistryMapping, dict[str, object]]:
-    """Return ``(entry, route)`` for an explicitly opted-in native egress entry.
-
-    Only entries declaring ``native_egress: true`` are addressable, and no
-    alternative route is tried. An ``anthropic`` entry answers on the Messages
-    wire; any other provider answers on the OpenAI chat wire. Either way the
-    endpoint must be a bare loopback custodial proxy that answers its health
-    probe, and a chat-wire entry must name its ``upstream_host``, which the
-    proxy routes on.
-    """
-    from . import model_registry as mr
-    from urllib.parse import urlsplit
-
-    path = _find_registry()
-    if not path:
-        raise FileNotFoundError("model registry is required")
-    registry = mr.load_registry(path)
-    entry: RegistryMapping | None = registry.models.get(model_id)
-    if not entry or entry.get("native_egress") is not True:
-        raise ValueError("registry entry does not authorize native egress")
-    mr.require_api_entry(entry)
-    provider = entry.get("provider")
-    if (entry.get("status") != "active" or entry.get("route") != "egress_proxy"
-            or not isinstance(provider, str) or not provider
-            or exec_context not in entry.get("reachable_from", [])):
-        raise ValueError("native egress route is not admissible here")
-    wire = "anthropic" if provider == "anthropic" else WIRE_OPENAI
-    upstream_host = entry.get("upstream_host", "api.anthropic.com" if wire == "anthropic" else None)
-    if (not isinstance(upstream_host, str) or not upstream_host
-            or any(c.isspace() or c in "/:@" for c in upstream_host)):
-        raise ValueError("native egress entry names no upstream host")
-    endpoint = _entry_endpoint(entry, wire)
-    address = urlsplit(endpoint)
-    if (address.scheme != "http" or address.hostname != "127.0.0.1" or not address.port
-            or address.username or address.password or address.query or address.fragment
-            or address.path not in ("", "/")):
-        raise ValueError("native egress requires an explicit loopback custodial proxy")
-    if not _probe_egress_proxy(endpoint):
-        raise RuntimeError("native egress proxy unavailable; no fallback")
-    declared = _declared_thinking(entry, model_id)
-    return entry, {"registry_id": model_id, "route": "egress_proxy", "provider": provider,
-                   "api_base_url": endpoint, "deployment_id": entry["model"], "wire": wire,
-                   "upstream_host": upstream_host,
-                   "thinking_levels": declared.as_dict() if declared else _th.UNKNOWN,
-                   "cache_pricing": {k: entry[k] for k in mr.ROW_PRICE_KEYS if k in entry}}
-
-
-def resolve_native_egress_spec(model_id: str, *, exec_context: str) -> tuple[ModelSpec, dict[str, object]]:
-    """Resolve an explicitly opted-in native route through DLP egress.
-
-    This is not an edge-failure fallback; see :func:`_native_egress_route`. An
-    ``anthropic`` entry gets a Messages spec. A chat-wire entry gets an OpenAI
-    chat spec whose :attr:`~krepis.llm_config.ModelSpec.upstream_host` makes
-    :class:`krepis.llm.LLMClient` send the ``X-Upstream-Host`` header the
-    multi-tenant proxy routes on, so every native egress model is callable
-    through the one client, never through a caller's own HTTP transport.
-    """
-    from . import model_registry as mr
-    from .llm_config import ModelSpec
-
-    entry, route = _native_egress_route(model_id, exec_context=exec_context)
-    params: RegistryMapping = entry.get("params") or {}
-    thinking_levels = cast("dict[str, object] | str", route["thinking_levels"])
-    if route["wire"] == "anthropic":
-        spec = ModelSpec(provider="anthropic", model=str(entry["model"]), base_url=str(route["api_base_url"]),
-                         api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
-                         max_tokens=int(params.get("max_tokens", 4096)),
-                         registry_id=model_id, supports_prompt_caching=False,
-                         supports_streaming=mr.entry_declares_capability(entry, "streaming"),
-                         thinking_levels=thinking_levels, upstream_host=str(route["upstream_host"]))
-    else:
-        spec = ModelSpec(provider=str(route["provider"]), model=str(entry["model"]),
-                         base_url=str(route["api_base_url"]), api_key_env=mr.EGRESS_PLACEHOLDER_ENV,
-                         max_tokens=int(params.get("max_tokens", 4096)),
-                         structured_outputs=bool(params.get("structured_outputs", False)),
-                         registry_id=model_id, supports_prompt_caching=False,
-                         supports_streaming=mr.entry_declares_capability(entry, "streaming"),
-                         thinking_levels=thinking_levels, upstream_host=str(route["upstream_host"]))
-    return spec, route
-
-
 def resolve_agent_structured(name: str) -> dict[str, object]:
     """Resolve an agent CLI by registry id or agent group.
 
@@ -2809,10 +2715,8 @@ def resolve_target(
     one hop, and the answer carries ``"plan"``. Then: ``{"kind": "agent",
     ...}`` from :func:`resolve_agent_structured` for an agent id or group;
     otherwise ``{"kind": "api", ...}`` wrapping :func:`resolve_group_structured`
-    (a group), :func:`_native_egress_route`'s answer (an opted-in native
-    egress model: a direct credit route, or a chat-wire provider), or
-    :func:`resolve_model_structured` (any other model id). Names are disjoint
-    (enforced on load), so the order is not a preference.
+    (a group) or :func:`resolve_model_structured` (a model id). Names are
+    disjoint (enforced on load), so the order is not a preference.
 
     *thinking* chooses one of a model's declared levels; every ``api`` answer
     carries ``thinking: {"level", "params"}``, the request-body fields to send
@@ -2841,9 +2745,6 @@ def resolve_target(
     elif name in registry.groups:
         info = cast("dict[str, object]", resolve_group_structured(name, exec_context=exec_context, wire=wire))
         answer = {"kind": "api", **_choose_thinking(dict(info), thinking, name=name)}
-    elif registry.models.get(name, {}).get("native_egress") is True:
-        _entry, route = _native_egress_route(name, exec_context=_resolve_exec_context(exec_context))
-        answer = {"kind": "api", **_choose_thinking(dict(route), thinking, name=name)}
     else:
         info = cast("dict[str, object]", resolve_model_structured(
             name, exec_context=exec_context, wire=wire, thinking=thinking))
@@ -2856,8 +2757,8 @@ def resolve_target(
 def list_plans() -> dict[str, dict[str, str]]:
     """Every paid plan with its target and kind, read from the registry only.
 
-    No probe and no resolution: this is the static listing (the edge, the
-    egress proxy and subscription quota are checked when a plan is resolved).
+    No probe and no resolution: this is the static listing (the edge and
+    subscription quota are checked when a plan is resolved).
     """
     from . import model_registry as _mr
 
@@ -2990,65 +2891,6 @@ def _resolve_shell_env(argv: list[str]) -> None:
         print(f"{key}={value}")
 
 
-def _messages_cli(argv: list[str], stdin: str) -> int:
-    """``messages <plan> [--exec-context C] [--reserve-microusd N] [--timeout S] [--check]``.
-
-    ``--check`` sends nothing: it answers ``{"open": true}`` when the credit route is open above
-    the reserve, and refuses (exit 3) otherwise.
-
-    Reads ``{"messages", "max_tokens", "system"?, "tools"?, "tool_choice"?, "user_id"?,
-    "trace_id"?}`` on stdin and prints :func:`krepis.credit_messages.send`'s answer. A certain
-    refusal prints ``{"refused": <fixed reason>}`` and exits 3; a malformed request exits 2.
-    """
-    from . import credit_messages as cm
-
-    if not argv or argv[0].startswith("--"):
-        print("Usage: python3 -m krepis.router messages <plan> [--exec-context <ctx>] "
-              "[--reserve-microusd <n>] [--timeout <s>] < request.json", file=sys.stderr)
-        return 2
-    options = {"--exec-context": None, "--reserve-microusd": "0", "--timeout": "600"}
-    for i, arg in enumerate(argv[1:], start=1):
-        if arg in options and i + 1 < len(argv):
-            options[arg] = argv[i + 1]
-    try:
-        if "--check" in argv:
-            route = resolve_target(argv[0], exec_context=options["--exec-context"], wire="anthropic")
-            cm.check(route, reserve_microusd=int(str(options["--reserve-microusd"])),
-                     timeout=float(str(options["--timeout"])))
-            print(json.dumps({"open": True}))
-            return 0
-        parsed: object = json.loads(stdin)
-        if not isinstance(parsed, dict):
-            raise ValueError("request must be a JSON object")
-        request = cast("dict[str, object]", parsed)
-        messages, max_tokens = request["messages"], request["max_tokens"]
-        system, tools, choice = request.get("system"), request.get("tools"), request.get("tool_choice")
-        user_id, trace_id = request.get("user_id"), request.get("trace_id")
-        if (not isinstance(messages, list) or type(max_tokens) is not int
-                or not all(v is None or isinstance(v, str) for v in (system, user_id, trace_id))
-                or not (tools is None or isinstance(tools, list)) or not (choice is None or isinstance(choice, dict))):
-            raise ValueError("malformed messages request")
-        route = resolve_target(argv[0], exec_context=options["--exec-context"], wire="anthropic")
-        try:
-            body = cm.build_request(route, cast("list[object]", messages), max_tokens=max_tokens,
-                                    system=cast("str | None", system), tools=cast("list[object] | None", tools),
-                                    tool_choice=cast("dict[str, object] | None", choice),
-                                    user_id=cast("str | None", user_id))
-        except ValueError:
-            # Certain and nothing sent: a request that is not a conversation ending in a user turn.
-            raise cm.CreditRefusal(f"request is not a user-ending conversation; {cm.NOTHING_SENT}") from None
-        answer = cm.send(route, body, reserve_microusd=int(str(options["--reserve-microusd"])),
-                         timeout=float(str(options["--timeout"])), trace_id=cast("str | None", trace_id))
-    except cm.CreditRefusal as exc:
-        print(json.dumps({"refused": exc.reason}))
-        return 3
-    except (KeyError, TypeError, ValueError) as exc:
-        print(f"krepis.router messages: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps(answer))
-    return 0
-
-
 def _agent_command_cli(argv: list[str]) -> int:
     """Print a resolved agent command with the caller's flags."""
     from argparse import ArgumentParser
@@ -3077,7 +2919,6 @@ def _cli() -> None:
         print("  resolve-shell-env <group> — print KEY=value lines for `eval` (shell consumers)", file=sys.stderr)
         print("  resolve-target <name>     — JSON for a plan, API model/group (kind api) or agent CLI (kind agent)", file=sys.stderr)
         print("  agent-command <name> [--flag F ...] — JSON for an agent's final argv and prompt channel", file=sys.stderr)
-        print("  messages <plan>           — one Messages call on a native credit route (request JSON on stdin)", file=sys.stderr)
         print("  plans                     — list paid plans and the registry name serving each", file=sys.stderr)
         print("  groups                    — list all model groups", file=sys.stderr)
         print("  models                    — list all models in the Router", file=sys.stderr)
@@ -3108,9 +2949,6 @@ def _cli() -> None:
                 target_thinking = sys.argv[i + 1]
         print(json.dumps(resolve_target(sys.argv[2], exec_context=target_context, wire=target_wire,
                                         thinking=target_thinking)))
-
-    elif cmd == "messages":
-        sys.exit(_messages_cli(sys.argv[2:], "" if "--check" in sys.argv else sys.stdin.read()))
 
     elif cmd == "plans":
         print(json.dumps(list_plans(), indent=2, sort_keys=True))

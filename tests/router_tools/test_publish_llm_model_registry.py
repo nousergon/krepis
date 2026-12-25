@@ -196,8 +196,8 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
     "unknown status": (edited("status: deprecated", "status: LEAKED"), "models.<key>.status: literal_error"),
     "misspelled reachable_from, which readers take as everywhere": (
         edited("deprecated\n    reachable_from", "deprecated\n    reachable_form"), "models.<key>.reachable_from: missing"),
-    "native_egress as text, which readers take as false": (
-        with_row('{<<: *row, id: extra, native_egress: "true"}'), "native_egress: bool_type"),
+    "native_egress, which marked a row for the old proxy and which no reader knows now": (
+        with_extra("native_egress: true"), "models.<key>.<key>: extra_forbidden"),
     "endpoint left empty, which the resolver takes as past the proxy": (
         with_row('{<<: *row, id: extra, endpoints: {openai: ""}}'), "expected an absolute http or https URL"),
     "wire without an address, which readers go by": (
