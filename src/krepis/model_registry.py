@@ -724,7 +724,7 @@ class ProviderBilling(Strict):
 
 
 class NativeMetadata(Strict):
-    """The released wire contract, ``native_entry_schema.json``."""
+    """The `native` part of a registry entry."""
 
     schema_version: SchemaVersion
     adapter_id: Name
