@@ -55,7 +55,6 @@ __all__ = [
     "CAPTURE_FULL",
     "CAPTURE_HASH_ONLY",
     "SOURCE_KINDS",
-    "CITATION_INSTRUCTION",
     "TraceBlob",
     "TraceContext",
     "SourceBlock",
@@ -99,13 +98,6 @@ _CAPTURE_MODES = frozenset({CAPTURE_FULL, CAPTURE_HASH_ONLY})
 #: Allowed kinds of a source. Closed, so that readers can join on it.
 SOURCE_KINDS = frozenset(
     {"rag_chunk", "web", "s3_object", "artifact", "metric", "doc"}
-)
-
-#: Text that a caller can add to its prompt, so that the model cites sources in the
-#: form that :func:`cited_cids` parses. It is never added automatically.
-CITATION_INSTRUCTION = (
-    "When a statement relies on a source, cite it inline by its cid in "
-    "square brackets, for example [c1] or [c1, c3]."
 )
 
 #: The normalized message list is ``[system, user]``; sources are always in the user

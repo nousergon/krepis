@@ -442,13 +442,6 @@ class TestDefaultSink:
         assert "flush on handler exit failed" in caplog.text
 
 
-def test_the_sink_declares_its_s3_surface_as_the_variable():
-    from krepis import s3_surface
-
-    assert {e.kind for e in ts.S3_SURFACE} == {s3_surface.KIND_ENV}
-    assert ts.S3_SURFACE[0].variable == ts.PREFIX_ENV_VAR
-
-
 def test_an_untyped_client_error_is_not_mistaken_for_a_precondition():
     assert not ts._is_precondition_failed(RuntimeError("x"))
     assert ts._is_precondition_failed(_ClientError("412"))

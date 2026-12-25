@@ -20,9 +20,8 @@ from .codex_adapter import USAGE_LIMIT_MARKERS as CODEX_USAGE_LIMIT_MARKERS
 from .codex_adapter import WINDOW_MARKERS as CODEX_WINDOW_MARKERS
 from .codex_adapter import CodexAdapter, CodexSpec, ServedEvidence
 from .codex_receipts import CodexReceiptDecoder
-from .content_dispatch import ContentResult
 from .sse_receipts import SseReceiptDecoder
-from .workload_admission import ContentCandidate, ContentRequest
+from .workload_admission import ContentCandidate, ContentRequest, ContentResult
 
 NativeSpec = Union[CodexSpec, ClaudeSpec]
 _Spec = TypeVar("_Spec", CodexSpec, ClaudeSpec)

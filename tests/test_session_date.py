@@ -1,4 +1,4 @@
-"""session_date / assert_within_session — the event-time (trade-date) axis.
+"""session_date — the event-time (trade-date) axis.
 
 During a live session the event axis (``session_date``) and the knowledge axis
 (``last_closed_trading_day``) differ by exactly one session. Conflating them
@@ -13,7 +13,6 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from krepis.dates import (
-    assert_within_session,
     last_closed_trading_day,
     previous_trading_day,
     session_date,
@@ -113,24 +112,3 @@ class TestAxisComplement:
         # moment they agree.
         ts = datetime(2026, 6, 29, 16, 0, tzinfo=ET)
         assert session_date(ts) == last_closed_trading_day(ts)
-
-
-class TestAssertWithinSession:
-    def test_matching_label_passes(self):
-        fill = datetime(2026, 7, 2, 14, 0, tzinfo=ET)
-        assert_within_session(fill, date(2026, 7, 2))
-        assert_within_session(fill, "2026-07-02")  # str label accepted
-
-    def test_incident_mislabel_raises(self):
-        # A point timestamped in the physical July-2 session, labeled
-        # 2026-07-01.
-        point = datetime(2026, 7, 2, 13, 31, tzinfo=timezone.utc)
-        with pytest.raises(ValueError, match="mis-keyed"):
-            assert_within_session(point, "2026-07-01")
-
-    def test_postclose_write_labeled_same_day_raises(self):
-        # A 4:10 PM write labeled with the just-closed session is a
-        # mis-key under the close-partition definition.
-        ts = datetime(2026, 6, 29, 16, 10, tzinfo=ET)
-        with pytest.raises(ValueError, match="mis-keyed"):
-            assert_within_session(ts, date(2026, 6, 29))

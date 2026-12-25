@@ -107,47 +107,6 @@ class MetricRecord(BaseModel):
         return self
 
 
-def derive_trend_decoration(
-    values: list[float] | None,
-    *,
-    higher_is_better: bool = True,
-) -> TrendDecorationLiteral:
-    """Return the trend glyph for the last four values.
-
-    ``↑↑`` when all three steps improve, ``↑`` when the last two do, ``↓`` and
-    ``↓↓`` likewise for a decline, else ``→``. ``higher_is_better`` says which
-    direction is an improvement.
-    """
-    if not values or len(values) < 2:
-        return "→"
-    window = values[-4:]
-    steps = [b - a for a, b in zip(window, window[1:])]
-    if not higher_is_better:
-        steps = [-s for s in steps]
-
-    eps = 1e-12
-    ups = sum(1 for s in steps if s > eps)
-    downs = sum(1 for s in steps if s < -eps)
-    recent2 = steps[-2:]
-
-    if len(steps) >= 3 and ups == len(steps):
-        return "↑↑"
-    if len(steps) >= 3 and downs == len(steps):
-        return "↓↓"
-    if sum(1 for s in recent2 if s > eps) == len(recent2) and ups >= downs:
-        return "↑"
-    if sum(1 for s in recent2 if s < -eps) == len(recent2) and downs >= ups:
-        return "↓"
-    return "→"
-
-
-def derive_letter(status: StatusLiteral) -> str:
-    """Return the summary letter of a status. For display only."""
-    if status.startswith(_NA_PREFIX):
-        return "N/A"
-    return {"GREEN": "A", "WATCH": "C", "RED": "F"}[status]
-
-
 def derive_status(
     *,
     value: float | None,

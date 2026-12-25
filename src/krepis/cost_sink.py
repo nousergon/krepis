@@ -55,7 +55,6 @@ import uuid
 from collections.abc import Callable
 from typing import Optional
 
-from krepis import s3_surface
 from krepis._process_default import ProcessDefault
 from krepis._s3_sink import (
     DEFAULT_FLUSH_THRESHOLD,
@@ -89,13 +88,6 @@ __all__ = [
 #: Both must be set; either alone is a misconfiguration and raises.
 BUCKET_ENV_VAR = "KREPIS_COST_SINK_BUCKET"
 PREFIX_ENV_VAR = "KREPIS_COST_SINK_PREFIX"
-
-#: Declared S3 surface (``krepis.s3_surface``): the VARIABLE, not a prefix, because where records go is the
-#: consumer's deploy configuration. An unset variable resolves to nothing, as the sink then writes nowhere.
-S3_SURFACE = (
-    s3_surface.from_env_var(PREFIX_ENV_VAR, s3_surface.MODE_READWRITE),
-)
-
 
 class CostSinkConfigError(ValueError):
     """The default cost-sink environment is half-configured."""

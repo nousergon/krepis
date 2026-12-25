@@ -86,7 +86,7 @@ class BufferedS3Sink(ABC):
 
     @abstractmethod
     def _put(self, key: str, body: bytes) -> None:
-        """Send one object. It stands in the sink's own module, beside the ``S3_SURFACE`` that declares the write."""
+        """Send one object. It stands in the sink's own module."""
 
     def _put_done(self, key: str) -> None:
         """Called with the lock held after a group was written."""

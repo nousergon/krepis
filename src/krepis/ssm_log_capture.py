@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import IO, Final, Optional, Protocol, cast
 
 from . import resource_kill
-from krepis import rss_budget, s3_surface
+from krepis import rss_budget
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +58,6 @@ class _S3Uploader(Protocol):
 
 DEFAULT_BUCKET: Final[str] = "alpha-engine-research"
 S3_PREFIX: Final[str] = "_ssm_logs"
-
-#: Declared S3 surface (``krepis.s3_surface``).
-S3_SURFACE = (s3_surface.literal("_ssm_logs", s3_surface.MODE_READWRITE),)
 
 # Env var for the correlation id when ``--correlation-id`` is not passed.
 CORRELATION_ID_ENV_VAR: Final[str] = "RUN_TOKEN"

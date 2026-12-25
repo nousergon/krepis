@@ -61,13 +61,6 @@ class WebSearchTool(TypedDict):
     max_uses: int
 
 
-class BatchRequest(TypedDict):
-    """One entry of ``client.messages.batches.create(requests=[...])``."""
-
-    custom_id: str
-    params: dict[str, object]
-
-
 def _iter_items(value: object) -> Iterable[object]:
     """``value`` as an iterable of objects; any other value raises the ``TypeError`` that iterating it raises."""
     if not isinstance(value, Iterable):
@@ -213,46 +206,3 @@ def build_messages_payload(
 
     validate_payload(payload)
     return payload
-
-
-def build_batches_request_params(
-    *,
-    custom_id: str,
-    model: str,
-    max_tokens: int,
-    user_content: str,
-    tools: Sequence[Mapping[str, object]] | None = None,
-    tool_choice: Mapping[str, object] | None = None,
-    system_prompt: str | None = None,
-    cache_system: bool = False,
-    extra: Mapping[str, object] | None = None,
-) -> BatchRequest:
-    """Return one entry for ``client.messages.batches.create(requests=[...])``.
-
-    The result is ``{"custom_id": ..., "params": ...}``. ``custom_id`` must be
-    unique within the batch. Without ``system_prompt`` there is no system block,
-    and ``cache_system`` then has no effect. ``extra`` is merged in last and can
-    replace any field.
-
-    Raises :exc:`PayloadInvariantError` on a shape that the API always rejects.
-    """
-    messages: list[UserMessage] = [{"role": "user", "content": user_content}]
-    params: dict[str, object] = {
-        "model": model,
-        "max_tokens": max_tokens,
-        "messages": messages,
-    }
-    if system_prompt is not None:
-        system_block: TextBlock = {"type": "text", "text": system_prompt}
-        if cache_system:
-            system_block["cache_control"] = {"type": "ephemeral"}
-        params["system"] = [system_block]
-    if tools:
-        params["tools"] = list(tools)
-    if tool_choice is not None:
-        params["tool_choice"] = tool_choice
-    if extra:
-        params.update(extra)
-
-    validate_payload(params)
-    return {"custom_id": custom_id, "params": params}

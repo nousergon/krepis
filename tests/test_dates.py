@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from krepis.dates import DualDate, now_dual, session_for_timestamp
+from krepis.dates import DualDate, now_dual
 
 
 _NYSE = ZoneInfo("America/New_York")
@@ -110,60 +110,6 @@ class TestNowDualInputHandling:
         dd = now_dual()
         with pytest.raises(FrozenInstanceError):
             dd.calendar_date = "2099-01-01"  # type: ignore
-
-
-class TestSessionForTimestamp:
-    """session_for_timestamp() backfill helper."""
-
-    def test_returns_iso_date_string(self):
-        ts = datetime(2026, 4, 27, 17, 0, tzinfo=_NYSE)
-        result = session_for_timestamp(ts)
-        assert result == "2026-04-27"
-        assert len(result) == 10
-        assert result.count("-") == 2
-
-    def test_pre_open_timestamp_walks_back(self):
-        # Mon 9 AM ET pre-open → prior Friday.
-        ts = datetime(2026, 4, 27, 9, 0, tzinfo=_NYSE)
-        assert session_for_timestamp(ts) == "2026-04-24"
-
-    def test_post_close_timestamp_returns_today(self):
-        ts = datetime(2026, 4, 27, 17, 0, tzinfo=_NYSE)
-        assert session_for_timestamp(ts) == "2026-04-27"
-
-    def test_naive_assumed_utc(self):
-        naive = datetime(2026, 4, 25, 12, 0)
-        aware = datetime(2026, 4, 25, 12, 0, tzinfo=timezone.utc)
-        assert session_for_timestamp(naive) == session_for_timestamp(aware)
-
-    def test_mlk_holiday_walks_back(self):
-        ts = datetime(2026, 1, 19, 12, 0, tzinfo=_NYSE)
-        assert session_for_timestamp(ts) == "2026-01-16"
-
-    def test_good_friday_walks_back_to_thursday(self):
-        ts = datetime(2026, 4, 3, 12, 0, tzinfo=_NYSE)
-        assert session_for_timestamp(ts) == "2026-04-02"
-
-    def test_weekend_walks_back(self):
-        ts = datetime(2026, 4, 26, 14, 0, tzinfo=timezone.utc)  # Sun
-        assert session_for_timestamp(ts) == "2026-04-24"  # Fri
-
-
-class TestNowDualMatchesSessionForTimestamp:
-    """The two helpers should agree on trading_day for any given moment —
-    they both wrap last_closed_trading_day. Drift between them would be a bug."""
-
-    def test_agreement_on_pre_open_monday(self):
-        ts = datetime(2026, 4, 27, 9, 15, tzinfo=_NYSE)
-        assert now_dual(now=ts).trading_day == session_for_timestamp(ts)
-
-    def test_agreement_on_post_close_monday(self):
-        ts = datetime(2026, 4, 27, 17, 0, tzinfo=_NYSE)
-        assert now_dual(now=ts).trading_day == session_for_timestamp(ts)
-
-    def test_agreement_on_mlk_holiday(self):
-        ts = datetime(2026, 1, 19, 12, 0, tzinfo=_NYSE)
-        assert now_dual(now=ts).trading_day == session_for_timestamp(ts)
 
 
 # ── Freshness helpers (trading-day-aware) ────────────────────────────────────

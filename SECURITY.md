@@ -17,7 +17,7 @@ krepis is a library of general-purpose Python primitives installed via `pip`. Th
 - **SSM misconfiguration**: parameter paths that leak across regions, missing KMS encryption, confused-deputy risks in the SSM dispatcher.
 - **Injection**: command injection in the SSM dispatcher or alerts CLI, template injection in Telegram/SNS/email formatting.
 - **Dependency supply chain**: vulnerabilities in pinned or declared dependencies that krepis exposes through its public API.
-- **SSRF**: any transport (`http_retry`, `anthropic`, `openai`, `webpush`, `email_sender`) that can be tricked into contacting an attacker-controlled host.
+- **SSRF**: any transport (`http_retry`, `anthropic`, `openai`, `email_sender`) that can be tricked into contacting an attacker-controlled host.
 
 The following are **out of scope**:
 

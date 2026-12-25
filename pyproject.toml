@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "krepis"
 dynamic = ["version"]  # from the Git tag, see .github/workflows/publish.yml
-description = "krepis (Greek κρηπίς — the foundation a structure stands on): general-purpose Python primitives for production data and LLM pipelines on AWS — logging, SSM secrets, Telegram/SNS/Web Push alerts, bounded-backoff HTTP retry, S3 writer locks, the Anthropic payload chokepoint, LLM cost telemetry, trading-calendar/date helpers, and EC2-spot/SSM resilience."
+description = "krepis (Greek κρηπίς — the foundation a structure stands on): general-purpose Python primitives for production data and LLM pipelines on AWS — logging, SSM secrets, Telegram/SNS alerts, bounded-backoff HTTP retry, S3 writer locks, the Anthropic payload chokepoint, LLM cost telemetry, trading-calendar/date helpers, and EC2-spot/SSM resilience."
 readme = "README.md"
 # The fleet runs 3.12. The trading host is the one that still runs 3.11; when it moves, this becomes >=3.12.
 requires-python = ">=3.11"
@@ -86,10 +86,6 @@ flow_doctor = ["flow-doctor>=0.16.0"]
 # the version uv.lock already resolves, so krepis's own CI has run on it.
 anthropic = ["anthropic==0.112.0"]
 openai = ["openai==3.51.0"]
-# krepis.webpush's send_push() transport. Lazy-imported at call time (same
-# shape as anthropic/openai above) - a consumer installs krepis[webpush]
-# only if it actually sends Web Push notifications.
-webpush = ["pywebpush>=1.14"]
 router-tools = ["psutil>=6", "nousergon-lib>=0.124.150"]
 # Runtime dependencies for the systemd agent-slot host, `krepis.llm_usage` and `krepis.router_calls`. The deployment
 # file's `deploy` section is nousergon_lib.host_deploy's, and [github_app] provides the deploy's

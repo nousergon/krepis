@@ -63,7 +63,6 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, cast
 
-from krepis import s3_surface
 from krepis._process_default import ProcessDefault
 from krepis._s3_sink import (
     DEFAULT_FLUSH_THRESHOLD,
@@ -106,12 +105,6 @@ STATUS_ENV_VAR = "KREPIS_TRACE_SINK_STATUS_NAME"
 STATUS_SCHEMA_VERSION = "krepis.trace_sink_status.v1"
 #: Bound on the recorded error text, so a verbose exception cannot bloat it.
 _MAX_ERROR_CHARS = 500
-
-#: Declared S3 surface (``krepis.s3_surface``): the VARIABLE, not a prefix,
-#: because where traces go is the consumer's deploy configuration.
-S3_SURFACE = (
-    s3_surface.from_env_var(PREFIX_ENV_VAR, s3_surface.MODE_READWRITE),
-)
 
 #: Flush pending blobs once they hold this many uncompressed bytes, so a run
 #: of large prompts does not hold hundreds of megabytes waiting for rows.

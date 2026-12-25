@@ -50,30 +50,6 @@ jobs:
       - name: Agent slot publication check
         run: python3 scripts/check_publication.py
 
-      # tests/test_spot_bootstrap.py parity-checks the rendered bootstrap
-      # script against the two live Bash copies it replaces. Both sibling
-      # repos are public; sparse-checkout just the one file each into
-      # FLEET_DIR so the guard runs for real on CI instead of skipping
-      # forever (alpha-engine-config-I7619 — a bare `pytest.skip` on an
-      # absent sibling was a silent green on every CI run).
-      - name: Checkout sibling repos for spot_bootstrap parity (I7619)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-        with:
-          repository: nousergon/nousergon-data
-          sparse-checkout: |
-            infrastructure/_spot_common.sh
-          sparse-checkout-cone-mode: false
-          path: .fleet/nousergon-data
-
-      - name: Checkout sibling repos for spot_bootstrap parity (I7619, predictor)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-        with:
-          repository: nousergon/alpha-engine-predictor
-          sparse-checkout: |
-            infrastructure/_spot_common.sh
-          sparse-checkout-cone-mode: false
-          path: .fleet/alpha-engine-predictor
-
       # Every def test_*/class Test* under tests/ is actually collectible by
       # pytest (alpha-engine-config-I10005): tests/test_router.py carried four
       # def test_* for route_is_degraded, nested inside a helper AFTER its
@@ -228,7 +204,6 @@ jobs:
 
       - name: Run pytest
         env:
-          FLEET_DIR: ${{ github.workspace }}/.fleet
           KREPIS_TEST_DSN: postgresql://postgres:test@localhost:5432/postgres
           COVERAGE_CORE: sysmon  # Python 3.12's own line events: the same lines for a third less time
         run: python -m pytest -q -n auto ${{ github.event_name == 'pull_request' && '--impacted --impacted-base-branch=HEAD^1' || '--cov=krepis --cov-report=term-missing --cov-fail-under=90' }}

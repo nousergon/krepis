@@ -65,18 +65,8 @@ import time
 from dataclasses import dataclass
 from typing import Final, Mapping, TypedDict, cast
 
-from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
-
-#: IAM contract for consumers. This module reads the published tier registry
-#: under `overseer/` and reads/writes the consecutive-detection markers under
-#: `_alerts/`, both in :data:`REGISTRY_BUCKET`. A consumer whose role cannot
-#: read `overseer/` still alerts — it just routes everything to PAGE, loudly.
-S3_SURFACE = (
-    s3_surface.literal("overseer", mode=s3_surface.MODE_READ),
-    s3_surface.literal("_alerts"),
-)
 
 # ── The three tiers (the approved tiering matrix) ───────────────────────────
 #: Broken now; action cannot wait for the next console look. Email + Telegram

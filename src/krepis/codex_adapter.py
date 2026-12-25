@@ -9,7 +9,6 @@ are defense in depth, not host isolation. Re-qualify on any binary/model change.
 The CLI does not expose actual served-model identity in JSON events. Success
 therefore requires independent transport evidence matched to the request and
 adapter; the requested model is never reported as an observed served model.
-Wrap calls in content_dispatch to preserve no-replay semantics on all failures.
 """
 from dataclasses import dataclass
 import hashlib
@@ -22,9 +21,8 @@ import tempfile
 import time
 from typing import Callable, Optional, cast
 
-from .content_dispatch import ContentResult
 from .native_cli import ServedEvidence, admit, receipt, run_supervised, validate_worker
-from .workload_admission import ContentCandidate, ContentRequest
+from .workload_admission import ContentCandidate, ContentRequest, ContentResult
 
 _DISABLED_FEATURES = (
     "shell_tool", "apps", "plugins", "multi_agent", "view_image",

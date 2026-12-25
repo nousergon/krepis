@@ -27,7 +27,6 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Final, Optional, Protocol, SupportsIndex, SupportsInt, TypedDict, cast
 from krepis import rehearsal as rehearsal_ns
-from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
 
@@ -78,10 +77,6 @@ def _json_int(value: object) -> int:
 # ── Status row ───────────────────────────────────────────────────────────────
 CHECKS_PREFIX: Final[str] = "ops/checks"
 CHECK_ID_PREFIX: Final[str] = "ae-rss"
-
-#: Declared S3 surface (``krepis.s3_surface``). The previous row is read back for
-#: the trend, so the namespace is readwrite.
-S3_SURFACE = (s3_surface.literal("ops", s3_surface.MODE_READWRITE),)
 
 #: The only status values that readers of these rows accept.
 ENVELOPE_OK: Final[str] = "ok"

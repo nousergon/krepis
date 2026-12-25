@@ -465,24 +465,6 @@ def session_date(
     return nxt
 
 
-def assert_within_session(ts: datetime, session: date | str) -> None:
-    """Raise ``ValueError`` if ``ts`` does not belong to ``session``.
-
-    Call it before you write an event under a session key. ``session`` is a date
-    or an ISO string.
-    """
-    if isinstance(session, str):
-        session = date.fromisoformat(session)
-    actual = session_date(ts)
-    if actual != session:
-        raise ValueError(
-            f"Event timestamp {ts.isoformat()} belongs to session "
-            f"{actual.isoformat()}, not the labeled session "
-            f"{session.isoformat()} — refusing to write a mis-keyed "
-            f"session artifact."
-        )
-
-
 def last_closed_trading_day(now: datetime | None = None) -> date:
     """Return the newest NYSE trading day whose session has closed at ``now``.
 

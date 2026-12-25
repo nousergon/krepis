@@ -27,9 +27,8 @@ import time
 import uuid
 from typing import Callable, Optional, cast
 
-from .content_dispatch import ContentResult
 from .native_cli import ServedEvidence, admit, receipt, run_supervised, validate_worker
-from .workload_admission import ContentCandidate, ContentRequest
+from .workload_admission import ContentCandidate, ContentRequest, ContentResult
 
 #: Fixed texts the Claude CLI prints when the subscription's usage is exhausted.
 #: The subset that names the subscription's usage WINDOW explicitly (a seat limit that resets),

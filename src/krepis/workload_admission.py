@@ -1,19 +1,6 @@
-"""Opt-in admission for subscription-backed, content-only router execution.
-
-This is a pure in-process contract, not an authenticator or dispatcher. Existing
-router consumers are unchanged. The server must supply a trusted profile bound
-to its authenticated identity and candidate metadata from the shared registry.
-It must derive request size, classification and trigger from trusted intake,
-not accept caller claims that downgrade them. Call before *every* attempt,
-including fallbacks. Admission does not reserve quota, sandbox tools, authorize
-account access, or prove qualification: those remain dispatch prerequisites.
-"""
+"""The values that a native subscription runner takes and gives back: request, candidate and result."""
 from dataclasses import dataclass
-from typing import FrozenSet
-
-
-class AdmissionRefused(ValueError):
-    """A candidate or request does not satisfy the authenticated workload policy."""
+from typing import FrozenSet, cast
 
 
 def _text(value: object, field: str) -> None:
@@ -31,30 +18,6 @@ def _members(value: FrozenSet[str], field: str) -> None:
 def _number(value: int, field: str, minimum: int = 1) -> None:
     if type(value) is not int or not minimum <= value <= 2**63 - 1:
         raise ValueError("invalid " + field)
-
-
-@dataclass(frozen=True)
-class ContentProfile:
-    """Server-owned policy; revision must change whenever its contents change."""
-
-    consumer_id: str
-    revision: str
-    group: str
-    adapter_ids: FrozenSet[str]
-    processors: FrozenSet[str]
-    data_classes: FrozenSet[str]
-    triggers: FrozenSet[str]
-    max_input_bytes: int
-    max_output_bytes: int
-    timeout_seconds: int
-
-    def __post_init__(self) -> None:
-        for field in ("consumer_id", "revision", "group"):
-            _text(getattr(self, field), field)
-        for field in ("adapter_ids", "processors", "data_classes", "triggers"):
-            _members(getattr(self, field), field)
-        for field in ("max_input_bytes", "max_output_bytes", "timeout_seconds"):
-            _number(getattr(self, field), field)
 
 
 @dataclass(frozen=True)
@@ -112,33 +75,14 @@ class ContentCandidate:
         _members(self.processors, "processors")
 
 
-def admit_content(
-    profile: ContentProfile,
-    request: ContentRequest,
-    candidate: ContentCandidate,
-    *,
-    authenticated_consumer: str,
-) -> None:
-    """Refuse unsafe selection; does not select a model or perform any effects.
+@dataclass(frozen=True)
+class ContentResult:
+    text: str
+    served_model: str
+    trace_id: str
 
-    A successful check is not a reusable permit. Dispatch must recheck current
-    policy and deployment metadata after queueing and before each execution.
-    """
-    if authenticated_consumer != profile.consumer_id:
-        raise AdmissionRefused("consumer/profile mismatch")
-    if request.profile_revision != profile.revision:
-        raise AdmissionRefused("stale profile revision")
-    if request.group != profile.group or candidate.group != profile.group:
-        raise AdmissionRefused("group mismatch")
-    if request.data_class not in profile.data_classes or request.trigger not in profile.triggers:
-        raise AdmissionRefused("data class or trigger not permitted")
-    if (request.input_bytes > profile.max_input_bytes
-            or request.output_bytes > profile.max_output_bytes
-            or request.timeout_seconds > profile.timeout_seconds):
-        raise AdmissionRefused("request exceeds profile bounds")
-    if candidate.adapter_id not in profile.adapter_ids:
-        raise AdmissionRefused("adapter not permitted")
-    if not candidate.processors <= profile.processors:
-        raise AdmissionRefused("processor chain not permitted")
-    if candidate.execution_class != "content" or candidate.billing != "subscription":
-        raise AdmissionRefused("content-only subscription execution required")
+    def __post_init__(self) -> None:
+        if not isinstance(cast(object, self.text), str):
+            raise ValueError("invalid result text")
+        _text(self.served_model, "served model")
+        _text(self.trace_id, "trace identity")

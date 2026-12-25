@@ -186,7 +186,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, Protocol, cast
 
-from krepis import _dedup, alert_send, alert_tiers, fleet_events, s3_surface
+from krepis import _dedup, alert_send, alert_tiers, fleet_events
 from krepis.logging import redact_secrets
 from krepis.telegram import (
     BRIEF_MAX_CHARS,
@@ -701,20 +701,6 @@ DIGEST_RECORD_PREFIX: Final[str] = "alerts"
 DIGEST_RECORD_SCHEMA: Final[str] = "krepis.alert_digest_record.v1"
 #: The registry bucket role a digest record is written to (staging's own store).
 DIGEST_BUCKET_ROLE: Final[str] = "crucible"
-
-#: Declared S3 surface (``krepis.s3_surface``). The
-#: only S3 write here is the digest record, and it happens only in an
-#: environment whose registry says ``alert_routing: digest`` (staging), into
-#: THAT environment's own ``crucible`` bucket under ``alerts/``. The bucket is
-#: an environment fact, so no prod consumer's role is obliged to grant it; the
-#: staging stack's roles grant ``alerts/`` themselves.
-S3_SURFACE = (
-    s3_surface.caller_supplied(
-        "the digest record's bucket comes from the environment registry "
-        "(NE_ENV with alert_routing=digest, staging only); prod roles never write it"
-    ),
-)
-
 
 #: The delivery each registry-row ``send`` value means.
 _SEND_TIER: Final[dict[str, str]] = {

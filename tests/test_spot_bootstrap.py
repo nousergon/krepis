@@ -7,6 +7,8 @@ the image doesn't ship, or it interpolates a variable that was never exported.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from krepis.spot_bootstrap import (
@@ -238,86 +240,6 @@ def test_cli_render_deps_emits_the_deps_script(capsys):
     assert rc == 0
     assert "pip install" in out
     assert "cd /home/ec2-user/data" in out
-
-
-# ── Parity with the live Bash copies ─────────────────────────────────────
-#
-# The rendered script must do what the copies it replaces do. These tests
-# read the live files from sibling checkouts.
-#
-# In CI an absent sibling is a hard failure: a skip there would report success
-# while never once executing. Without `CI` it is a named skip. `FLEET_DIR`
-# names the directory with the checkouts instead of
-# `Path.home() / "Development"`.
-
-import os  # noqa: E402
-from pathlib import Path  # noqa: E402
-
-_FLEET = Path(os.environ["FLEET_DIR"]) if os.environ.get("FLEET_DIR") else Path.home() / "Development"
-_ON_CI = os.environ.get("CI", "").lower() in {"1", "true", "yes"}
-_COPIES = {
-    "nousergon-data": _FLEET / "nousergon-data" / "infrastructure" / "_spot_common.sh",
-    "crucible-predictor": _FLEET / "alpha-engine-predictor" / "infrastructure" / "_spot_common.sh",
-}
-
-
-def _require_live_copy(repo: str, path: Path) -> None:
-    if path.exists():
-        return
-    message = (
-        f"{path} not present. CI must check out {repo} and set FLEET_DIR; "
-        f"a dev laptop uses the default sibling checkout at {_FLEET}."
-    )
-    if _ON_CI:
-        pytest.fail(f"{message} On CI this is a broken guard, not an absent layout.")
-    pytest.skip(message)
-
-
-@pytest.mark.parametrize("repo,path", sorted(_COPIES.items()))
-def test_the_rendered_script_carries_every_hardening_the_live_copy_has(repo: str, path: Path):
-    """Consolidating bootstrap copies must preserve every hardening invariant
-    below, or the rewrite reintroduces failures those copies already prevent.
-    """
-    _require_live_copy(repo, path)
-    live = path.read_text()
-    rendered = render_bootstrap(
-        _spec(exports={"S3_STAGING": "s3://b/p"}, config_copies=(
-            ConfigCopy(source_name="c.yaml", dest="/x/c.yaml"),
-        ))
-    )
-
-    invariants = {
-        "watchdog self-terminates on SSM stoppage": "shutdown -h now",
-        "watchdog supervises amazon-ssm-agent": "systemctl is-active amazon-ssm-agent",
-        "interpreter is installed": "dnf install",
-        "clone is depth-1": "--depth 1",
-        "clone is idempotent": "rm -rf",
-    }
-    for name, needle in invariants.items():
-        if needle not in live:
-            continue  # this copy does not have it; nothing to preserve
-        assert needle in rendered, f"{repo}: rendered script drops {name!r}"
-
-
-def test_the_live_copies_no_longer_carry_the_defects_this_module_encodes():
-    """A copy that still carries its own inline bootstrap must have the fixes
-    too. A copy that calls ``python -m krepis.spot_bootstrap render`` /
-    ``render-deps`` at runtime can't have the defects, so the assertions apply
-    only to a copy with duplicate logic.
-    """
-    for repo, path in _COPIES.items():
-        _require_live_copy(repo, path)
-        live = path.read_text()
-        if "krepis.spot_bootstrap" in live:
-            # Fully delegates to this module at runtime — no local copy of
-            # the watchdog/interpreter logic exists to regress.
-            assert "render" in live, f"{repo}: no longer calls krepis.spot_bootstrap render"
-            continue
-        service = live.split("[Service]", 1)
-        if len(service) > 1:
-            unit = service[1].split("[Install]", 1)[0]
-            assert "Type=oneshot" not in unit, f"{repo}: watchdog unit regressed to oneshot"
-        assert "dnf install" in live, f"{repo}: interpreter install removed"
 
 
 def test_an_explicit_mkdir_overrides_the_derived_parent():

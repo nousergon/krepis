@@ -16,7 +16,6 @@ from datetime import datetime, timedelta, timezone
 from collections.abc import Callable, Mapping
 from typing import Final, Protocol, TypedDict, cast
 from uuid import uuid4
-from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
 
@@ -41,15 +40,6 @@ class _S3MarkerClient(Protocol):
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str, **conditions: str) -> _PutObjectResponse: ...
 
 DEFAULT_DEDUP_BUCKET: Final[str] = "alpha-engine-research"
-
-#: This module never chooses a prefix, so the caller needs the S3 grant.
-S3_SURFACE = (
-    s3_surface.caller_supplied(
-        "every entry point takes marker_prefix= from the caller; this module "
-        "names no namespace of its own"
-    ),
-)
-
 
 def marker_key(dedup_key: str, *, marker_prefix: str) -> str:
     """Return the S3 key of the marker for ``dedup_key``.

@@ -7,7 +7,6 @@ There are three dates for one moment. Choose by what the artifact is:
   market data. :func:`now_dual` returns both.
 - the session of an event such as a fill or an account snapshot:
   :func:`session_date`. During a session it is one session after ``trading_day``.
-  :func:`assert_within_session` checks a timestamp against such a key.
 
 For a freshness check, use :func:`is_fresh_in_trading_days` and not a difference in
 calendar days, which fails after weekends and holidays.
@@ -20,7 +19,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 
 from .trading_calendar import (
-    assert_within_session as assert_within_session,
     session_date as session_date,
     count_trading_days,
     is_trading_day,
@@ -158,13 +156,3 @@ def is_fresh_in_trading_days(
     writing. 1 also accepts data from a provider that publishes a day later.
     """
     return trading_days_stale(last_date, reference) <= max_stale
-
-
-def session_for_timestamp(ts: datetime) -> str:
-    """Return the newest NYSE session that had closed at ``ts``, as an ISO string.
-
-    For rows that have only a timestamp. A naive ``ts`` is taken as UTC.
-    """
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return last_closed_trading_day(ts).isoformat()

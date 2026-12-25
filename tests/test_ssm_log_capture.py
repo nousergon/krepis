@@ -945,7 +945,7 @@ class TestOrphanHoldoverDoesNotHangTheCapture:
     """A leaked background process must not outlive the capture.
 
     EOF on the child's stdout needs EVERY write-end holder to close. A leaked
-    `krepis.heartbeat emit ... &` would hold the pipe open after the workload
+    `a heartbeat loop &` would hold the pipe open after the workload
     has already failed, and the SSM command would run to its full
     `executionTimeout`.
     """

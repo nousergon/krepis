@@ -10,14 +10,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).parent.parent
 TESTS_DIR = Path(__file__).parent
 
-_ALLOWLIST = {
-    "test_spot_bootstrap.py": (
-        "reads the two live Bash parity copies via FLEET_DIR (default "
-        "Path.home() / 'Development'); CI sets FLEET_DIR to a sparse "
-        "checkout of both siblings and _ON_CI hard-fails if either is "
-        "missing there, a dev laptop gets a named pytest.skip."
-    ),
-}
+_ALLOWLIST: dict[str, str] = {}
 
 _SIBLING_CHECKOUT_TELL = re.compile(
     r'Path\.home\(\)\s*/\s*["\']Development["\']'
