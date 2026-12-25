@@ -8,7 +8,7 @@ request shape that the API always rejects fails before it is sent.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Literal, NotRequired, TypedDict, TypeVar, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 
 # Type prefixes of the server-side tools. Their tool loop needs a conversation that
@@ -27,12 +27,6 @@ DEFAULT_WEB_SEARCH_MAX_USES: int = 20
 
 # API limit on ``cache_control`` markers per request, for every model.
 MAX_CACHE_BREAKPOINTS: int = 4
-
-# The API looks back at most this many content blocks for a cached prefix, so a
-# longer conversation needs markers in between.
-_LOOKBACK_WINDOW: int = 20
-_INTERMEDIATE_BREAKPOINT_INTERVAL: int = 15
-
 
 class PayloadInvariantError(ValueError):
     """A ``messages.create()`` payload has a shape that the API always rejects."""
@@ -72,9 +66,6 @@ class BatchRequest(TypedDict):
 
     custom_id: str
     params: dict[str, object]
-
-
-_MessagesT = TypeVar("_MessagesT", bound="Iterable[object]")
 
 
 def _iter_items(value: object) -> Iterable[object]:
@@ -124,54 +115,6 @@ def _count_cache_breakpoints(payload: Mapping[str, object]) -> int:
         elif _has_cache_control(content):
             count += 1
     return count
-
-
-def ensure_message_breakpoint_spacing(
-    messages: _MessagesT,
-    *,
-    supports_explicit_breakpoints: bool = True,
-) -> _MessagesT:
-    """Add ``cache_control`` markers to long ``messages`` and return them.
-
-    The API finds a cached prefix only within :data:`_LOOKBACK_WINDOW` content
-    blocks. A block gets a marker when that many blocks have passed without one,
-    and then every :data:`_INTERMEDIATE_BREAKPOINT_INTERVAL` blocks.
-
-    Changes the content blocks in place. Does nothing when
-    ``supports_explicit_breakpoints`` is false. It does not check the limit of
-    :data:`MAX_CACHE_BREAKPOINTS`; :func:`validate_payload` does.
-    """
-    if not supports_explicit_breakpoints:
-        return messages
-
-    blocks_since_breakpoint = 0
-    for msg in messages:
-        content = _message_content(msg)
-        if not isinstance(content, list):
-            # Text content is one block and cannot carry a marker.
-            if _has_cache_control(content):
-                blocks_since_breakpoint = 0
-            elif isinstance(content, dict):
-                blocks_since_breakpoint += 1
-            elif isinstance(content, str):
-                blocks_since_breakpoint += 1
-            continue
-
-        for item in cast("list[object]", content):
-            if not isinstance(item, dict):
-                blocks_since_breakpoint += 1
-                continue
-            block = cast("dict[object, object]", item)
-            if "cache_control" in block:
-                blocks_since_breakpoint = 0
-                continue
-            blocks_since_breakpoint += 1
-            if (blocks_since_breakpoint >= _LOOKBACK_WINDOW
-                    and (blocks_since_breakpoint - _LOOKBACK_WINDOW)
-                    % _INTERMEDIATE_BREAKPOINT_INTERVAL == 0):
-                block["cache_control"] = {"type": "ephemeral"}
-
-    return messages
 
 
 def _last_role(messages: object) -> object:

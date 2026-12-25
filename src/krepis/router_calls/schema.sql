@@ -1,4 +1,5 @@
-CREATE SCHEMA IF NOT EXISTS {schema};
+-- Not IF NOT EXISTS: that needs the right to create schemas even when the schema is there.
+DO $$ BEGIN IF to_regnamespace('{schema}') IS NULL THEN CREATE SCHEMA {schema}; END IF; END $$;
 CREATE TABLE IF NOT EXISTS {table} (
     request_id text NOT NULL,         -- LiteLLM's; a caller can choose it, and use it again once the router has cleared the call
     started_at timestamptz NOT NULL,

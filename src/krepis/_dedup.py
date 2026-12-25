@@ -103,7 +103,7 @@ def check_marker(
     if not last_at_str:
         return False, "marker missing timestamp"
     try:
-        last_at = datetime.fromisoformat(last_at_str.replace("Z", "+00:00"))
+        last_at = datetime.fromisoformat(str(last_at_str))
     except ValueError:
         return False, f"marker timestamp unparseable: {last_at_str!r}"
 
@@ -218,24 +218,46 @@ def claim_chat_marker(
     )
 
 
-def _claim_marker(
-    bucket: str,
-    key: str,
+def _held(
+    payload: Mapping[str, object],
+    now: datetime,
     *,
-    dedup_key: str,
     dedup_window_min: int,
-    state: bool | None = None,
-    lease_seconds: int | None = None,
-) -> tuple[bool, str, Callable[[bool], None] | None]:
-    try:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
-        from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
-    except ImportError as exc:
-        if state is not None:
-            raise
-        return True, f"boto3 unavailable, not claimed atomically: {exc!r}", None
+    state: bool | None,
+    lease_seconds: int | None,
+) -> str | None:
+    """Return the reason an existing marker refuses a claim, or None to go ahead.
 
-    now = datetime.now(timezone.utc)
+    It reads nothing and writes nothing; the caller supplies the marker's payload.
+    """
+    if state is not None:
+        if payload.get("state") is state:
+            return "episode state unchanged"
+    elif lease_seconds is not None and payload.get("lease_until"):
+        if now < datetime.fromisoformat(str(payload["lease_until"])):
+            return "another sender holds the chat claim"
+    else:
+        last = payload.get("last_published_at") or payload.get("first_published_at") or ""
+        try:
+            elapsed = now - datetime.fromisoformat(str(last))
+        except ValueError:
+            elapsed = timedelta(minutes=dedup_window_min)
+        if elapsed < timedelta(minutes=dedup_window_min):
+            return (
+                f"within {dedup_window_min}min window "
+                f"(last sent {int(elapsed.total_seconds())}s ago)"
+            )
+    return None
+
+
+def _claim_body(
+    dedup_key: str,
+    now: datetime,
+    *,
+    state: bool | None,
+    lease_seconds: int | None,
+) -> dict[str, object]:
+    """Return the marker body that a claim writes, for a window, a state or a lease."""
     timestamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     body: dict[str, object] = {
         "dedup_key": dedup_key,
@@ -254,6 +276,28 @@ def _claim_marker(
             "generation": uuid4().hex,
             "lease_until": (now + timedelta(seconds=lease_seconds)).isoformat(),
         }
+    return body
+
+
+def _claim_marker(
+    bucket: str,
+    key: str,
+    *,
+    dedup_key: str,
+    dedup_window_min: int,
+    state: bool | None = None,
+    lease_seconds: int | None = None,
+) -> tuple[bool, str, Callable[[bool], None] | None]:
+    try:
+        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
+    except ImportError as exc:
+        if state is not None:
+            raise
+        return True, f"boto3 unavailable, not claimed atomically: {exc!r}", None
+
+    now = datetime.now(timezone.utc)
+    body = _claim_body(dedup_key, now, state=state, lease_seconds=lease_seconds)
 
     def error_code(exc: ClientError) -> str:
         resp = cast("Mapping[str, Mapping[str, str]]", exc.response)
@@ -270,24 +314,13 @@ def _claim_marker(
             if state is False:
                 return False, "no open episode", None
         else:
-            payload = cast("dict[str, object]", json.loads(cast("_StreamingBody", resp["Body"]).read()))
-            if state is not None:
-                if payload.get("state") is state:
-                    return False, "episode state unchanged", None
-            elif lease_seconds is not None and payload.get("lease_until"):
-                if now < datetime.fromisoformat(str(payload["lease_until"])):
-                    return False, "another sender holds the chat claim", None
-            else:
-                last = payload.get("last_published_at") or payload.get("first_published_at") or ""
-                try:
-                    elapsed = now - datetime.fromisoformat(str(last).replace("Z", "+00:00"))
-                except ValueError:
-                    elapsed = timedelta(minutes=dedup_window_min)
-                if elapsed < timedelta(minutes=dedup_window_min):
-                    return False, (
-                        f"within {dedup_window_min}min window "
-                        f"(last sent {int(elapsed.total_seconds())}s ago)"
-                    ), None
+            payload = cast("Mapping[str, object]", json.loads(cast("_StreamingBody", resp["Body"]).read()))
+            held = _held(
+                payload, now, dedup_window_min=dedup_window_min,
+                state=state, lease_seconds=lease_seconds,
+            )
+            if held is not None:
+                return False, held, None
             conditions = {"IfMatch": str(resp["ETag"])}
 
         try:

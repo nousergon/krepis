@@ -21,7 +21,7 @@ import itertools
 import json
 import os
 import sys
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from pathlib import Path
 from typing import cast
 
@@ -279,6 +279,233 @@ def capability_subsets() -> list[tuple[str, ...]]:
     return out
 
 
+_UpstreamLookup = Callable[[_mr.RegistryEntryArg], "tuple[str, str | None] | None"]
+
+
+def _params_for(
+    entry: _mr.RegistryEntryArg,
+    *,
+    upstream: tuple[str, str | None] | None,
+    provider_rpm: Mapping[str, int],
+    proxy_settings: Mapping[str, int],
+) -> dict[str, object]:
+    """This surface's rendering of one registry entry."""
+    params: dict[str, object] = {
+        "model": _litellm_model(entry),
+        "api_key": _api_key_env(entry),
+    }
+
+    route = entry.get("route", "")
+    api_base = entry.get("api_base")
+    if api_base:
+        params["api_base"] = api_base
+
+    if upstream:
+        params.update(api_base=upstream[0], api_key=f"os.environ/{upstream[1]}")
+    elif route == "egress_proxy":
+        upstream_host = entry.get("upstream_host")
+        if upstream_host:
+            params["extra_headers"] = {"X-Upstream-Host": upstream_host}
+
+    entry_params = cast("_mr.RegistryMapping", entry.get("params") or {})
+    if "max_tokens" in entry_params:
+        params["max_tokens"] = entry_params["max_tokens"]
+
+    eb = _extra_body(entry)
+    if eb:
+        params["extra_body"] = eb
+
+    rpm, tpm = _rpm_tpm(entry, provider_rpm, proxy_settings.get("default_rpm"))
+    if rpm is not None:
+        params["rpm"] = rpm
+    if tpm is not None:
+        params["tpm"] = tpm
+    if "deployment_timeout" in proxy_settings:
+        params["timeout"] = proxy_settings["deployment_timeout"]
+
+    params.update(_mr.litellm_prices(entry))
+    return params
+
+
+class _ModelList:
+    """The entries, names, fallbacks and aliases that make up the proxy config."""
+
+    def __init__(self) -> None:
+        self.model_list: list[dict[str, object]] = []
+        self.seen_names: set[str] = set()
+        self.fallbacks: list[dict[str, list[str]]] = []
+        self.group_aliases: dict[str, str] = {}
+
+    def add(self, name: str, params: dict[str, object]) -> None:
+        """Append the entry for *name*, unless that name has been added already."""
+        if name not in self.seen_names:
+            self.model_list.append({"model_name": name, "litellm_params": params})
+            self.seen_names.add(name)
+
+
+def _live_members(
+    group_name: str,
+    group_ids: list[str],
+    models: Mapping[str, _mr.RegistryEntryArg],
+    live_models: Mapping[str, _mr.RegistryEntryArg],
+) -> list[str]:
+    """Return *group_ids* that are live, warning about each one that is not."""
+    live_group_ids: list[str] = []
+    for mid in group_ids:
+        if mid in live_models:
+            live_group_ids.append(mid)
+        elif mid in models:
+            print(
+                f"Warning: model {mid!r} in group {group_name!r} is "
+                f"status={models[mid].get('status')} — excluded from the "
+                "generated config",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Warning: model {mid!r} in group {group_name!r} not found",
+                file=sys.stderr,
+            )
+    return live_group_ids
+
+
+def _add_capability_entries(
+    out: _ModelList,
+    group_name: str,
+    live_group_ids: list[str],
+    capable_by_capability: Mapping[str, list[str]],
+    live_models: Mapping[str, _mr.RegistryEntryArg],
+    provider_rpm: Mapping[str, int],
+    proxy_settings: Mapping[str, int],
+    upstream: _UpstreamLookup,
+) -> None:
+    """Add the capability-subset entry and fallback chain of one group."""
+    for caps in capability_subsets():
+        capable = [
+            mid
+            for mid in live_group_ids
+            if all(mid in capable_by_capability[c] for c in caps)
+        ]
+        if not capable:
+            continue
+        cap_name = capability_group_name(group_name, caps)
+        if cap_name not in out.seen_names:
+            model_list = out.model_list
+            model_list.append(
+                {
+                    "model_name": cap_name,
+                    "litellm_params": _params_for(
+                        live_models[capable[0]],
+                        upstream=upstream(live_models[capable[0]]),
+                        provider_rpm=provider_rpm,
+                        proxy_settings=proxy_settings,
+                    ),
+                }
+            )
+            out.seen_names.add(cap_name)
+        cap_chain = [m for m in capable[1:] if m in out.seen_names]
+        if cap_chain:
+            out.fallbacks.append({cap_name: cap_chain})
+
+
+def _add_legacy_entries(
+    out: _ModelList,
+    group_name: str,
+    capable_by_capability: Mapping[str, list[str]],
+    live_models: Mapping[str, _mr.RegistryEntryArg],
+    provider_rpm: Mapping[str, int],
+    proxy_settings: Mapping[str, int],
+    upstream: _UpstreamLookup,
+) -> None:
+    """Add the legacy ``group-model`` entry and chain for each capability."""
+    for capability in _mr.ROUTABLE_CAPABILITIES:
+        capable = capable_by_capability[capability]
+        if not capable:
+            continue
+        legacy_name = f"{group_name}-{capable[0]}"
+        if legacy_name == out.group_aliases.get(group_name):
+            continue
+        if legacy_name not in out.seen_names:
+            primary = live_models[capable[0]]
+            out.model_list.append(
+                {
+                    "model_name": legacy_name,
+                    "litellm_params": _params_for(
+                        primary,
+                        upstream=upstream(primary),
+                        provider_rpm=provider_rpm,
+                        proxy_settings=proxy_settings,
+                    ),
+                }
+            )
+            out.seen_names.add(legacy_name)
+        legacy_chain = [m for m in capable[1:] if m in out.seen_names]
+        existing = next((f for f in out.fallbacks if legacy_name in f), None)
+        if existing is None:
+            if legacy_chain:
+                out.fallbacks.append({legacy_name: legacy_chain})
+        else:
+            keep = set(legacy_chain)
+            existing[legacy_name] = [m for m in existing[legacy_name] if m in keep]
+
+
+def _add_group(
+    out: _ModelList,
+    group_name: str,
+    live_group_ids: list[str],
+    capable_by_capability: dict[str, list[str]],
+    live_models: Mapping[str, _mr.RegistryEntryArg],
+    provider_rpm: Mapping[str, int],
+    proxy_settings: Mapping[str, int],
+    upstream: _UpstreamLookup,
+) -> None:
+    """Add one group's qualified primary, fallbacks, capability and legacy entries."""
+    fallback_chain: list[str] = []
+
+    for i, mid in enumerate(live_group_ids):
+        entry = live_models[mid]
+
+        if i == 0:
+            params = _params_for(
+                entry,
+                upstream=upstream(entry),
+                provider_rpm=provider_rpm,
+                proxy_settings=proxy_settings,
+            )
+
+            qualified_primary = f"{group_name}-{mid}"
+            out.add(qualified_primary, params)
+            out.group_aliases[group_name] = qualified_primary
+        else:
+            if mid in out.seen_names:
+                fallback_chain.append(mid)
+
+    if fallback_chain and group_name in out.group_aliases:
+        out.fallbacks.append({group_name: fallback_chain})
+        out.fallbacks.append({out.group_aliases[group_name]: fallback_chain})
+
+    _add_capability_entries(
+        out,
+        group_name,
+        live_group_ids,
+        capable_by_capability,
+        live_models,
+        provider_rpm,
+        proxy_settings,
+        upstream,
+    )
+
+    _add_legacy_entries(
+        out,
+        group_name,
+        capable_by_capability,
+        live_models,
+        provider_rpm,
+        proxy_settings,
+        upstream,
+    )
+
+
 def generate(
     registry_path: Path | None = None,
     *,
@@ -306,77 +533,24 @@ def generate(
     provider_rpm, provider_rpm_sha256 = provider_rpm_config()
     proxy_settings, proxy_settings_sha256 = proxy_settings_config()
 
-    model_list: list[dict[str, object]] = []
-    seen_names: set[str] = set()
-    fallbacks: list[dict[str, list[str]]] = []
-    group_aliases: dict[str, str] = {}
+    out = _ModelList()
 
     live_models = registry.live_models_for("api")
 
-    def _params_for(entry: _mr.RegistryEntryArg) -> dict[str, object]:
-        """This surface's rendering of one registry entry."""
-        params: dict[str, object] = {
-            "model": _litellm_model(entry),
-            "api_key": _api_key_env(entry),
-        }
-
-        route = entry.get("route", "")
-        api_base = entry.get("api_base")
-        if api_base:
-            params["api_base"] = api_base
-
-        if upstream := _upstream(entry):
-            params.update(api_base=upstream[0], api_key=f"os.environ/{upstream[1]}")
-        elif route == "egress_proxy":
-            upstream_host = entry.get("upstream_host")
-            if upstream_host:
-                params["extra_headers"] = {"X-Upstream-Host": upstream_host}
-
-        entry_params = cast("_mr.RegistryMapping", entry.get("params") or {})
-        if "max_tokens" in entry_params:
-            params["max_tokens"] = entry_params["max_tokens"]
-
-        eb = _extra_body(entry)
-        if eb:
-            params["extra_body"] = eb
-
-        rpm, tpm = _rpm_tpm(entry, provider_rpm, proxy_settings.get("default_rpm"))
-        if rpm is not None:
-            params["rpm"] = rpm
-        if tpm is not None:
-            params["tpm"] = tpm
-        if "deployment_timeout" in proxy_settings:
-            params["timeout"] = proxy_settings["deployment_timeout"]
-
-        params.update(_mr.litellm_prices(entry))
-        return params
-
-    for mid, entry in live_models.items():
-        params = _params_for(entry)
-
-        if mid not in seen_names:
-            model_list.append({"model_name": mid, "litellm_params": params})
-            seen_names.add(mid)
+    for mid in live_models:
+        entry = live_models[mid]
+        out.add(
+            mid,
+            _params_for(
+                entry,
+                upstream=_upstream(entry),
+                provider_rpm=provider_rpm,
+                proxy_settings=proxy_settings,
+            ),
+        )
 
     for group_name, group_ids in groups.items():
-        fallback_chain: list[str] = []
-
-        live_group_ids: list[str] = []
-        for mid in group_ids:
-            if mid in live_models:
-                live_group_ids.append(mid)
-            elif mid in models:
-                print(
-                    f"Warning: model {mid!r} in group {group_name!r} is "
-                    f"status={models[mid].get('status')} — excluded from the "
-                    "generated config",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"Warning: model {mid!r} in group {group_name!r} not found",
-                    file=sys.stderr,
-                )
+        live_group_ids = _live_members(group_name, group_ids, models, live_models)
 
         if not live_group_ids:
             print(
@@ -386,76 +560,25 @@ def generate(
             )
             continue
 
-        for i, mid in enumerate(live_group_ids):
-            entry = live_models[mid]
-
-            if i == 0:
-                params = _params_for(entry)
-
-                qualified_primary = f"{group_name}-{mid}"
-                if qualified_primary not in seen_names:
-                    model_list.append(
-                        {"model_name": qualified_primary, "litellm_params": params}
-                    )
-                    seen_names.add(qualified_primary)
-                group_aliases[group_name] = qualified_primary
-            else:
-                if mid in seen_names:
-                    fallback_chain.append(mid)
-
-        if fallback_chain and group_name in group_aliases:
-            fallbacks.append({group_name: fallback_chain})
-            fallbacks.append({group_aliases[group_name]: fallback_chain})
-
         capable_by_capability: dict[str, list[str]] = {
             cap: registry.live_group_ids(group_name, requires=(cap,))
             for cap in _mr.ROUTABLE_CAPABILITIES
         }
 
-        for caps in capability_subsets():
-            capable = [
-                mid
-                for mid in live_group_ids
-                if all(mid in capable_by_capability[c] for c in caps)
-            ]
-            if not capable:
-                continue
-            cap_name = capability_group_name(group_name, caps)
-            if cap_name not in seen_names:
-                model_list.append(
-                    {
-                        "model_name": cap_name,
-                        "litellm_params": _params_for(live_models[capable[0]]),
-                    }
-                )
-                seen_names.add(cap_name)
-            cap_chain = [m for m in capable[1:] if m in seen_names]
-            if cap_chain:
-                fallbacks.append({cap_name: cap_chain})
+        _add_group(
+            out,
+            group_name,
+            live_group_ids,
+            capable_by_capability,
+            live_models,
+            provider_rpm,
+            proxy_settings,
+            _upstream,
+        )
 
-        for capability in _mr.ROUTABLE_CAPABILITIES:
-            capable = capable_by_capability[capability]
-            if not capable:
-                continue
-            legacy_name = f"{group_name}-{capable[0]}"
-            if legacy_name == group_aliases.get(group_name):
-                continue
-            if legacy_name not in seen_names:
-                model_list.append(
-                    {
-                        "model_name": legacy_name,
-                        "litellm_params": _params_for(live_models[capable[0]]),
-                    }
-                )
-                seen_names.add(legacy_name)
-            legacy_chain = [m for m in capable[1:] if m in seen_names]
-            existing = next((f for f in fallbacks if legacy_name in f), None)
-            if existing is None:
-                if legacy_chain:
-                    fallbacks.append({legacy_name: legacy_chain})
-            else:
-                keep = set(legacy_chain)
-                existing[legacy_name] = [m for m in existing[legacy_name] if m in keep]
+    model_list = out.model_list
+    fallbacks = out.fallbacks
+    group_aliases = out.group_aliases
 
     stamp = registry_provenance(
         registry_path,
@@ -588,7 +711,7 @@ def main() -> None:
             print(
                 f"warning: {canonical} has uncommitted changes; generating from "
                 f"the committed HEAD blob and IGNORING them. Pass --working-tree "
-                f"to generate from the bytes on disk.",
+                f"to generate from the bytes on disk.",  # unchanged message
                 file=sys.stderr,
             )
         with ctx as (consumed, git_sha):

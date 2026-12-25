@@ -581,6 +581,148 @@ def _probe(s3_client: _S3Prober, bucket: str, key: str) -> _ProbeResult:
     return _head(s3_client, bucket, key)
 
 
+@dataclass
+class _Measured:
+    """The six lists one stage's declared artifacts sort into.
+
+    Each is empty by default; :func:`_measure` fills them and
+    :func:`_conclude` reads them.
+    """
+
+    missing: list[str] = field(default_factory=list)
+    stale: list[str] = field(default_factory=list)
+    covered: list[str] = field(default_factory=list)
+    stale_conditional: list[str] = field(default_factory=list)
+    stale_invalid_declaration: list[str] = field(default_factory=list)
+    unmeasured: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _measure(
+    artifacts: dict[str, _ArtifactRow],
+    expected: list[str],
+    *,
+    s3_client: _S3Prober,
+    cycle_date: date,
+    window_start: datetime | None,
+) -> _Measured:
+    """Probe every expected artifact and sort it into the measured lists.
+
+    Absence, staleness and a probe that could not measure each land in their
+    own list; ``refresh: conditional`` decides whether a stale one is excused.
+    """
+    measured = _Measured()
+    for artifact_id in expected:
+        spec = artifacts.get(artifact_id)
+        if spec is None:
+            measured.unmeasured.append((artifact_id, "no artifacts: row for this id"))
+            continue
+        template = str(spec.get("s3_key_template", ""))
+        if not template:
+            measured.unmeasured.append(
+                (artifact_id, "row carries no s3_key_template")
+            )
+            continue
+        bucket = str(spec.get("s3_bucket") or DEFAULT_BUCKET)
+        key = format_key(template, cycle_date)
+        probe = _probe(s3_client, bucket, key)
+        if probe[0] == "absent":
+            measured.missing.append(artifact_id)
+        elif probe[0] == "probe_failed":
+            measured.unmeasured.append((artifact_id, str(probe[1])))
+        elif window_start is None or probe[1] is None:
+            # Without a window, a present key may be left over from an earlier
+            # run, so it is not covered.
+            measured.unmeasured.append(
+                (artifact_id, "present but no execution window to judge recency")
+            )
+        else:
+            last_modified = probe[1]
+            if last_modified.tzinfo is None:
+                last_modified = last_modified.replace(tzinfo=timezone.utc)
+            if last_modified < window_start:
+                measured.stale.append(artifact_id)
+                # `refresh: conditional` without the required `refresh_reason`:
+                # does not excuse the artifact, and is named in the verdict's
+                # reason.
+                refresh_mode = str(spec.get("refresh", ""))
+                refresh_reason = str(spec.get("refresh_reason", "")).strip()
+                if refresh_mode == "conditional":
+                    if refresh_reason:
+                        measured.stale_conditional.append(artifact_id)
+                    else:
+                        measured.stale_invalid_declaration.append(artifact_id)
+            else:
+                measured.covered.append(artifact_id)
+    return measured
+
+
+def _conclude(
+    measured: _Measured, expected: list[str], declared_skip: str
+) -> tuple[str, str]:
+    """Return ``(status, reason)`` for what was measured.
+
+    A confirmed absence outranks staleness, which outranks a probe that could
+    not measure; a deliberate skip turns staleness into ``COVERED_NO_OUTPUT``.
+    """
+    missing = measured.missing
+    stale = measured.stale
+    covered = measured.covered
+    stale_conditional = measured.stale_conditional
+    stale_invalid_declaration = measured.stale_invalid_declaration
+    unmeasured_pairs = measured.unmeasured
+
+    # A confirmed absence outranks staleness, which outranks a probe that could
+    # not measure.
+    if missing:
+        status = STATUS_MISSING
+        reason = f"{len(missing)} declared artifact(s) absent: {', '.join(missing)}"
+    elif stale and declared_skip:
+        # A deliberate skip produces exactly this staleness.
+        status = STATUS_COVERED_NO_OUTPUT
+        reason = (
+            f"not applicable this run — the stage's own guard skipped it: "
+            f"{declared_skip}. {len(stale)} of {len(expected)} declared "
+            f"artifact(s) not refreshed this run ({', '.join(stale)}); none "
+            "absent."
+        )
+    elif stale:
+        status = STATUS_STALE
+        if not covered:
+            reason = (
+                f"WHOLLY STALE — 0 of {len(expected)} declared artifact(s) "
+                f"refreshed this run: {', '.join(stale)}. This is "
+                "indistinguishable from the stage not having run and is "
+                "always a finding, unconditionally."
+            )
+        else:
+            reason = (
+                f"{len(stale)} declared artifact(s) predate this run's "
+                f"window: {', '.join(stale)}"
+            )
+            if stale_conditional:
+                reason += (
+                    "; suppressed by a valid `refresh: conditional` "
+                    f"declaration: {', '.join(stale_conditional)}"
+                )
+            if stale_invalid_declaration:
+                reason += (
+                    "; `refresh: conditional` on "
+                    f"{', '.join(stale_invalid_declaration)} is missing the "
+                    "required `refresh_reason` — INVALID, does NOT suppress "
+                    "the finding"
+                )
+    elif unmeasured_pairs and not covered:
+        status = STATUS_UNMEASURED
+        reason = "no declared artifact could be measured"
+    elif unmeasured_pairs:
+        status = STATUS_UNMEASURED
+        reason = f"{len(covered)} of {len(expected)} artifacts confirmed; {len(unmeasured_pairs)} could not be measured"
+    else:
+        status = STATUS_COVERED
+        reason = f"all {len(covered)} declared artifact(s) written in-window"
+    return status, reason
+
+
 def evaluate_stage(
     registry: _Registry,
     stage: str,
@@ -670,102 +812,14 @@ def evaluate_stage(
         )
 
     artifacts = index_artifacts(registry)
-    missing: list[str] = []
-    stale: list[str] = []
-    covered: list[str] = []
-    stale_conditional: list[str] = []
-    # `refresh: conditional` without the required `refresh_reason`: does not
-    # excuse the artifact, and is named in the verdict's reason.
-    stale_invalid_declaration: list[str] = []
-    unmeasured_pairs: list[tuple[str, str]] = []
-
-    for artifact_id in expected:
-        spec = artifacts.get(artifact_id)
-        if spec is None:
-            unmeasured_pairs.append((artifact_id, "no artifacts: row for this id"))
-            continue
-        template = str(spec.get("s3_key_template", ""))
-        if not template:
-            unmeasured_pairs.append((artifact_id, "row carries no s3_key_template"))
-            continue
-        bucket = str(spec.get("s3_bucket") or DEFAULT_BUCKET)
-        key = format_key(template, cycle_date)
-        probe = _probe(s3_client, bucket, key)
-        if probe[0] == "absent":
-            missing.append(artifact_id)
-        elif probe[0] == "probe_failed":
-            unmeasured_pairs.append((artifact_id, str(probe[1])))
-        elif window_start is None or probe[1] is None:
-            # Without a window, a present key may be left over from an earlier
-            # run, so it is not covered.
-            unmeasured_pairs.append(
-                (artifact_id, "present but no execution window to judge recency")
-            )
-        else:
-            last_modified = probe[1]
-            if last_modified.tzinfo is None:
-                last_modified = last_modified.replace(tzinfo=timezone.utc)
-            if last_modified < window_start:
-                stale.append(artifact_id)
-                refresh_mode = str(spec.get("refresh", ""))
-                refresh_reason = str(spec.get("refresh_reason", "")).strip()
-                if refresh_mode == "conditional":
-                    if refresh_reason:
-                        stale_conditional.append(artifact_id)
-                    else:
-                        stale_invalid_declaration.append(artifact_id)
-            else:
-                covered.append(artifact_id)
-
-    # A confirmed absence outranks staleness, which outranks a probe that could
-    # not measure.
-    if missing:
-        status = STATUS_MISSING
-        reason = f"{len(missing)} declared artifact(s) absent: {', '.join(missing)}"
-    elif stale and declared_skip:
-        # A deliberate skip produces exactly this staleness.
-        status = STATUS_COVERED_NO_OUTPUT
-        reason = (
-            f"not applicable this run — the stage's own guard skipped it: "
-            f"{declared_skip}. {len(stale)} of {len(expected)} declared "
-            f"artifact(s) not refreshed this run ({', '.join(stale)}); none "
-            "absent."
-        )
-    elif stale:
-        status = STATUS_STALE
-        if not covered:
-            reason = (
-                f"WHOLLY STALE — 0 of {len(expected)} declared artifact(s) "
-                f"refreshed this run: {', '.join(stale)}. This is "
-                "indistinguishable from the stage not having run and is "
-                "always a finding, unconditionally."
-            )
-        else:
-            reason = (
-                f"{len(stale)} declared artifact(s) predate this run's "
-                f"window: {', '.join(stale)}"
-            )
-            if stale_conditional:
-                reason += (
-                    "; suppressed by a valid `refresh: conditional` "
-                    f"declaration: {', '.join(stale_conditional)}"
-                )
-            if stale_invalid_declaration:
-                reason += (
-                    "; `refresh: conditional` on "
-                    f"{', '.join(stale_invalid_declaration)} is missing the "
-                    "required `refresh_reason` — INVALID, does NOT suppress "
-                    "the finding"
-                )
-    elif unmeasured_pairs and not covered:
-        status = STATUS_UNMEASURED
-        reason = "no declared artifact could be measured"
-    elif unmeasured_pairs:
-        status = STATUS_UNMEASURED
-        reason = f"{len(covered)} of {len(expected)} artifacts confirmed; {len(unmeasured_pairs)} could not be measured"
-    else:
-        status = STATUS_COVERED
-        reason = f"all {len(covered)} declared artifact(s) written in-window"
+    measured = _measure(
+        artifacts,
+        expected,
+        s3_client=s3_client,
+        cycle_date=cycle_date,
+        window_start=window_start,
+    )
+    status, reason = _conclude(measured, expected, declared_skip)
 
     return StageVerdict(
         stage=stage,
@@ -773,11 +827,11 @@ def evaluate_stage(
         stage_class=stage_class,
         declared_output=declared_output,
         expected=expected,
-        missing=missing,
-        stale=stale,
-        covered=covered,
-        stale_conditional=stale_conditional,
-        unmeasured=unmeasured_pairs,
+        missing=measured.missing,
+        stale=measured.stale,
+        covered=measured.covered,
+        stale_conditional=measured.stale_conditional,
+        unmeasured=measured.unmeasured,
         reason=reason,
         run_date=run_date,
         cycle_date=cycle_date.isoformat(),
@@ -996,7 +1050,7 @@ def _parse_window(raw: str | None) -> datetime | None:
     if not raw:
         return None
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(raw)
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)

@@ -16,7 +16,7 @@ those dicts against the schema.
 from __future__ import annotations
 
 import json
-from typing import Dict, List, Literal, Optional, Tuple, Union, get_args
+from typing import Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import JsonSchemaValue
@@ -40,12 +40,8 @@ SCHEMA_ID = (
 
 #: Routes that a resolution can name. The registry's ``route`` field decides.
 ResolveRoute = Literal["litellm_proxy", "egress_proxy", "openrouter", "direct"]
-RESOLVE_ROUTES: Tuple[ResolveRoute, ...] = get_args(ResolveRoute)
-
 #: What kind of name ``model`` and ``deployment_id`` carry.
 WireAddressing = Literal["group", "capability_group", "deployment"]
-WIRE_ADDRESSING: Tuple[WireAddressing, ...] = get_args(WireAddressing)
-
 #: Which credential the caller must present. Keep in step with the table of secret
 #: names in :mod:`krepis.router`.
 AuthTokenType = Literal[
@@ -54,9 +50,6 @@ AuthTokenType = Literal[
     "litellm_master_key",
     "direct_api_key",
 ]
-AUTH_TOKEN_TYPES: Tuple[AuthTokenType, ...] = get_args(AuthTokenType)
-
-
 class ResolveCapabilities(BaseModel):
     """Per-model feature flags as declared in the registry."""
 

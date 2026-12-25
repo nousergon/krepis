@@ -126,7 +126,7 @@ def test_second_agent_renders_and_upserts_with_its_configured_identity(
     assert row["name"] == "Worker heartbeat"
     assert row["source"] == "worker-publisher"
     assert re.search(r"\bgen\b|gen-", str((units, row)), re.IGNORECASE) is None
-    assert row["call_count"] == 7 and row["doing"] == '{"failed": 2}'
+    assert row["call_count"] == 7 and row["doing"] == '{"failed": 2, "tool_failures": null}'
 
 
 def test_every_live_agent_gets_its_own_health_and_job_units_and_shares_the_swap(

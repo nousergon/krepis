@@ -100,15 +100,3 @@ class TestTierResolutionDelegates:
         monkeypatch.setattr(router, "resolve_group_structured", fake)
         with pytest.raises(ValueError):
             router.resolve_tier_structured("nope")
-
-    def test_resolve_tier_spec_delegates_to_resolve_group_spec(self, monkeypatch):
-        seen = {}
-
-        def fake(group, **kwargs):
-            seen.update(group=group, **kwargs)
-            return ("spec", "route")
-
-        monkeypatch.setattr(router, "resolve_group_spec", fake)
-        assert router.resolve_tier_spec("high", exec_context="lambda") == ("spec", "route")
-        assert seen["group"] == "high"
-        assert seen["exec_context"] == "lambda"

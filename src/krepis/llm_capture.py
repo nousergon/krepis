@@ -2,8 +2,7 @@
 
 :func:`build_sft_record` turns an :class:`krepis.llm.LLMResult` into a record of
 schema version 3, :func:`append_sft_jsonl` appends records to a local file, and
-:func:`capture_llm_call` does both. :func:`sft_record_from_trace` builds the same
-record from a stored trace.
+:func:`capture_llm_call` does both.
 
 :func:`capture_llm_call` does nothing unless ``LLM_SFT_CAPTURE_ENABLED`` or
 ``ALPHA_ENGINE_DECISION_CAPTURE_ENABLED`` is ``1`` or ``true``. A failed write
@@ -25,13 +24,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union, cast
 
-from krepis.llm_trace import (
-    CAPTURE_FULL,
-    EXTENSION_NAMESPACE,
-    TRACE_SCHEMA_VERSION,
-    TraceBlob,
-    sha256_hex,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -48,10 +40,6 @@ _TRUTHY = ("1", "true")
 
 class SftCaptureWriteError(RuntimeError):
     """A captured record could not be written."""
-
-
-class SftProjectionError(ValueError):
-    """A trace row cannot be turned into a complete SFT record."""
 
 
 def capture_enabled() -> bool:
@@ -233,147 +221,3 @@ def capture_llm_call(
 
 
 # ── projection from an llm_trace.v1 row ────────────────────────────────────
-
-#: ``LLMUsage`` fields and where a trace row keeps them. A trace does not have all of
-#: them; the missing ones are left out of the record and not reported as 0.
-_TRACE_USAGE_GEN_AI = (
-    ("input_tokens", "usage.input_tokens"),
-    ("output_tokens", "usage.output_tokens"),
-    ("cache_read_tokens", "usage.cache_read.input_tokens"),
-    ("cache_create_tokens", "usage.cache_creation.input_tokens"),
-)
-_TRACE_USAGE_EXTENSION = (
-    "reasoning_tokens",
-    "budget_escalations",
-    "attempts",
-    "web_search_requests",
-    "usage_unknown",
-)
-
-
-def _as_mapping(value: object) -> Mapping[str, object]:
-    """Return ``value`` if it is a mapping, else an empty one."""
-    if isinstance(value, Mapping):
-        return cast("Mapping[str, object]", value)
-    return {}
-
-
-def _blob_json(
-    blobs: Mapping[str, Union[TraceBlob, bytes]], sha: object, what: str
-) -> Mapping[str, object]:
-    """Return the JSON object stored at ``sha`` after checking its hash."""
-    if not isinstance(sha, str) or not sha:
-        raise SftProjectionError(f"trace row has no {what} hash")
-    blob = blobs.get(sha)
-    if blob is None:
-        raise SftProjectionError(f"{what} blob {sha} is not in the blobs given")
-    data = blob.data if isinstance(blob, TraceBlob) else bytes(blob)
-    if sha256_hex(data) != sha:
-        raise SftProjectionError(
-            f"{what} blob does not hash to its address {sha}"
-        )
-    try:
-        loaded: object = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise SftProjectionError(f"{what} blob {sha} is not JSON: {exc}") from exc
-    if not isinstance(loaded, dict):
-        raise SftProjectionError(f"{what} blob {sha} is not a JSON object")
-    return cast("dict[str, object]", loaded)
-
-
-def sft_record_from_trace(
-    row: Mapping[str, object],
-    blobs: Mapping[str, Union[TraceBlob, bytes]],
-    *,
-    producer: str,
-    meta: Optional[Mapping[str, object]] = None,
-    cost_usd: Optional[float] = None,
-    call_seq: Optional[int] = None,
-    source: str = "live",
-    captured_at: Optional[str] = None,
-) -> Dict[str, object]:
-    """Return the SFT record of one ``llm_trace.v1`` row and its blobs.
-
-    It is the record that :func:`build_sft_record` gives for the live call, with
-    the same ``content_hash``, except for two fields that a trace does not keep
-    in full: ``output_message`` is the traced output and not the provider's raw
-    response, and ``usage`` has only the traced counters. ``meta.trace`` names the
-    trace and span.
-
-    ``blobs`` maps each sha256 to a :class:`~krepis.llm_trace.TraceBlob` or to the
-    decompressed bytes; each body is checked against its hash. ``captured_at``
-    defaults to the row's ``ended_at``, so the result is repeatable.
-
-    Raises :exc:`SftProjectionError` for a row of another schema version, a row
-    without full content, a call that failed, and a body that is missing, not JSON
-    or does not match its hash. Raises ``ValueError`` as :func:`build_sft_record`
-    does.
-    """
-    if not str(producer).strip():
-        raise ValueError("producer must be a non-empty identifier")
-    if source not in ("live", "replay", "synthetic"):
-        raise ValueError(f"source must be live|replay|synthetic, got {source!r}")
-    if row.get("schema_version") != TRACE_SCHEMA_VERSION:
-        raise SftProjectionError(
-            f"not an {TRACE_SCHEMA_VERSION} row: {row.get('schema_version')!r}"
-        )
-    if row.get("error"):
-        raise SftProjectionError("the traced call raised; it has no completion")
-    ext = _as_mapping(row.get(EXTENSION_NAMESPACE))
-    content = _as_mapping(ext.get("content"))
-    if content.get("capture") != CAPTURE_FULL:
-        raise SftProjectionError(
-            f"content capture is {content.get('capture')!r}, not "
-            f"{CAPTURE_FULL!r}: the row carries no bodies to project"
-        )
-
-    raw_request = _blob_json(blobs, content.get("input_sha256"), "input")
-    output_body = _blob_json(blobs, content.get("output_sha256"), "output")
-
-    input_messages = _normalized_input_messages(raw_request)
-    invocation_params = {
-        k: _jsonable(v)
-        for k, v in raw_request.items()
-        if k not in ("messages", "system")
-    }
-
-    gen_ai = _as_mapping(row.get("gen_ai"))
-    usage_ext = _as_mapping(ext.get("usage"))
-    usage: Dict[str, object] = {
-        name: gen_ai.get(key) for name, key in _TRACE_USAGE_GEN_AI
-    }
-    usage.update({name: usage_ext.get(name) for name in _TRACE_USAGE_EXTENSION})
-
-    record_meta: Dict[str, object] = dict(meta or {})
-    record_meta.setdefault("provider", gen_ai.get("provider.name"))
-    web = output_body.get("web_citations")
-    if web:
-        record_meta["citations"] = web
-    record_meta["trace"] = {
-        "trace_id": row.get("trace_id"),
-        "span_id": row.get("span_id"),
-        "callsite_id": ext.get("callsite_id"),
-        "run_id": ext.get("run_id"),
-    }
-
-    return {
-        "schema_version": SFT_SCHEMA_VERSION,
-        "producer": producer,
-        "captured_at": captured_at or row.get("ended_at"),
-        "model": gen_ai.get("response.model"),
-        "call_seq": call_seq,
-        "input_messages": input_messages,
-        "invocation_params": invocation_params,
-        "output_message": dict(output_body),
-        "output_text": output_body.get("text"),
-        "structured_output": output_body.get("data"),
-        "usage": usage,
-        "cost_usd": cost_usd,
-        "meta": record_meta,
-        "provenance": {
-            "source": source,
-            "content_hash": content_hash(input_messages)
-            if input_messages
-            else None,
-        },
-    }

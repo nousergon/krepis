@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import dataclass
-from typing import Any, Dict, Final, Iterable, List, Mapping, Optional, Tuple
+from types import ModuleType
+from typing import Final, Iterable, Mapping, TypeGuard
 
 __all__ = [
     "ATTRIBUTE",
@@ -47,8 +48,10 @@ KIND_CALLER_SUPPLIED: Final[str] = "caller_supplied"
 MODE_READ: Final[str] = "read"
 MODE_READWRITE: Final[str] = "readwrite"
 
-_KINDS: Final[frozenset] = frozenset({KIND_LITERAL, KIND_ENV, KIND_CALLER_SUPPLIED})
-_MODES: Final[frozenset] = frozenset({MODE_READ, MODE_READWRITE})
+_KINDS: Final[frozenset[str]] = frozenset(
+    {KIND_LITERAL, KIND_ENV, KIND_CALLER_SUPPLIED}
+)
+_MODES: Final[frozenset[str]] = frozenset({MODE_READ, MODE_READWRITE})
 
 
 @dataclass(frozen=True)
@@ -130,7 +133,7 @@ def _top_segment(value: str) -> str:
     return value.strip().strip("/").split("/", 1)[0]
 
 
-def _import(module: str) -> Any:
+def _import(module: str) -> ModuleType:
     dotted = module if module.startswith("krepis") else f"krepis.{module}"
     try:
         return importlib.import_module(dotted)
@@ -142,25 +145,74 @@ def _import(module: str) -> Any:
         ) from exc
 
 
-def declarations_for(modules: Iterable[str]) -> "Dict[str, Tuple[SurfaceEntry, ...]]":
+def _is_sequence(value: object) -> TypeGuard[tuple[object, ...] | list[object]]:
+    """``value`` is a ``tuple`` or ``list`` of items of unknown type.
+
+    A ``TypeGuard`` states the container's item type as ``object``, which is
+    what an unknown element would otherwise widen to. A bare string or bytes
+    reads as one entry per character, so it is excluded.
+    """
+    return isinstance(value, (tuple, list))
+
+
+def _is_entry(value: object) -> TypeGuard[SurfaceEntry]:
+    """``value`` is a :class:`SurfaceEntry`."""
+    return isinstance(value, SurfaceEntry)
+
+
+def _as_entries(value: object) -> "list[object]":
+    """The items of a ``tuple`` or ``list``, each typed ``object``."""
+    if not _is_sequence(value):
+        raise TypeError(
+            f"a {ATTRIBUTE} declaration must be a tuple of SurfaceEntry; "
+            f"got {type(value).__name__!r}"
+        )
+    entries: "list[object]" = []
+    for item in value:
+        entries.append(item)
+    return entries
+
+
+def _entries_of(module: ModuleType) -> tuple[SurfaceEntry, ...]:
+    """The declarations ``module`` carries, as a tuple of :class:`SurfaceEntry`.
+
+    The attribute is outside the type system, so it is read as ``object`` and
+    narrowed to what a declaration must be: a tuple or list of entries. A module
+    that declares nothing, or declares ``None``, declares no prefixes.
+    """
+    declared: object = getattr(module, ATTRIBUTE, None)
+    if declared is None:
+        return ()
+    entries: "list[SurfaceEntry]" = []
+    for item in _as_entries(declared):
+        if not _is_entry(item):
+            raise TypeError(
+                f"{module.__name__}.{ATTRIBUTE} must contain SurfaceEntry "
+                f"values; got {type(item).__name__!r}"
+            )
+        entries.append(item)
+    return tuple(entries)
+
+
+def declarations_for(modules: Iterable[str]) -> dict[str, tuple[SurfaceEntry, ...]]:
     """Return ``{module_name: entries}`` for the named modules.
 
     A bare name means a module of ``krepis``. A module without a declaration maps
     to an empty tuple. Raises ``ImportError`` for a module that cannot be
     imported, so that a typo does not read as "no prefixes".
     """
-    out: "Dict[str, Tuple[SurfaceEntry, ...]]" = {}
+    out: dict[str, tuple[SurfaceEntry, ...]] = {}
     for name in modules:
         mod = _import(name)
-        out[mod.__name__] = tuple(getattr(mod, ATTRIBUTE, ()) or ())
+        out[mod.__name__] = _entries_of(mod)
     return out
 
 
 def prefixes_for(
     modules: Iterable[str],
     *,
-    environment: Optional[Mapping[str, str]] = None,
-) -> "Dict[str, str]":
+    environment: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Return ``{top_level_prefix: mode}`` for everything that ``modules`` declare.
 
     Args:
@@ -173,7 +225,7 @@ def prefixes_for(
     :func:`declarations_for`.
     """
     configured: Mapping[str, str] = environment if environment is not None else {}
-    resolved: "Dict[str, str]" = {}
+    resolved: dict[str, str] = {}
     for entries in declarations_for(modules).values():
         for entry in entries:
             if entry.kind == KIND_LITERAL:
@@ -194,5 +246,4 @@ def prefixes_for(
 
 def module_declares_surface(module: str) -> bool:
     """Return True if ``module`` has a non-empty declaration."""
-    entries: "List[SurfaceEntry]" = list(getattr(_import(module), ATTRIBUTE, ()) or [])
-    return bool(entries)
+    return bool(_entries_of(_import(module)))

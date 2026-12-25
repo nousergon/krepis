@@ -176,6 +176,9 @@ class HealthPublishSettings(StrictModel):
     run_key: str = Field(min_length=1, description="Value for both the run key and kind.")
     run_name: str = Field(min_length=1)
     run_source: str = Field(min_length=1)
+    #: Tool calls the agent could not run (its sandbox failed, or it could not get a GitHub token) in the hour its
+    #: heartbeat reports. At this many the health turns red and pages. Normal runs report none.
+    tool_failure_limit: PositiveInt = 3
 
 
 class UnitLimits(StrictModel):

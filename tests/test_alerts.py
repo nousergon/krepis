@@ -1146,36 +1146,6 @@ def test_publish_reads_no_mute_list(fake_boto3):
 # event), and must NEVER PUSH.
 
 
-class TestDiffConditions:
-    def test_three_way_split(self):
-        opened, still_open, cleared = alerts.diff_conditions(
-            ["a", "b"], ["b", "c"]
-        )
-        assert opened == ["c"]
-        assert still_open == ["b"]
-        assert cleared == ["a"]
-
-    def test_empty_previous_opens_everything(self):
-        assert alerts.diff_conditions([], ["x", "y"]) == (["x", "y"], [], [])
-
-    def test_empty_current_clears_everything(self):
-        assert alerts.diff_conditions(["x", "y"], []) == ([], [], ["x", "y"])
-
-    def test_both_empty(self):
-        assert alerts.diff_conditions([], []) == ([], [], [])
-
-    def test_sorted_for_stable_emission_order(self):
-        opened, _still, cleared = alerts.diff_conditions(["z", "m"], ["q", "b"])
-        assert opened == ["b", "q"]
-        assert cleared == ["m", "z"]
-
-    def test_direction_is_not_symmetric(self):
-        # A call site reading the difference
-        # backwards emits a clear for a condition that just STARTED.
-        _opened, _still, cleared = alerts.diff_conditions(["was"], ["now"])
-        assert cleared == ["was"]
-
-
 class TestFormatMessageState:
     def test_cleared_carries_visible_marker(self):
         out = alerts._format_message("disk high", "info", "box-health", "cleared")

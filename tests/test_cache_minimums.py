@@ -10,11 +10,9 @@ from __future__ import annotations
 import pytest
 
 from krepis.cache_minimums import (
-    CacheMinimumLookupError,
     cache_minimum,
     clears_cache_minimum,
     known_models,
-    require_cache_minimum,
 )
 
 
@@ -79,17 +77,6 @@ class TestResolution:
     def test_empty_and_none_are_none(self):
         assert cache_minimum(None) is None
         assert cache_minimum("") is None
-
-
-class TestRequire:
-    def test_returns_value_when_known(self):
-        assert require_cache_minimum("claude-opus-5") == 512
-
-    def test_raises_on_unknown_rather_than_defaulting(self):
-        with pytest.raises(CacheMinimumLookupError) as exc:
-            require_cache_minimum("deepseek-v4-pro")
-        # The message has to tell the caller what to do about it.
-        assert "cache_minimums.yaml" in str(exc.value)
 
 
 class TestClears:

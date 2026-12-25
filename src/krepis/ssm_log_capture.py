@@ -41,6 +41,7 @@ import subprocess
 import sys
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Final, Optional, Protocol, cast
@@ -215,7 +216,6 @@ _CAUSE_RE = re.compile(
 #: replace it. The private names are used by consumers' contract tests.
 _RESOURCE_KILL_RE = resource_kill.KILL_LINE_RE
 _OOM_RETURNCODES = resource_kill.OOM_RETURNCODES
-_TIMEOUT_RETURNCODES = resource_kill.TIMEOUT_RETURNCODES
 #: A killer never writes through the victim's own logging handler, so an
 #: INFO/DEBUG line is never a kill line, even with a kill token in it.
 _STRUCTURED_LOG_LINE_RE = resource_kill.STRUCTURED_LOG_LINE_RE
@@ -354,6 +354,104 @@ def _write_correlation_header(logf: IO[bytes], correlation_id: str | None) -> No
         pass
 
 
+@dataclass
+class _Seen:
+    """The lines seen so far in a command's output, for the failure message."""
+
+    last_output_line: Optional[str] = None
+    # Rarely the last line: the run usually continues to a generic exit.
+    cause_line: Optional[str] = None
+    # Tracked apart from the cause, so that a later generic error line cannot
+    # replace it.
+    kill_line: Optional[str] = None
+    # Last krepis.rss_budget reading, if the workload ran under that harness.
+    rss_reading: Optional[dict[str, object]] = None
+    # Buffer for tracking last meaningful line across chunk boundaries
+    _partial: str = ""
+
+    def feed(self, chunk: bytes) -> None:
+        """Track the lines in ``chunk``, joining it to the unfinished line."""
+        decoded = chunk.decode("utf-8", errors="replace")
+        lines = (self._partial + decoded).split("\n")
+        self._partial = lines.pop() if lines else ""
+        for line in lines:
+            stripped = line.strip()
+            if stripped:
+                self.last_output_line = stripped
+                if _STRUCTURED_LOG_LINE_RE.search(stripped):
+                    if _CAUSE_RE.search(stripped):
+                        self.cause_line = stripped
+                elif _RESOURCE_KILL_RE.search(stripped):
+                    self.kill_line = stripped
+                elif _CAUSE_RE.search(stripped):
+                    self.cause_line = stripped
+                reading = rss_budget.parse_reading(stripped)
+                if reading is not None:
+                    self.rss_reading = reading
+
+
+def _drain(proc: subprocess.Popen[bytes], logf: IO[bytes], seen: _Seen) -> str | None:
+    """Tee the child's output to stdout and ``logf`` until the capture ends.
+
+    Returns the note about a process that still holds the pipe, or ``None``.
+    """
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    drain_budget = _orphan_drain_seconds()
+    # Set when the DIRECT child has exited but the pipe is still held.
+    quiet_since: Optional[float] = None
+    while True:
+        # Poll instead of blocking in os.read, so that the direct
+        # child's exit is seen while a descendant holds the pipe.
+        readable, _, _ = select.select([fd], [], [], _READ_POLL_SECONDS)
+        if readable:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break  # true EOF: no writer left
+            quiet_since = None
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            logf.write(chunk)
+            logf.flush()
+            # Track last non-empty output line for the failure message
+            seen.feed(chunk)
+            continue
+        # A live child is merely slow.
+        if proc.poll() is None:
+            quiet_since = None
+            continue
+        # The child has exited; something it left holds the pipe.
+        if quiet_since is None:
+            quiet_since = time.monotonic()
+        elif time.monotonic() - quiet_since >= drain_budget:
+            return (
+                "ssm_log_capture: the inner command exited but left a "
+                "process holding its output pipe; capture ended after "
+                "{:.0f}s of silence rather than waiting for an EOF that "
+                "cannot arrive. A leaked "
+                "background process in the launcher is a DEFECT — "
+                "unfixed it converts any early failure into a full-"
+                "budget timeout with no log shipped."
+            ).format(drain_budget)
+    return None
+
+
+def _ship(slug: str, log_path: Path, bucket: str, correlation_id: str | None) -> None:
+    """Upload the finished log to S3, logging the outcome. Never raises."""
+    try:
+        ok, detail = _ship_log_to_s3(
+            slug, log_path, bucket, correlation_id=correlation_id
+        )
+        if ok:
+            logger.info("ssm_log_capture: shipped %s", detail)
+            print(f"ssm_log_capture: shipped {detail}", file=sys.stderr)
+        else:
+            logger.warning("ssm_log_capture: ship failed (%s)", detail)
+            print(f"ssm_log_capture: log ship to S3 FAILED: {detail}", file=sys.stderr)
+    except Exception:
+        pass
+
+
 def run(
     slug: str,
     log_path: Path | str,
@@ -391,14 +489,7 @@ def run(
     resolved_correlation_id = _resolve_correlation_id(correlation_id)
     step = step_name or slug
 
-    last_output_line: Optional[str] = None
-    # Rarely the last line: the run usually continues to a generic exit.
-    last_cause_line: Optional[str] = None
-    # Tracked apart from the cause, so that a later generic error line cannot
-    # replace it.
-    last_kill_line: Optional[str] = None
-    # Last krepis.rss_budget reading, if the workload ran under that harness.
-    last_rss_reading: Optional[dict[str, object]] = None
+    seen = _Seen()
     exit_code = 1
     orphan_note: Optional[str] = None
     try:
@@ -415,63 +506,7 @@ def run(
             )
             # Also the group id; os.getpgid() fails once the child is reaped.
             child_pgid = proc.pid
-            assert proc.stdout is not None
-            fd = proc.stdout.fileno()
-            drain_budget = _orphan_drain_seconds()
-            # Buffer for tracking last meaningful line across chunk boundaries
-            partial = ""
-            # Set when the DIRECT child has exited but the pipe is still held.
-            quiet_since: Optional[float] = None
-            while True:
-                # Poll instead of blocking in os.read, so that the direct
-                # child's exit is seen while a descendant holds the pipe.
-                readable, _, _ = select.select([fd], [], [], _READ_POLL_SECONDS)
-                if readable:
-                    chunk = os.read(fd, 8192)
-                    if not chunk:
-                        break  # true EOF: no writer left
-                    quiet_since = None
-                    sys.stdout.buffer.write(chunk)
-                    sys.stdout.buffer.flush()
-                    logf.write(chunk)
-                    logf.flush()
-                    # Track last non-empty output line for the failure message
-                    decoded = chunk.decode("utf-8", errors="replace")
-                    lines = (partial + decoded).split("\n")
-                    partial = lines.pop() if lines else ""
-                    for line in lines:
-                        stripped = line.strip()
-                        if stripped:
-                            last_output_line = stripped
-                            if _STRUCTURED_LOG_LINE_RE.search(stripped):
-                                if _CAUSE_RE.search(stripped):
-                                    last_cause_line = stripped
-                            elif _RESOURCE_KILL_RE.search(stripped):
-                                last_kill_line = stripped
-                            elif _CAUSE_RE.search(stripped):
-                                last_cause_line = stripped
-                            reading = rss_budget.parse_reading(stripped)
-                            if reading is not None:
-                                last_rss_reading = reading
-                    continue
-                # A live child is merely slow.
-                if proc.poll() is None:
-                    quiet_since = None
-                    continue
-                # The child has exited; something it left holds the pipe.
-                if quiet_since is None:
-                    quiet_since = time.monotonic()
-                elif time.monotonic() - quiet_since >= drain_budget:
-                    orphan_note = (
-                        "ssm_log_capture: the inner command exited but left a "
-                        "process holding its output pipe; capture ended after "
-                        "{:.0f}s of silence rather than waiting for an EOF that "
-                        "cannot arrive. A leaked "
-                        "background process in the launcher is a DEFECT — "
-                        "unfixed it converts any early failure into a full-"
-                        "budget timeout with no log shipped."
-                    ).format(drain_budget)
-                    break
+            orphan_note = _drain(proc, logf, seen)
             proc.wait()
             exit_code = proc.returncode
             if orphan_note is not None:
@@ -499,30 +534,19 @@ def run(
             failure_msg = format_subprocess_failure(
                 step,
                 returncode=exit_code,
-                last_output_line=last_output_line,
-                cause_line=last_cause_line,
-                kill_line=last_kill_line,
+                last_output_line=seen.last_output_line,
+                cause_line=seen.cause_line,
+                kill_line=seen.kill_line,
                 # The reading is parsed JSON; the harness writes these as ints.
-                peak_rss_kb=cast("int | None", (last_rss_reading or {}).get("peak_rss_kb")),
-                mem_total_kb=cast("int | None", (last_rss_reading or {}).get("mem_total_kb")),
+                peak_rss_kb=cast("int | None", (seen.rss_reading or {}).get("peak_rss_kb")),
+                mem_total_kb=cast("int | None", (seen.rss_reading or {}).get("mem_total_kb")),
             )
             print(failure_msg, file=sys.stderr)
             _append_log(log_path, failure_msg + "\n")
     except Exception:
         pass
 
-    try:
-        ok, detail = _ship_log_to_s3(
-            slug, log_path, bucket, correlation_id=resolved_correlation_id
-        )
-        if ok:
-            logger.info("ssm_log_capture: shipped %s", detail)
-            print(f"ssm_log_capture: shipped {detail}", file=sys.stderr)
-        else:
-            logger.warning("ssm_log_capture: ship failed (%s)", detail)
-            print(f"ssm_log_capture: log ship to S3 FAILED: {detail}", file=sys.stderr)
-    except Exception:
-        pass
+    _ship(slug, log_path, bucket, resolved_correlation_id)
 
     return exit_code
 

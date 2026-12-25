@@ -208,8 +208,6 @@ _ENV_OVERRIDE_MAP: dict[str, str] = {
 # metadata service, or the presence of an env var.  Inference is what makes a
 # mis-resolution look like a health failure.
 EXEC_CONTEXT_LAPTOP = "laptop"
-EXEC_CONTEXT_EC2 = "ec2"
-EXEC_CONTEXT_LAMBDA = "lambda"
 # A GitHub-hosted Actions runner.  The first context here that is not one of
 # the operator's own hosts.  A consumer that has to lie about where it runs is
 # a vocabulary gap, never a consumer defect: give the registry the vocabulary
@@ -598,7 +596,6 @@ def _find_registry() -> Optional[Path]:
 _APPCONFIG_ENV_APPLICATION = "KREPIS_APPCONFIG_APPLICATION"
 _APPCONFIG_ENV_CONFIG_PROFILE = "KREPIS_APPCONFIG_CONFIG_PROFILE"
 _APPCONFIG_ENV_ENVIRONMENT = "KREPIS_APPCONFIG_ENVIRONMENT"
-_APPCONFIG_DEFAULT_CLIENT_ID = "krepis"
 
 # Cache: the temp file path and its next-poll time (monotonic seconds).
 # Thread-safe behind _router_lock (reused from the Router singleton).
@@ -1162,63 +1159,6 @@ def resolve_group(group: str) -> str:
     return primary_model
 
 
-def group_supports_explicit_cache_breakpoints(group: str) -> bool:
-    """True when *group*'s primary honors explicit ``cache_control`` markers.
-
-    The question a client actually needs answered before emitting Anthropic
-    ephemeral cache breakpoints. Resolved from the PRIMARY — the entry that
-    will serve the request — not from an ``any()`` over the fallback chain,
-    which would claim support the served model may not have.
-
-    Returns False when the registry cannot be read: refusing to claim a
-    capability we could not verify is the safe direction, since the cost of a
-    false negative is a missed cache hit and the cost of a false positive is
-    markers sent to a provider that may reject them.
-    """
-    try:
-        from . import model_registry as _mr
-
-        reg_path = _find_registry()
-        if not reg_path:
-            return False
-        registry = _mr.load_registry(reg_path)
-        # LIVE members only: the primary that will serve the request is the
-        # first live one, so asking a dead entry about its caching support
-        # answers for a model that cannot be reached.
-        live_ids = registry.live_group_ids(group)
-        if not live_ids:
-            return False
-        explicit, _automatic = _caching_flags(registry.models.get(live_ids[0], {}))
-        return explicit
-    except Exception:
-        logger.warning(
-            "could not resolve caching capability for group %r — "
-            "assuming no explicit breakpoints", group, exc_info=True,
-        )
-        return False
-
-
-def get_group_primary(group: str) -> Optional[str]:
-    """Return the litellm model string for *group*'s primary model.
-
-    This is the litellm_params model string of the group's primary
-    DEPLOYMENT, read out of a live :func:`get_router` object — so it is
-    answerable only where an in-process litellm Router exists.
-
-    Proxy fallback detection uses LiteLLM response headers in the LLM client.
-    """
-    router = get_router()
-    # The primary deployment is named "{group}-{mid}", never the bare group
-    # name; the group name is a model_group_alias onto it.
-    primary_name = _alias_target(router, group)
-    if primary_name is None:
-        return None
-    for m in router.model_list:
-        if m["model_name"] == primary_name:
-            return m["litellm_params"]["model"]
-    return None
-
-
 def _alias_target(router: Any, name: str) -> Optional[str]:
     """Resolve a ``model_group_alias`` key to its target deployment name.
 
@@ -1294,9 +1234,7 @@ def registry_groups() -> tuple[str, ...]:
     """Return every model group name the registry declares.
 
     The PUBLIC enumerator over ``model_groups`` — the set that
-    :func:`resolve_group`, :func:`resolve_group_structured`,
-    :func:`get_group_primary` and :func:`group_supports_explicit_cache_breakpoints`
-    all take as an unvalidated input, with no way for a caller to check a
+    :func:`resolve_group` and :func:`resolve_group_structured` take as an unvalidated input, with no way for a caller to check a
     name against the real set first. :data:`TIER_GROUPS` is a *tier* → *group*
     map, not the group set: it admits ``mid`` (a tier, not a group) and drops
     ``ultra`` (a real group absent from that table).
@@ -2427,29 +2365,6 @@ def resolve_tier_structured(
         group_for_tier(tier),
         exec_context=exec_context,
         wire=wire,
-        requires=requires,
-    )
-
-
-def resolve_tier_spec(
-    tier: str,
-    *,
-    exec_context: str | None = None,
-    wire: str | None = None,
-    max_tokens: int | None = None,
-    structured_outputs: bool | None = None,
-    requires: tuple[str, ...] = (),
-) -> tuple:
-    """Resolve a complexity *tier* to a ``(ModelSpec, route)`` pair.
-
-    :func:`resolve_group_spec` on :func:`group_for_tier`'s answer.
-    """
-    return resolve_group_spec(
-        group_for_tier(tier),
-        exec_context=exec_context,
-        wire=wire,
-        max_tokens=max_tokens,
-        structured_outputs=structured_outputs,
         requires=requires,
     )
 
