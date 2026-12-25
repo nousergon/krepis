@@ -99,7 +99,8 @@ COLUMNS = ("run_id", "model", "ran_at", "exec_context", "status", "reason", "thi
 #: when the row has no call, or was written before the column existed. reasoning_tokens is a share
 #: of output_tokens, and 0 also when the provider reports usage without the split.
 DDL = (
-    "CREATE SCHEMA IF NOT EXISTS praxis",
+    # Not IF NOT EXISTS: that needs the right to create schemas even when the schema is there.
+    "DO $$ BEGIN IF to_regnamespace('praxis') IS NULL THEN CREATE SCHEMA praxis; END IF; END $$",
     """CREATE TABLE IF NOT EXISTS praxis.router_model_probe (
     run_id text NOT NULL,
     model text NOT NULL,

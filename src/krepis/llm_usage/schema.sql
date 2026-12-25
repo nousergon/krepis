@@ -1,4 +1,5 @@
-CREATE SCHEMA IF NOT EXISTS {schema};
+-- Not IF NOT EXISTS: that needs the right to create schemas even when the schema is there.
+DO $$ BEGIN IF to_regnamespace('{schema}') IS NULL THEN CREATE SCHEMA {schema}; END IF; END $$;
 CREATE TABLE IF NOT EXISTS {table} (
     day date NOT NULL,
     source text NOT NULL,             -- router, trace, or ALL for the day's total
@@ -41,7 +42,7 @@ BEGIN
 END $$;
 -- What a console reads, by name and column. A view runs with its owner's rights, so a login that may read only the
 -- console's schema needs no grant on the table.
-CREATE SCHEMA IF NOT EXISTS {console_schema};
+DO $$ BEGIN IF to_regnamespace('{console_schema}') IS NULL THEN CREATE SCHEMA {console_schema}; END IF; END $$;
 CREATE OR REPLACE VIEW {view} AS
 SELECT day, source, category, model, app, state, calls, calls_failed, calls_unknown, calls_unpriced, input_tokens,
        output_tokens, cached_tokens, latency_ms_p50, latency_ms_p95, spend_usd, day_start, day_end, written_at
