@@ -85,9 +85,10 @@ CHECK_ID = "router-model-probe"
 PROMPT_SYSTEM = "You are a calculator. Reply with only the final number."
 PROMPT_USER = "What is 17 multiplied by 23?"
 #: The follow-up question, asked only where thinking was declared and never seen.
-#: Its answer is 401, but the probe does not grade it: it is asked for the thinking.
+#: It is asked for the thinking and never graded. It takes a walk through many numbers, because a model
+#: that decides itself when to think answers a plain sum at once.
 STEPS_SYSTEM = "Reply with only the final number."
-STEPS_USER = "How many integers from 1 to 2000 are divisible by 6 or 10 but not by 15?"
+STEPS_USER = "How many primes below 200 have a digit sum that is also a prime?"
 EXPECTED = "391"
 #: Agent CLI wall-clock bound per probe, seconds.
 AGENT_DEADLINE_S = 300.0

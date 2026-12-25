@@ -384,6 +384,11 @@ class Registry:
         """
         return self.live_models_for("api")
 
+    @property
+    def switched_off(self) -> List[str]:
+        """The models a person took out of use for now (``unavailable``): nothing offers, asks or grades them."""
+        return sorted(mid for mid, entry in self.models.items() if entry.get("status") == "unavailable")
+
     def live_models_for(self, transport: str) -> Dict[str, RegistryMapping]:
         """Live models for an explicitly selected execution transport."""
         entry_transport({"execution_transport": transport})
@@ -951,9 +956,9 @@ def _repeated(values: Iterable[str]) -> List[str]:
 def _version_problems(rows: List[ModelRow], keywords: Dict[str, Keyword], old_ids: List[str]) -> List[str]:
     """``keywords`` alone says which version runs, so nothing that a caller may ask for names one."""
     by_id = {row.id: row for row in rows}
-    problems = [f"keywords <{index}> needs an active model row of its name that runs its first version"
+    problems = [f"keywords <{index}> needs an active or unavailable model row of its name that runs its first version"
                 for index, (name, keyword) in enumerate(keywords.items())
-                if name not in by_id or by_id[name].status != "active" or by_id[name].model != keyword.versions[0].model]
+                if name not in by_id or by_id[name].status not in ("active", "unavailable") or by_id[name].model != keyword.versions[0].model]
     logged = [version.model for keyword in keywords.values() for version in keyword.versions]
     if _repeated(logged):
         problems.append("keywords name a version twice")

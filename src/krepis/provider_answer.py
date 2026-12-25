@@ -22,6 +22,7 @@ OUT_OF_CREDIT = (
     "credit_balance_exhausted",
     "used all available credits",
     "out of credits",
+    "no credits remaining",
     "prepayment credits are depleted",
 )
 #: Phrases a rate limit can use too: a signal of an empty account, never proof of one.

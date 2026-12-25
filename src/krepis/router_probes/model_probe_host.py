@@ -436,7 +436,7 @@ def publish(settings: RouterProbeSettings, io: HostIO, *, api: Callable[..., mp.
     # A target that gave no answer to grade is unavailable, not failing.
     results = [replace(r, status="unavailable") if r.status == "fail" and not r.measured else r
                for r in sorted([*models, *lanes.values()], key=lambda r: r.id)]
-    account = Account(logger, run_id)
+    account = Account(logger, run_id, switched_off=registry.switched_off)
     for result in results:
         account_result(account, result)
     account_versions(account, registry, fetch_offers)

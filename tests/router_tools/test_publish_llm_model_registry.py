@@ -302,8 +302,8 @@ REFUSED = {  # case: (the damaged source, why the record says it was refused)
                     if name != "group_disjointness_exemptions"}), "ParserError"),
     "explicit key, which cannot be cut": (edited("native_registry:  # LEAKED\n", "? native_registry\n:\n"), "ValueError"),
     "a keyword whose row runs another version": (
-        with_keywords("- {model: claude-opus-4-7", "- {model: LEAKED"), "keywords <0> needs an active model row"),
-    "a keyword with no row": (with_keywords("alpha:", "LEAKED:"), "keywords <0> needs an active model row"),
+        with_keywords("- {model: claude-opus-4-7", "- {model: LEAKED"), "keywords <0> needs an active or unavailable model row"),
+    "a keyword with no row": (with_keywords("alpha:", "LEAKED:"), "keywords <0> needs an active or unavailable model row"),
     "a row that runs a version no keyword names": (
         with_keywords(source=with_extra("model: LEAKED")), "models.2 runs a version that no keyword names"),
     "an id that names a version": (with_keywords(source=edited("id: outside", "id: LEAKED-4-7").replace(
@@ -328,6 +328,11 @@ def test_the_row_that_the_damaged_rows_vary_is_published(world):
 def test_the_keyword_that_the_damaged_ones_vary_is_published_with_an_old_id(world):
     old_id = edited("id: outside", "id: outside-4-7").replace("private: outside", "private: outside-4-7")
     world.source.write_text(with_keywords(source=old_id).replace("keywords:", "old_ids: [outside-4-7]\nkeywords:", 1), encoding="utf-8")
+    assert world.run() == 0
+
+
+def test_a_keyword_whose_model_is_off_for_now_is_published(world):
+    world.source.write_text(with_keywords("alpha:", "extra:", with_extra("status: unavailable")), encoding="utf-8")
     assert world.run() == 0
 
 
