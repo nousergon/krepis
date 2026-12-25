@@ -40,8 +40,9 @@ MAX_RESULT = 128 << 10
 RUN_LIMIT_S = 3600 + 5 * 60
 #: Before the run: the container inspect, the network probe and the AWS probe, each under its own timeout.
 SETUP_S = 60 + network.PROBE_BUDGET_S + network.EXEC_TIMEOUT_S
-#: One bot call: the bot client's answer timeout, plus its two STS calls under boto's default timeouts.
-BOT_CALL_S = 330 + 4 * 60
+#: One bot call: the bot client's answer timeout, plus its two STS calls, each under boto's default 60 s
+#: connect and read timeouts and its legacy retry mode's five attempts.
+BOT_CALL_S = 330 + 2 * 5 * (60 + 60)
 #: The longest a run unit can take, so its unit timeout never stops it between a push and its pull request.
 UNIT_LIMIT_S = SETUP_S + RUN_LIMIT_S + 2 * BOT_CALL_S
 #: Run by `node` in the live container: the AWS variables and files it can see. Each must be absent.
@@ -99,7 +100,12 @@ def dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], list
             try:
                 # A second dispatcher finds the file gone: the rename is the claim.
                 os.rename(name, f"claimed-{fire}.json", src_dir_fd=fd, dst_dir_fd=fd)
+            except FileNotFoundError:
+                continue
             except OSError:
+                # Anything else (a directory planted at the claim's name, a read-only folder) would skip the
+                # start on every check without a word: it fails the check instead.
+                failed.append(f"start_claim_failed: {fire}")
                 continue
             _start(command, agent, fire, started, failed)
     finally:

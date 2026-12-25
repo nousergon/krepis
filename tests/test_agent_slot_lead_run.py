@@ -236,3 +236,11 @@ def test_a_bot_call_that_raises_is_a_fixed_reason_and_opens_nothing(folder, conf
 
 def test_a_run_unit_outlasts_its_setup_run_and_both_bot_calls():
     assert lead_run.UNIT_LIMIT_S >= lead_run.SETUP_S + lead_run.RUN_LIMIT_S + 2 * lead_run.BOT_CALL_S
+
+
+def test_a_start_whose_claim_cannot_be_taken_fails_the_check(folder):
+    (folder / f"start-{FIRE}.json").write_text("{}")
+    (folder / f"claimed-{FIRE}.json").mkdir()
+    (folder / f"claimed-{FIRE}.json" / "x").write_text("")
+    assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv)) == (
+        [], [f"start_claim_failed: {FIRE}"])
