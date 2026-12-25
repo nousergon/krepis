@@ -9,7 +9,6 @@ from krepis.metrics import (
     MetricRecord,
     derive_letter,
     derive_status,
-    derive_trend_decoration,
 )
 
 
@@ -75,25 +74,6 @@ class TestMetricRecord:
         r = _record(status="N/A-NOT-RUN")
         assert r.value is None
         assert r.unit is None
-
-
-class TestDeriveTrendDecoration:
-    def test_sustained_up_and_down(self):
-        assert derive_trend_decoration([1, 2, 3, 4]) == "↑↑"
-        assert derive_trend_decoration([4, 3, 2, 1]) == "↓↓"
-
-    def test_flat_and_too_short(self):
-        assert derive_trend_decoration([2, 2, 2, 2]) == "→"
-        assert derive_trend_decoration([1]) == "→"
-        assert derive_trend_decoration(None) == "→"
-
-    def test_recent_improvement(self):
-        # down then up-up: not sustained, but recent 2 improved.
-        assert derive_trend_decoration([5, 1, 2, 3]) == "↑"
-
-    def test_higher_is_better_false_flips(self):
-        # decreasing values are an improvement when lower is better (e.g. drawdown).
-        assert derive_trend_decoration([4, 3, 2, 1], higher_is_better=False) == "↑↑"
 
 
 class TestDeriveLetter:

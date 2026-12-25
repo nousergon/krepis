@@ -729,15 +729,6 @@ def classify_termination(
 # ── Bounded relaunch decision ────────────────────────────────────────────────
 DEFAULT_MAX_SPOT_ATTEMPTS: Final[int] = 2  # one relaunch
 
-# Step Functions executionTimeout (seconds) per state, for the
-# ``sf_execution_timeout`` guard of :func:`relaunch_decision`.
-SF_EXECUTION_TIMEOUTS: Final[dict[str, int]] = {
-    "DataPhase1": 5400,
-    "MorningEnrich": 5400,
-    "RAGIngestion": 3600,
-}
-
-
 def relaunch_decision(
     *,
     classification: str,

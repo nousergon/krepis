@@ -211,8 +211,6 @@ _ENV_OVERRIDE_MAP: dict[tuple[str, str | None], str] = {
 # metadata service, or the presence of an env var.  Inference is what makes a
 # mis-resolution look like a health failure.
 EXEC_CONTEXT_LAPTOP = "laptop"
-EXEC_CONTEXT_EC2 = "ec2"
-EXEC_CONTEXT_LAMBDA = "lambda"
 # A GitHub-hosted Actions runner.  The first context here that is not one of
 # the operator's own hosts.  A consumer that has to lie about where it runs is
 # a vocabulary gap, never a consumer defect: give the registry the vocabulary
@@ -2440,29 +2438,6 @@ def resolve_tier_structured(
         group_for_tier(tier),
         exec_context=exec_context,
         wire=wire,
-        requires=requires,
-    )
-
-
-def resolve_tier_spec(
-    tier: str,
-    *,
-    exec_context: str | None = None,
-    wire: str | None = None,
-    max_tokens: int | None = None,
-    structured_outputs: bool | None = None,
-    requires: tuple[str, ...] = (),
-) -> tuple:
-    """Resolve a complexity *tier* to a ``(ModelSpec, route)`` pair.
-
-    :func:`resolve_group_spec` on :func:`group_for_tier`'s answer.
-    """
-    return resolve_group_spec(
-        group_for_tier(tier),
-        exec_context=exec_context,
-        wire=wire,
-        max_tokens=max_tokens,
-        structured_outputs=structured_outputs,
         requires=requires,
     )
 
