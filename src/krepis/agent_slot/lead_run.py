@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
 #: The run folder under the agent's state directory; the agent's `leads.run.out_path` must name it.
 RUNS = "lead-runs"
+#: The folder under the agent's state directory in which each run's sandbox gets its own folder.
+WORK = "lead-work"
 #: A fire id, as Agens writes it.
 FIRE = re.compile(r"[0-9a-f]{16}")
 #: The largest bundle the bot accepts.

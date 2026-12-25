@@ -193,18 +193,20 @@ def pin_role(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
 
 
 def pin_leads(config: dict[str, object], brief: tuple[str, str] | None) -> dict[str, object]:
-    """API track leads (`leads.run`) get the staged brief by path and hash, and the run folder under the state
-    directory that the host reads (`lead_run.RUNS`): the committed config names neither, so neither can drift."""
+    """API track leads (`leads.run`) get the staged brief by path and hash, the folder under the state directory that
+    the host reads (`lead_run.RUNS`) and the one each run's sandbox writes (`lead_run.WORK`): the committed config names
+    none of them, so none can drift, and both folders lie outside the teammate's sandbox folder."""
     leads = ctx.mapping(config.get("leads") or {}, "config leads")
     if "run" not in leads:
         if brief is not None:
             raise ValueError("agent.yaml live.lead_brief needs config leads.run")
         return config
     run = ctx.mapping(leads["run"], "config leads.run")
-    if brief is None or {"brief_path", "brief_sha256", "out_path"} & set(run):
-        raise ValueError("config leads.run takes its brief from agent.yaml live.lead_brief, and its out_path from state_path")
-    out = f"{Path(str(config['state_path'])).parent}/{lead_run.RUNS}"
-    return {**config, "leads": {**leads, "run": {**run, "brief_path": brief[0], "brief_sha256": brief[1], "out_path": out}}}
+    if brief is None or {"brief_path", "brief_sha256", "out_path", "workdir"} & set(run):
+        raise ValueError("config leads.run takes its brief from agent.yaml live.lead_brief, and its folders from state_path")
+    state = Path(str(config["state_path"])).parent
+    return {**config, "leads": {**leads, "run": {**run, "brief_path": brief[0], "brief_sha256": brief[1],
+                                                 "out_path": f"{state}/{lead_run.RUNS}", "workdir": f"{state}/{lead_run.WORK}"}}}
 
 
 def slot_config(committed: dict[str, object], role_dir: Path) -> dict[str, object]:

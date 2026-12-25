@@ -184,9 +184,9 @@ def test_the_lead_brief_and_run_folder_are_pinned_by_the_host_never_named_in_the
     (role / "lead-brief.md").write_text("work one item")
     run = slot.pin_role(committed, role)["leads"]["run"]
     assert run["brief_path"] == f"{slot.ROLE_DIR}/lead-brief.md" and len(run["brief_sha256"]) == 64
-    assert run["out_path"] == f"/var/lib/agent/{lead_run.RUNS}"
+    assert run["out_path"] == f"/var/lib/agent/{lead_run.RUNS}" and run["workdir"] == f"/var/lib/agent/{lead_run.WORK}"
     assert slot.slot_config(committed, role)["leads"]["run"]["out_path"] == f"{slot.SLOT_MOUNT}/state/{lead_run.RUNS}"
-    for named in ({"out_path": "/elsewhere"}, {"brief_path": "/x"}):
+    for named in ({"out_path": "/elsewhere"}, {"brief_path": "/x"}, {"workdir": "/w"}):
         with pytest.raises(ValueError, match="takes its brief"):
             slot.pin_role({**committed, "leads": {"run": {"model": "m", **named}}}, role)
     with pytest.raises(ValueError, match="needs config leads.run"):
