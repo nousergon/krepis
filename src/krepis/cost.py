@@ -534,6 +534,32 @@ def metadata_from_anthropic_message(
 # ── Priced records ────────────────────────────────────────────────────────
 
 
+def _standard_fields(metadata: ModelMetadata) -> dict[str, object]:
+    """Return the fields shared by both priced records.
+
+    These are every field of the record from ``model`` to ``cost_usd``, in the
+    order that they are written, minus ``cost_usd`` itself: the caller adds the
+    cost it computed, and its neighbours (``provider``, ``cost_source``) are
+    the caller's own.
+    """
+    return {
+        "model": metadata.model_name,
+        "input_tokens": metadata.input_tokens,
+        "output_tokens": metadata.output_tokens,
+        "cache_read_tokens": metadata.cache_read_tokens,
+        "cache_create_tokens": metadata.cache_create_tokens,
+        "cache_create_1h_tokens": metadata.cache_create_1h_tokens,
+        "prompt_cache_miss_tokens": metadata.prompt_cache_miss_tokens,
+        "reasoning_tokens": metadata.reasoning_tokens,
+        "budget_escalations": metadata.budget_escalations,
+        "attempts": metadata.attempts,
+        "reasoning_tokens_max_attempt": metadata.reasoning_tokens_max_attempt,
+        "addressed_registry_id": metadata.addressed_registry_id,
+        "web_search_requests": metadata.web_search_requests,
+        "web_fetch_requests": metadata.web_fetch_requests,
+    }
+
+
 def record_anthropic_call(
     msg: _AnthropicMessageLike,
     *,
@@ -562,20 +588,7 @@ def record_anthropic_call(
 
     record: dict[str, object] = {
         "ts": datetime.now(timezone.utc).isoformat(),
-        "model": metadata.model_name,
-        "input_tokens": metadata.input_tokens,
-        "output_tokens": metadata.output_tokens,
-        "cache_read_tokens": metadata.cache_read_tokens,
-        "cache_create_tokens": metadata.cache_create_tokens,
-        "cache_create_1h_tokens": metadata.cache_create_1h_tokens,
-        "prompt_cache_miss_tokens": metadata.prompt_cache_miss_tokens,
-        "reasoning_tokens": metadata.reasoning_tokens,
-        "budget_escalations": metadata.budget_escalations,
-        "attempts": metadata.attempts,
-        "reasoning_tokens_max_attempt": metadata.reasoning_tokens_max_attempt,
-        "addressed_registry_id": metadata.addressed_registry_id,
-        "web_search_requests": metadata.web_search_requests,
-        "web_fetch_requests": metadata.web_fetch_requests,
+        **_standard_fields(metadata),
         "cost_usd": metadata.cost_usd,
     }
     if extra_fields:
@@ -851,20 +864,7 @@ def record_llm_call(
     record: dict[str, object] = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "provider": metadata.provider,
-        "model": metadata.model_name,
-        "input_tokens": metadata.input_tokens,
-        "output_tokens": metadata.output_tokens,
-        "cache_read_tokens": metadata.cache_read_tokens,
-        "cache_create_tokens": metadata.cache_create_tokens,
-        "cache_create_1h_tokens": metadata.cache_create_1h_tokens,
-        "prompt_cache_miss_tokens": metadata.prompt_cache_miss_tokens,
-        "reasoning_tokens": metadata.reasoning_tokens,
-        "budget_escalations": metadata.budget_escalations,
-        "attempts": metadata.attempts,
-        "reasoning_tokens_max_attempt": metadata.reasoning_tokens_max_attempt,
-        "addressed_registry_id": metadata.addressed_registry_id,
-        "web_search_requests": metadata.web_search_requests,
-        "web_fetch_requests": metadata.web_fetch_requests,
+        **_standard_fields(metadata),
         "cost_usd": cost_usd,
         "cost_source": cost_source,
     }
