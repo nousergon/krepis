@@ -150,6 +150,16 @@ def atomic_text(path: Path, text: str) -> None:
     os.replace(temp, path)
 
 
+def never_installed(root: Path, deployment: LiveSettings) -> bool:
+    """Whether no release was ever promoted or pending under `root` and no unit of the agent exists: it is set up
+    here but was never switched on, so nothing is expected to run."""
+    state = swap.read_pointer(root)
+    if state.get("current") is not None or state.get("pending"):
+        return False
+    return not any(path.exists() for path in (Path(deployment.bundle_unit), Path(deployment.quadlet_path),
+                                              root / "bundle-unit.service"))
+
+
 def preserve_bundle(root: Path, unit: Path) -> None:
     """Snapshot the immediately previous bundle on every bundle-owned migration."""
     state = swap.read_pointer(root)
@@ -301,11 +311,7 @@ class BoxRuntime:
     def first_install(self) -> bool:
         """Whether the agent has never run here: no promoted release, and no unit of any kind. Its state folder must
         already exist (the host creates it, owned by the agent's account), because the unit mounts it."""
-        state = swap.read_pointer(self.root)
-        if state.get("current") is not None or state.get("pending"):
-            return False
-        if any(path.exists() for path in (Path(self.deployment.bundle_unit), Path(self.deployment.quadlet_path),
-                                          self.root / "bundle-unit.service")):
+        if not never_installed(self.root, self.deployment):
             return False
         if not Path(self.deployment.state).parent.is_dir():
             raise swap.Refused("a first install needs the agent's state folder, owned by its account")
