@@ -1,7 +1,7 @@
 """Promote only a slot-passed release of the pinned, signed agent image; retain and recover the
 previous runtime.
 
-A release is `rel:<inputs_sha256>`: the image digest, the role, the policies, the committed config
+A release is `rel:<inputs_sha256>`: the image digest, the role, the policies, the tools, the committed config
 and the prompts together, so a role-only change is a new release. A pointer written before the
 re-key names a release by its image digest, `sha256:<hex>`; it is read, never written."""
 from __future__ import annotations

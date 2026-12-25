@@ -117,6 +117,29 @@ def policies_path(doc: dict[str, object]) -> str | None:
     return text(image, "policies", "image") if "policies" in image else None
 
 
+#: A tool's staged name: a plain file name, so it can only land in `role/tools/`.
+TOOL = re.compile(r"[a-z][a-z0-9-]{0,40}(?:\.(?:sh|py|jq))?")
+
+
+def tool_paths(doc: dict[str, object]) -> dict[str, str]:
+    """agent.yaml `image.tools`: fixed scripts, in the same commit, staged read-only in `role/tools/`
+    by file name. A fact the agent reports the same way every time comes from one of these, not from
+    a command the model writes afresh for each reply."""
+    image = mapping(doc.get("image") or {}, "image")
+    raw = image.get("tools") or []
+    if not isinstance(raw, list):
+        raise ValueError("image.tools must be a list of paths")
+    tools: dict[str, str] = {}
+    for path in cast(list[object], raw):
+        if not isinstance(path, str) or not path:
+            raise ValueError("image.tools entries must be paths")
+        name = path.rsplit("/", 1)[-1]
+        if not TOOL.fullmatch(name) or name in tools:
+            raise ValueError(f"image.tools: file name {name!r} refused or repeated")
+        tools[name] = path
+    return tools
+
+
 def live_jobs(doc: dict[str, object]) -> dict[str, tuple[str, str]]:
     """agent.yaml `live.jobs`: each job's prompt, a path in the same commit, and its systemd calendar."""
     live = mapping(doc.get("live") or {}, "live")
@@ -146,6 +169,8 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     policies = policies_path(doc)
     if policies:
         own["role/pinned-policies.md"] = show(repo, commit, policies)
+    for name, path in tool_paths(doc).items():
+        own[f"role/tools/{name}"] = show(repo, commit, path)
     for name, (prompt, _) in live_jobs(doc).items():
         own[f"role/jobs/{name}.md"] = show(repo, commit, prompt)
     return own

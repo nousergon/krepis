@@ -22,6 +22,7 @@ from krepis.agent_slot import (
     swap,
 )
 from krepis.agent_slot.settings import ImagePin, ImageVerify, Settings
+from krepis.strict_config import yaml_document
 
 AGENT = "assistant"
 DIGEST = "sha256:" + "b" * 64
@@ -720,6 +721,29 @@ def test_packaged_context_mounts_the_policies_file_from_the_same_commit(candidat
     before = context.stage(repo, git(repo, "rev-parse", "HEAD~1"), AGENT, tmp_path / "old", settings.layout,
                            role=ROLE, digest=DIGEST)
     assert staged["agent_inputs_sha256"] != before["agent_inputs_sha256"]
+
+
+def test_packaged_context_stages_the_tools_from_the_same_commit(candidate, tmp_path, settings):
+    """A count the agent reports must come from one fixed script, pinned in the release like the brief."""
+    repo, _ = candidate
+    agent_yaml = repo / "images/assistant/agent.yaml"
+    agent_yaml.write_text(agent_yaml.read_text().replace("image: {}\n", "image:\n  tools: [tools/last-night.sh]\n"))
+    (repo / "tools").mkdir()
+    (repo / "tools/last-night.sh").write_bytes(b"echo v1")
+    git(repo, "add", ".")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "tools")
+    sha = git(repo, "rev-parse", "HEAD")
+    out = tmp_path / "out"
+    staged = context.stage(repo, sha, AGENT, out, settings.layout, role=ROLE, digest=DIGEST)
+    assert (out / "role/tools/last-night.sh").read_bytes() == b"echo v1"
+    before = context.stage(repo, git(repo, "rev-parse", "HEAD~1"), AGENT, tmp_path / "old", settings.layout,
+                           role=ROLE, digest=DIGEST)
+    assert staged["agent_inputs_sha256"] != before["agent_inputs_sha256"]
+    for refused in ("tools: tools/../CONTEXT.md", "tools: [a/x.sh, b/x.sh]", "tools: [Upper.sh]"):
+        agent_yaml.write_text(agent_yaml.read_text().replace("tools: [tools/last-night.sh]", refused))
+        with pytest.raises(ValueError, match="image.tools"):
+            context.tool_paths(context.mapping(yaml_document(agent_yaml.read_text()), "agent.yaml"))
+        agent_yaml.write_text(agent_yaml.read_text().replace(refused, "tools: [tools/last-night.sh]"))
 
 
 def test_slot_reads_only_the_products_own_checkout(settings):
