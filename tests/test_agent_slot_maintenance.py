@@ -33,7 +33,7 @@ ISOLATED = network.Isolation(details={"guard_drops": 0, "router_status": 401})
         ("[]", "Agens heartbeat missing or unreadable"),
         ('{"updated": true}', "Agens heartbeat stale"),
         ('{"updated": 0}', "Agens heartbeat stale"),
-        (json.dumps({"updated": NOW.timestamp() + 1}), "Agens heartbeat stale"),
+        (json.dumps({"updated": NOW.timestamp() + 1}), "Agens heartbeat clock wrong: beat 1.0 s in the future"),
         (json.dumps({"updated": NOW.timestamp(), "connected": False}), "agent disconnected"),
         (json.dumps({"updated": NOW.timestamp(), "connected": True}), "inference unavailable"),
         (json.dumps({"updated": NOW.timestamp(), "connected": True, "inference_available": True,
@@ -45,9 +45,25 @@ def test_health_refuses_missing_stale_or_degraded_heartbeat(tmp_path: Path, body
     path = tmp_path / "heartbeat.json"
     if body is not None:
         path.write_text(body)
-    record = publish_agens_health.health_record(path, NOW, 60, 300, "worker", isolation=ISOLATED)
+    record = publish_agens_health.health_record(path, lambda: NOW, 60, 300, "worker", isolation=ISOLATED)
     assert record["state"] == ("unobserved" if body in (None, "[]") else "degraded")
     assert expected in record["worker"]["reasons"]
+
+
+def test_a_beat_written_while_the_record_is_built_is_healthy(tmp_path: Path) -> None:
+    """The network probe takes seconds; a beat the agent writes meanwhile once read as from the future,
+    so stale and down, and paged. The clock is read after the heartbeat."""
+    path = tmp_path / "heartbeat.json"
+    beat = {"connected": True, "inference_available": True, "jobs": {"delivered": 0, "failed": 0}}
+    path.write_text(json.dumps({**beat, "updated": NOW.timestamp() - 10}))
+
+    def clock() -> datetime:
+        # The agent beats again just as the publisher looks at the time.
+        path.write_text(json.dumps({**beat, "updated": NOW.timestamp() + 3}))
+        return NOW
+
+    record = publish_agens_health.health_record(path, clock, 60, 300, "worker", isolation=ISOLATED)
+    assert (record["state"], record["down"]) == ("healthy", False)
 
 
 @pytest.mark.parametrize(("started", "detail"), [
@@ -60,7 +76,7 @@ def test_a_stale_beat_says_whether_the_agent_restarted_or_stopped_beating(tmp_pa
     path = tmp_path / "heartbeat.json"
     path.write_text(json.dumps({"updated": NOW.timestamp() - 90, "connected": True, "inference_available": True,
                                 **({} if started is None else {"started": started})}))
-    record = publish_agens_health.health_record(path, NOW, 60, 300, "worker", isolation=ISOLATED)
+    record = publish_agens_health.health_record(path, lambda: NOW, 60, 300, "worker", isolation=ISOLATED)
     assert record["state_reason"] == "Agens heartbeat stale" + detail
 
 
@@ -72,7 +88,7 @@ def test_tool_calls_that_cannot_run_turn_health_red_at_the_limit(tmp_path: Path,
     path = tmp_path / "heartbeat.json"
     path.write_text(json.dumps({"updated": NOW.timestamp(), "connected": True, "inference_available": True,
                                 "tools": {"failed": failed, "window_s": 3600, "last": last}}))
-    record = publish_agens_health.health_record(path, NOW, 60, 300, "worker", isolation=ISOLATED,
+    record = publish_agens_health.health_record(path, lambda: NOW, 60, 300, "worker", isolation=ISOLATED,
                                                 tool_failure_limit=HealthPublishSettings.model_fields[
                                                     "tool_failure_limit"].default)
     assert record["worker"]["tool_failures"] == failed
@@ -109,7 +125,7 @@ def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_pat
         heartbeat.write_text(json.dumps({"updated": now.timestamp() - 60, "connected": True,
                                          "inference_available": True,
                                          "jobs": {"delivered": index, "failed": False}}))
-        record = publish_agens_health.health_record(heartbeat, now, 60, 300, health.details_key,
+        record = publish_agens_health.health_record(heartbeat, lambda: now, 60, 300, health.details_key,
                                                      isolation=ISOLATED)
         if index >= 2:
             window = NOW
