@@ -389,6 +389,15 @@ def session_close_et(d: date) -> time:
     return _EARLY_CLOSE_ET if d in NYSE_EARLY_CLOSES else _NYSE_CLOSE_ET
 
 
+def _new_york(now: datetime | None) -> datetime:
+    """Return ``now`` in New York time: default now, naive means New York, else convert."""
+    if now is None:
+        return datetime.now(_NYSE_TZ)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=_NYSE_TZ)
+    return now.astimezone(_NYSE_TZ)
+
+
 def is_market_hours(
     now: datetime | None = None,
     *,
@@ -407,12 +416,7 @@ def is_market_hours(
     ``now`` defaults to the current time; a naive value is taken as New York
     time. ``open_et`` and ``close_et`` replace the limits of the session.
     """
-    if now is None:
-        now = datetime.now(_NYSE_TZ)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=_NYSE_TZ)
-    else:
-        now = now.astimezone(_NYSE_TZ)
+    now = _new_york(now)
 
     if not is_trading_day(now.date()):
         return False
@@ -444,12 +448,7 @@ def session_date(
     time. With ``strict``, raises ``ValueError`` when ``now`` is not on the
     session's own day at or before the close.
     """
-    if now is None:
-        now = datetime.now(_NYSE_TZ)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=_NYSE_TZ)
-    else:
-        now = now.astimezone(_NYSE_TZ)
+    now = _new_york(now)
 
     today = now.date()
     if is_trading_day(today) and now.time() <= _NYSE_CLOSE_ET:
@@ -476,20 +475,12 @@ def last_closed_trading_day(now: datetime | None = None) -> date:
     from 13:00 ET. ``now`` defaults to the current time; a naive value is taken
     as New York time.
     """
-    if now is None:
-        now = datetime.now(_NYSE_TZ)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=_NYSE_TZ)
-    else:
-        now = now.astimezone(_NYSE_TZ)
+    now = _new_york(now)
 
     today = now.date()
     if is_trading_day(today) and now.time() >= session_close_et(today):
         return today
-    d = today - timedelta(days=1)
-    while not is_trading_day(d):
-        d = d - timedelta(days=1)
-    return d
+    return previous_trading_day(today)
 
 
 if __name__ == "__main__":

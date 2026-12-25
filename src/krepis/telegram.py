@@ -737,6 +737,170 @@ def _emit_severity(severity: str | None, disable_notification: bool) -> str:
     return derived
 
 
+def _redacted(value: str | None) -> str | None:
+    """Redact a footer value on its way out of the process; blank stays blank."""
+    return redact_secrets(value) if value else value
+
+
+def _fit(
+    text: str,
+    *,
+    impact: str | None,
+    auto_fix: str | None,
+    resolution: str | None,
+    action: str | None,
+    parse_mode: str | None,
+) -> tuple[str, str]:
+    """Fit the redacted body to the size limit, footer outside the budget.
+
+    Returns ``(body_text, full_text)``: the body as it goes on the wire for
+    ``parse_mode``, and the untruncated text the alert event carries.
+    """
+    combined = with_footer(
+        text, impact=impact, auto_fix=auto_fix, resolution=resolution,
+        action=action, parse_mode=parse_mode,
+    )
+    if len(combined) <= TELEGRAM_MESSAGE_MAX_CHARS:
+        main_text = combined
+        fix_line = None
+    else:
+        # Over the limit: every footer line — the caller's own or the one
+        # rendered here — leaves the body and rides OUTSIDE the truncation
+        # budget, in canonical order, so a long body can never cut it off.
+        plan = _footer_plan(
+            text, impact=impact, auto_fix=auto_fix, resolution=resolution,
+            action=action, parse_mode=parse_mode,
+        )
+        main_text = text
+        footer: list[str] = []
+        for field in _FOOTER_FIELDS:
+            rx = _footer_regex(field)
+            if rx.search(main_text):
+                main_text, line = _split_line(main_text, rx)
+                if line:
+                    footer.append(line)
+            elif field in plan:
+                footer.append(plan[field])
+        fix_line = "\n".join(footer) if footer else None
+    budget = TELEGRAM_MESSAGE_MAX_CHARS
+    if fix_line is not None:
+        budget = max(TELEGRAM_MESSAGE_MAX_CHARS - len(fix_line) - 2, 200)
+    full_text = main_text if fix_line is None else f"{main_text}\n\n{fix_line}"
+
+    if parse_mode == PARSE_MODE:
+        body_text = _truncate_for_telegram(main_text, budget)
+        if fix_line is not None:
+            body_text = f"{body_text}\n\n{fix_line}"
+        body_text = _escape_markdown(body_text)
+    elif parse_mode == PARSE_MODE_HTML:
+        body_text = _truncate_html(main_text, budget)
+        if fix_line is not None:
+            body_text = f"{body_text}\n\n{fix_line}"
+    else:
+        body_text = _truncate_for_telegram(main_text, budget)
+        if fix_line is not None:
+            body_text = f"{body_text}\n\n{fix_line}"
+    return body_text, full_text
+
+
+def _post(token: str, body: dict[str, str | int | bool]) -> "tuple[bool, str | None]":
+    """POST ``body`` to ``token``; return ``(delivered, description_on_failure)``.
+
+    ``description`` is ``None`` when the request never produced a parseable
+    Telegram error — a network exception or a non-JSON body — so a caller
+    cannot mistake "no description" for "an empty description".
+    """
+    try:
+        resp = requests.post(
+            TELEGRAM_API_URL.format(token=token),
+            json=body,
+            timeout=TELEGRAM_TIMEOUT_SEC,
+        )
+    except requests.RequestException:
+        logger.warning("Telegram send failed (request exception)", exc_info=True)
+        return False, None
+    if resp.status_code == 200:
+        return True, None
+    # Log only the parsed Telegram `description` field, never the raw
+    # body: the request URL embeds the bot token, and a non-Telegram
+    # error page (proxy 502, HTML 404) can echo the full URL — logging
+    # raw resp.text would leak the token in clear text. Telegram's own
+    # JSON error bodies never contain the token, so `description` is
+    # safe and carries the operationally useful part.
+    try:
+        detail = str(json.loads(resp.text).get("description", ""))[:200]
+    except Exception:
+        detail = "<non-JSON body suppressed>"
+    # Defense in depth: even a hostile/MITM JSON body that echoes the
+    # request URL cannot leak the token into the log.
+    #
+    # Drop the whole description rather than splicing the secret out of it.
+    # A surgical `detail.replace(token, ...)` reads as safer but puts the
+    # credential on a live dataflow path from the secret into the log sink —
+    # correct only for as long as nobody reorders these two lines, and
+    # `py/clear-text-logging-sensitive-data` flags it for exactly that
+    # reason. There is nothing to preserve anyway: a body echoing our bot
+    # token is not a Telegram error body, so its content is not the
+    # operationally useful field this branch exists to log.
+    if token in detail:
+        detail = "<description echoing the bot token suppressed> [REDACTED]"
+    logger.warning("Telegram API returned %d: %s", resp.status_code, detail)
+    return False, detail
+
+
+def _deliver(
+    token: str,
+    payload: dict[str, str | int | bool],
+    parse_mode: str | None,
+) -> bool:
+    """POST ``payload`` and, on a parse failure, redeliver it as plain text.
+
+    Returns ``True`` when either attempt was delivered.
+    """
+    ok, description = _post(token, payload)
+
+    # ── Plain-text fallback ────────────────────────────────────────────────
+    # A Markdown parse failure is the one 400 whose cause is the FORMATTING
+    # rather than the message, the recipient or the bot — so it is the one
+    # that a retry can fix rather than merely repeat.
+    #
+    # `_escape_markdown` neutralises every v1 delimiter except `*`, which it
+    # must preserve for intentional bold. Any caller interpolating arbitrary
+    # text — a failing command's output, a traceback, journalctl output — can
+    # therefore emit an odd asterisk count and lose the whole message. Because
+    # the failure is a logged WARNING on a best-effort path, nothing
+    # downstream notices on its own.
+    #
+    # Retrying WITHOUT `parse_mode` sends the identical body as plain text.
+    # The operator loses bold; they do not lose the alert. Degrading the
+    # presentation to preserve the delivery is the correct direction for an
+    # alerting transport — the inverse silently converts a formatting defect
+    # into a missed incident.
+    #
+    # The same retry covers HTML mode: an unbalanced or unsupported tag in
+    # caller-owned markup is the HTML analogue of the unpaired `*`, and
+    # Telegram names it with the same `can't parse entities` marker. A
+    # plain-text body was never sent with `parse_mode`, so it has nothing to
+    # retry — `parse_mode` is not in its payload and the branch is inert.
+    if (
+        not ok
+        and description is not None
+        and "parse_mode" in payload
+        and _is_entity_parse_error(description)
+    ):
+        retry_payload = {k: v for k, v in payload.items() if k != "parse_mode"}
+        ok, _ = _post(token, retry_payload)
+        logger.warning(
+            "Telegram %s parse failed; %s as plain text "
+            "(under Markdown krepis._escape_markdown preserves '*', which "
+            "arbitrary interpolated text can leave unpaired; under HTML the "
+            "caller owns the tags)",
+            parse_mode,
+            "redelivered" if ok else "plain-text retry ALSO failed",
+        )
+    return ok
+
+
 def send_message(
     text: str,
     *,
@@ -882,54 +1046,14 @@ def send_message(
     text = redact_secrets(text)
     if parse_mode == PARSE_MODE_HTML:
         text = _REDACTION_MARKER_RE.sub(r"&lt;\1&gt;", text)
-    auto_fix = redact_secrets(auto_fix) if auto_fix else auto_fix
-    resolution = redact_secrets(resolution) if resolution else resolution
-    impact = redact_secrets(impact) if impact else impact
-    action = redact_secrets(action) if action else action
-    combined = with_footer(
+    auto_fix = _redacted(auto_fix)
+    resolution = _redacted(resolution)
+    impact = _redacted(impact)
+    action = _redacted(action)
+    body_text, full_text = _fit(
         text, impact=impact, auto_fix=auto_fix, resolution=resolution,
         action=action, parse_mode=parse_mode,
     )
-    if len(combined) <= TELEGRAM_MESSAGE_MAX_CHARS:
-        main_text = combined
-        fix_line = None
-    else:
-        # Over the limit: every footer line — the caller's own or the one
-        # rendered here — leaves the body and rides OUTSIDE the truncation
-        # budget, in canonical order, so a long body can never cut it off.
-        plan = _footer_plan(
-            text, impact=impact, auto_fix=auto_fix, resolution=resolution,
-            action=action, parse_mode=parse_mode,
-        )
-        main_text = text
-        footer: list[str] = []
-        for field in _FOOTER_FIELDS:
-            rx = _footer_regex(field)
-            if rx.search(main_text):
-                main_text, line = _split_line(main_text, rx)
-                if line:
-                    footer.append(line)
-            elif field in plan:
-                footer.append(plan[field])
-        fix_line = "\n".join(footer) if footer else None
-    budget = TELEGRAM_MESSAGE_MAX_CHARS
-    if fix_line is not None:
-        budget = max(TELEGRAM_MESSAGE_MAX_CHARS - len(fix_line) - 2, 200)
-    full_text = main_text if fix_line is None else f"{main_text}\n\n{fix_line}"
-
-    if parse_mode == PARSE_MODE:
-        body_text = _truncate_for_telegram(main_text, budget)
-        if fix_line is not None:
-            body_text = f"{body_text}\n\n{fix_line}"
-        body_text = _escape_markdown(body_text)
-    elif parse_mode == PARSE_MODE_HTML:
-        body_text = _truncate_html(main_text, budget)
-        if fix_line is not None:
-            body_text = f"{body_text}\n\n{fix_line}"
-    else:
-        body_text = _truncate_for_telegram(main_text, budget)
-        if fix_line is not None:
-            body_text = f"{body_text}\n\n{fix_line}"
 
     # Key ORDER is preserved deliberately (chat_id, text, parse_mode,
     # disable_notification) so the default call is byte-identical on the
@@ -943,91 +1067,7 @@ def send_message(
     if message_thread_id is not None:
         payload["message_thread_id"] = message_thread_id
 
-    def _post(body: dict[str, str | int | bool]) -> "tuple[bool, str | None]":
-        """POST ``body``; return ``(delivered, description_on_failure)``.
-
-        ``description`` is ``None`` when the request never produced a parseable
-        Telegram error — a network exception or a non-JSON body — so a caller
-        cannot mistake "no description" for "an empty description".
-        """
-        try:
-            resp = requests.post(
-                TELEGRAM_API_URL.format(token=token),
-                json=body,
-                timeout=TELEGRAM_TIMEOUT_SEC,
-            )
-        except requests.RequestException:
-            logger.warning("Telegram send failed (request exception)", exc_info=True)
-            return False, None
-        if resp.status_code == 200:
-            return True, None
-        # Log only the parsed Telegram `description` field, never the raw
-        # body: the request URL embeds the bot token, and a non-Telegram
-        # error page (proxy 502, HTML 404) can echo the full URL — logging
-        # raw resp.text would leak the token in clear text. Telegram's own
-        # JSON error bodies never contain the token, so `description` is
-        # safe and carries the operationally useful part.
-        try:
-            detail = str(json.loads(resp.text).get("description", ""))[:200]
-        except Exception:
-            detail = "<non-JSON body suppressed>"
-        # Defense in depth: even a hostile/MITM JSON body that echoes the
-        # request URL cannot leak the token into the log.
-        #
-        # Drop the whole description rather than splicing the secret out of it.
-        # A surgical `detail.replace(token, ...)` reads as safer but puts the
-        # credential on a live dataflow path from the secret into the log sink —
-        # correct only for as long as nobody reorders these two lines, and
-        # `py/clear-text-logging-sensitive-data` flags it for exactly that
-        # reason. There is nothing to preserve anyway: a body echoing our bot
-        # token is not a Telegram error body, so its content is not the
-        # operationally useful field this branch exists to log.
-        if token in detail:
-            detail = "<description echoing the bot token suppressed> [REDACTED]"
-        logger.warning("Telegram API returned %d: %s", resp.status_code, detail)
-        return False, detail
-
-    ok, description = _post(payload)
-
-    # ── Plain-text fallback ────────────────────────────────────────────────
-    # A Markdown parse failure is the one 400 whose cause is the FORMATTING
-    # rather than the message, the recipient or the bot — so it is the one
-    # that a retry can fix rather than merely repeat.
-    #
-    # `_escape_markdown` neutralises every v1 delimiter except `*`, which it
-    # must preserve for intentional bold. Any caller interpolating arbitrary
-    # text — a failing command's output, a traceback, journalctl output — can
-    # therefore emit an odd asterisk count and lose the whole message. Because
-    # the failure is a logged WARNING on a best-effort path, nothing
-    # downstream notices on its own.
-    #
-    # Retrying WITHOUT `parse_mode` sends the identical body as plain text.
-    # The operator loses bold; they do not lose the alert. Degrading the
-    # presentation to preserve the delivery is the correct direction for an
-    # alerting transport — the inverse silently converts a formatting defect
-    # into a missed incident.
-    #
-    # The same retry covers HTML mode: an unbalanced or unsupported tag in
-    # caller-owned markup is the HTML analogue of the unpaired `*`, and
-    # Telegram names it with the same `can't parse entities` marker. A
-    # plain-text body was never sent with `parse_mode`, so it has nothing to
-    # retry — `parse_mode` is not in its payload and the branch is inert.
-    if (
-        not ok
-        and description is not None
-        and "parse_mode" in payload
-        and _is_entity_parse_error(description)
-    ):
-        retry_payload = {k: v for k, v in payload.items() if k != "parse_mode"}
-        ok, _ = _post(retry_payload)
-        logger.warning(
-            "Telegram %s parse failed; %s as plain text "
-            "(under Markdown krepis._escape_markdown preserves '*', which "
-            "arbitrary interpolated text can leave unpaired; under HTML the "
-            "caller owns the tags)",
-            parse_mode,
-            "redelivered" if ok else "plain-text retry ALSO failed",
-        )
+    ok = _deliver(token, payload, parse_mode)
 
     # ── Fleet intake event (side-channel; best-effort, never raises) ──
     # Direct sends (Lambdas, standalone notifiers) get structured intake
