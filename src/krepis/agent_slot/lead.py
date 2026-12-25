@@ -47,12 +47,12 @@ def label(agent: str) -> str:
     return f"Agent {agent}: track leads"
 
 
-def credential_dir(root: str, agent: str, op: str) -> Path:
-    """The lead credential ramfs of one agent's unit instance (`check` or `fire-<n>`): agents sharing a root never
-    share a directory."""
+def credential_dir(agent: str, op: str) -> Path:
+    """The lead credential ramfs of one agent's unit instance (`check` or `fire-<n>`) under the fixed
+    `secret_files.LEAD_ROOT`: no two instances, of one agent or of two, share a directory."""
     if OP.fullmatch(op) is None:
         raise ValueError("lead operation refused")
-    return Path(root) / agent / op
+    return Path(secret_files.LEAD_ROOT) / agent / op
 
 
 def container(agent: str, op: str) -> str:
@@ -116,15 +116,15 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     uid, gid = (identity or _account)(deployment.account)
     # One ramfs per unit instance: systemd never runs two copies of one instance, so a check and a fire can never
     # unmount each other's credentials mid-write, and the instance's own stop hook empties only its own.
-    directory = credential_dir(leads.credential_dir, agent, op)
+    directory = credential_dir(agent, op)
     name = container(agent, op)
     if not remove_container(command, settings.podman, name):
         return failed("stale_container")
     try:
         secret_files.write(directory, leads.secrets, resolve, uid=uid, gid=gid, mounts=mounts, mount=mount)
     except secret_files.Refused as error:
-        _ = secret_files.remove(directory, mounts=mounts, release=release)
-        return failed("credentials_unavailable", detail=str(error)[:200])
+        left = secret_files.remove(directory, mounts=mounts, release=release)
+        return failed("credentials_unavailable", detail="; ".join([str(error), *left])[:200])
     try:
         # --timeout makes conmon kill the container itself: a killed client or unit never leaves it running.
         argv = [settings.podman, "run", "--rm", f"--name={name}", f"--timeout={RUN_TIMEOUT_S}", "--pull=never",
@@ -186,7 +186,7 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
         # The container goes first, so nothing holds the credentials when they are removed.
         failed = [] if remove_container(slot.run_command, settings.podman, container(args.agent, args.op)) \
             else ["the lead container was not removed"]
-        failed += secret_files.remove(credential_dir(deployment.leads.credential_dir, args.agent, args.op),
+        failed += secret_files.remove(credential_dir(args.agent, args.op),
                                       release=partial(secret_files.unmount, binary=settings.umount))
         print(json.dumps({"event": "agent_lead_cleanup", "agent": args.agent, "op": args.op,
                           "outcome": "failed" if failed else "ok", "reasons": failed}, sort_keys=True))

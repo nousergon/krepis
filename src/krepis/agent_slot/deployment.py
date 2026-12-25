@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path, PurePosixPath
-from typing import Annotated
+from typing import Annotated, cast
 
 from nousergon_lib.host_deploy import Deploy
 from pydantic import (
@@ -17,6 +17,7 @@ from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
 from .context import Layout
+from .secret_files import LEAD_ROOT
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath
 
 UNIT_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
@@ -57,16 +58,25 @@ class Deployment(StrictModel):
         roots = {name: PurePosixPath(agent.root) for name, agent in self.live.items()}
         if any(root.name != name for name, root in roots.items()) or len({root.parent for root in roots.values()}) != 1:
             raise ValueError("every live agent's root must be <one folder>/<its name>")
-        # A lead's ramfs is removed after each run: inside or around a live agent's credential folder it would take
-        # that agent's credentials with it, or mount over them.
-        live_dirs = [PurePosixPath(agent.credential_dir) for agent in self.live.values()]
-        for agent in self.live.values():
-            if agent.leads is not None and any(
-                    PurePosixPath(agent.leads.credential_dir).is_relative_to(other)
-                    or other.is_relative_to(agent.leads.credential_dir) for other in live_dirs):
-                raise ValueError("a lead credential directory must not overlap any live agent's credential directory")
+        # Lead credentials live on ramfs folders under one fixed root. A live container binds its folders
+        # recursively, so a live path inside that root, or around it, would carry a mounted lead ramfs into the
+        # live container. Every absolute path any live agent's settings name is checked, not a chosen few.
+        if any(PurePosixPath(path).is_relative_to(LEAD_ROOT) or PurePosixPath(LEAD_ROOT).is_relative_to(path)
+               for agent in self.live.values() for path in _absolute_paths(agent.model_dump())):
+            raise ValueError(f"no live agent path may overlap the lead credential root {LEAD_ROOT}")
         return self
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
         return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))
+
+
+def _absolute_paths(value: object) -> list[str]:
+    """Every string in a settings dump that names an absolute host path, at any depth."""
+    if isinstance(value, str):
+        return [value] if value.startswith("/") else []
+    if isinstance(value, dict):
+        return [path for item in cast(dict[object, object], value).values() for path in _absolute_paths(item)]
+    if isinstance(value, (list, tuple)):
+        return [path for item in cast(list[object], value) for path in _absolute_paths(item)]
+    return []

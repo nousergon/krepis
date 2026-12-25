@@ -1372,7 +1372,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     mounts = tmp_path / "mounts"
     mounts.write_text("none / ext4 rw 0 0\n")
     credentials = tmp_path / "lead-credentials"
-    leads = LeadSettings(credential_dir=str(credentials), secrets={"ROUTINE_TOKEN": "/example/routine-token"})
+    monkeypatch.setattr(secret_files, "LEAD_ROOT", str(credentials))
+    leads = LeadSettings(secrets={"ROUTINE_TOKEN": "/example/routine-token"})
     deployment = deployment.model_copy(update={"leads": leads})
     state_dir = str(Path(deployment.state).parent)
     binds = json.dumps([{"Destination": state_dir, "Source": "/srv/state"},
@@ -1440,7 +1441,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
 
     # The stop hook: systemd hands it any instance name, so only a valid operation names a directory to remove.
     doc = config_document(settings, deployment, agent=AGENT)
-    doc["live"][AGENT]["leads"] = {"credential_dir": str(credentials), "secrets": {"ROUTINE_TOKEN": "/example/x"}}
+    doc["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
     config = tmp_path / "lead-config.json"
     config.write_text(json.dumps(doc))
     (credentials / AGENT / "check").mkdir(parents=True)
@@ -1469,20 +1470,28 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     # A killed run's stop hook empties only its own instance's ramfs; two instances never share one.
     assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.lead --config /etc/agent.yaml --agent {AGENT} " \
         "--op %i --cleanup\n" in names[f"agent-lead-{AGENT}@.service"]
-    assert len({lead.credential_dir("/run/lead", a, op) for a in ("a", "b") for op in ("check", "fire-42")}) == 4
+    assert len({lead.credential_dir(a, op) for a in ("a", "b") for op in ("check", "fire-42")}) == 4
     assert f"Unit=agent-lead-{AGENT}@check.service" in names[f"agent-lead-{AGENT}-check.timer"]
 
-    # systemd refuses `*:0/60`, and a lead ramfs around or inside a live credential folder would take it with it.
+    # systemd refuses `*:0/60`. A live container binds its folders recursively, so no live path, of any field and
+    # at any depth, may sit inside the fixed lead root or around it: it would carry a mounted lead ramfs inside.
     from pydantic import ValidationError
 
     from krepis.agent_slot.deployment import Deployment
     with pytest.raises(ValidationError):
-        LeadSettings(credential_dir="/run/lead", secrets={}, check_minutes=60)
-    for overlapping in (deployment.credential_dir, str(Path(deployment.credential_dir) / "lead"),
-                        str(Path(deployment.credential_dir).parent)):
-        doc["live"][AGENT]["leads"]["credential_dir"] = overlapping
-        with pytest.raises(ValidationError, match="overlap"):
-            Deployment.model_validate(doc)
+        LeadSettings(secrets={}, check_minutes=60)
+    root = "/run/agent-lead"
+    assert Deployment.model_validate(doc).live[AGENT].leads is not None
+    for field, overlapping in (("state", f"{root}/gen/state.db"), ("credential_dir", root), ("credential_dir", "/run"),
+                               ("health_publish.metrics_outbox", f"{root}/outbox")):
+        bad = json.loads(json.dumps(doc))
+        *parents, key = field.split(".")
+        target = bad["live"][AGENT]
+        for parent in parents:
+            target = target[parent]
+        target[key] = overlapping
+        with pytest.raises(ValidationError, match="overlap the lead credential root"):
+            Deployment.model_validate(bad)
 
     # A failed run never keeps an earlier run's ok envelope, however recent; its own failure verdict is kept.
     class Latest:

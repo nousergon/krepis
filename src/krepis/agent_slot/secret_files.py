@@ -15,6 +15,9 @@ from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document
 
 MOUNT = "/run/agent-secrets"
+#: The host folder of every lead credential ramfs (`lead.credential_dir`), fixed rather than configured: the
+#: deployment refuses any live path that overlaps it, so no live container can bind a lead's credentials.
+LEAD_ROOT = "/run/agent-lead"
 #: Never swapped. tmpfs is refused: its pages can reach the swapfile.
 MEMORY_FS = "ramfs"
 TARGET = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")

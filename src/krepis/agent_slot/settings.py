@@ -84,9 +84,8 @@ class LeadSettings(StrictModel):
     from the live image: the lead's credentials are mounted there and never into the live container, so the process
     that calls the model cannot read them (Agens refuses to start when it can)."""
 
-    #: Host directory for the lead's credential files: its own ramfs, written before each run and removed after.
-    credential_dir: str
-    #: Credential file name in the container -> SSM parameter, as `live.secrets`.
+    #: Credential file name in the container -> SSM parameter, as `live.secrets`. Each run writes them to its own
+    #: ramfs under `secret_files.LEAD_ROOT` and removes them after.
     secrets: dict[str, str]
     #: How often `lead check` runs, in whole minutes.
     check_minutes: TimerMinutes = 5
