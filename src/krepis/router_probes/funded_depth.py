@@ -82,7 +82,8 @@ COLUMNS = ("run_id", "model", "ran_at", "exec_context", "population", "offered",
 #: names the run's record object. ran_at UTC; duration_s seconds; http_status the
 #: router's status (0 = no response, NULL = not probed).
 DDL = (
-    "CREATE SCHEMA IF NOT EXISTS praxis",
+    # Not IF NOT EXISTS: that needs the right to create schemas even when the schema is there.
+    "DO $$ BEGIN IF to_regnamespace('praxis') IS NULL THEN CREATE SCHEMA praxis; END IF; END $$",
     """CREATE TABLE IF NOT EXISTS praxis.router_funded_depth (
     run_id text NOT NULL,
     model text NOT NULL,
