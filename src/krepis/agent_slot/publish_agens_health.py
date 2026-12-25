@@ -50,6 +50,16 @@ def tool_failures(heartbeat: dict[str, object]) -> tuple[int, str] | None:
     return failed, last if isinstance(last, str) and last.isidentifier() else "other"
 
 
+def _stale_detail(age: float | None, started: object, now: float) -> str:
+    """Why a beat is stale: a restart that has not beaten yet, or a process up but not beating."""
+    if age is None or isinstance(started, bool) or not isinstance(started, (int, float)) or not started <= now:
+        return ""
+    uptime = int(now - started)
+    if uptime < age:
+        return f": no beat for {int(age)} s; restarted {uptime} s ago"
+    return f": no beat for {int(age)} s; process up {uptime} s, so it stopped beating"
+
+
 def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
                   details_key: str, *, isolation: network.Isolation,
                   tool_failure_limit: int | None = None) -> dict[str, object]:
@@ -69,7 +79,7 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
         age = (timestamp - updated if not isinstance(updated, bool) and isinstance(updated, (int, float))
                else None)
         if age is None or not 0 <= age <= freshness:
-            reasons.append("Agens heartbeat stale")
+            reasons.append("Agens heartbeat stale" + _stale_detail(age, heartbeat.get("started"), timestamp))
         down = age is None or not 0 <= age <= stale_after
         if heartbeat.get("connected") is not True:
             reasons.append("agent disconnected")
@@ -85,6 +95,9 @@ def health_record(path: Path, now: datetime, freshness: int, stale_after: int,
                if isinstance(heartbeat.get(key), bool)}
     if not isinstance(updated, bool) and isinstance(updated, (int, float)) and float("-inf") < updated < float("inf"):
         details["updated"] = updated
+    started = heartbeat.get("started")
+    if not isinstance(started, bool) and isinstance(started, (int, float)) and float("-inf") < started < float("inf"):
+        details["started"] = started
     jobs = heartbeat.get("jobs")
     if isinstance(jobs, dict):
         counters = cast(dict[str, object], jobs)

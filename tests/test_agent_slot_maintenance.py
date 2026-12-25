@@ -50,6 +50,20 @@ def test_health_refuses_missing_stale_or_degraded_heartbeat(tmp_path: Path, body
     assert expected in record["worker"]["reasons"]
 
 
+@pytest.mark.parametrize(("started", "detail"), [
+    (NOW.timestamp() - 30, ": no beat for 90 s; restarted 30 s ago"),
+    (NOW.timestamp() - 3600, ": no beat for 90 s; process up 3600 s, so it stopped beating"),
+    (None, ""),
+])
+def test_a_stale_beat_says_whether_the_agent_restarted_or_stopped_beating(tmp_path: Path, started: float | None,
+                                                                          detail: str) -> None:
+    path = tmp_path / "heartbeat.json"
+    path.write_text(json.dumps({"updated": NOW.timestamp() - 90, "connected": True, "inference_available": True,
+                                **({} if started is None else {"started": started})}))
+    record = publish_agens_health.health_record(path, NOW, 60, 300, "worker", isolation=ISOLATED)
+    assert record["state_reason"] == "Agens heartbeat stale" + detail
+
+
 @pytest.mark.parametrize(("failed", "last", "red"), [(2, "github_token_failed", False), (3, "github_token_failed", True),
                                                    (5, "not a code; with text", True)])
 def test_tool_calls_that_cannot_run_turn_health_red_at_the_limit(tmp_path: Path, failed: int, last: str,
