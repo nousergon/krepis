@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import job, network
+from . import job, lead, network
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -207,8 +207,8 @@ WantedBy=timers.target
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
                 failure_page: str, registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """One live agent's own units: its health publisher and timer, its job template and, when set, its daily state
-    backup. The slot, swap, guard and deploy units are shared by every agent."""
+    """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
+    and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
     health = agent.health_publish
     assert health is not None  # Deployment validates every live agent.
     publish = f"{python} -m krepis.agent_slot.publish_agens_health {config} --agent {name}"
@@ -260,10 +260,51 @@ StandardError=journal
 """
     units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
              (f"agent-job-{name}@.service", job_service)]
+    if agent.leads is not None:
+        units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
+                            failure_page=failure_page, registry=registry, limits=limits)
     if agent.state_backup is not None:
         units += state_backup_units(agent.state_backup, agent=name, python=python, config=config,
                                     failure_page=failure_page, registry=registry, limits=limits)
     return units
+
+
+def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
+               registry: str, limits: Memory) -> list[tuple[str, str]]:
+    """`agent-lead-<agent>@check` on its timer, and `@fire-<track>` started by hand: each runs `agens lead` in its own
+    container with the lead's credentials (`krepis.agent_slot.lead`), and pages through `failure_page` on failure.
+    Its stop hook removes the instance's credential ramfs, so a killed run leaves none behind."""
+    service = f"""[Unit]
+Description=Agent {agent}: track lead %i
+Wants=network-online.target
+After=network-online.target {network.GUARD_UNIT}
+BindsTo={network.GUARD_UNIT}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i --cleanup
+ExecStopPost=-{failure_page} lead {config} --agent {agent}
+TimeoutStartSec={lead.RUN_TIMEOUT_S + 2 * 60}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description=Check agent {agent}'s track leads every {check_minutes} minutes
+X-DeadManStaleness={duration(3 * check_minutes * 60)}
+
+[Timer]
+OnCalendar=*:0/{check_minutes}
+AccuracySec=30s
+Unit=agent-lead-{agent}@check.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return [(f"agent-lead-{agent}@.service", service), (lead.check_timer(agent), timer)]
 
 
 #: The daily backup's fixed off-peak start, after the overnight batch and before the US day.

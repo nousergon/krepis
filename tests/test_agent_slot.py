@@ -1359,6 +1359,186 @@ def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, me
         assert slot.verdict_of(cases)[0] == "fail"
 
 
+def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_token(tmp_path, settings, deployment,
+                                                                                    monkeypatch):
+    """The routine token is mounted only into the lead's short-lived container, written just before the run and
+    removed after it even when the run fails; an unknown operation never reaches podman."""
+    import os
+    from datetime import datetime, timezone
+
+    from krepis.agent_slot import failure_page, lead, render, secret_files
+    from krepis.agent_slot.settings import LeadSettings
+    from krepis.unit_memory import Memory
+
+    mounts = tmp_path / "mounts"
+    mounts.write_text("none / ext4 rw 0 0\n")
+    credentials = tmp_path / "lead-credentials"
+    monkeypatch.setattr(secret_files, "LEAD_ROOT", str(credentials))
+    leads = LeadSettings(secrets={"ROUTINE_TOKEN": "/example/routine-token"})
+    deployment = deployment.model_copy(update={"leads": leads})
+    state_dir = str(Path(deployment.state).parent)
+    binds = json.dumps([{"Destination": state_dir, "Source": "/srv/state"},
+                        {"Destination": deployment.config_target, "Source": "/srv/config.json"},
+                        {"Destination": secret_files.MOUNT, "Source": "/srv/live-credentials"}])
+    published = []
+
+    class Store:
+        def put_object(self, **kwargs):
+            published.append(json.loads(kwargs["Body"]))
+
+    def mount(directory):
+        mounts.write_text(mounts.read_text() + f"{secret_files.MEMORY_FS} {directory} {secret_files.MEMORY_FS} rw 0 0\n")
+
+    def release(directory):
+        mounts.write_text("".join(line + "\n" for line in mounts.read_text().splitlines()
+                                  if line.split()[1] != str(directory)))
+
+    def command_for(exit_code):
+        calls, seen = [], []
+
+        def command(argv, *, timeout):
+            calls.append(argv)
+            if "inspect" in argv:
+                return subprocess.CompletedProcess(argv, 0, f'"sha256:abc"\t["node", "cli.js"]\t{binds}\n', "")
+            if argv[1] == "rm":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            seen.append((credentials / AGENT / op_dir[0] / "ROUTINE_TOKEN").read_text())
+            return subprocess.CompletedProcess(argv, exit_code, '{"outcome": "refused", "reason": "busy"}\n', "")
+        return calls, seen, command
+
+    op_dir = ["fire-42"]
+
+    def run(command, op="fire-42"):
+        op_dir[0] = op
+        return lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment, command=command,
+                        resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=Store(),
+                        build=lambda **kwargs: {"status": kwargs["status"]}, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
+                        mounts=str(mounts), identity=lambda _: (os.getuid(), os.getgid()))
+
+    calls, seen, command = command_for(0)
+    status, line = run(command)
+    assert (status, line["outcome"], published) == (0, "ok", [{"status": "ok"}])
+    assert seen == ["value-of-/example/routine-token"] and not (credentials / AGENT / "fire-42").exists()
+    remove = ["podman", "rm", "--force", "--ignore", "--time=0", f"agent-lead-{AGENT}-fire-42"]
+    # A stale container is removed before the run and the run's own after it, timed out or not.
+    assert calls[1] == remove and calls[-1] == remove
+    argv = calls[-2]
+    assert argv[:5] == ["podman", "run", "--rm", f"--name=agent-lead-{AGENT}-fire-42", f"--timeout={lead.RUN_TIMEOUT_S}"]
+    assert argv[argv.index("sha256:abc") + 1:] == ["lead", "fire", "--track", "42", "--config", deployment.config_target]
+    volumes = [part for part in argv if part.startswith("--volume=")]
+    assert volumes == [f"--volume=/srv/state:{state_dir}:rw", f"--volume=/srv/config.json:{deployment.config_target}:ro",
+                       f"--volume={credentials / AGENT / 'fire-42'}:{lead.LEAD_MOUNT}:ro"]
+    assert '--entrypoint=["node", "cli.js"]' in argv and "--cap-drop=all" in argv
+    # Agens reads a credential only through NAME_FILE: without it every env-named lead credential is missing.
+    assert [part for part in argv if part.startswith("--env=")] == [f"--env=ROUTINE_TOKEN_FILE={lead.LEAD_MOUNT}/ROUTINE_TOKEN"]
+
+    calls, seen, command = command_for(3)
+    status, line = run(command, op="check")
+    assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"outcome": "refused", "reason": "busy"})
+    assert calls[-2][-3:] == ["check", "--config", deployment.config_target] and not (credentials / AGENT / "check").exists()
+
+    with pytest.raises(ValueError, match="refused"):
+        run(command_for(0)[2], op="fire-1;rm")
+
+    # The stop hook: systemd hands it any instance name, so only a valid operation names a directory to remove.
+    doc = config_document(settings, deployment, agent=AGENT)
+    doc["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
+    config = tmp_path / "lead-config.json"
+    config.write_text(json.dumps(doc))
+    (credentials / AGENT / "check").mkdir(parents=True)
+    (credentials / AGENT / "check" / "ROUTINE_TOKEN").write_text("left by a killed run")
+    removed = []
+    monkeypatch.setattr("krepis.agent_slot.slot.run_command",
+                        lambda argv, *, timeout: removed.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))
+    sibling = tmp_path / "unrelated"
+    sibling.mkdir()
+    for op in ("..", "check/..", ""):
+        with pytest.raises(SystemExit):
+            lead.main(["--config", str(config), "--agent", AGENT, "--op", op, "--cleanup"])
+    assert sibling.is_dir() and (credentials / AGENT / "check" / "ROUTINE_TOKEN").exists() and not removed
+    # A stop hook after a deploy that removed leads still empties its ramfs: the root is fixed.
+    del doc["live"][AGENT]["leads"]
+    config.write_text(json.dumps(doc))
+    assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check", "--cleanup"]) == 0
+    assert not (credentials / AGENT / "check").exists() and (credentials / AGENT).is_dir()
+    with pytest.raises(SystemExit):
+        lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"])
+    # And after a deploy removed the agent itself, while another stays live: the hook reads no agent settings.
+    (credentials / AGENT / "check").mkdir()
+    (credentials / AGENT / "check" / "ROUTINE_TOKEN").write_text("left by a killed run")
+    doc["live"]["other"] = doc["live"].pop(AGENT)
+    config.write_text(json.dumps(doc))
+    assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check", "--cleanup"]) == 0
+    assert not (credentials / AGENT / "check").exists()
+    with pytest.raises(SystemExit):
+        lead.main(["--config", str(config), "--agent", "Bad/agent", "--op", "check", "--cleanup"])
+    doc["live"][AGENT] = doc["live"].pop("other")
+    doc["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
+    # The container goes before its credentials, by its fixed name, even when its client was killed.
+    assert removed == [["podman", "rm", "--force", "--ignore", "--time=0", f"agent-lead-{AGENT}-check"]] * 2
+
+    # The units: a check timer and a template service, both paging through the same check id.
+    units = render.lead_units(5, agent=AGENT, python="/usr/bin/python3 -I", config="--config /etc/agent.yaml",
+                              path="PATH=/usr/bin", failure_page="/usr/bin/python3 -I -m krepis.agent_slot.failure_page",
+                              registry="/etc/pages", limits=Memory(high="96M", max="128M"))
+    names = dict(units)
+    assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.failure_page lead --config /etc/agent.yaml --agent {AGENT}" \
+        in names[f"agent-lead-{AGENT}@.service"]
+    # A killed run's stop hook empties only its own instance's ramfs; two instances never share one.
+    assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.lead --config /etc/agent.yaml --agent {AGENT} " \
+        "--op %i --cleanup\n" in names[f"agent-lead-{AGENT}@.service"]
+    assert len({lead.credential_dir(a, op) for a in ("a", "b") for op in ("check", "fire-42")}) == 4
+    assert f"Unit=agent-lead-{AGENT}@check.service" in names[f"agent-lead-{AGENT}-check.timer"]
+
+    # systemd refuses `*:0/60`. A live container binds its folders recursively, so no live path, of any field and
+    # at any depth, may sit inside the fixed lead root or around it: it would carry a mounted lead ramfs inside.
+    from pydantic import ValidationError
+
+    from krepis.agent_slot.deployment import Deployment
+    with pytest.raises(ValidationError):
+        LeadSettings(secrets={}, check_minutes=60)
+    root = "/run/agent-lead"
+    # The host installs only what deploy.enable names: leads and their check timer come and go together.
+    with pytest.raises(ValidationError, match="must be set together"):
+        Deployment.model_validate(doc)
+    doc["deploy"]["enable"].append(lead.check_timer(AGENT))
+    assert Deployment.model_validate(doc).live[AGENT].leads is not None
+    timer_only = json.loads(json.dumps(doc))
+    del timer_only["live"][AGENT]["leads"]
+    with pytest.raises(ValidationError, match="must be set together"):
+        Deployment.model_validate(timer_only)
+    # The state file's own folder is what the container binds: a state file directly in /run binds all of /run.
+    for field, overlapping in (("state", f"{root}/gen/state.db"), ("state", "/run/state.db"),
+                               ("credential_dir", root), ("credential_dir", "/run"),
+                               ("health_publish.metrics_outbox", f"{root}/outbox"),
+                               # Written another way, the same folders: `..` and repeated slashes are resolved first.
+                               ("credential_dir", f"/var/../{root.lstrip('/')}//x"), ("state", f"//run/../{root.lstrip('/')}/s.db")):
+        bad = json.loads(json.dumps(doc))
+        *parents, key = field.split(".")
+        target = bad["live"][AGENT]
+        for parent in parents:
+            target = target[parent]
+        target[key] = overlapping
+        with pytest.raises(ValidationError, match="overlap the lead credential root"):
+            Deployment.model_validate(bad)
+
+    # A failed run never keeps an earlier run's ok envelope, however recent; its own failure verdict is kept.
+    class Latest:
+        def __init__(self, status):
+            self.status = status
+
+        def get_object(self, **_):
+            from io import BytesIO
+            return {"Body": BytesIO(json.dumps({"ran_at": "2026-12-24T00:00:00Z", "status": self.status}).encode())}
+
+    at = datetime(2026, 12, 24, 0, 5, tzinfo=timezone.utc)
+    assert not failure_page.fresh(Latest("ok"), settings, lead.check_id(AGENT), at)
+    assert failure_page.fresh(Latest("error"), settings, lead.check_id(AGENT), at)
+    assert failure_page.identity(settings, {AGENT: deployment}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
+    # A lead stopped after a deploy removed its leads, or its agent, still pages under its fixed check id.
+    assert failure_page.identity(settings, {}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
+
+
 def _first_install(candidate, tmp_path, settings, deployment, monkeypatch):
     from types import SimpleNamespace
 

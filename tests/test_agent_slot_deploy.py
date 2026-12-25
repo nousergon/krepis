@@ -182,3 +182,33 @@ def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_f
         main(["config", "check", "--config", str(config)])
     assert error.value.code == 2
     assert f"{drift} in its agent config differs from live.{agent}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("secrets", [{"ROUTINE_TOKEN": "/x"}, {"ROUTINE_TOKEN": "/x", "APP_ID": "/a", "APP_KEY": "/k"}])
+def test_config_check_refuses_leads_without_the_github_app_credentials_their_check_reads(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
+    secrets: dict[str, str],
+) -> None:
+    """A lead container holds only `leads.secrets`; without the App's credentials every check fails and a fire's
+    lease is never settled."""
+    agent = test_agent_slot.AGENT
+    document = test_agent_slot.config_document(settings, deployment)
+    document["layout"] = {"agents_dir": "host"}
+    document["deploy"]["source"]["config"] = "host/config.yaml"
+    document["deploy"]["enable"].append(f"agent-lead-{agent}-check.timer")
+    document["live"][agent]["leads"] = {"secrets": secrets}
+    folder = tmp_path / "host"
+    (folder / agent).mkdir(parents=True)
+    config = folder / "config.yaml"
+    config.write_text(yaml.safe_dump(document))
+    live = document["live"][agent]
+    own = {"state_path": live["state"], "health_path": live["health_path"],
+           "bash": {"github_app": {"app_id_env": "APP_ID", "private_key_env": "APP_KEY"}}}
+    (folder / agent / "agent.yaml").write_text(f"name: {agent}\nslot:\n  config: host/{agent}/agens.json\n")
+    (folder / agent / "agens.json").write_text(json.dumps(own))
+    if "APP_KEY" in secrets:
+        assert main(["config", "check", "--config", str(config)]) == 0
+        return
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(config)])
+    assert "leads.secrets lacks its agent config's GitHub App credentials" in capsys.readouterr().err

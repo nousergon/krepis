@@ -15,6 +15,9 @@ from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document
 
 MOUNT = "/run/agent-secrets"
+#: The host folder of every lead credential ramfs (`lead.credential_dir()`), fixed rather than configured: the
+#: deployment refuses any live path that overlaps it, so no live container can bind a lead's credentials.
+LEAD_ROOT = "/run/agent-lead"
 #: Never swapped. tmpfs is refused: its pages can reach the swapfile.
 MEMORY_FS = "ramfs"
 TARGET = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
@@ -56,8 +59,9 @@ def unmount(directory: Path, *, binary: str) -> None:
     subprocess.run([binary, str(directory)], check=True, capture_output=True, timeout=30)
 
 
-def file_bindings(targets: list[str]) -> dict[str, str]:
-    return {f"{target}_FILE": f"{MOUNT}/{target}" for target in sorted(targets)}
+def file_bindings(targets: list[str], mount: str = MOUNT) -> dict[str, str]:
+    """`<NAME>_FILE` -> the file's path in the container: how a container finds each credential mounted at `mount`."""
+    return {f"{target}_FILE": f"{mount}/{target}" for target in sorted(targets)}
 
 
 def write(directory: Path, secrets: dict[str, str], resolve: Callable[[str], str], *,
@@ -101,6 +105,9 @@ def remove(directory: Path, *, mounts: str = "/proc/self/mounts",
     report; an empty list means the directory and its mount are gone."""
     failed: list[str] = []
     try:
+        if directory.is_dir():
+            # `write` leaves the directory read-only (0500); its owner, root or not, can make it writable to empty it.
+            directory.chmod(0o700)
         for path in sorted(directory.iterdir()) if directory.is_dir() else ():
             try:
                 path.unlink(missing_ok=True)
