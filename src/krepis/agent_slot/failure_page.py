@@ -1,4 +1,4 @@
-"""The `ExecStopPost=` of the slot, health, state-backup and job units: page on a failed run, and
+"""The `ExecStopPost=` of the slot, health, state-backup, inputs and job units: page on a failed run, and
 publish a failure envelope when the run left none of its own.
 
 systemd sets `SERVICE_RESULT`, `EXIT_CODE` and `EXIT_STATUS` for `ExecStopPost=` (systemd.exec(5)).
@@ -69,6 +69,11 @@ def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str,
         if backup is None:
             raise ValueError("agent has no state backup settings")
         return backup.check_id, backup_state.CADENCE_MINUTES, backup.label
+    if unit == "inputs":
+        inputs = deployment.inputs if deployment is not None else None
+        if inputs is None:
+            raise ValueError("agent has no inputs settings")
+        return inputs.check_id, inputs.every_minutes, inputs.label
     health = deployment.health_publish if deployment is not None else None
     if health is None:
         raise ValueError("agent has no health publication settings")
@@ -145,7 +150,7 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, page: Page = default_page) -> int:
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job", "lead"))
+    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job", "lead", "inputs"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--job")
