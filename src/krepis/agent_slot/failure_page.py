@@ -86,18 +86,20 @@ def page_text(registry: str | None, check_id: str) -> str | None:
 
 
 def fresh(s3: slot.ObjectStore, settings: Settings, check_id: str, now: datetime) -> bool:
-    """Whether the check's latest envelope was published within FRESH_S; unreadable is not fresh."""
+    """Whether the check's latest envelope is a failure verdict published within FRESH_S, which the stopping run
+    may have written itself. An ok envelope is never kept for a failed run, however recent: it is an earlier run's.
+    Unreadable is not fresh."""
     try:
         body = cast(BinaryIO, s3.get_object(Bucket=settings.bucket,
                                             Key=f"{settings.check_path(check_id)}/latest.json")["Body"])
         try:
-            ran_at = str(cast(dict[str, object], json_document(body.read().decode())).get("ran_at"))
+            latest = cast(dict[str, object], json_document(body.read().decode()))
         finally:
             body.close()
-        at = datetime.strptime(ran_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        at = datetime.strptime(str(latest.get("ran_at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except Exception:  # noqa: BLE001 - no object, no access, malformed: publish the failure
         return False
-    return now - at <= timedelta(seconds=FRESH_S)
+    return latest.get("status") != "ok" and now - at <= timedelta(seconds=FRESH_S)
 
 
 def default_page(message: str, check_id: str) -> None:  # pragma: no cover - live transport

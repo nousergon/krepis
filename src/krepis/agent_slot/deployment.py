@@ -57,6 +57,14 @@ class Deployment(StrictModel):
         roots = {name: PurePosixPath(agent.root) for name, agent in self.live.items()}
         if any(root.name != name for name, root in roots.items()) or len({root.parent for root in roots.values()}) != 1:
             raise ValueError("every live agent's root must be <one folder>/<its name>")
+        # A lead's ramfs is removed after each run: inside or around a live agent's credential folder it would take
+        # that agent's credentials with it, or mount over them.
+        live_dirs = [PurePosixPath(agent.credential_dir) for agent in self.live.values()]
+        for agent in self.live.values():
+            if agent.leads is not None and any(
+                    PurePosixPath(agent.leads.credential_dir).is_relative_to(other)
+                    or other.is_relative_to(agent.leads.credential_dir) for other in live_dirs):
+                raise ValueError("a lead credential directory must not overlap any live agent's credential directory")
         return self
 
     @classmethod

@@ -1358,7 +1358,8 @@ def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, me
         assert slot.verdict_of(cases)[0] == "fail"
 
 
-def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_token(tmp_path, settings, deployment):
+def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_token(tmp_path, settings, deployment,
+                                                                                    monkeypatch):
     """The routine token is mounted only into the lead's short-lived container, written just before the run and
     removed after it even when the run fails; an unknown operation never reaches podman."""
     import os
@@ -1397,7 +1398,9 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
             calls.append(argv)
             if "inspect" in argv:
                 return subprocess.CompletedProcess(argv, 0, f'"sha256:abc"\t["node", "cli.js"]\t{binds}\n', "")
-            seen.append((credentials / op_dir[0] / "ROUTINE_TOKEN").read_text())
+            if argv[1] == "rm":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            seen.append((credentials / AGENT / op_dir[0] / "ROUTINE_TOKEN").read_text())
             return subprocess.CompletedProcess(argv, exit_code, '{"outcome": "refused", "reason": "busy"}\n', "")
         return calls, seen, command
 
@@ -1413,19 +1416,22 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     calls, seen, command = command_for(0)
     status, line = run(command)
     assert (status, line["outcome"], published) == (0, "ok", [{"status": "ok"}])
-    assert seen == ["value-of-/example/routine-token"] and not (credentials / "fire-42").exists()
-    argv = calls[-1]
-    assert argv[:3] == ["podman", "run", "--rm"]
+    assert seen == ["value-of-/example/routine-token"] and not (credentials / AGENT / "fire-42").exists()
+    remove = ["podman", "rm", "--force", "--ignore", "--time=0", f"agent-lead-{AGENT}-fire-42"]
+    # A stale container is removed before the run and the run's own after it, timed out or not.
+    assert calls[1] == remove and calls[-1] == remove
+    argv = calls[-2]
+    assert argv[:5] == ["podman", "run", "--rm", f"--name=agent-lead-{AGENT}-fire-42", f"--timeout={lead.RUN_TIMEOUT_S}"]
     assert argv[argv.index("sha256:abc") + 1:] == ["lead", "fire", "--track", "42", "--config", deployment.config_target]
     volumes = [part for part in argv if part.startswith("--volume=")]
     assert volumes == [f"--volume=/srv/state:{state_dir}:rw", f"--volume=/srv/config.json:{deployment.config_target}:ro",
-                       f"--volume={credentials / 'fire-42'}:{lead.LEAD_MOUNT}:ro"]
+                       f"--volume={credentials / AGENT / 'fire-42'}:{lead.LEAD_MOUNT}:ro"]
     assert '--entrypoint=["node", "cli.js"]' in argv and "--cap-drop=all" in argv
 
     calls, seen, command = command_for(3)
     status, line = run(command, op="check")
     assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"outcome": "refused", "reason": "busy"})
-    assert calls[-1][-3:] == ["check", "--config", deployment.config_target] and not (credentials / "check").exists()
+    assert calls[-2][-3:] == ["check", "--config", deployment.config_target] and not (credentials / AGENT / "check").exists()
 
     with pytest.raises(ValueError, match="refused"):
         run(command_for(0)[2], op="fire-1;rm")
@@ -1435,16 +1441,21 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     doc["live"][AGENT]["leads"] = {"credential_dir": str(credentials), "secrets": {"ROUTINE_TOKEN": "/example/x"}}
     config = tmp_path / "lead-config.json"
     config.write_text(json.dumps(doc))
-    (credentials / "check").mkdir(parents=True)
-    (credentials / "check" / "ROUTINE_TOKEN").write_text("left by a killed run")
+    (credentials / AGENT / "check").mkdir(parents=True)
+    (credentials / AGENT / "check" / "ROUTINE_TOKEN").write_text("left by a killed run")
+    removed = []
+    monkeypatch.setattr("krepis.agent_slot.slot.run_command",
+                        lambda argv, *, timeout: removed.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))
     sibling = tmp_path / "unrelated"
     sibling.mkdir()
     for op in ("..", "check/..", ""):
         with pytest.raises(SystemExit):
             lead.main(["--config", str(config), "--agent", AGENT, "--op", op, "--cleanup"])
-    assert sibling.is_dir() and (credentials / "check" / "ROUTINE_TOKEN").exists()
+    assert sibling.is_dir() and (credentials / AGENT / "check" / "ROUTINE_TOKEN").exists() and not removed
     assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check", "--cleanup"]) == 0
-    assert not (credentials / "check").exists() and credentials.is_dir()
+    assert not (credentials / AGENT / "check").exists() and (credentials / AGENT).is_dir()
+    # The container goes before its credentials, by its fixed name, even when its client was killed.
+    assert removed == [["podman", "rm", "--force", "--ignore", "--time=0", f"agent-lead-{AGENT}-check"]]
 
     # The units: a check timer and a template service, both paging through the same check id.
     units = render.lead_units(5, agent=AGENT, python="/usr/bin/python3 -I", config="--config /etc/agent.yaml",
@@ -1456,8 +1467,33 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     # A killed run's stop hook empties only its own instance's ramfs; two instances never share one.
     assert f"ExecStopPost=-/usr/bin/python3 -I -m krepis.agent_slot.lead --config /etc/agent.yaml --agent {AGENT} " \
         "--op %i --cleanup\n" in names[f"agent-lead-{AGENT}@.service"]
-    assert lead.credential_dir("/run/lead", "check") != lead.credential_dir("/run/lead", "fire-42")
+    assert len({lead.credential_dir("/run/lead", a, op) for a in ("a", "b") for op in ("check", "fire-42")}) == 4
     assert f"Unit=agent-lead-{AGENT}@check.service" in names[f"agent-lead-{AGENT}-check.timer"]
+
+    # systemd refuses `*:0/60`, and a lead ramfs around or inside a live credential folder would take it with it.
+    from pydantic import ValidationError
+
+    from krepis.agent_slot.deployment import Deployment
+    with pytest.raises(ValidationError):
+        LeadSettings(credential_dir="/run/lead", secrets={}, check_minutes=60)
+    for overlapping in (deployment.credential_dir, str(Path(deployment.credential_dir) / "lead"),
+                        str(Path(deployment.credential_dir).parent)):
+        doc["live"][AGENT]["leads"]["credential_dir"] = overlapping
+        with pytest.raises(ValidationError, match="overlap"):
+            Deployment.model_validate(doc)
+
+    # A failed run never keeps an earlier run's ok envelope, however recent; its own failure verdict is kept.
+    class Latest:
+        def __init__(self, status):
+            self.status = status
+
+        def get_object(self, **_):
+            from io import BytesIO
+            return {"Body": BytesIO(json.dumps({"ran_at": "2026-12-24T00:00:00Z", "status": self.status}).encode())}
+
+    at = datetime(2026, 12, 24, 0, 5, tzinfo=timezone.utc)
+    assert not failure_page.fresh(Latest("ok"), settings, lead.check_id(AGENT), at)
+    assert failure_page.fresh(Latest("error"), settings, lead.check_id(AGENT), at)
     assert failure_page.identity(settings, {AGENT: deployment}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
 
 

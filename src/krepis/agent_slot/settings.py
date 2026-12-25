@@ -89,7 +89,7 @@ class LeadSettings(StrictModel):
     #: Credential file name in the container -> SSM parameter, as `live.secrets`.
     secrets: dict[str, str]
     #: How often `lead check` runs, in whole minutes.
-    check_minutes: Annotated[int, Field(strict=True, ge=1, le=60)] = 5
+    check_minutes: TimerMinutes = 5
 
 
 class StateBackupSettings(StrictModel):
