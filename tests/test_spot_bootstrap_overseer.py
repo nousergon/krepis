@@ -20,7 +20,6 @@ import pytest
 from krepis.spot_bootstrap import (
     Clone,
     ConfigCopy,
-    EgressProxy,
     PrivilegeDrop,
     RunLog,
     SpotBootstrapSpec,
@@ -78,16 +77,6 @@ def _overseer_spec(**kw) -> SpotBootstrapSpec:
             SsmSecret(
                 env_var="TELEGRAM_CHAT_ID", parameter="/alpha-engine/TELEGRAM_CHAT_ID"
             ),
-        ),
-        egress_proxy=EgressProxy(
-            port=8976,
-            stage_dir="/opt/ci-watch-llm-routing",
-            source_dir="/home/ec2-user/example-repo/infrastructure/groom-llm-routing",
-            upstream_host="api.deepseek.com",
-            api_key_env="DEEPSEEK_API_KEY",
-            api_key_parameter="/alpha-engine/groom/deepseek_api_key",
-            upstream_prefix="/anthropic",
-            required_binaries=("gitleaks",),
         ),
         privilege_drop=PrivilegeDrop(
             user="ec2-user",
@@ -267,7 +256,7 @@ def test_a_signal_death_ships_the_log_too():
 
 
 def test_a_config_runner_shaped_workload_gets_a_log_and_a_kill_record():
-    """A NON-AGENT workload, with no proxy and no privilege drop, must still ship
+    """A NON-AGENT workload, with no privilege drop, must still ship
     a run log and write a run record. Otherwise its only output is an SSM
     invocation that truncates and expires.
     """
@@ -456,56 +445,6 @@ def test_gzip_ship_on_sigterm_writes_gz_and_deletes_the_plain_key(tmp_path):
     assert gz_path.exists()
     assert gzip_module.decompress(gz_path.read_bytes()) == b"mid-run output\n"
     assert not (mirror / "test-bucket" / "run.log").exists()
-
-
-# ── 4. Per-workload LLM egress proxy staging ─────────────────────────────
-
-
-def test_the_proxy_port_and_stage_dir_are_parameters_never_constants():
-    """Co-tenant workloads on one host collide otherwise, and a collision
-    presents as one workload silently using another's upstream."""
-    a = render_bootstrap(_overseer_spec())
-    b = render_bootstrap(
-        _overseer_spec(
-            unit_prefix="sf-watch",
-            egress_proxy=EgressProxy(
-                port=8977,
-                stage_dir="/opt/sf-watch-llm-routing",
-                source_dir="/src",
-                upstream_host="api.deepseek.com",
-                api_key_env="DEEPSEEK_API_KEY",
-                api_key_parameter="/alpha-engine/groom/deepseek_api_key",
-            ),
-        )
-    )
-    assert "127.0.0.1:8976" in a and "127.0.0.1:8977" in b
-    assert "/opt/ci-watch-llm-routing" in a and "/opt/sf-watch-llm-routing" in b
-
-
-def test_a_missing_scanner_binary_aborts_rather_than_running_ungated():
-    script = render_bootstrap(_overseer_spec())
-    guard = script.split("command -v gitleaks", 1)[1].split("fi", 1)[0]
-    assert "refusing to run ungated" in guard
-    assert "exit 1" in guard
-
-
-def test_an_unhealthy_proxy_aborts_rather_than_running_ungated():
-    """"The proxy did not come up" must never degrade into "ran ungated"."""
-    script = render_bootstrap(_overseer_spec())
-    guard = script.split('if [ "$_proxy_healthy" != "true" ]', 1)[1].split("fi", 1)[0]
-    assert "exit 1" in guard
-
-
-def test_the_base_url_is_exported_only_after_the_health_check_passes():
-    script = render_bootstrap(_overseer_spec())
-    assert script.index('export ANTHROPIC_BASE_URL="http://127.0.0.1:8976"') > script.index(
-        "_proxy_healthy=true"
-    )
-
-
-def test_the_proxy_credential_leaves_the_shell_after_the_launch():
-    script = render_bootstrap(_overseer_spec())
-    assert "unset _proxy_key" in script
 
 
 # ── 5. Privilege drop with an explicit env allow-list ────────────────────
@@ -827,7 +766,6 @@ class TestEveryCapabilityIsNew:
         "1 dead-man failsafe": "-deadman",
         "2 record before kill": "-record-kill",
         "3 run-log shipping": "_run_log_shipper_loop",
-        "4 egress proxy staging": "__proxy_health__",
         "5 privilege drop": "runuser -u",
         "6 no-clone assertion": "is not a git checkout",
         "7 finish() EXIT trap": "trap finish EXIT",
@@ -879,7 +817,6 @@ class TestPreExecHook:
         hook_at = script.index(_PRE_EXEC_MARKER)
         assert script.index("get_secret()") < hook_at
         assert script.rindex("get_secret /alpha-engine/") < hook_at
-        assert script.index("__proxy_health__") < hook_at
         assert hook_at < script.index("runuser -u")
 
     def test_it_runs_after_the_clone_and_config_copies(self):

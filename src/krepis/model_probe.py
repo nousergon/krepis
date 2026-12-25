@@ -11,9 +11,8 @@ What is probed, per kind:
 
 * **API models** (registry ``models``, ``status`` not excluded, reachable from
   this execution context, not a ``chaos_probe`` row). Resolved with
-  :func:`krepis.router.resolve_model_spec`, or
-  :func:`krepis.router.resolve_native_egress_spec` for a ``native_egress``
-  row, and called through :class:`krepis.llm.LLMClient` at the router's
+  :func:`krepis.router.resolve_model_spec`, and called through
+  :class:`krepis.llm.LLMClient` at the router's
   default thinking level (:data:`krepis.thinking.ROUTER_DEFAULT`) on the
   registry row's own ``max_tokens``. A model that declares streaming is
   called twice, once buffered and once streamed, to test both answer paths.
@@ -267,7 +266,7 @@ def _one_call(client: Completer, *, stream: bool, max_tokens: int,
     return record
 
 
-def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context: str,
+def probe_api_model(model_id: str, *, exec_context: str,
                     client_factory: Optional[Callable[["ModelSpec"], Completer]] = None) -> ProbeResult:
     """Resolve and call one API model at the router's default thinking level."""
     from . import router
@@ -277,11 +276,8 @@ def probe_api_model(model_id: str, entry: Mapping[str, object], *, exec_context:
     out = ProbeResult(id=model_id, kind="api", billing="api", status="ok")
     spec: "ModelSpec"
     try:
-        if entry.get("native_egress") is True:
-            spec, _route = router.resolve_native_egress_spec(model_id, exec_context=exec_context)
-        else:
-            resolve = cast("Callable[..., tuple[ModelSpec, object]]", router.resolve_model_spec)
-            spec = resolve(model_id, exec_context=exec_context)[0]
+        resolve = cast("Callable[..., tuple[ModelSpec, object]]", router.resolve_model_spec)
+        spec = resolve(model_id, exec_context=exec_context)[0]
     except (RuntimeError, FileNotFoundError, ConnectionError) as exc:
         out.status, out.reason, out.detail = "unavailable", "route_unavailable", f"resolve: {type(exc).__name__}"
         return out
@@ -452,7 +448,7 @@ def probe_all(registry: object, *, exec_context: str,
                                        detail=f"not reachable from {exec_context}"))
             continue
         try:
-            results.append(api(model_id, entry, exec_context=exec_context))
+            results.append(api(model_id, exec_context=exec_context))
         except Exception as exc:  # noqa: BLE001 - never lose later targets to one broken probe
             results.append(ProbeResult(model_id, "api", "api", "fail",
                                        reason="probe_error", detail=type(exc).__name__))

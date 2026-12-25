@@ -14,8 +14,7 @@ The population is the union of what the router offers (``GET /v1/models``)
 and every registry row that is active and reachable from this host's declared
 ``exec_context``. Group aliases and group deployment names, exactly as
 :func:`krepis.generate_litellm_proxy_config.generate` names them, are second
-addresses and are recorded as skipped. ``native_egress`` rows are not
-router-served and are recorded as skipped. ``chaos_probe`` rows are probed
+addresses and are recorded as skipped. ``chaos_probe`` rows are probed
 and stored but kept out of the depth and alert arithmetic, because they are
 unservable by design.
 
@@ -152,9 +151,7 @@ def population(registry: Registry, offered: Sequence[str], context: str) -> Popu
     owed = sorted(here & set(registry.live_models))
     chaos = frozenset(mid for mid, row in registry.models.items() if row.get("chaos_probe") is True)
     second = set(wire_routes(registry)) - set(registry.models)
-    skipped = [{"model": mid, "reason": "native_egress: not router-served"} for mid in sorted(here)
-               if registry.models[mid].get("native_egress") is True]
-    skipped += [{"model": mid, "reason": "group alias or deployment name"} for mid in offered if mid in second]
+    skipped = [{"model": mid, "reason": "group alias or deployment name"} for mid in offered if mid in second]
     return Population(probe=list(dict.fromkeys([*(m for m in offered if m not in second), *owed])), owed=owed,
                       offered=frozenset(offered), skipped=skipped, chaos=chaos,
                       groups=registry.groups,

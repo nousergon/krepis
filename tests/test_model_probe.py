@@ -57,7 +57,7 @@ def _spec(thinking_levels=None, streaming=True):
 def test_thinking_model_is_called_buffered_and_streamed_on_its_own_budget(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
     client = FakeClient([_result("391", reasoning=120), _result("391", reasoning=90)])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert got.status == "ok" and got.thinking == "observed" and got.thinking_level == "medium"
     assert [c["stream"] for c in client.calls] == [False, True]
     assert all(c["max_tokens"] == 8192 for c in client.calls)
@@ -66,14 +66,14 @@ def test_thinking_model_is_called_buffered_and_streamed_on_its_own_budget(monkey
 def test_thinking_that_ate_the_answer_fails_with_its_reason(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
     client = FakeClient([BudgetExhaustedError("spent on reasoning"), _result("391", reasoning=5)])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert (got.status, got.reason) == ("fail", "thinking_ate_output")
 
 
 def test_a_stream_that_raises_is_a_broken_stream(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
     client = FakeClient([_result("391", reasoning=5), ValueError("bad frame")])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert (got.status, got.reason) == ("fail", "stream_broken")
 
 
@@ -84,7 +84,7 @@ def test_a_call_that_raises_names_its_exception_class_not_its_message(monkeypatc
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
     client = FakeClient([ModuleNotFoundError("No module named 'openai'"),
                          ModuleNotFoundError("No module named 'openai'")])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert (got.status, got.reason) == ("fail", "dependency_unavailable")
     assert got.detail == ("buffered: dependency_unavailable (ModuleNotFoundError), "
                           "stream: dependency_unavailable (ModuleNotFoundError)")
@@ -96,7 +96,7 @@ def test_a_call_that_raises_names_its_exception_class_not_its_message(monkeypatc
 def test_declared_thinking_never_reported_is_not_observed_not_failed(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
     client = FakeClient([_result("391"), _result("391"), _result("401")])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert (got.status, got.thinking) == ("ok", "not_observed")
     assert len(client.calls) == 3
 
@@ -116,7 +116,7 @@ def test_a_model_that_answers_an_easy_question_without_thinking_is_reported_ever
     graded_calls = 2 if streaming else 1
     # Graded replies with no thinking, then the one follow-up.
     client = FakeClient([_result("391", output_tokens=3)] * graded_calls + [follow])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
 
     assert len(client.calls) == graded_calls + 1, "exactly one extra call after the quiet graded ones"
     extra = client.calls[-1]
@@ -147,7 +147,7 @@ def test_the_thinking_threshold_is_strict_utf8_bytes(monkeypatch):
 
     def probe(follow):
         client = FakeClient([_result("391", output_tokens=3), follow])
-        return mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+        return mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
 
     text = "401"
     budget = len(text.encode("utf-8")) + 16
@@ -161,18 +161,18 @@ def test_the_thinking_threshold_is_strict_utf8_bytes(monkeypatch):
 def test_no_follow_up_for_undeclared_models_failed_calls_or_thinking_already_seen(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
     client = FakeClient([_result("391", output_tokens=3, level="default")] * 2)
-    mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert [c["stream"] for c in client.calls] == [False, True]
     assert all(c["user_content"] == mp.PROMPT_USER for c in client.calls)
 
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING, False), {}))
     client = FakeClient([_result("390", output_tokens=3)])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert len(client.calls) == 1 and (got.status, got.reason) == ("fail", "wrong_answer")
     assert got.thinking == "not_observed"
 
     client = FakeClient([_result("391", output_tokens=3, reasoning=20)])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert len(client.calls) == 1 and got.thinking == "observed"
 
 
@@ -181,7 +181,7 @@ def test_follow_up_tokens_and_time_enter_the_existing_sums(monkeypatch):
 
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING, False), {}))
     client = FakeClient([_result("391", output_tokens=3), _result("401", output_tokens=500)])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     rows = host.store_rows(mp.build_record([got])["results"], run_id="ec2/cycle",
                            ran_at="2026-01-01T00:00:00+00:00", context="ec2")
     assert len(rows) == 1, "one row per model, as before"
@@ -198,7 +198,7 @@ def test_undeclared_thinking_stays_undeclared_in_every_supported_mode(monkeypatc
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(streaming=streaming), {}))
     modes = [False, True] if streaming else [False]
     client = FakeClient([_result("391", level="default")] * len(modes))
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert got.status == "ok" and got.thinking == "not_declared"
     assert [c["stream"] for c in client.calls] == modes
     assert [c["stream"] for c in got.calls] == modes
@@ -207,35 +207,18 @@ def test_undeclared_thinking_stays_undeclared_in_every_supported_mode(monkeypatc
 def test_a_wrong_streaming_flag_of_a_model_without_thinking_levels_is_never_seen(monkeypatch):
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
     client = FakeClient([_result("391", level="default"), ValueError("bad frame")])
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=lambda s: client)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
     assert (got.status, got.reason) == ("fail", "stream_broken")
     assert got.detail.startswith("stream:")
     assert got.thinking == "not_declared"
     assert [c["stream"] for c in client.calls] == [False, True]
 
 
-def test_native_egress_row_resolves_through_the_native_spec(monkeypatch):
-    seen = []
-    monkeypatch.setattr(router, "resolve_native_egress_spec",
-                        lambda mid, exec_context: seen.append(mid) or (_spec(), {}))
-    client = FakeClient([_result("391")] * 2)
-    mp.probe_api_model("n1", {"native_egress": True}, exec_context="ec2", client_factory=lambda s: client)
-    assert seen == ["n1"]
-
-
-def test_unreachable_proxy_is_unavailable_not_proven(monkeypatch):
-    def down(mid, exec_context):
-        raise RuntimeError("native egress proxy unavailable; no fallback")
-    monkeypatch.setattr(router, "resolve_native_egress_spec", down)
-    got = mp.probe_api_model("n1", {"native_egress": True}, exec_context="ec2", client_factory=None)
-    assert got.status == "unavailable"
-
-
 def test_refused_resolution_is_a_failure(monkeypatch):
     def refuse(mid, exec_context):
         raise ValueError("not admissible")
     monkeypatch.setattr(router, "resolve_model_spec", refuse)
-    got = mp.probe_api_model("m1", {}, exec_context="ec2")
+    got = mp.probe_api_model("m1", exec_context="ec2")
     assert (got.status, got.reason) == ("fail", "resolve_failed")
 
 
@@ -296,7 +279,7 @@ def test_probe_all_selects_active_reachable_rows_and_agents(monkeypatch):
     registry = SimpleNamespace(models=models, doc={"agent_registry": {}})
     agents = SimpleNamespace(agents={"cli-a": {"status": "active"}, "cli-b": {"status": "unavailable"}})
     monkeypatch.setattr("krepis.model_registry.load_agents", lambda reg: agents)
-    def api(mid, entry, exec_context):
+    def api(mid, exec_context):
         return mp.ProbeResult(id=mid, kind="api", billing="api", status="ok")
     def agent(aid):
         return mp.ProbeResult(id=aid, kind="agent", billing="subscription", status="ok")
@@ -332,7 +315,7 @@ def test_a_refused_call_records_its_status_and_no_provider_text(monkeypatch):
     secret = "sk-" + "a" * 40
     exc = PermanentContractError("missing upstream header api_key=" + secret + " " + "x" * 250,
                                  status_code=400)
-    got = mp.probe_api_model("m1", {}, exec_context="ec2",
+    got = mp.probe_api_model("m1", exec_context="ec2",
                              client_factory=lambda s: FakeClient([exc] * 2))
     call = got.calls[0]
     assert call["http_status"] == 400
@@ -352,7 +335,7 @@ def test_http_failure_has_a_fixed_reason_in_both_modes(monkeypatch, status, reas
     class Failure(Exception):
         status_code = status
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
-    got = mp.probe_api_model("m1", {}, exec_context="ec2",
+    got = mp.probe_api_model("m1", exec_context="ec2",
                             client_factory=lambda s: FakeClient([Failure("private upstream text")] * 2))
     assert got.reason == reason
     assert got.status == ("unavailable" if reason == "payment_required" else "fail")
@@ -403,7 +386,7 @@ def test_probe_grades_429_from_the_primary_provider_once(monkeypatch, message, s
     monkeypatch.setenv("X", "test-key")
     # This control counts one request, so its route declares only buffered calls.
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(streaming=False), {}))
-    got = mp.probe_api_model("m1", {}, exec_context="ec2")
+    got = mp.probe_api_model("m1", exec_context="ec2")
 
     assert (got.status, got.reason) == (status, reason), got.detail
     assert got.calls[0]["http_status"] == 429
@@ -415,13 +398,13 @@ def test_payment_required_is_a_known_state_not_a_failure(monkeypatch):
     class OutOfCredit(Exception):
         status_code = 402
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING), {}))
-    got = mp.probe_api_model("m1", {}, exec_context="ec2",
+    got = mp.probe_api_model("m1", exec_context="ec2",
                              client_factory=lambda s: FakeClient([OutOfCredit("credits depleted")] * 2))
     record = mp.build_record([got])
     assert (got.status, got.reason) == ("unavailable", "payment_required")
     assert record["status"] == "attention" and record["results"][0]["call_ok"] is False
     assert record["results"][0]["outcome"] == "payment_required"
-    mixed = mp.probe_api_model("m2", {}, exec_context="ec2",
+    mixed = mp.probe_api_model("m2", exec_context="ec2",
                                client_factory=lambda s: FakeClient([OutOfCredit("x"), _result("390")]))
     assert mixed.status == "fail"
 
@@ -430,7 +413,7 @@ def test_client_initialization_failure_does_not_escape_the_model_probe(monkeypat
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(), {}))
     def missing(spec):
         raise ModuleNotFoundError("private local path")
-    got = mp.probe_api_model("m1", {}, exec_context="ec2", client_factory=missing)
+    got = mp.probe_api_model("m1", exec_context="ec2", client_factory=missing)
     assert (got.status, got.reason) == ("unavailable", "dependency_unavailable")
     assert "private local path" not in got.detail
 
@@ -439,7 +422,7 @@ def test_all_non_success_rows_have_fixed_reasons(monkeypatch):
     def down(mid, exec_context):
         raise ConnectionError("private endpoint")
     monkeypatch.setattr(router, "resolve_model_spec", down)
-    got = mp.probe_api_model("m1", {}, exec_context="ec2")
+    got = mp.probe_api_model("m1", exec_context="ec2")
     assert got.reason == "route_unavailable"
     registry = SimpleNamespace(models={
         "remote": {"status": "active", "reachable_from": ["laptop"]},
@@ -452,7 +435,7 @@ def test_all_non_success_rows_have_fixed_reasons(monkeypatch):
 
 def test_one_broken_probe_does_not_erase_the_other_targets():
     registry = SimpleNamespace(models={"bad": {}, "good": {}}, doc={})
-    def api(mid, entry, exec_context):
+    def api(mid, exec_context):
         if mid == "bad":
             raise ValueError("private bad configuration")
         return mp.ProbeResult(id=mid, kind="api", billing="api", status="ok",

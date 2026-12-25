@@ -47,10 +47,10 @@ server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 proxy = f"http://127.0.0.1:{server.server_port}"
 root = Path(tempfile.mkdtemp())
-row = {"status": "active", "reachable_from": ["ec2"], "model": "m", "route": "egress_proxy", "native_egress": True,
+row = {"status": "active", "reachable_from": ["ec2"], "model": "m", "route": "egress_proxy",
        "api_key_env": "SMOKE_KEY", "api_base": proxy, "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}
-(root / "registry.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one", "two"]}, "models": [
-    {**row, "id": "chaos", "provider": "p1", "native_egress": False, "chaos_probe": True, "api_base": "http://127.0.0.1:1"},
+(root / "registry.yaml").write_text(yaml.safe_dump({"schema_version": 1, "model_groups": {"low": ["one"], "high": ["two"]}, "models": [
+    {**row, "id": "chaos", "provider": "p1", "chaos_probe": True, "api_base": "http://127.0.0.1:1"},
     {**row, "id": "one", "provider": "p1", "upstream_host": "localhost"},
     {**row, "id": "two", "provider": "anthropic", "endpoints": {"anthropic": proxy}}]}))
 (root / "settings.yaml").write_text(yaml.safe_dump({"router_probes": {
@@ -65,9 +65,9 @@ environment = {"PATH": os.environ["PATH"], "HOME": str(root), "SMOKE_KEY": "x", 
                "AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x"}
 for argv, code, summary in (
         (["model_probe_host", "prepare"], 0, "1 of 1 ok"),
-        (["model_probe_host", "publish"], 2, "2 of 2 ok; NOT MEASURED: delivery of "),
+        (["model_probe_host", "publish"], 2, "0 of 2 ok; NOT MEASURED: one (route_unavailable "),
         (["funded_depth"], 2, "0 of 1 ok; NOT MEASURED: input ("),
-        (["declared_routes"], 2, "4 of 4 ok; NOT MEASURED: delivery of check"),
+        (["declared_routes"], 2, "8 of 8 ok; NOT MEASURED: delivery of check"),
         (["spend_export"], 2, "0 of 1 ok; NOT MEASURED: input (RuntimeError at metrics.py")):
     done = subprocess.run([sys.executable, "-I", "-m", f"krepis.router_probes.{argv[0]}", "--config", root / "settings.yaml",
                            *argv[1:]], env=environment, capture_output=True, text=True, check=False)

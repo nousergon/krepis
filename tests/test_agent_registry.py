@@ -156,26 +156,6 @@ def test_plan_resolves_through_its_target(tmp_path, monkeypatch):
     assert router.resolve_target("agent-b")["plan"] == "agent-b"
 
 
-def test_plan_to_native_egress_model_uses_the_native_egress_route(tmp_path, monkeypatch):
-    doc = copy.deepcopy(BASE)
-    doc["models"].append({"id": "credit-route", "model": "fixture", "provider": "anthropic",
-                          "route": "egress_proxy", "status": "active", "native_egress": True,
-                          "reachable_from": ["ec2"]})
-    doc["agent_registry"]["plans"]["api-credit"] = "credit-route"
-    _write(tmp_path, monkeypatch, doc)
-    seen = {}
-
-    def fake(model_id, *, exec_context):
-        seen.update(model_id=model_id, exec_context=exec_context)
-        return {}, {"registry_id": model_id, "route": "egress_proxy"}
-
-    monkeypatch.setattr(router, "_native_egress_route", fake)
-    got = router.resolve_target("api-credit", exec_context="ec2")
-    assert got == {"kind": "api", "registry_id": "credit-route", "route": "egress_proxy",
-                   "thinking": {"level": "default", "params": {}}, "plan": "api-credit"}
-    assert seen == {"model_id": "credit-route", "exec_context": "ec2"}
-
-
 def test_list_plans_is_static(tmp_path, monkeypatch, capsys):
     _write(tmp_path, monkeypatch, BASE)
     assert router.list_plans() == {
