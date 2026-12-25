@@ -14,6 +14,7 @@ from krepis.agent_slot.settings import LeadBot
 AGENT = "gen"
 FIRE = "0123456789abcdef"
 BOT = LeadBot(function="example-bot:leads", role="example-invoke", owner="example")
+RUNS_TARGET = f"/var/lib/agent/{lead_run.RUNS}"
 TRACKS = [{"runner": "api", "repo": "example/tools", "number": 7},
           {"runner": "api", "repo": "example/library", "number": 9},
           {"runner": "routine", "repo": "example/tools", "number": 8}]
@@ -47,8 +48,15 @@ def result(**fields):
             "title": "Fix the example", "body": "What changed.", "stopped": "One item done.", **fields}
 
 
+def bundle(*refs):
+    """A v3 bundle header with a capability, a prerequisite and these refs, then a stand-in pack."""
+    lines = [b"# v3 git bundle", b"@object-format=sha1", b"-" + b"b" * 40 + b" base"]
+    lines += [b"a" * 40 + b" " + ref.encode() for ref in refs or ["refs/heads/deepseek/lead-7/12"]]
+    return b"\n".join(lines) + b"\n\nPACK"
+
+
 def setup_run(folder, written=None, heads=None, aws=None):
-    """A claimed start, and a command that answers the AWS probe, writes the run's files and lists bundle heads."""
+    """A claimed start, and a command that answers the AWS probe and writes the run's files."""
     (folder / f"claimed-{FIRE}.json").write_text(json.dumps({"fire": FIRE, "track": "example/tools#7"}))
     calls = []
 
@@ -57,22 +65,21 @@ def setup_run(folder, written=None, heads=None, aws=None):
         if argv[-2:] == ["-e", lead_run.AWS_PROBE]:
             return done(argv, json.dumps(aws or {"env": [], "files": []}))
         if "lead" in argv and "run" in argv:
-            (folder / f"{FIRE}.json").write_text(json.dumps(written if written is not None else result()))
-            (folder / f"{FIRE}.bundle").write_bytes(b"bundle")
+            (folder / f"{FIRE}.json").write_text(written if isinstance(written, str) else json.dumps(
+                written if written is not None else result()))
+            (folder / f"{FIRE}.bundle").write_bytes(bundle(*(heads or [])))
             return done(argv)
-        if argv[1:3] == ["bundle", "list-heads"]:
-            return done(argv, "".join(f"{'a' * 40} {ref}\n" for ref in heads or ["refs/heads/deepseek/lead-7/12"]))
         raise AssertionError(argv)
     return calls, command
 
 
-def finish(folder, config, command, asked):
-    def ask(request):
+def finish(folder, config, command, asked, ask=None):
+    def answer(request):
         asked.append(request)
         return {"outcome": "ok", "pull": 41, "url": "https://example.com/pull/41"}
     return lead_run.finish(agent=AGENT, fire=FIRE, command=command, podman="podman", container="agent-gen",
                            entrypoint=["node", "cli.js"], config_target="/etc/agens.json", config_source=config,
-                           folder=folder, bot=BOT, ask=ask)
+                           folder=folder, runs_target=RUNS_TARGET, bot=BOT, ask=ask or answer)
 
 
 def test_each_start_is_claimed_once_and_starts_its_own_run_unit(folder):
@@ -92,7 +99,7 @@ def test_a_run_pushes_its_own_branch_and_opens_its_pull_request_through_the_bot(
     outcome = finish(folder, config, command, asked)
     assert [request["action"] for request in asked] == ["push", "open"]
     assert asked[0] == {"action": "push", "repo": "tools", "head": "deepseek/lead-7/12",
-                        "bundle": base64.b64encode(b"bundle").decode()}
+                        "bundle": base64.b64encode(bundle()).decode()}
     assert "Closes #12" in str(asked[1]["body"])
     assert outcome["url"] == "https://example.com/pull/41" and outcome["aws_visible"] == 0
     assert calls[1][:4] == ["podman", "exec", "agent-gen", "node"] and calls[1][-5:-2] == ["run", "--fire", FIRE]
@@ -105,6 +112,8 @@ def test_a_run_pushes_its_own_branch_and_opens_its_pull_request_through_the_bot(
     (result(track="example/library#9"), "lead_result_refused"),
     (result(fire="fedcba9876543210"), "lead_result_refused"),
     (result(item="12"), "lead_result_refused"),
+    ("[1, 2]", "lead_result_refused"),
+    ("not json", "lead_result_refused"),
 ])
 def test_a_run_naming_another_lead_s_branch_or_repository_pushes_nothing(folder, config, written, code):
     asked = []
@@ -118,8 +127,8 @@ def test_a_track_owned_elsewhere_or_unlisted_pushes_nothing(folder, config):
     with pytest.raises(lead_run.Refused, match="lead_repo_refused"):
         lead_run.finish(agent=AGENT, fire=FIRE, command=setup_run(folder)[1], podman="podman", container="c",
                         entrypoint=["node"], config_target="/c", config_source=config, folder=folder,
-                        bot=BOT.model_copy(update={"owner": "other"}), ask=lambda r: asked.append(r) or {})
-    config.write_text(json.dumps({"leads": {"tracks": TRACKS[2:], "run": {"out_path": f"/x/{lead_run.RUNS}"}}}))
+                        runs_target=RUNS_TARGET, bot=BOT.model_copy(update={"owner": "other"}), ask=lambda r: asked.append(r) or {})
+    config.write_text(json.dumps({"leads": {"tracks": TRACKS[2:], "run": {"out_path": RUNS_TARGET}}}))
     with pytest.raises(lead_run.Refused, match="track_not_listed"):
         finish(folder, config, setup_run(folder)[1], asked)
     assert asked == []
@@ -165,11 +174,13 @@ def test_no_run_starts_while_the_container_can_see_aws_credentials_or_reach_the_
 def test_a_run_refuses_without_the_bot_or_an_out_path_the_host_reads(folder, config):
     with pytest.raises(lead_run.Refused, match="lead_bot_not_configured"):
         lead_run.finish(agent=AGENT, fire=FIRE, command=setup_run(folder)[1], podman="podman", container="c",
-                        entrypoint=["node"], config_target="/c", config_source=config, folder=folder, bot=None,
+                        entrypoint=["node"], config_target="/c", config_source=config, folder=folder,
+                        runs_target=RUNS_TARGET, bot=None,
                         ask=lambda r: {})
-    config.write_text(json.dumps({"leads": {"tracks": TRACKS, "run": {"out_path": "/var/lib/agent/elsewhere"}}}))
-    with pytest.raises(lead_run.Refused, match="lead_out_path_refused"):
-        finish(folder, config, setup_run(folder)[1], [])
+    for elsewhere in ("/var/lib/agent/elsewhere", f"/var/lib/other/{lead_run.RUNS}"):
+        config.write_text(json.dumps({"leads": {"tracks": TRACKS, "run": {"out_path": elsewhere}}}))
+        with pytest.raises(lead_run.Refused, match="lead_out_path_refused"):
+            finish(folder, config, setup_run(folder)[1], [])
 
 
 def test_the_lead_brief_and_run_folder_are_pinned_by_the_host_never_named_in_the_committed_config(tmp_path):
@@ -191,3 +202,37 @@ def test_the_lead_brief_and_run_folder_are_pinned_by_the_host_never_named_in_the
             slot.pin_role({**committed, "leads": {"run": {"model": "m", **named}}}, role)
     with pytest.raises(ValueError, match="needs config leads.run"):
         slot.pin_role({"state_path": "/s/state.db"}, role)
+
+
+@pytest.mark.parametrize("data", [b"# v2 git bundle\n" + b"a" * 40 + b" refs/heads/main\nno blank line",
+                                  b"not a bundle\n\n", b"# v2 git bundle\nnot-an-oid refs/heads/x\n\n"])
+def test_a_bundle_header_git_would_not_read_pushes_nothing(data):
+    with pytest.raises(lead_run.Refused, match="lead_bundle_refused"):
+        lead_run.bundle_refs(data)
+
+
+def test_the_run_folder_replaced_by_a_link_is_never_followed(folder, config, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / f"start-{FIRE}.json").write_text("{}")
+    folder.rmdir()
+    folder.symlink_to(elsewhere)
+    assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv)) == ([], ["runs_folder_refused"])
+    assert (elsewhere / f"start-{FIRE}.json").exists()
+    with pytest.raises(lead_run.Refused, match="runs_folder_refused"):
+        finish(folder, config, lambda argv, *, timeout: done(argv), [])
+
+
+def test_a_bot_call_that_raises_is_a_fixed_reason_and_opens_nothing(folder, config):
+    asked = []
+
+    def broken(request):
+        asked.append(request)
+        raise TimeoutError("read timed out")
+    with pytest.raises(lead_run.Refused, match="bot_push_unanswered"):
+        finish(folder, config, setup_run(folder)[1], [], ask=broken)
+    assert [request["action"] for request in asked] == ["push"]
+
+
+def test_a_run_unit_outlasts_its_setup_run_and_both_bot_calls():
+    assert lead_run.UNIT_LIMIT_S >= lead_run.SETUP_S + lead_run.RUN_LIMIT_S + 2 * lead_run.BOT_CALL_S

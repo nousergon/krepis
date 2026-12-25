@@ -94,14 +94,14 @@ router-tools = ["psutil>=6", "nousergon-lib>=0.124.150"]
 # Runtime dependencies for the systemd agent-slot host, `krepis.llm_usage` and `krepis.router_calls`. The deployment
 # file's `deploy` section is nousergon_lib.host_deploy's, and [github_app] provides the deploy's
 # git credential helper.
-agent-slot-host = ["nousergon-lib[github_app]>=0.124.396", "psycopg2-binary>=2.9.10"]
+agent-slot-host = ["nousergon-lib[github_app]>=0.124.460", "psycopg2-binary>=2.9.10"]
 dev = [
     # The router probes' tests call a local server through the real Messages client.
     "krepis[anthropic]",
     "pytest>=7.0",
     # krepis.agent_slot.deployment types its deploy section with nousergon_lib.host_deploy, so
     # typing and the agent-slot render tests need it.
-    "nousergon-lib[github_app]>=0.124.396",
+    "nousergon-lib[github_app]>=0.124.460",
     "pytest-cov>=4.0",
     "pytest-xdist>=3.6",
     "pytest-impacted>=0.47.3",

@@ -325,7 +325,7 @@ Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
 Environment={path}
 ExecStopPost=-{python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i --cleanup
 ExecStopPost=-{failure_page} lead {config} --agent {agent}
-TimeoutStartSec={max(lead.RUN_TIMEOUT_S, lead_run.RUN_LIMIT_S) + 2 * 60}
+TimeoutStartSec={max(lead.RUN_TIMEOUT_S, lead_run.UNIT_LIMIT_S) + 2 * 60}
 {memory(limits)}
 StandardOutput=journal
 StandardError=journal

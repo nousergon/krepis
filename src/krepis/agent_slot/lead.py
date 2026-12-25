@@ -128,7 +128,7 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
                 agent=agent, fire=args[2], command=command, podman=settings.podman,
                 container=deployment.container_name, entrypoint=[str(part) for part in command_line],
                 config_target=deployment.config_target, config_source=Path(sources[deployment.config_target]),
-                folder=runs, bot=leads.bot,
+                folder=runs, runs_target=f"{state_dir}/{lead_run.RUNS}", bot=leads.bot,
                 ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot))
         except lead_run.Refused as refused:
             return failed(refused.code, **refused.detail)

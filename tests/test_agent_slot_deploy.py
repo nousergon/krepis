@@ -184,13 +184,15 @@ def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_f
     assert f"{drift} in its agent config differs from live.{agent}" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("secrets", [{"ROUTINE_TOKEN": "/x"}, {"ROUTINE_TOKEN": "/x", "APP_ID": "/a", "APP_KEY": "/k"}])
+@pytest.mark.parametrize(("secrets", "runner"), [({"ROUTINE_TOKEN": "/x"}, "routine"),
+                                               ({"ROUTINE_TOKEN": "/x", "APP_ID": "/a", "APP_KEY": "/k"}, "routine"),
+                                               ({}, "api")])
 def test_config_check_refuses_leads_without_the_github_app_credentials_their_check_reads(
     tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
-    secrets: dict[str, str],
+    secrets: dict[str, str], runner: str,
 ) -> None:
-    """A lead container holds only `leads.secrets`; without the App's credentials every check fails and a fire's
-    lease is never settled."""
+    """A routine lead's container holds only `leads.secrets`; without the App's credentials every check fails and a
+    fire's lease is never settled. API-only leads read no comments, so they pass with none."""
     agent = test_agent_slot.AGENT
     document = test_agent_slot.config_document(settings, deployment)
     document["layout"] = {"agents_dir": "host"}
@@ -203,10 +205,11 @@ def test_config_check_refuses_leads_without_the_github_app_credentials_their_che
     config.write_text(yaml.safe_dump(document))
     live = document["live"][agent]
     own = {"state_path": live["state"], "health_path": live["health_path"],
-           "bash": {"github_app": {"app_id_env": "APP_ID", "private_key_env": "APP_KEY"}}}
+           "bash": {"github_app": {"app_id_env": "APP_ID", "private_key_env": "APP_KEY"}},
+           "leads": {"tracks": [{"runner": runner, "repo": "example/tools", "number": 7}]}}
     (folder / agent / "agent.yaml").write_text(f"name: {agent}\nslot:\n  config: host/{agent}/agens.json\n")
     (folder / agent / "agens.json").write_text(json.dumps(own))
-    if "APP_KEY" in secrets:
+    if "APP_KEY" in secrets or runner == "api":
         assert main(["config", "check", "--config", str(config)]) == 0
         return
     with pytest.raises(SystemExit):
