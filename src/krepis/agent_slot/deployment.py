@@ -18,10 +18,10 @@ from pydantic import (
 from krepis.strict_config import json_document, yaml_document
 from krepis.unit_memory import Memory
 
-from .context import Layout, mapping, text
+from .context import Layout, mapping, text, with_defaults
 from .lead import check_timer as lead_timer
 from .secret_files import LEAD_ROOT
-from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath
+from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, deployment_document
 
 UNIT_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 
@@ -80,7 +80,7 @@ class Deployment(StrictModel):
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
-        return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))
+        return cls.model_validate(deployment_document(path))
 
 
 def _normal(path: str) -> PurePosixPath:
@@ -111,8 +111,8 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     refusals: list[str] = []
     for name, agent in sorted(deployment.live.items()):
         try:
-            manifest = mapping(yaml_document(local(deployment.layout.manifest(name)).read_text(encoding="utf-8")),
-                               "agent.yaml")
+            manifest = with_defaults(deployment.layout.manifest_defaults, mapping(yaml_document(
+                local(deployment.layout.manifest(name)).read_text(encoding="utf-8")), "agent.yaml"), name)
             own = mapping(json_document(local(text(mapping(manifest.get("slot"), "slot"), "config", "slot"))
                                         .read_text(encoding="utf-8")), "agent config")
         except (OSError, ValueError, yaml.YAMLError) as error:

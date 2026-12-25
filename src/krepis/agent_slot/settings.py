@@ -8,7 +8,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, 
 
 from krepis.strict_config import yaml_document
 
-from .context import Layout
+from .context import Layout, mapping, with_defaults
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
@@ -266,6 +266,16 @@ class LiveSettings(StrictModel):
     inputs: InputSettings | None = None
 
 
+def deployment_document(path: Path) -> dict[str, object]:
+    """The deployment file, with `live_defaults` (what every agent's `live` block shares) merged into each block."""
+    document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")
+    shared = mapping(document.pop("live_defaults", {}), "live_defaults")
+    if shared:
+        document["live"] = {agent: with_defaults(shared, mapping(own, "a live block"), agent)
+                            for agent, own in mapping(document.get("live"), "live").items()}
+    return document
+
+
 class DeploySource(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, hide_input_in_errors=True)
 
@@ -295,4 +305,4 @@ class Runtime(BaseModel):
 
     @classmethod
     def read(cls, path: Path) -> Runtime:
-        return cls.model_validate(yaml_document(path.read_text(encoding="utf-8")))
+        return cls.model_validate(deployment_document(path))

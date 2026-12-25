@@ -1617,3 +1617,18 @@ def test_one_agents_swap_keeps_every_live_agents_images(tmp_path):
     runtime = type("Runtime", (), {"run": staticmethod(run), "settings": type("S", (), {"podman": "podman"})()})()
     promote.retain_images(runtime, roots, lambda: RELEASE)
     assert removed == [digests["e"]]
+
+
+def test_shared_manifest_defaults_reach_the_slot_and_change_the_release_id(candidate, tmp_path, settings):
+    """A shared question or mask that changed without a new release id would leave the old verdict standing."""
+    repo, sha = candidate
+    layout = context.Layout(agents_dir="images", manifest_defaults={"slot": {
+        "secrets": {"ROUTE_{AGENT}": "/example/{agent}"}, "proc_unmask": ["/proc/acpi"],
+        "prompts": [{"case": "greeting", "kind": "talk", "text": "Hi {Agent}, {agents} good morning"}]}})
+    manifest = slot.slot_manifest(repo, sha, AGENT, layout)
+    assert [p.text for p in manifest.prompts] == ["Hi Assistant, {agents} good morning", "Hello"]
+    assert manifest.secrets == {"ROUTE_ASSISTANT": "/example/assistant"}
+    assert manifest.proc_unmask == ("/proc/acpi",)
+    ids = [context.stage(repo, sha, AGENT, tmp_path / str(n), used, role=ROLE, digest=DIGEST)["agent_inputs_sha256"]
+           for n, used in enumerate((settings.layout, layout, context.Layout("images", {"slot": {"proc_unmask": []}})))]
+    assert len(set(ids)) == 3

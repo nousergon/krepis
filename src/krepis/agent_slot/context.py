@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import cast
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 from pydantic.dataclasses import dataclass as validated_dataclass
 
 from krepis.strict_config import yaml_document
@@ -28,6 +28,8 @@ CALENDAR = re.compile(r"[A-Za-z0-9 *:,./~+-]{1,80}")
 class Layout:
     #: The folder holding `<agent>/agent.yaml` in the product's own checkout; "." for its top level.
     agents_dir: str
+    #: What every agent.yaml shares (`with_defaults`), such as its test questions; an agent's own file adds the rest.
+    manifest_defaults: dict[str, object] = Field(default_factory=dict)
 
     def manifest(self, agent: str) -> str:
         return "/".join(part for part in (self.agents_dir, agent, "agent.yaml") if part != ".")
@@ -47,6 +49,34 @@ def text(row: dict[str, object], key: str, what: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{what}.{key} must be a non-empty string")
     return value
+
+
+def named(value: object, agent: str) -> object:
+    """`value` with the agent's name filled in, in keys too: `{agent}` as it is, `{Agent}` capitalised, and
+    `{AGENT}` as an environment variable's name spells it. Other braces stay."""
+    if isinstance(value, str):
+        return (value.replace("{agent}", agent).replace("{Agent}", agent.replace("-", " ").title())
+                .replace("{AGENT}", agent.replace("-", "_").upper()))
+    if isinstance(value, dict):
+        return {named(key, agent): named(item, agent) for key, item in cast(dict[object, object], value).items()}
+    if isinstance(value, list):
+        return [named(item, agent) for item in cast(list[object], value)]
+    return value
+
+
+def _merged(shared: object, own: object) -> object:
+    if isinstance(shared, dict) and isinstance(own, dict):
+        base, over = cast(dict[object, object], shared), cast(dict[object, object], own)
+        return {**base, **{key: _merged(base[key], item) if key in base else item for key, item in over.items()}}
+    if isinstance(shared, list) and isinstance(own, list):
+        return [*cast(list[object], shared), *cast(list[object], own)]
+    return own
+
+
+def with_defaults(shared: dict[str, object], own: dict[str, object], agent: str) -> dict[str, object]:
+    """One agent's settings: `shared` with its name filled in, then its `own`. Mappings merge, a list follows
+    the shared list, and any other own value replaces the shared one."""
+    return cast(dict[str, object], _merged(named(shared, agent), own))
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -108,7 +138,7 @@ def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tu
     doc = mapping(yaml_document(raw.decode()), path)
     if doc.get("name") != agent:
         raise ValueError(f"{path}: name must be {agent!r}")
-    return raw, doc
+    return raw, with_defaults(layout.manifest_defaults, doc, agent)
 
 
 def policies_path(doc: dict[str, object]) -> str | None:
@@ -140,6 +170,8 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     raw, doc = manifest_document(repo, commit, agent, layout)
     slot = mapping(doc.get("slot"), "slot")
     own = {"agent.yaml": raw, "config.json": show(repo, commit, text(slot, "config", "slot"))}
+    if layout.manifest_defaults:
+        own["manifest-defaults.json"] = json.dumps(layout.manifest_defaults, sort_keys=True).encode()
     if not role.strip():
         raise ValueError("the role brief is empty")
     own["role/CONTEXT.md"] = role

@@ -16,7 +16,7 @@ from krepis.agent_slot.__main__ import main
 from krepis.agent_slot.deployment import Deployment
 from krepis.agent_slot.metrics import HEALTH_COLUMNS, write_health_record
 from krepis.agent_slot.render import render
-from krepis.agent_slot.settings import LiveSettings, Settings
+from krepis.agent_slot.settings import LiveSettings, Runtime, Settings
 from tests import test_agent_slot
 
 deployment = test_agent_slot.deployment
@@ -154,16 +154,19 @@ def test_every_live_agent_gets_its_own_health_and_job_units_and_shares_the_swap(
         Deployment.model_validate(document)
 
 
+@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("drift", [None, "state_path", "health_path"])
 def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_from_live(
     tmp_path: Path, settings: Settings, deployment: LiveSettings, capsys: pytest.CaptureFixture[str],
-    drift: str | None,
+    drift: str | None, shared: bool,
 ) -> None:
     """A backup or health check that reads another file than the agent writes still looks sound, so the two homes of
     each path must agree before a release is activated."""
     agent = test_agent_slot.AGENT
     document = test_agent_slot.config_document(settings, deployment)
     document["layout"] = {"agents_dir": "host"}
+    if shared:
+        document["layout"]["manifest_defaults"] = {"slot": {"config": "host/{agent}/agens.json"}}
     document["deploy"]["source"]["config"] = "host/config.yaml"
     folder = tmp_path / "host"
     (folder / agent).mkdir(parents=True)
@@ -173,7 +176,8 @@ def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_f
     own = {"state_path": live["state"], "health_path": live["health_path"]}
     if drift:
         own[drift] = "/var/lib/elsewhere/file"
-    (folder / agent / "agent.yaml").write_text(f"name: {agent}\nslot:\n  config: host/{agent}/agens.json\n")
+    (folder / agent / "agent.yaml").write_text(
+        f"name: {agent}\n" + ("" if shared else f"slot:\n  config: host/{agent}/agens.json\n"))
     (folder / agent / "agens.json").write_text(json.dumps(own))
     if drift is None:
         assert main(["config", "check", "--config", str(config)]) == 0
@@ -212,3 +216,29 @@ def test_config_check_refuses_leads_without_the_github_app_credentials_their_che
     with pytest.raises(SystemExit):
         main(["config", "check", "--config", str(config)])
     assert "leads.secrets lacks its agent config's GitHub App credentials" in capsys.readouterr().err
+
+
+def test_live_defaults_give_every_agent_the_settings_its_name_implies_and_its_own_block_wins(
+    tmp_path: Path, settings: Settings, deployment: LiveSettings,
+) -> None:
+    """An agent's own block that only repeats its name can drift; one that is lost in the merge runs the wrong agent."""
+    document = test_agent_slot.config_document(settings, deployment, agent="worker")
+    block = document["live"]["worker"]
+    block["root"] = "/var/lib/example-agent/worker"
+    config = tmp_path / "agent.yaml"
+    config.write_text(yaml.safe_dump(document))
+    full = Deployment.load(config)
+    shared = json.loads(json.dumps(block).replace("worker", "{agent}").replace("Worker", "{Agent}"))
+    label = shared["health_publish"].pop("label")
+    document["live_defaults"] = shared
+    document["live"]["worker"] = {"health_publish": {"label": label}}
+    config.write_text(yaml.safe_dump(document))
+    assert Deployment.load(config) == full
+    assert Runtime.read(config).live == full.live
+    document["live"]["worker"]["state"] = "/var/lib/elsewhere/state.db"
+    config.write_text(yaml.safe_dump(document))
+    assert Deployment.load(config).live["worker"].state == "/var/lib/elsewhere/state.db"
+    document["live_defaults"]["untrue"] = 1
+    config.write_text(yaml.safe_dump(document))
+    with pytest.raises(ValueError, match="untrue"):
+        Deployment.load(config)
