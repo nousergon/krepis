@@ -667,7 +667,8 @@ def test_group_with_no_servable_member_is_critical(tmp_path):
 
 def test_one_refused_call_is_not_reported_as_a_group_that_can_serve_nothing(tmp_path, monkeypatch):
     asked, waited = [], []
-    monkeypatch.setattr(fd.time, "sleep", waited.append)
+    # Only this module's clock: a thread left by another test sleeps on the global one.
+    monkeypatch.setattr(fd, "time", SimpleNamespace(sleep=waited.append, monotonic=fd.time.monotonic))
 
     def serve(model):
         asked.append(model)
