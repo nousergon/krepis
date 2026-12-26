@@ -86,6 +86,31 @@ def lead_args(op: str) -> list[str]:
     return ["check"] if match.group(1) is None else ["fire", "--track", match.group(1)]
 
 
+def live_container(settings: Settings, deployment: LiveSettings,
+                   command: Runner) -> tuple[str, list[str], dict[str, tuple[str, bool]]] | None:
+    """The live container's image id, entrypoint and mounts (destination -> source and whether it is writable), or
+    None when it is not running with its state and config mounts: a step container runs the same image and reads the
+    same config and database."""
+    inspected = command([settings.podman, "container", "inspect", "--format",
+                         "{{json .Image}}\t{{json .Config.Entrypoint}}\t{{json .Mounts}}",
+                         deployment.container_name], timeout=60)
+    try:
+        image, entrypoint, binds = (cast(object, json.loads(part)) for part in inspected.stdout.strip().split("\t"))
+    except ValueError:
+        return None
+    mounts: dict[str, tuple[str, bool]] = {}
+    for bind in cast(list[object], binds) if isinstance(binds, list) else []:
+        if isinstance(bind, dict):
+            entry = cast(dict[str, object], bind)
+            mounts[str(entry.get("Destination"))] = (str(entry.get("Source")), entry.get("RW") is True)
+    command_line = cast(list[object], entrypoint) if isinstance(entrypoint, list) else []
+    if inspected.returncode != 0 or not isinstance(image, str) or not command_line \
+            or not all(isinstance(part, str) for part in command_line) \
+            or str(Path(deployment.state).parent) not in mounts or deployment.config_target not in mounts:
+        return None
+    return image, [str(part) for part in command_line], mounts
+
+
 def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, command: Runner,
         resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime, mounts: str = "/proc/self/mounts",
@@ -101,39 +126,26 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     if leads is None:
         return failed("leads_not_configured")
     args = lead_args(op)
-    inspected = command([settings.podman, "container", "inspect", "--format",
-                         "{{json .Image}}\t{{json .Config.Entrypoint}}\t{{json .Mounts}}",
-                         deployment.container_name], timeout=60)
-    try:
-        image, entrypoint, binds = (cast(object, json.loads(part)) for part in inspected.stdout.strip().split("\t"))
-    except ValueError:
+    live = live_container(settings, deployment, command)
+    if live is None:
         return failed("container_not_running")
+    image, command_line, mounts_seen = live
     state_dir = str(Path(deployment.state).parent)
-    # The live container's own state and config mounts, by destination: the lead reads the same config and database.
-    sources: dict[str, str] = {}
-    for bind in cast(list[object], binds) if isinstance(binds, list) else []:
-        if isinstance(bind, dict):
-            entry = cast(dict[str, object], bind)
-            sources[str(entry.get("Destination"))] = str(entry.get("Source"))
-    command_line = cast(list[object], entrypoint) if isinstance(entrypoint, list) else []
-    if inspected.returncode != 0 or not isinstance(image, str) or not command_line \
-            or not all(isinstance(part, str) for part in command_line) \
-            or state_dir not in sources or deployment.config_target not in sources:
-        return failed("container_not_running")
+    sources = {destination: source for destination, (source, _) in mounts_seen.items()}
     runs = Path(sources[state_dir]) / lead_run.RUNS
     if args[0] == "run":
         # An API lead runs in the live container itself, whose sandbox holds no write credential.
         try:
             done = lead_run.finish(
                 agent=agent, fire=args[2], command=command, podman=settings.podman,
-                container=deployment.container_name, entrypoint=[str(part) for part in command_line],
+                container=deployment.container_name, entrypoint=command_line,
                 config_target=deployment.config_target, config_source=Path(sources[deployment.config_target]),
                 folder=runs, runs_target=f"{state_dir}/{lead_run.RUNS}", bot=leads.bot,
                 ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot))
         except lead_run.Refused as refused:
             return failed(refused.code, **refused.detail)
         return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, done)
-    uid, gid = (identity or _account)(deployment.account)
+    uid, gid = (identity or account)(deployment.account)
     # One ramfs per unit instance: systemd never runs two copies of one instance, so a check and a fire can never
     # unmount each other's credentials mid-write, and the instance's own stop hook empties only its own.
     directory = credential_dir(agent, op)
@@ -199,7 +211,7 @@ def _published(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, a
     return 0, {**event, "outcome": "ok", "published": True, **fields}
 
 
-def _account(name: str) -> tuple[int, int]:
+def account(name: str) -> tuple[int, int]:
     entry = pwd.getpwnam(name)
     return entry.pw_uid, entry.pw_gid
 

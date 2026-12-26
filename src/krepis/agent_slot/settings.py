@@ -106,6 +106,28 @@ class LeadSettings(StrictModel):
     bot: LeadBot | None = None
 
 
+class WikiSettings(StrictModel):
+    """Nightly consolidation of the agent's wiki notes (`krepis.agent_slot.wiki`), in containers of its own: the deploy
+    key goes only to the git steps, never to the step that calls the model."""
+
+    #: The wiki's SSH remote, whose main branch takes this deploy key's direct pushes.
+    remote: Annotated[str, StringConstraints(pattern=r"^git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$")]
+    #: Host folder for the key-side bare repository: outside every folder the live container mounts (checked at
+    #: run time), so the model's side can never write its hooks or config.
+    key_repo: UnitPath
+    #: SSM parameter holding the deploy key (write access on that repository only).
+    key: Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_./-]+$")]
+    #: The remote host's published SSH host keys, one `host type key` line each; no other key is trusted.
+    known_hosts: Annotated[list[Annotated[str, StringConstraints(
+        pattern=r"^[a-z0-9.-]+ (?:ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+$")]], Field(min_length=1)]
+    #: Credential file name -> SSM parameter for the consolidation step only, as `live.secrets` (the router key).
+    secrets: dict[str, str] = Field(default_factory=dict[str, str])
+    #: The UTC hour the night's run starts.
+    hour_utc: Annotated[int, Field(strict=True, ge=0, le=23)] = 9
+    #: Notes waiting longer than this turn the record to attention.
+    stale_after_s: Annotated[int, Field(strict=True, ge=3600)] = 36 * 3600
+
+
 class StateBackupSettings(StrictModel):
     """A daily, application-consistent copy of the live state database (SQLite online backup API),
     stored append-only at `{key_prefix}/{agent}/{YYYY-MM-DD}.sqlite` in its own `bucket`: the state holds the agent's
@@ -279,6 +301,7 @@ class LiveSettings(StrictModel):
     state_backup: StateBackupSettings | None = None
     leads: LeadSettings | None = None
     inputs: InputSettings | None = None
+    wiki: WikiSettings | None = None
 
 
 def deployment_document(path: Path) -> dict[str, object]:

@@ -66,8 +66,10 @@ def file_bindings(targets: list[str], mount: str = MOUNT) -> dict[str, str]:
 
 def write(directory: Path, secrets: dict[str, str], resolve: Callable[[str], str], *,
           uid: int | None = None, gid: int | None = None, mounts: str = "/proc/self/mounts",
-          mount: Callable[[Path], None]) -> None:
-    if any(not TARGET.fullmatch(target) for target in secrets):
+          mount: Callable[[Path], None], files: dict[str, str] | None = None) -> None:
+    """Write each credential, and each of `files` (name -> literal text that is not a secret, such as pinned host
+    keys), read-only into the directory's own ramfs."""
+    if any(not TARGET.fullmatch(target) for target in [*secrets, *(files or {})]):
         raise Refused("invalid credential file name")
     own = (str(directory), MEMORY_FS)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -78,9 +80,10 @@ def write(directory: Path, secrets: dict[str, str], resolve: Callable[[str], str
             raise Refused(f"cannot mount a ramfs at {directory} ({type(error).__name__})") from None
     if mounted(directory, mounts) != own:
         raise Refused(f"{directory} is not its own ramfs; refusing to write credentials where they can be swapped or stored")
-    for target, parameter in sorted(secrets.items()):
+    literal = files or {}
+    for target, parameter in sorted({**secrets, **literal}.items()):
         try:
-            value = resolve(parameter).strip()
+            value = literal[target] if target in literal else resolve(parameter).strip()
             if not value:
                 raise ValueError("empty parameter")
             path = directory / target

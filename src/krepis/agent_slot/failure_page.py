@@ -1,4 +1,4 @@
-"""The `ExecStopPost=` of the slot, health, state-backup, inputs and job units: page on a failed run, and
+"""The `ExecStopPost=` of the slot, health, state-backup, inputs, wiki and job units: page on a failed run, and
 publish a failure envelope when the run left none of its own.
 
 systemd sets `SERVICE_RESULT`, `EXIT_CODE` and `EXIT_STATUS` for `ExecStopPost=` (systemd.exec(5)).
@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document, yaml_document
 
-from . import backup_state, job, lead, slot
+from . import backup_state, job, lead, slot, wiki
 from .settings import LeadSettings, LiveSettings, Settings, StrictModel
 
 #: Results that are not failures: success, and an ExecCondition= skip (systemd.service(5)).
@@ -64,6 +64,9 @@ def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str,
         leads = deployment.leads if deployment is not None else None
         minutes = leads.check_minutes if leads is not None else LeadSettings.model_fields["check_minutes"].default
         return lead.check_id(agent), minutes, lead.label(agent)
+    if unit == "wiki":
+        # A night's run pages under its fixed check id, also after a deploy took the wiki out of the config.
+        return wiki.check_id(agent), 24 * 60, wiki.label(agent)
     if unit == "state-backup":
         backup = deployment.state_backup if deployment is not None else None
         if backup is None:
@@ -150,7 +153,7 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, page: Page = default_page) -> int:
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job", "lead", "inputs"))
+    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job", "lead", "inputs", "wiki"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--job")
