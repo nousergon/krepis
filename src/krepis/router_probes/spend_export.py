@@ -87,12 +87,16 @@ LABEL = "Router spend export"
 #: to its run), ``request_id`` is ``request_id_sha256``, ``callsite_id``, ``trace_id`` and ``span_id``
 #: are null unless well-formed, and a failed call names only a group, model or provider we know and
 #: has no ``call_type`` or ``cache_hit``.
-SCHEMA_VERSION = 5
+#: 6: ``scan_seconds`` and ``scan_failed`` record the secret scan's time and whether it failed.
+SCHEMA_VERSION = 6
 #: Of the findings, these two kinds are alerted, though the check stays ``attention``.
 NOTICE = Notice(impact="callers in a traffic item got errors or another model than they asked for; "
-                       "the spend of a zero_priced item is missing from every total",
-                auto_fix="the router falls back within each group; a missing price has none",
-                action="repair that group's first model, or its price in the registry")
+                       "the spend of a zero_priced item is missing from every total; "
+                       "callers in a scans item were refused because the secret scan did not finish",
+                auto_fix="the router falls back within each group; a missing price has none; "
+                         "a scan past its time limit has none",
+                action="repair that group's first model, or its price in the registry; "
+                       "for scans, raise the time limit or repair the scanner")
 SPEND_TABLE = "LiteLLM_SpendLogs"
 TOKEN_TABLE = "LiteLLM_VerificationToken"
 #: LiteLLM column -> our field. Their schema is theirs to change; ours is the contract.
@@ -171,12 +175,21 @@ def _declared(field: str, value: object) -> str | None:
     return value if isinstance(value, str) and DECLARED[field].fullmatch(value) else None
 
 
+def _scan_seconds(value: object) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
 def attribution(metadata: object, request_tags: object) -> Record:
     """The key alias the router recorded, and the call site and trace the request
     declared; ``None`` per field it did not send in its shape."""
     declared = _mapping(_mapping(metadata).get("spend_logs_metadata"))
     out: Record = {f: _declared(f, declared.get(f)) for f in DECLARED}
     out["consumer"] = _text(_mapping(metadata).get("user_api_key_alias"))
+    out["scan_seconds"] = _scan_seconds(declared.get("scan_seconds"))
+    failed = declared.get("scan_failed")
+    out["scan_failed"] = failed if isinstance(failed, bool) else None
     tags = _json(request_tags)
     if out["callsite_id"] is None and isinstance(tags, list):
         out["callsite_id"] = next((_declared("callsite_id", t[len(CALLSITE_TAG):]) for t in cast("list[object]", tags)
@@ -335,8 +348,15 @@ class Day:
         self.groups: dict[str, Counter[str]] = {}
         self.chaos: set[str] = set()
         self.zero: dict[str, Counter[str]] = {}
+        self.scan_times: list[int | float] = []
+        self.scan_failed = 0
 
     def add(self, r: Mapping[str, object], routes: Mapping[str, Route], models: ServedModels) -> None:
+        seconds = _scan_seconds(r.get("scan_seconds"))
+        if seconds is not None:
+            self.scan_times.append(seconds)
+            if r.get("scan_failed") is True:
+                self.scan_failed += 1
         if r["provider"] == CHATGPT:
             self.chatgpt += 1
             return
@@ -378,6 +398,14 @@ class Day:
             seen["unknown"] += 1
 
 
+def _nearest_rank(values: Sequence[int | float], percentile: int) -> int | float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = max(1, math.ceil(percentile / 100 * len(ordered)))
+    return ordered[rank - 1]
+
+
 def grade_day(account: Account, d: Day) -> Record:
     """Owe and end one closed day: its calls, each group they asked for, and any model priced $0."""
     day, groups = d.day, d.groups
@@ -385,6 +413,17 @@ def grade_day(account: Account, d: Day) -> Record:
     if d.rejected >= TRAFFIC_MIN_CALLS:  # more than a typo: a consumer may depend on a dropped group
         account.owe(f"not_offered:{day}")
         account.find(f"not_offered:{day}", f"{d.rejected} calls refused: no model name, or one the router does not offer")
+    scan_calls, scan_p99 = len(d.scan_times), _nearest_rank(d.scan_times, 99)
+    scans = {"calls": scan_calls, "failed": d.scan_failed, "p99_seconds": scan_p99,
+             "max_seconds": max(d.scan_times) if d.scan_times else None}
+    if scan_calls >= TRAFFIC_MIN_CALLS:
+        item = f"scans:{day}"
+        account.owe(item)
+        if d.scan_failed * 100 > scan_calls:
+            account.find(item, f"{d.scan_failed} of {scan_calls} requests were refused because the secret scan did not finish; "
+                               f"99 of 100 scans took {scan_p99} s", condition="scans")
+        else:
+            account.ok(item)
     low = {g: dict(seen) for g, seen in sorted(groups.items()) if seen["calls"] < TRAFFIC_MIN_CALLS}
     for group, seen in sorted(groups.items()):
         if group in low:
@@ -407,7 +446,7 @@ def grade_day(account: Account, d: Day) -> Record:
         account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card",
                      condition=f"zero_priced:{model}")
     return {"day": str(day), "calls_read": d.read, "calls_graded": d.graded, "calls_ungraded": dict(d.reasons),
-            "rejected_requests": d.rejected, "chatgpt_calls": d.chatgpt,
+            "rejected_requests": d.rejected, "chatgpt_calls": d.chatgpt, "scans": scans,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
             "zero_priced": {m: dict(seen) for m, seen in sorted(d.zero.items())}}
 

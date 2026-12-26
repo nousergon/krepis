@@ -757,3 +757,53 @@ def test_a_step_that_crashes_fails_and_logs_no_exception_text(
     [line] = capsys.readouterr().err.splitlines()
     assert "LEAKED" not in line
     assert json.loads(line)["outcome"] == "failed" and "OSError" in json.loads(line)["reason"]
+
+def test_the_time_of_every_scan_is_on_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from krepis.router_host import request_scan
+    from krepis.session_dlp import DLP_OK, DLPVerdict
+
+    monkeypatch.setattr(request_scan, "TOLD", SimpleNamespace(found=lambda *a, **k: None))
+    monkeypatch.setattr(request_scan, "log", lambda *a, **k: None)
+    for block_name, route in (("metadata", "/v1/chat/completions"), ("litellm_metadata", "/v1/messages")):
+        for mode in ("clean", "redacted", "failed"):
+            data: dict[str, object] = {
+                "model": "m",
+                "messages": [{"role": "user", "content": f"request text {mode}"}],
+                block_name: {"user_api_key_hash": "hash",
+                             "spend_logs_metadata": {"callsite_id": "review.pr", "scan_seconds": 99,
+                                                     "scan_failed": False}},
+            }
+            if block_name == "litellm_metadata":
+                data["metadata"] = None
+
+            def redact(body: object, call_type: str, mode: str = mode) -> DLPVerdict:
+                if mode == "failed":
+                    raise RuntimeError(f"failed on {body}")
+                if mode == "redacted":
+                    return DLPVerdict(DLP_OK, "found", 1.0, 0.0, ("rule-name",))
+                return DLPVerdict(DLP_OK, "clean", 1.0, 0.0)
+
+            monkeypatch.setattr(request_scan, "_redact", redact)
+            clock = iter([10.0, 10.1236])
+            monkeypatch.setattr(request_scan, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+            user = SimpleNamespace(request_route=route, key_alias="caller")
+            if mode == "failed":
+                with pytest.raises(request_scan.Refusal):
+                    asyncio.run(request_scan.scan.async_pre_call_hook(user, None, data, "acompletion"))
+            else:
+                assert asyncio.run(request_scan.scan.async_pre_call_hook(user, None, data, "acompletion")) is data
+            declared = cast("dict[str, object]", data[block_name])["spend_logs_metadata"]
+            assert isinstance(declared, dict)
+            assert declared["scan_seconds"] == 0.124 and declared["scan_failed"] is (mode == "failed")
+            assert declared["callsite_id"] == "review.pr" and "request text" not in json.dumps(declared)
+            if mode == "failed":
+                assert isinstance(data["metadata"], dict)
+                assert data["metadata"]["spend_logs_metadata"] is declared
+            elif block_name == "metadata":
+                assert data["metadata"]["spend_logs_metadata"] is declared
+            else:
+                assert data["metadata"] is None
+
