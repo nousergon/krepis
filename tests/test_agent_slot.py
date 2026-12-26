@@ -1502,6 +1502,13 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     ran = [argv for argv in calls if argv[:2] == ["podman", "run"]]
     assert ran[-1][-3:] == ["check", "--config", deployment.config_target] and not (credentials / AGENT / "check").exists()
 
+    # A failed dispatch keeps the check's own exit and Agens's warnings on the line, so neither failure hides the other.
+    (host_state / "lead-runs" / "start-not-a-fire.json").write_text("{}")
+    status, line = run(command_for(3, silent)[2], op="check")
+    assert (status, line["reason"], line["exit_code"]) == (1, "run_dispatch_failed", 3)
+    assert line["agens_warnings"] == [{"event": "lead_silent", "track": "example/queue#12", "fire": "f1"}]
+    (host_state / "lead-runs" / "start-not-a-fire.json").unlink()
+
     # A check that exits 0 publishes the tracks with open items and no lead; one without that line is unread, not idle.
     tracks = {"event": "lead_tracks", "idle": 1, "tracks": [{"track": "acme/widgets#7", "live": True, "open_items": 2},
                                                             {"track": "acme/widgets#8", "live": False, "open_items": 3},
