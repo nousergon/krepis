@@ -223,11 +223,32 @@ def finish(*, agent: str, fire: str, command: Runner, podman: str, container: st
     if fd is None:
         raise Refused("run_not_started")
     try:
-        return _finish(agent=agent, fire=fire, command=command, podman=podman, container=container,
-                       entrypoint=entrypoint, config_target=config_target, config_source=config_source, folder=fd,
-                       runs_target=runs_target, bot=bot, ask=ask)
+        try:
+            done = _finish(agent=agent, fire=fire, command=command, podman=podman, container=container,
+                           entrypoint=entrypoint, config_target=config_target, config_source=config_source, folder=fd,
+                           runs_target=runs_target, bot=bot, ask=ask)
+        except Refused as refused:
+            _outcome(fd, fire, {"outcome": "failed", "reason": refused.code})
+            raise
+        _outcome(fd, fire, {"outcome": "opened", "pull": done.get("pull"), "url": done.get("url")})
+        return done
     finally:
         os.close(fd)
+
+
+def _outcome(folder: int, fire: str, outcome: dict[str, object]) -> None:
+    """Hands the run's end back to Agens: `outcome-<fire>.json`, which its `lead check` reads to settle the fire (a
+    pull request opened, or the host step that refused) and `agens act` posts on the track's card. Written whole
+    through a rename, and readable by the container's user; a fire name outside the pattern gets none."""
+    if FIRE.fullmatch(fire) is None:
+        return
+    temporary = f".outcome-{fire}.tmp"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(temporary, dir_fd=folder)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=folder)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"fire": fire, **outcome}) + "\n")
+    os.rename(temporary, f"outcome-{fire}.json", src_dir_fd=folder, dst_dir_fd=folder)
 
 
 def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: str, entrypoint: list[str],

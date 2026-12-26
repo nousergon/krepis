@@ -103,7 +103,10 @@ def test_a_run_pushes_its_own_branch_and_opens_its_pull_request_through_the_bot(
     assert "Closes #12" in str(asked[1]["body"])
     assert outcome["url"] == "https://example.com/pull/41" and outcome["aws_visible"] == 0
     assert calls[1][:4] == ["podman", "exec", "agent-gen", "node"] and calls[1][-5:-2] == ["run", "--fire", FIRE]
-    assert sorted(path.name for path in folder.iterdir()) == [f"done-{FIRE}.json"]
+    assert sorted(path.name for path in folder.iterdir()) == [f"done-{FIRE}.json", f"outcome-{FIRE}.json"]
+    # Agens settles the fire and posts its pull request from this file.
+    assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
+        "fire": FIRE, "outcome": "opened", "pull": outcome["pull"], "url": "https://example.com/pull/41"}
 
 
 @pytest.mark.parametrize(("written", "code"), [
@@ -258,6 +261,9 @@ def test_a_run_that_stops_without_a_change_keeps_agens_s_code_in_the_failure(fol
     with pytest.raises(lead_run.Refused) as refused:
         finish(folder, config, stopped, [])
     assert (refused.value.code, refused.value.detail["agens"]) == ("lead_failed", settled)
+    # The host's refusal reaches Agens, so its lead check never counts a run that opened nothing as done.
+    assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
+        "fire": FIRE, "outcome": "failed", "reason": "lead_failed"}
 
 
 def test_the_wiki_prompt_scan_rules_and_folders_are_pinned_by_the_host_never_named_in_the_committed_config(tmp_path):
