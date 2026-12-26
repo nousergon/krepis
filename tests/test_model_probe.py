@@ -1,10 +1,11 @@
 """krepis.model_probe: grading, per-kind probing and the record, all offline."""
+import os
 from types import SimpleNamespace
 
 import pytest
 
 from krepis import model_probe as mp
-from krepis import router
+from krepis import router, session_dlp
 from krepis.llm import BudgetExhaustedError
 from krepis.llm_config import ModelSpec
 
@@ -401,6 +402,10 @@ def test_probe_grades_429_from_the_primary_provider_once(monkeypatch, message, s
 
     monkeypatch.setattr(openai, "OpenAI", MockOpenAI)
     monkeypatch.setenv("X", "test-key")
+    # The request is scanned before it is sent: use the shipped rules, not the host's.
+    rules = session_dlp.packaged_gitleaks_dir()
+    monkeypatch.setattr(session_dlp, "GITLEAKS_DIR", rules)
+    monkeypatch.setattr(session_dlp, "GITLEAKS_CONFIG", os.path.join(rules, "gitleaks-egress.toml"))
     # This control counts one request, so its route declares only buffered calls.
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(streaming=False), {}))
     got = mp.probe_api_model("m1", {}, exec_context="ec2")
