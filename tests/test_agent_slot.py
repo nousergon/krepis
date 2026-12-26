@@ -391,6 +391,26 @@ def test_swap_restarts_stopped_live_unit_when_release_unchanged(tmp_path, settin
     assert systemd.active and ["podman", "pull"] not in systemd.calls
 
 
+def test_swap_writes_the_unit_files_again_on_a_machine_that_only_got_the_state_folder(tmp_path, settings, deployment):
+    systemd, release = Systemd(local=True), "rel:" + "b" * 64
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path / "units")})
+    runtime = box(tmp_path, settings, deployment, systemd)
+    swap.atomic_json(tmp_path / "pointer.json", {"current": release, "previous": None, "pending": False, "rejected": []})
+    staged = swap.release_dir(tmp_path, release)
+    (staged / "jobs").mkdir(parents=True)
+    (staged / Path(deployment.quadlet_path).name).write_text("[Container]\n")
+    (staged / "jobs" / "agent-job-assistant@daily.timer").write_text("[Timer]\n")
+    Path(deployment.quadlet_path).unlink(missing_ok=True)
+    assert runtime.ensure_running(PIN) == swap.LIVE_UNIT_RESTORED
+    assert Path(deployment.quadlet_path).read_text() == "[Container]\n" and systemd.active
+    assert (tmp_path / "units" / "agent-job-assistant@daily.timer").is_file() and ["systemctl", "enable"] in systemd.calls
+    (staged / Path(deployment.quadlet_path).name).unlink()
+    Path(deployment.quadlet_path).unlink()
+    systemd.active = False
+    with pytest.raises(swap.Refused, match=f"^{swap.LIVE_UNIT_NOT_RUNNING}$"):
+        runtime.ensure_running(PIN)
+
+
 def test_swap_restores_a_pruned_live_image_verified_before_starting(tmp_path, settings, deployment):
     systemd = Systemd()
     assert box(tmp_path, settings, deployment, systemd).ensure_running(PIN) == swap.LIVE_UNIT_RESTARTED
