@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from . import network
+from .job import agens_line
 
 if TYPE_CHECKING:
     from .image import Runner
@@ -250,7 +251,8 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     except subprocess.TimeoutExpired:
         raise Refused("lead_timeout", **proof) from None
     if ran.returncode != 0:
-        raise Refused("lead_failed", exit_code=ran.returncode, **proof)
+        # Agens's last line carries its fixed code (lead_bundle_failed for a run that stopped without a change).
+        raise Refused("lead_failed", exit_code=ran.returncode, agens=agens_line(ran.stdout), **proof)
     result = _object(folder, f"{fire}.json", "lead_result_refused")
     repo, branch, item = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
     data = _read(folder, f"{fire}.bundle", MAX_BUNDLE)
