@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -72,6 +73,27 @@ def test_a_page_row_was_sent_without_a_buzz(index, run):
     r = publish("service down", alert_class="box_health.service_down", severity="warning")
     assert r.tier == "page" and len(sends) == 1
     assert sends[0][1] is False, "a row's page buzzes whatever severity was typed"
+
+
+def test_a_declared_row_was_logged_as_registry_drift_every_run(
+    index: Callable[..., None],
+    run: tuple[Callable[..., alerts.PublishResult], list[tuple[str, object]], list[dict[str, object]]],
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    def no_class(*_: object, **__: object) -> alerts.alert_tiers.TierDecision:
+        return alerts.alert_tiers.TierDecision(
+            alerts.alert_tiers.TIER_PAGE, "no row in the alert-class registry", registry_drift=True)
+
+    index({"agent-lead-example": {"send": "page"}})
+    publish, sends, events = run
+    monkeypatch.setattr(alerts.alert_tiers, "resolve_tier", no_class)
+    r = publish("lead check failed", source="agent-lead-example", severity="error")
+    assert r.tier == "page" and len(sends) == 1
+    assert r.registry_drift is False and events[-1]["registry_drift"] is False
+    assert "fail-upward" not in caplog.text
+    # Without a row the same gap is still drift, and countable.
+    index({})
+    assert publish("lead check failed again", source="agent-lead-example", severity="error").registry_drift is True
 
 
 def test_a_clear_under_a_row_pushed_a_second_message(index, run):
