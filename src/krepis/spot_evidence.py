@@ -398,9 +398,9 @@ def teardown(
 
     if s3_client is None:
         try:
-            import boto3
+            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-            s3_client = boto3.client("s3")
+            s3_client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         except Exception as exc:
             result["detail"] = "no S3 client ({}: {}) — staging LEFT IN PLACE".format(
                 type(exc).__name__, exc
