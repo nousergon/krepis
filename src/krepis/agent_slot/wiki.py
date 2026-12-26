@@ -17,7 +17,7 @@ One run makes up to four short-lived containers from the live image, in order:
 1. `sync` (git only, deploy key, key repository only): on the first run, or after a clone that never finished, it
    clones the key repository into a temporary folder and renames it into place. Every run fetches the remote's main
    and fast-forwards to it, unless the key repository holds commits the remote lacks (last night's, pushed in step 3).
-   A remote that moved apart is replayed onto; only a conflicting edit is refused (`wiki_mirror_diverged`).
+   A remote that moved apart is merged with; only a conflicting edit is refused (`wiki_mirror_diverged`).
 2. `consolidate` (only `wiki.secrets`, the router key; every live mount but the live credentials, plus the key
    repository read-only): brings the mirror up to the key repository the same way, clones the working copy if
    it is missing or broken, then runs `agens wiki consolidate`, which pushes to the mirror.
@@ -71,30 +71,30 @@ UNIT_LIMIT_S = 3 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
 # Each script takes its paths and remote as positional arguments, never spliced into the text. A repository that is
 # missing, or not one with a main branch (a clone that never finished), is made anew in a temporary folder renamed
 # into place. `follow` moves main to the fetched ref when it is behind and keeps it when it is ahead. When the two moved
-# apart (another agent pushed to the same wiki, or a push was lost), `replay` puts main's own commits, less those the
-# ref already holds, on top of the ref, as `git rebase` does; a commit that conflicts exits 3. The push step tries
-# three times, replaying onto whatever the remote took in between, so agents sharing one wiki never need a person.
+# apart (another agent pushed to the same wiki, or a push was lost), `merge` makes a merge commit of main and the ref, as
+# `git pull` does: every edit on both sides is kept, a rerun finds main already holding the ref, and only an edit that
+# conflicts exits 3. A replay of patches (rebase or cherry-pick) was rejected: patch identity ignores whitespace, so
+# it can drop a distinct edit, and a replayed commit's changed context makes the next run's replay fail. The push step tries
+# three times, merging whatever the remote took in between, so agents sharing one wiki never need a person.
 _LIB = """set -eu
 ok() { git --git-dir="$1" rev-parse -q --verify refs/heads/main >/dev/null 2>&1; }
-replay() {
+merge() {
   t=$(mktemp -d)
   git --git-dir="$1" worktree prune
-  git --git-dir="$1" worktree add --quiet --detach "$t/w" "$2"
-  for c in $(git --git-dir="$1" cherry "$2" main | sed -n 's/^+ //p'); do
-    if ! git -C "$t/w" -c user.name=agent-wiki -c user.email=agent-wiki@agens.invalid cherry-pick --allow-empty \
-        "$c" >/dev/null 2>&1; then
-      git -C "$t/w" cherry-pick --abort >/dev/null 2>&1 || true
-      git --git-dir="$1" worktree remove --force "$t/w"
-      exit 3
-    fi
-  done
+  git --git-dir="$1" worktree add --quiet --detach "$t/w" main
+  if ! git -C "$t/w" -c user.name=agent-wiki -c user.email=agent-wiki@agens.invalid merge --no-edit --no-ff \
+      -m "Merge the wiki's main" "$2" >/dev/null 2>&1; then
+    git -C "$t/w" merge --abort >/dev/null 2>&1 || true
+    git --git-dir="$1" worktree remove --force "$t/w"
+    exit 3
+  fi
   head=$(git -C "$t/w" rev-parse HEAD)
   git --git-dir="$1" worktree remove --force "$t/w"
   git --git-dir="$1" update-ref refs/heads/main "$head"
 }
 follow() {
   if git --git-dir="$1" merge-base --is-ancestor main "$2"; then git --git-dir="$1" update-ref refs/heads/main "$2"
-  elif ! git --git-dir="$1" merge-base --is-ancestor "$2" main; then replay "$1" "$2"; fi
+  elif ! git --git-dir="$1" merge-base --is-ancestor "$2" main; then merge "$1" "$2"; fi
 }
 """
 SYNC = _LIB + """repo=$1/wiki.git remote=$2

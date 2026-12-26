@@ -195,7 +195,7 @@ def test_a_key_repository_inside_a_live_mount_is_refused(setup):
 
 def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirror_s_hooks(tmp_path):
     """Real git: an unfinished first clone is redone, the model side's commit reaches the remote, a hook planted
-    in the model-writable mirror never runs in a key step, another agent's push is replayed onto, and only a
+    in the model-writable mirror never runs in a key step, another agent's push is merged with, and only a
     conflicting edit is refused."""
     def git(*args):
         return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
@@ -227,8 +227,8 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
     assert git("--git-dir", str(remote), "log", "--format=%s", "main").split() == ["two", "one"]
     assert not marker.exists()
-    # Another agent pushes to the same wiki between this agent's sync and push: the push replays this agent's commit
-    # on top and goes out, and the mirror follows the replayed history at the next run, with no person.
+    # Another agent pushes to the same wiki between this agent's sync and push: the push merges the two and goes out,
+    # and the mirror follows the merged history at the next run, with no person.
     git("-C", str(seed), "pull", "-q")
     (seed / "other.md").write_text("other agent\n")
     git("-C", str(seed), "add", ".")
@@ -239,10 +239,35 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     git("-C", str(work), *who, "commit", "-qm", "mine")
     git("-C", str(work), "push", "-q", "origin", "main")
     assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
-    assert git("--git-dir", str(remote), "log", "--format=%s", "main").split() == ["mine", "other", "two", "one"]
+    assert set(git("--git-dir", str(remote), "log", "--format=%s", "main").splitlines()) == {
+        "Merge the wiki's main", "mine", "other", "two", "one"}
     assert sh(wiki.SYNC, str(key), str(remote)) == 0
     assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
     assert git("--git-dir", str(mirror), "rev-parse", "main") == git("--git-dir", str(remote), "rev-parse", "main")
+    # Edits on nearby lines, and the same item added once nested and once top level: both edits are kept, and a rerun
+    # with the same tips changes nothing (a patch replay would drop one or fail the next run).
+    git("-C", str(seed), "pull", "-q")
+    (seed / "list.md").write_text("a\nb\nc\nd\n")
+    git("-C", str(seed), "add", ".")
+    git("-C", str(seed), *who, "commit", "-qm", "list")
+    git("-C", str(seed), "push", "-q", "origin", "main")
+    assert sh(wiki.SYNC, str(key), str(remote)) == 0
+    assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
+    git("-C", str(work), "fetch", "-q")
+    git("-C", str(work), "reset", "-q", "--hard", "origin/main")
+    (seed / "list.md").write_text("a\n- x\nb\nc\nd\n")
+    git("-C", str(seed), *who, "commit", "-qam", "theirs near")
+    git("-C", str(seed), "push", "-q", "origin", "main")
+    (work / "list.md").write_text("a\nb\nc\n  - x\nd\n")
+    git("-C", str(work), *who, "commit", "-qam", "ours near")
+    git("-C", str(work), "push", "-q", "origin", "main")
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert git("--git-dir", str(remote), "show", "main:list.md") == "a\n- x\nb\nc\n  - x\nd"
+    tip = git("--git-dir", str(remote), "rev-parse", "main")
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert git("--git-dir", str(remote), "rev-parse", "main") == tip
+    assert sh(wiki.SYNC, str(key), str(remote)) == 0
+    assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
     # Two agents editing the same lines is the one case a person settles.
     git("-C", str(seed), "pull", "-q")
     (seed / "index.md").write_text("theirs\n")
