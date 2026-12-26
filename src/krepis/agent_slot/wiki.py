@@ -1,28 +1,40 @@
 """Consolidate an agent's wiki notes once a night (live `wiki`), with the push key never beside the model.
 
 The rendered `agent-wiki-<agent>.service` runs this on its timer. Agens's `wiki consolidate` calls the model, then
-scans, commits and pushes. Its clone's upstream is a bare mirror in the agent's state directory, not the wiki's
-remote, so that command needs no key. One run makes three short-lived containers from the live image, in order:
+scans, commits and pushes. Two bare repositories stand between it and the wiki's remote:
 
-1. `sync`, git only, with the deploy key: the first run clones the mirror. Every run fetches the remote's main and
-   moves the mirror's main to it, unless the mirror holds commits the remote does not. Those are last night's,
-   pushed in step 3. A remote that moved apart from the mirror is refused (`wiki_mirror_diverged`).
-2. `consolidate`, with no key and only the credentials `wiki.secrets` names (the router key): the first run clones
-   the working copy from the mirror, then runs `agens wiki consolidate`, which pushes to the mirror.
-3. `push`, git only, with the deploy key: pushes the mirror's main to the remote with a normal push. It runs after
-   step 1 succeeds, whatever step 2 did, so a commit a failed push left in the mirror goes out the next night.
+* the **key repository**, `<wiki.key_repo>/wiki.git` on the host, outside every folder the live container mounts.
+  Only the key steps write it, so its hooks and config are the host's. The model step sees it read-only.
+* the **mirror**, `<state folder>/wiki.git`, the upstream of Agens's working copy. The model step writes it.
+  The key steps never run git in it: they only fetch from it, and git's local fetch runs no hook of the source
+  repository and ignores its `uploadpack.packObjectsHook` (protected configuration).
 
-Steps 1 and 3 run git and nothing that calls a model. Step 2 never mounts the key. The credentials sit on a per-run
-ramfs, written before and removed after each step whatever the outcome; the unit's stop hook removes them after a
-killed run. SSH trusts only the host keys in `wiki.known_hosts`.
+One run makes three short-lived containers from the live image, in order:
 
-Success publishes the run's record: `ok`, or `attention` when Agens reports notes pending longer than
-`wiki.stale_after_s`. A failure prints one structured line with a fixed reason and exits non-zero, and the unit's
-`failure_page` stop hook pages. Standards considered: a GitHub App token over HTTPS (the wiki's main takes direct
-pushes only from a deploy key) and Agens holding the key itself (the model step would run beside it)."""
+1. `sync` (git only, deploy key, key repository only): on the first run, or after a clone that never finished, it
+   clones the key repository into a temporary folder and renames it into place. Every run fetches the remote's main
+   and fast-forwards to it, unless the key repository holds commits the remote lacks (last night's, pushed in step 3).
+   A remote that moved apart is refused (`wiki_mirror_diverged`).
+2. `consolidate` (only `wiki.secrets`, the router key; every live mount but the live credentials, plus the key
+   repository read-only): brings the mirror up to the key repository the same way, clones the working copy if
+   it is missing or broken, then runs `agens wiki consolidate`, which pushes to the mirror.
+3. `push` (git only, deploy key; key repository read-write, mirror read-only): fast-forwards the key repository to
+   the mirror, then pushes its main to the remote with hooks off. It runs whenever step 1 succeeded, so a commit
+   that a failed push left behind goes out the next night.
+
+Key steps run git with `core.hooksPath=/dev/null` and no system config. The credentials sit on a per-step ramfs,
+written before and removed after each step whatever the outcome. The unit's stop hook removes them after a killed
+run. SSH trusts only the host keys in `wiki.known_hosts`.
+
+A run publishes its record: `ok`, or `attention` when Agens reports notes waiting longer than `wiki.stale_after_s`.
+An `attention` run also exits non-zero (`wiki_notes_stale`), so it pages like any failure. A failure prints one
+structured line with a fixed reason and exits non-zero, and the unit's `failure_page` stop hook pages.
+Standards considered: a GitHub App token over HTTPS (the wiki's main takes direct pushes only from a deploy key)
+and Agens holding the key itself (the model step would run beside it)."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -51,22 +63,47 @@ GIT_TIMEOUT_S = 5 * 60
 CONSOLIDATE_TIMEOUT_S = 30 * 60
 UNIT_LIMIT_S = 2 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
 
-# Each script takes its paths and remote as positional arguments, never spliced into the text.
-SYNC = """set -eu
-mirror=$1 remote=$2
-[ -d "$mirror" ] || git clone --quiet --bare --single-branch --branch main "$remote" "$mirror"
-git --git-dir="$mirror" fetch --quiet "$remote" +refs/heads/main:refs/remotes/origin/main
-if git --git-dir="$mirror" merge-base --is-ancestor main origin/main; then
-  git --git-dir="$mirror" update-ref refs/heads/main refs/remotes/origin/main
-elif ! git --git-dir="$mirror" merge-base --is-ancestor origin/main main; then
-  exit 3
-fi"""
-PUSH = """set -eu
-git --git-dir="$1" push --quiet "$2" main:main"""
-CLONE = """set -eu
-[ -d "$2" ] || git clone --quiet --branch main "$1" "$2"
-shift 2
-exec "$@\""""
+# Each script takes its paths and remote as positional arguments, never spliced into the text. `fresh` makes a
+# repository that is missing, or not one with a main branch (a clone that never finished), anew in a temporary folder
+# renamed into place; `follow` moves main to the fetched ref when it is behind, keeps it when it is ahead and exits 3
+# when the two moved apart.
+_LIB = """set -eu
+ok() { git --git-dir="$1" rev-parse -q --verify refs/heads/main >/dev/null 2>&1; }
+follow() {
+  if git --git-dir="$1" merge-base --is-ancestor main "$2"; then git --git-dir="$1" update-ref refs/heads/main "$2"
+  elif ! git --git-dir="$1" merge-base --is-ancestor "$2" main; then exit 3; fi
+}
+"""
+SYNC = _LIB + """repo=$1/wiki.git remote=$2
+if ! ok "$repo"; then
+  rm -rf "$repo" "$repo.new"
+  git clone --quiet --bare --single-branch --branch main "$remote" "$repo.new"
+  mv "$repo.new" "$repo"
+fi
+git --git-dir="$repo" fetch --quiet "$remote" +refs/heads/main:refs/remotes/origin/main
+follow "$repo" refs/remotes/origin/main"""
+MERGE = _LIB + """key=$1/wiki.git mirror=$2 work=$3
+shift 3
+if ! ok "$mirror"; then
+  rm -rf "$mirror" "$mirror.new"
+  git clone --quiet --bare --single-branch --branch main "$key" "$mirror.new"
+  mv "$mirror.new" "$mirror"
+fi
+git --git-dir="$mirror" fetch --quiet "$key" +refs/heads/main:refs/remotes/key/main
+follow "$mirror" refs/remotes/key/main
+if ! git -C "$work" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+  rm -rf "$work" "$work.new"
+  git clone --quiet --branch main "$mirror" "$work.new"
+  mv "$work.new" "$work"
+fi
+exec "$@"
+"""
+PUSH = _LIB + """repo=$1/wiki.git mirror=$2 remote=$3
+git --git-dir="$repo" fetch --quiet "$mirror" +refs/heads/main:refs/remotes/mirror/main
+follow "$repo" refs/remotes/mirror/main
+git --git-dir="$repo" push --quiet "$remote" main:main"""
+#: Where the key repository's folder appears in a step container.
+KEY_REPO_MOUNT = "/srv/wiki-key"
 DIVERGED = 3
 
 
@@ -145,11 +182,15 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     image, entrypoint, mounts_seen = live
     state_dir = str(Path(deployment.state).parent)
     sources = {destination: source for destination, (source, _) in mounts_seen.items()}
-    # Every mount of the live container (config, role and prompt files, state) but its credentials: Agens reads
-    # its pinned prompt and scan rules where the live container does.
-    volumes = [f"--volume={source}:{destination}:{'rw' if writable else 'ro'}"
-               for destination, (source, writable) in sorted(mounts_seen.items())
-               if destination != secret_files.MOUNT]
+    # The model step gets every mount of the live container (config, role and prompt files, state) but its
+    # credentials: Agens reads its pinned prompt and scan rules where the live container does.
+    live_volumes = [f"--volume={source}:{destination}:{'rw' if writable else 'ro'}"
+                    for destination, (source, writable) in sorted(mounts_seen.items())
+                    if destination != secret_files.MOUNT]
+    key_repo = PurePosixPath(wiki.key_repo)
+    if any(key_repo == PurePosixPath(source) or PurePosixPath(source) in key_repo.parents
+           or key_repo in PurePosixPath(source).parents for source, _ in mounts_seen.values()):
+        return failed("wiki_key_repo_refused")
     try:
         config = cast(object, json.loads(Path(sources[deployment.config_target]).read_text(encoding="utf-8")))
         repo_path, _ = wiki_paths(cast(dict[str, object], config) if isinstance(config, dict) else {}, state_dir)
@@ -159,9 +200,16 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         return failed("wiki_not_configured")
     uid, gid = (identity or lead.account)(deployment.account)
     mirror = f"{state_dir}/{MIRROR}"
+    try:
+        Path(wiki.key_repo).mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chown(wiki.key_repo, uid, gid)
+    except OSError as error:
+        return failed("wiki_key_repo_unwritable", error_type=type(error).__name__)
+    key_rw, key_ro = f"--volume={wiki.key_repo}:{KEY_REPO_MOUNT}:rw", f"--volume={wiki.key_repo}:{KEY_REPO_MOUNT}:ro"
+    mirror_ro = f"--volume={sources[state_dir]}/{MIRROR}:{mirror}:ro"
     run_id = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def step(name: str, secrets: dict[str, str], argv_tail: list[str], timeout: int,
+    def step(name: str, secrets: dict[str, str], argv_tail: list[str], timeout: int, volumes: list[str],
              env: dict[str, str] | None = None, files: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         directory, box = credential_dir(agent, name), container(agent, name)
         if not lead.remove_container(command, settings.podman, box):
@@ -191,26 +239,31 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
             if cleanup:
                 raise Refused("credential_cleanup_failed", step=name, detail="; ".join(cleanup)[:200])
 
-    git_env = {"GIT_SSH_COMMAND": ssh_command(lead.LEAD_MOUNT), "HOME": "/tmp"}
+    git_env = {"GIT_SSH_COMMAND": ssh_command(lead.LEAD_MOUNT), "HOME": "/tmp", "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null"}
     key = {KEY: wiki.key}
     hosts = {KNOWN_HOSTS: "".join(f"{line}\n" for line in wiki.known_hosts)}
     shell = ["--entrypoint=/bin/sh", "-c"]
     try:
-        synced = step("sync", key, [*shell, SYNC, "sync", mirror, wiki.remote], GIT_TIMEOUT_S, git_env, hosts)
+        synced = step("sync", key, [*shell, SYNC, "sync", KEY_REPO_MOUNT, wiki.remote], GIT_TIMEOUT_S, [key_rw],
+                      git_env, hosts)
         if synced.returncode == DIVERGED:
             return failed("wiki_mirror_diverged")
         if synced.returncode != 0:
             return failed("wiki_sync_failed", exit_code=synced.returncode)
         merged = step("consolidate", wiki.secrets,
-                      [*shell, CLONE, "consolidate", mirror, repo_path, *entrypoint, "wiki", "consolidate",
-                       "--config", deployment.config_target, "--run-id", run_id], CONSOLIDATE_TIMEOUT_S,
-                      {"HOME": "/tmp"})
-        pushed = step("push", key, [*shell, PUSH, "push", mirror, wiki.remote], GIT_TIMEOUT_S, git_env, hosts)
+                      [*shell, MERGE, "consolidate", KEY_REPO_MOUNT, mirror, repo_path, *entrypoint, "wiki",
+                       "consolidate", "--config", deployment.config_target, "--run-id", run_id],
+                      CONSOLIDATE_TIMEOUT_S, [*live_volumes, key_ro], {"HOME": "/tmp"})
+        pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote], GIT_TIMEOUT_S,
+                      [key_rw, mirror_ro], git_env, hosts)
     except Refused as refused:
         return failed(refused.code, **refused.detail)
     finished = agens_line(merged.stdout)
     if merged.returncode != 0:
         return failed("wiki_consolidate_failed", exit_code=merged.returncode, agens=finished)
+    if pushed.returncode == DIVERGED:
+        return failed("wiki_mirror_diverged")
     if pushed.returncode != 0:
         return failed("wiki_push_failed", exit_code=pushed.returncode)
     pending = finished.get("oldest_pending_seconds") if finished is not None else None
@@ -226,6 +279,9 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         publish_envelope(s3, settings, check_id(agent), envelope)
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
         return failed("publish_failed", error_type=type(error).__name__)
+    if status != "ok":
+        # The record says attention; the exit status makes the stop hook page, since a backlog waits for a person.
+        return failed("wiki_notes_stale", oldest_pending_seconds=age)
     return 0, {**event, "outcome": "ok", "status": status, "oldest_pending_seconds": age,
                "commits": finished.get("commits") if finished is not None else None}
 

@@ -112,6 +112,9 @@ class WikiSettings(StrictModel):
 
     #: The wiki's SSH remote, whose main branch takes this deploy key's direct pushes.
     remote: Annotated[str, StringConstraints(pattern=r"^git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$")]
+    #: Host folder for the key-side bare repository: outside every folder the live container mounts (checked at
+    #: run time), so the model's side can never write its hooks or config.
+    key_repo: UnitPath
     #: SSM parameter holding the deploy key (write access on that repository only).
     key: Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_./-]+$")]
     #: The remote host's published SSH host keys, one `host type key` line each; no other key is trusted.
