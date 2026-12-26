@@ -244,3 +244,17 @@ def test_a_start_whose_claim_cannot_be_taken_fails_the_check(folder):
     (folder / f"claimed-{FIRE}.json" / "x").write_text("")
     assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv)) == (
         [], [f"start_claim_failed: {FIRE}"])
+
+
+def test_a_run_that_stops_without_a_change_keeps_agens_s_code_in_the_failure(folder, config):
+    """The run's own code reaches the journal, so the failure page's reason is there, not only an exit status."""
+    calls, command = setup_run(folder)
+    settled = {"event": "lead_run_settled", "fire": FIRE, "outcome": "failed", "error": "lead_bundle_failed"}
+
+    def stopped(argv, *, timeout):
+        if "lead" in argv and "run" in argv:
+            return done(argv, "noise\n" + json.dumps(settled) + "\n", 1)
+        return command(argv, timeout=timeout)
+    with pytest.raises(lead_run.Refused) as refused:
+        finish(folder, config, stopped, [])
+    assert (refused.value.code, refused.value.detail["agens"]) == ("lead_failed", settled)
