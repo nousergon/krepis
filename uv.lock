@@ -1358,6 +1358,7 @@ dev = [
     { name = "jsonschema" },
     { name = "litellm" },
     { name = "moto" },
+    { name = "mypy-boto3-ec2" },
     { name = "nousergon-lib", extra = ["github-app"] },
     { name = "psutil" },
     { name = "psycopg2-binary" },
@@ -1390,9 +1391,10 @@ requires-dist = [
     { name = "krepis", extras = ["anthropic"], marker = "extra == 'dev'" },
     { name = "litellm", marker = "extra == 'dev'", specifier = ">=1.0,<1.109" },
     { name = "moto", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "mypy-boto3-ec2", marker = "extra == 'dev'", specifier = ">=1.43" },
     { name = "nousergon-lib", marker = "extra == 'router-tools'", specifier = ">=0.124.150" },
-    { name = "nousergon-lib", extras = ["github-app"], marker = "extra == 'agent-slot-host'", specifier = ">=0.124.286" },
-    { name = "nousergon-lib", extras = ["github-app"], marker = "extra == 'dev'", specifier = ">=0.124.286" },
+    { name = "nousergon-lib", extras = ["github-app"], marker = "extra == 'agent-slot-host'", specifier = ">=0.124.460" },
+    { name = "nousergon-lib", extras = ["github-app"], marker = "extra == 'dev'", specifier = ">=0.124.460" },
     { name = "openai", marker = "extra == 'openai'", specifier = "==3.51.0" },
     { name = "psutil", marker = "extra == 'dev'", specifier = ">=6" },
     { name = "psutil", marker = "extra == 'router-tools'", specifier = ">=6" },
@@ -1719,6 +1721,18 @@ wheels = [
 ]
 
 [[package]]
+name = "mypy-boto3-ec2"
+version = "1.45.8"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions", marker = "python_full_version < '3.12'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/bd/f3/1d021c31c03c10b96827d2a58e0cc3e75246eb8cc6256055560290a6fa15/mypy_boto3_ec2-1.45.8.tar.gz", hash = "sha256:dba9a343e5d3d87e7cfbbd87afda0ea14d3e1321897c8ab0d111e9985451bd61", size = 505632, upload-time = "2026-12-23T22:07:51.728Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b5/e3/a3e55b2b93c2f8c553d7dd53849bf421cadccd105427336ed5083cfb2ab5/mypy_boto3_ec2-1.45.8-py3-none-any.whl", hash = "sha256:92c5ec5cb0ac8e0ace319eeb301202ba19145881560922a2e96e5be062b724f4", size = 494155, upload-time = "2026-12-23T22:07:49.369Z" },
+]
+
+[[package]]
 name = "networkx"
 version = "3.6.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1750,7 +1764,7 @@ wheels = [
 
 [[package]]
 name = "nousergon-lib"
-version = "0.124.286"
+version = "0.124.460"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "boto3" },
@@ -1761,9 +1775,9 @@ dependencies = [
     { name = "requests" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/33/69/024f802f91cc538247d6d5a6ee4fdd3908106e37716381d1145c99985927/nousergon_lib-0.124.286.tar.gz", hash = "sha256:36b193015053f54825f5d9e130a76da079d93cd24536f5b2d76aa904e24fcc1f", size = 1540101, upload-time = "2026-12-22T15:11:17.385Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4f/dc/89f127931a15d56439746ea2569e8094995fba4fce3edce9573500d034f7/nousergon_lib-0.124.460.tar.gz", hash = "sha256:e3d19d9ea22594104e3e199615d50b73397f3f8e32126799a1b8e6c560a5b68e", size = 2213167, upload-time = "2026-12-25T19:33:25.366Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/92/0d/ba2a113d914e5ae16a26722b7d90958456ab53470f84251a3c98dbe23b6a/nousergon_lib-0.124.286-py3-none-any.whl", hash = "sha256:74b8e4cf01c5bbc6653244e9a874d79ca680c580c0cdc194482a439849b8036e", size = 1023110, upload-time = "2026-12-22T15:11:15.887Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/68/8b2e0d3ac3857ee6dba723400bcf747d61ac8d558ce33dd59305587f4a5a/nousergon_lib-0.124.460-py3-none-any.whl", hash = "sha256:b0885aa49936996157d3818f21edf4551a18d144f547548dd8c4bd9a3054b3df", size = 1196164, upload-time = "2026-12-25T19:33:23.461Z" },
 ]
 
 [package.optional-dependencies]

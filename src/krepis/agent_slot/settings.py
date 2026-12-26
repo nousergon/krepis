@@ -79,16 +79,31 @@ class ImagePin(StrictModel):
         return f"{self.ref}@{self.digest}"
 
 
+class LeadBot(StrictModel):
+    """An AWS Lambda that pushes a branch bundle and opens a pull request as the operator's GitHub App
+    (`nousergon_lib.agent_pr_lambda`), called through an alias that answers only push and open for lead branches."""
+
+    #: The function and alias the host invokes, `NAME:ALIAS`.
+    function: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{1,128}$")]
+    #: The role in this account the host takes to invoke it, and nothing else.
+    role: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9+=,.@_-]{1,64}$")]
+    #: The GitHub owner of every track repository: the bot takes a repository name without its owner.
+    owner: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,39}$")]
+
+
 class LeadSettings(StrictModel):
     """`agens lead` for this agent (track leads fired as Claude Code routines), run in its own short-lived container
     from the live image: the lead's credentials are mounted there and never into the live container, so the process
     that calls the model cannot read them (Agens refuses to start when it can)."""
 
     #: Credential file name in the container -> SSM parameter, as `live.secrets`. Each run writes them to its own
-    #: ramfs under `secret_files.LEAD_ROOT` and removes them after.
-    secrets: dict[str, str]
+    #: ramfs under `secret_files.LEAD_ROOT` and removes them after. Leads that run only on API models need none.
+    secrets: dict[str, str] = Field(default_factory=dict[str, str])
     #: How often `lead check` runs, in whole minutes.
     check_minutes: TimerMinutes = 5
+    #: The operator's pull request bot, which pushes an API lead's branch and opens its pull request
+    #: (`krepis.agent_slot.lead_run`). Without it, API lead runs are refused.
+    bot: LeadBot | None = None
 
 
 class StateBackupSettings(StrictModel):

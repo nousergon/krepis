@@ -162,6 +162,16 @@ def live_jobs(doc: dict[str, object]) -> dict[str, tuple[str, str]]:
     return jobs
 
 
+#: The staged name of the API track leads' brief (agent.yaml `live.lead_brief`).
+LEAD_BRIEF = "lead-brief.md"
+
+
+def lead_brief(doc: dict[str, object]) -> str | None:
+    """agent.yaml `live.lead_brief`: the API track leads' brief, a path in the same commit, pinned like a job prompt."""
+    live = mapping(doc.get("live") or {}, "live")
+    return text(live, "lead_brief", "live") if "lead_brief" in live else None
+
+
 def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes) -> dict[str, bytes]:
     """The bench and live inputs besides the image: the manifest, the committed runtime config and
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
@@ -180,6 +190,9 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
         own["role/pinned-policies.md"] = show(repo, commit, policies)
     for name, (prompt, _) in live_jobs(doc).items():
         own[f"role/jobs/{name}.md"] = show(repo, commit, prompt)
+    brief = lead_brief(doc)
+    if brief:
+        own[f"role/{LEAD_BRIEF}"] = show(repo, commit, brief)
     return own
 
 

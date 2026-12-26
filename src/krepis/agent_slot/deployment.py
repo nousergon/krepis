@@ -121,9 +121,14 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
         for key, expected in (("state_path", agent.state), ("health_path", agent.health_path)):
             if own.get(key) != expected:
                 refusals.append(f"{name}: {key} in its agent config differs from live.{name}")
-        # A lead reads track comments with the agent's GitHub App: its container holds only `leads.secrets`, so the
-        # App's credentials must be among them, or every check fails and a fire's lease is never settled.
-        if agent.leads is not None:
+        # A routine lead's check reads track comments with the agent's GitHub App: its container holds only
+        # `leads.secrets`, so the App's credentials must be among them, or every check fails and a fire's lease is
+        # never settled. An API lead settles its own fire and reads no comments, so API-only leads need none.
+        tracks = cast(dict[str, object], own.get("leads") or {}).get("tracks") if isinstance(own.get("leads"), dict) \
+            else None
+        routine = any(not isinstance(track, dict) or cast(dict[str, object], track).get("runner") != "api"
+                      for track in cast(list[object], tracks if isinstance(tracks, list) else [None]))
+        if agent.leads is not None and routine:
             bash = own.get("bash")
             app = cast(dict[str, object], bash).get("github_app") if isinstance(bash, dict) else None
             names = [cast(dict[str, object], app).get(key) for key in ("app_id_env", "private_key_env")] \

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import network, secret_files
+from . import lead_run, network, secret_files
 from .job import agens_line
 
 if TYPE_CHECKING:
@@ -33,8 +33,9 @@ if TYPE_CHECKING:
 
 #: Where the lead's credential files appear in its container (and only there).
 LEAD_MOUNT = "/run/agent-lead-secrets"
-#: `check`, or `fire-<track issue number>`: the unit instance names this module accepts.
-OP = re.compile(r"check|fire-([1-9][0-9]{0,8})")
+#: `check`, `fire-<track issue number>`, or `run-<fire>` (an API lead run, `lead_run`): the unit instance names
+#: this module accepts.
+OP = re.compile(r"check|fire-([1-9][0-9]{0,8})|run-([0-9a-f]{16})")
 #: A fire answers once its session exists; a check reads a few pages of comments per running fire.
 RUN_TIMEOUT_S = 4 * 60
 
@@ -80,16 +81,17 @@ def lead_args(op: str) -> list[str]:
     match = OP.fullmatch(op)
     if match is None:
         raise ValueError("lead operation refused")
+    if match.group(2) is not None:
+        return ["run", "--fire", match.group(2)]
     return ["check"] if match.group(1) is None else ["fire", "--track", match.group(1)]
 
 
 def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, command: Runner,
         resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime, mounts: str = "/proc/self/mounts",
-        identity: Callable[[str], tuple[int, int]] | None = None) -> tuple[int, dict[str, object]]:
+        identity: Callable[[str], tuple[int, int]] | None = None,
+        ask: lead_run.Ask | None = None) -> tuple[int, dict[str, object]]:
     """One lead command: its exit status and the structured line `main` prints."""
-    from .publish_agens_health import publish_envelope
-
     leads = deployment.leads
     event: dict[str, object] = {"event": "agent_lead", "agent": agent, "op": op, "check_id": check_id(agent)}
 
@@ -118,6 +120,19 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
             or not all(isinstance(part, str) for part in command_line) \
             or state_dir not in sources or deployment.config_target not in sources:
         return failed("container_not_running")
+    runs = Path(sources[state_dir]) / lead_run.RUNS
+    if args[0] == "run":
+        # An API lead runs in the live container itself, whose sandbox holds no write credential.
+        try:
+            done = lead_run.finish(
+                agent=agent, fire=args[2], command=command, podman=settings.podman,
+                container=deployment.container_name, entrypoint=[str(part) for part in command_line],
+                config_target=deployment.config_target, config_source=Path(sources[deployment.config_target]),
+                folder=runs, runs_target=f"{state_dir}/{lead_run.RUNS}", bot=leads.bot,
+                ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot))
+        except lead_run.Refused as refused:
+            return failed(refused.code, **refused.detail)
+        return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, done)
     uid, gid = (identity or _account)(deployment.account)
     # One ramfs per unit instance: systemd never runs two copies of one instance, so a check and a fire can never
     # unmount each other's credentials mid-write, and the instance's own stop hook empties only its own.
@@ -155,14 +170,33 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         return failed("lead_timeout")
     if result.returncode != 0:
         return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout))
+    fields: dict[str, object] = {}
+    if args[0] == "check":
+        started, unstarted = lead_run.dispatch(runs, agent, command)
+        fields = {"runs_started": started}
+        if unstarted:
+            return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200], runs_started=started)
+    return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, fields)
+
+
+def _no_bot(_: dict[str, object]) -> dict[str, object]:
+    return {"outcome": "refused", "reason": "lead_bot_not_configured"}
+
+
+def _published(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, agent: str, op: str, minutes: int,
+               now: datetime, event: dict[str, object],
+               failed: Callable[..., tuple[int, dict[str, object]]],
+               fields: dict[str, object]) -> tuple[int, dict[str, object]]:
+    from .publish_agens_health import publish_envelope
+
     try:
         envelope = build(check_id=check_id(agent), label=label(agent), status="ok",
-                         summary=f"{label(agent)}: {op} done", cadence_minutes=leads.check_minutes,
+                         summary=f"{label(agent)}: {op} done", cadence_minutes=minutes,
                          findings=[{"key": "op", "detail": op}], now=now)
         publish_envelope(s3, settings, check_id(agent), envelope)
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
         return failed("publish_failed", error_type=type(error).__name__)
-    return 0, {**event, "outcome": "ok", "published": True}
+    return 0, {**event, "outcome": "ok", "published": True, **fields}
 
 
 def _account(name: str) -> tuple[int, int]:

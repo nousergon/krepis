@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import job, lead, network
+from . import job, lead, lead_run, network
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -325,7 +325,7 @@ Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
 Environment={path}
 ExecStopPost=-{python} -m krepis.agent_slot.lead {config} --agent {agent} --op %i --cleanup
 ExecStopPost=-{failure_page} lead {config} --agent {agent}
-TimeoutStartSec={lead.RUN_TIMEOUT_S + 2 * 60}
+TimeoutStartSec={max(lead.RUN_TIMEOUT_S, lead_run.UNIT_LIMIT_S) + 2 * 60}
 {memory(limits)}
 StandardOutput=journal
 StandardError=journal
