@@ -54,13 +54,13 @@ exception. The S3 lifecycle rule on the ``locks/`` prefix is the hard
 backstop (TTL purge for processes that died uncleanly).
 
 **Soft TTL self-recovery.** If a lock is present but its ``ttl_epoch``
-has elapsed, :func:`universe_writer_lock` treats it as abandoned:
-deletes it, then attempts a fresh conditional PUT. The soft TTL absorbs
-the gap between a process dying uncleanly (kill -9, OOM-killer,
-SIGTERM cleanup-skip) and the next S3 lifecycle sweep. The hard TTL
-(S3 lifecycle ``expires_after_days=1`` on the ``locks/`` prefix) is the
-authoritative purger — set it operator-side; this module does not
-attempt to manage S3 lifecycle config.
+has elapsed, :func:`universe_writer_lock` treats it as abandoned and
+replaces it in one conditional PUT with ``IfMatch`` set to the ETag it
+read. The soft TTL absorbs the gap between a process dying uncleanly
+(kill -9, OOM-killer, SIGTERM cleanup-skip) and the next S3 lifecycle
+sweep. The hard TTL (S3 lifecycle ``expires_after_days=1`` on the
+``locks/`` prefix) is the authoritative purger — set it operator-side;
+this module does not attempt to manage S3 lifecycle config.
 
 **Why S3, not DynamoDB.** ROADMAP L274's SF mutex uses DynamoDB
 conditional PUT — appropriate there because the SF state machine
@@ -100,6 +100,7 @@ class _Body(Protocol):
 
 class _S3Object(TypedDict):
     Body: _Body
+    ETag: str
 
 
 class _S3PutResult(TypedDict, total=False):
@@ -108,14 +109,17 @@ class _S3PutResult(TypedDict, total=False):
 
 class _S3Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> _S3Object: ...
-    def put_object(self, *, Bucket: str, Key: str, Body: bytes, IfNoneMatch: str, ContentType: str) -> _S3PutResult: ...
+    def put_object(
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Body: bytes,
+        ContentType: str,
+        IfNoneMatch: str | None = None,
+        IfMatch: str | None = None,
+    ) -> _S3PutResult: ...
     def delete_object(self, *, Bucket: str, Key: str, IfMatch: str) -> object: ...
-
-
-class _UnconditionalDeleteClient(Protocol):
-    """The same client, seen for the stale-lock override delete."""
-
-    def delete_object(self, *, Bucket: str, Key: str) -> object: ...
 
 
 DEFAULT_BUCKET = "alpha-engine-research"
@@ -218,15 +222,13 @@ def _build_holder(writer_id: str, ttl_seconds: int) -> LockHolder:
 
 def _read_existing_holder(
     s3_client: _S3Client, bucket: str, key: str
-) -> LockHolder | None:
-    """Read + parse the current lock body, or None if absent / malformed.
+) -> tuple[LockHolder | None, str | None]:
+    """Read + parse the current lock body and return ``(holder, etag)``.
 
-    Returns ``None`` on parse failure too — a malformed lock can't be
-    interpreted as "held by someone we know about", so we treat it as
-    not-held and let the next conditional PUT race fairly. The
-    pre-acquire delete in the soft-TTL recovery path also handles
-    this case (delete-then-PUT — if the delete races a writer, the PUT
-    fails cleanly).
+    Returns ``(None, None)`` when the lock is absent. A malformed body
+    returns ``(None, etag)`` — it can't be interpreted as "held by
+    someone we know about", but the ETag still identifies the exact
+    object version the next conditional PUT may replace.
     """
     try:
         from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
@@ -241,11 +243,12 @@ def _read_existing_holder(
             "NoSuchKey",
             "404",
         ):
-            return None
+            return None, None
         raise
+    etag = obj.get("ETag")
     body = obj["Body"].read().decode("utf-8")
     try:
-        return LockHolder.from_json(body)
+        return LockHolder.from_json(body), etag
     except (KeyError, TypeError, ValueError) as exc:
         logger.warning(
             "Malformed lock body at s3://%s/%s — treating as absent: %s",
@@ -253,7 +256,7 @@ def _read_existing_holder(
             key,
             exc,
         )
-        return None
+        return None, etag
 
 
 def _try_conditional_put(
@@ -285,22 +288,50 @@ def _try_conditional_put(
         # S3 returns "PreconditionFailed" on If-None-Match conflict;
         # legacy mocks / older boto3 surface "412" as the bare HTTP
         # status — accept both.
-        if code in ("PreconditionFailed", "412"):
+        if code in ("PreconditionFailed", "412", "ConditionalRequestConflict"):
             return None
         raise
 
 
-def _override_delete(s3_client: _S3Client, bucket: str, key: str) -> object:
-    """Clear an abandoned (soft-TTL-expired, or malformed) lock record.
+def _try_replace_stale_lock(
+    s3_client: _S3Client,
+    bucket: str,
+    key: str,
+    holder: LockHolder,
+    existing_etag: str,
+) -> str | None:
+    """Replace an expired/malformed lock with ``put_object(IfMatch=...)``.
 
-    This is the one delete that is deliberately unconditional: the record
-    it removes is not ours to match against. Ownership is established by
-    the conditional PUT that follows, whose ETag then gates our release.
+    Returns the new object's ``ETag`` on success (``None`` if the service
+    returned no usable ETag), and ``None`` on a lost write. S3 reports
+    the lost write as ``PreconditionFailed`` / ``412`` when another
+    writer replaced the lock first, ``ConditionalRequestConflict``, or
+    ``NoSuchKey`` when the lock disappeared before the replace.
     """
-    # The declared S3 surface takes IfMatch; this override path omits it on
-    # purpose, so it goes through a looser view of the same client.
-    loose = cast("_UnconditionalDeleteClient", s3_client)
-    return loose.delete_object(Bucket=bucket, Key=key)
+    from botocore.exceptions import ClientError  # pyright: ignore[reportMissingTypeStubs]  # botocore ships no stubs
+
+    try:
+        response = s3_client.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=holder.to_json().encode("utf-8"),
+            IfMatch=existing_etag,
+            ContentType="application/json",
+        )
+        etag = response.get("ETag")
+        return etag if etag else None
+    except ClientError as exc:
+        # botocore leaves it unannotated; its "Error" member maps strings to strings.
+        code = cast("Mapping[str, Mapping[str, str]]", exc.response).get("Error", {}).get("Code")
+        if code in (
+            "PreconditionFailed",
+            "412",
+            "ConditionalRequestConflict",
+            "NoSuchKey",
+            "404",
+        ):
+            return None
+        raise
 
 
 def _is_precondition_failed(exc: BaseException) -> bool:
@@ -338,7 +369,7 @@ def universe_writer_lock(
         used for acquisition uniqueness — the lock is single-holder
         regardless of writer_id collision.
     :param ttl_seconds: Soft TTL. If a stale lock exists with an
-        elapsed ``ttl_epoch``, this writer will delete + re-acquire.
+        elapsed ``ttl_epoch``, this writer will replace it conditionally.
         Default 1h matches the longest realistic ``daily_append`` run.
     :param bucket: S3 bucket (default ``alpha-engine-research``).
     :param lock_key: Lock object key (default ``locks/universe-writer.lock``).
@@ -361,12 +392,12 @@ def universe_writer_lock(
     if not etag:
         # Lock is held. Inspect it; if soft TTL has elapsed, treat as
         # abandoned and self-recover. Otherwise raise.
-        existing = _read_existing_holder(s3_client, bucket, lock_key)
+        existing, existing_etag = _read_existing_holder(s3_client, bucket, lock_key)
         if existing is not None and existing.ttl_epoch > _now_epoch():
             raise LockHeldByAnotherWriterError(existing, lock_uri)
-        # Stale-or-malformed: delete + retry exactly once. This delete is
-        # an unconditional override of someone else's abandoned record;
-        # the credential we keep is the ETag of the PUT that follows.
+        # Stale-or-malformed: replace the exact object version we read in
+        # one conditional PUT. If the lock disappeared meanwhile, create
+        # it fresh with IfNoneMatch instead.
         logger.warning(
             "Stale or malformed lock at %s — overriding "
             "(existing_ttl_epoch=%s, now=%s)",
@@ -374,20 +405,17 @@ def universe_writer_lock(
             getattr(existing, "ttl_epoch", None),
             _now_epoch(),
         )
-        try:
-            _override_delete(s3_client, bucket, lock_key)
-        except Exception as exc:  # noqa: BLE001 - best-effort cleanup
-            logger.warning(
-                "Stale-lock delete failed at %s — proceeding anyway: %s",
-                lock_uri,
-                exc,
+        if existing_etag is None:
+            etag = _try_conditional_put(s3_client, bucket, lock_key, holder)
+        else:
+            etag = _try_replace_stale_lock(
+                s3_client, bucket, lock_key, holder, existing_etag
             )
-        etag = _try_conditional_put(s3_client, bucket, lock_key, holder)
         if not etag:
-            # Someone else raced us to the delete-and-recover. Re-read
-            # and raise with the new holder. Do NOT loop — caller
-            # should retry deliberately with backoff if they want.
-            existing = _read_existing_holder(s3_client, bucket, lock_key)
+            # Someone else raced us to the takeover. Re-read and raise
+            # with the new holder. Do NOT loop — caller should retry
+            # deliberately with backoff if they want.
+            existing, _ = _read_existing_holder(s3_client, bucket, lock_key)
             if existing is None:
                 # Race window with no holder visible — fallthrough to
                 # raise with a placeholder so the caller doesn't get

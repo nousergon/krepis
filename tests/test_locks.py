@@ -7,8 +7,8 @@ Pins the producer-side writer-lock contract:
 * Concurrent writer (lock present, TTL fresh) raises
   :exc:`LockHeldByAnotherWriterError` carrying the live holder.
 * Context manager releases on normal exit AND on exception (try/finally).
-* Soft-TTL self-recovery: stale lock (``ttl_epoch < now``) → delete +
-  re-acquire in one attempt.
+* Soft-TTL self-recovery: stale lock (``ttl_epoch < now``) → conditional
+  replace with ``IfMatch`` on the ETag that was read.
 * Release is best-effort: ``delete_object`` failure logs WARN, never
   masks the inner block's exception.
 * Lock body shape is the documented contract
@@ -58,6 +58,20 @@ def fake_s3():
                 "ResponseMetadata": {"HTTPStatusCode": 412},
             }
             raise ClientError(err_response, "PutObject")
+        if_match = kwargs.get("IfMatch")
+        if if_match is not None:
+            if state["body"] is None:
+                err_response = {
+                    "Error": {"Code": "NoSuchKey", "Message": "..."},
+                    "ResponseMetadata": {"HTTPStatusCode": 404},
+                }
+                raise ClientError(err_response, "PutObject")
+            if if_match != state["etag"]:
+                err_response = {
+                    "Error": {"Code": "PreconditionFailed", "Message": "..."},
+                    "ResponseMetadata": {"HTTPStatusCode": 412},
+                }
+                raise ClientError(err_response, "PutObject")
         state["put_count"] += 1
         # A fresh ETag per object version, as S3 does: the second
         # writer's object must not match the first writer's ETag.
@@ -72,12 +86,14 @@ def fake_s3():
                 "ResponseMetadata": {"HTTPStatusCode": 404},
             }
             raise ClientError(err_response, "GetObject")
+        if state["etag"] is None:
+            state["etag"] = '"etag-seeded"'
         body = MagicMock()
         body.read.return_value = (
             state["body"] if isinstance(state["body"], bytes)
             else state["body"].encode("utf-8")
         )
-        return {"Body": body}
+        return {"Body": body, "ETag": state["etag"]}
 
     def _delete_object(Bucket, Key, **kwargs):
         if_match = kwargs.get("IfMatch")
@@ -315,7 +331,7 @@ class TestContention:
 class TestSoftTTLSelfRecovery:
     def test_stale_lock_is_overridden(self, fake_s3, monkeypatch):
         """A lock body present with ``ttl_epoch < now`` is treated as
-        abandoned. The new writer deletes it and re-acquires."""
+        abandoned. The new writer replaces it with a conditional PUT."""
         # Prime the bucket with a stale lock (ttl_epoch in the past).
         stale = LockHolder(
             writer_id="dead-process",
@@ -325,6 +341,7 @@ class TestSoftTTLSelfRecovery:
             pid=123,
         )
         fake_s3._state["body"] = stale.to_json().encode("utf-8")
+        fake_s3._state["etag"] = '"stale-etag"'
 
         # Freeze "now" well after stale.ttl_epoch.
         monkeypatch.setattr(locks, "_now_epoch", lambda: 2_000_000_000)
@@ -336,10 +353,138 @@ class TestSoftTTLSelfRecovery:
             writer_id="recoverer", s3_client=fake_s3
         ) as holder:
             assert holder.writer_id == "recoverer"
+            # The takeover itself does not delete the lock.
+            assert fake_s3.delete_object.call_count == 0
 
-        # The stale lock was deleted as part of the recovery sequence.
-        # First delete = stale recovery; second delete = release.
-        assert fake_s3.delete_object.call_count == 2
+        replace_call = fake_s3.put_object.call_args
+        assert replace_call.kwargs["IfMatch"] == '"stale-etag"'
+        assert "IfNoneMatch" not in replace_call.kwargs
+        # Only the release delete happened.
+        assert fake_s3.delete_object.call_count == 1
+
+    def test_a_malformed_lock_is_replaced_by_the_version_that_was_read(
+        self, fake_s3, frozen_time
+    ):
+        """A malformed lock body still carries the ETag that was read;
+        the replacement uses that exact version in one IfMatch PUT."""
+        fake_s3._state["body"] = b"NOT_JSON"
+        fake_s3._state["etag"] = '"malformed-etag"'
+
+        existing, etag = locks._read_existing_holder(
+            fake_s3, DEFAULT_BUCKET, DEFAULT_LOCK_KEY
+        )
+        assert existing is None
+        assert etag == '"malformed-etag"'
+
+        with universe_writer_lock(
+            writer_id="recoverer", s3_client=fake_s3
+        ) as holder:
+            assert holder.writer_id == "recoverer"
+            # No unconditional delete during takeover.
+            assert fake_s3.delete_object.call_count == 0
+
+        put_calls = fake_s3.put_object.call_args_list
+        assert put_calls[0].kwargs["IfNoneMatch"] == "*"
+        assert put_calls[1].kwargs["IfMatch"] == '"malformed-etag"'
+        assert "IfNoneMatch" not in put_calls[1].kwargs
+        assert fake_s3.delete_object.call_count == 1
+
+    def test_two_writers_that_read_the_same_stale_lock_never_both_get_it(
+        self, fake_s3, monkeypatch
+    ):
+        """Both writers read the same stale lock; only one takeover can
+        win the conditional replace, and the loser raises with the new
+        holder instead of deleting the winner's lock."""
+        import threading
+
+        stale = LockHolder(
+            writer_id="dead-process",
+            started_at="2026-05-27T00:00:00Z",
+            ttl_epoch=1_000_000_000,
+            hostname="dead-host",
+            pid=123,
+        )
+        fake_s3._state["body"] = stale.to_json().encode("utf-8")
+        fake_s3._state["etag"] = '"stale-etag"'
+        monkeypatch.setattr(locks, "_now_epoch", lambda: 2_000_000_000)
+        monkeypatch.setattr(
+            locks, "_now_iso", lambda: "2033-01-01T00:00:00Z"
+        )
+
+        original_get = fake_s3.get_object.side_effect
+        original_put = fake_s3.put_object.side_effect
+        original_delete = fake_s3.delete_object.side_effect
+        read_barrier = threading.Barrier(2)
+        b_took_over = threading.Event()
+        a_did_read = threading.Event()
+        read_seen = {"writer-a": False, "writer-b": False}
+        read_lock = threading.Lock()
+
+        def coordinated_get(Bucket, Key, **kwargs):
+            name = threading.current_thread().name
+            first = False
+            with read_lock:
+                if not read_seen[name]:
+                    read_seen[name] = True
+                    first = True
+            if first:
+                snapshot = original_get(Bucket=Bucket, Key=Key, **kwargs)
+                if name == "writer-a":
+                    a_did_read.set()
+                read_barrier.wait(timeout=5)
+                return snapshot
+            return original_get(Bucket=Bucket, Key=Key, **kwargs)
+
+        def coordinated_put(Bucket, Key, Body, **kwargs):
+            name = threading.current_thread().name
+            if name == "writer-a" and a_did_read.is_set():
+                assert b_took_over.wait(timeout=5)
+            response = original_put(
+                Bucket=Bucket, Key=Key, Body=Body, **kwargs
+            )
+            if name == "writer-b":
+                b_took_over.set()
+            return response
+
+        def coordinated_delete(Bucket, Key, **kwargs):
+            name = threading.current_thread().name
+            if name == "writer-a" and a_did_read.is_set():
+                assert b_took_over.wait(timeout=5)
+            return original_delete(Bucket=Bucket, Key=Key, **kwargs)
+
+        fake_s3.get_object.side_effect = coordinated_get
+        fake_s3.put_object.side_effect = coordinated_put
+        fake_s3.delete_object.side_effect = coordinated_delete
+
+        results: dict[str, str] = {}
+        attempt_done = threading.Barrier(2)
+
+        def writer(name: str) -> None:
+            try:
+                with universe_writer_lock(
+                    writer_id=name, s3_client=fake_s3
+                ):
+                    results[name] = "acquired"
+                    attempt_done.wait(timeout=5)
+            except LockHeldByAnotherWriterError:
+                results[name] = "held"
+                attempt_done.wait(timeout=5)
+
+        threads = [
+            threading.Thread(
+                target=writer, args=(name,), name=name
+            )
+            for name in ("writer-a", "writer-b")
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+
+        assert sorted(results.values()) == ["acquired", "held"]
+        # Only the winner's release deleted the lock object.
+        assert fake_s3.delete_object.call_count == 1
 
     def test_fresh_lock_not_overridden(self, fake_s3, monkeypatch):
         """A lock body present with ``ttl_epoch > now`` is NOT abandoned.
@@ -373,9 +518,9 @@ class TestSoftTTLSelfRecovery:
         self, fake_s3, frozen_time, body
     ):
         """A non-JSON or wrong-shape body is treated as abandoned —
-        delete + re-acquire. The S3-lifecycle purger eventually catches
-        this anyway, but the immediate self-recovery prevents a fully-
-        stuck state."""
+        conditionally replace it with the ETag that was read. The
+        S3-lifecycle purger eventually catches this anyway, but the
+        immediate self-recovery prevents a fully-stuck state."""
         fake_s3._state["body"] = body
 
         with universe_writer_lock(
