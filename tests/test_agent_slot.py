@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
+from typing import cast
+
 import pytest
 import yaml
 
@@ -1515,7 +1517,12 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
                                                             {"track": "acme/widgets#9", "live": False, "open_items": 0}]}
     published.clear()
     status, line = run(command_for(0, json.dumps(tracks) + "\n")[2], op="check")
-    assert (status, line["tracks_idle"], published) == (0, ["acme/widgets#8"], [{"status": "ok"}])
+    assert (status, line["tracks_idle"], published[-1]) == (0, ["acme/widgets#8"], {"status": "ok"})
+    # Each check also writes the leads record: the run dispatched above is working, its item not yet chosen.
+    records = cast("list[dict[str, object]]", published)
+    assert len(records) == 2
+    rows = cast("list[dict[str, object]]", records[0]["rows"])
+    assert [(row["fire"], row["step"], row["item"]) for row in rows] == [("0123456789abcdef", "working", None)]
     status, line = run(command_for(0)[2], op="check")
     assert (status, line["reason"]) == (1, "lead_tracks_unread")
 

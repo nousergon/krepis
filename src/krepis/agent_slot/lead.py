@@ -188,6 +188,13 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         # exit: a failed read of a track never holds back an approved run.
         started, unstarted = lead_run.dispatch(runs, agent, command)
         fields = {"runs_started": started}
+        # The leads record is written whatever the check's exit, so a failed check still shows where each run stands.
+        try:
+            published_runs(s3, settings, agent, leads.check_minutes, runs, now)
+        except lead_run.Refused as refused:
+            return failed(refused.code, **refused.detail, runs_started=started)
+        except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+            return failed("lead_ledger_publish_failed", error_type=type(error).__name__, runs_started=started)
         if unstarted:
             # The check's own exit and Agens's lines stay on the line: a failed dispatch never hides why the check failed.
             return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200], runs_started=started,
@@ -225,6 +232,21 @@ def idle_tracks(stdout: str) -> list[str] | None:
         if items and not live:
             idle.append(track)
     return idle
+
+
+def ledger_id(agent: str) -> str:
+    return f"{agent}-leads"
+
+
+def published_runs(s3: slot.ObjectStore, settings: Settings, agent: str, minutes: int, runs: Path,
+                   now: datetime) -> None:
+    """Write `<agent>-leads/latest.json`: one row per lead run (lead_run.ledger), for the console's work-in-flight
+    page beside the issue ledger's rows. Current state only; the run folder is its one home."""
+    rows = lead_run.ledger(runs, agent, now.timestamp())
+    document = {"schema_version": 1, "agent": agent, "generated_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "cadence_minutes": minutes, "rows": rows}
+    s3.put_object(Bucket=settings.bucket, Key=settings.check_path(f"{ledger_id(agent)}/latest.json"),
+                  Body=json.dumps(document, sort_keys=True).encode(), ContentType="application/json")
 
 
 def _no_bot(_: dict[str, object]) -> dict[str, object]:
