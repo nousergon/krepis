@@ -258,3 +258,28 @@ def test_a_run_that_stops_without_a_change_keeps_agens_s_code_in_the_failure(fol
     with pytest.raises(lead_run.Refused) as refused:
         finish(folder, config, stopped, [])
     assert (refused.value.code, refused.value.detail["agens"]) == ("lead_failed", settled)
+
+
+def test_the_wiki_prompt_scan_rules_and_folders_are_pinned_by_the_host_never_named_in_the_committed_config(tmp_path):
+    """A committed wiki path could drift from the folders the nightly job mounts, and the bench would read live notes."""
+    from krepis.agent_slot import slot
+
+    role = tmp_path / "role"
+    (role / "jobs").mkdir(parents=True)
+    (role / "CONTEXT.md").write_text("brief")
+    committed = {"state_path": "/var/lib/agent/state.db", "wiki": {"author": "gen", "notes_bytes": 4096}}
+    with pytest.raises(ValueError, match="live.wiki"):
+        slot.pin_role(committed, role)
+    (role / "wiki-prompt.md").write_text("merge the notes")
+    (role / "wiki-scan-rules.toml").write_text("[extend]\nuseDefault = true\n")
+    wiki = slot.pin_role(committed, role)["wiki"]
+    assert wiki == {"author": "gen", "notes_bytes": 4096, "repo_path": "/var/lib/agent/wiki",
+                    "inbox_path": "/var/lib/agent/wiki-inbox", "prompt_path": f"{slot.ROLE_DIR}/wiki-prompt.md",
+                    "prompt_sha256": wiki["prompt_sha256"], "secret_scan_config": f"{slot.ROLE_DIR}/wiki-scan-rules.toml"}
+    assert len(wiki["prompt_sha256"]) == 64
+    assert slot.slot_config(committed, role)["wiki"]["inbox_path"] == f"{slot.SLOT_MOUNT}/state/wiki-inbox"
+    for named in ({"repo_path": "/x"}, {"inbox_path": "/x"}, {"prompt_path": "/x"}, {"secret_scan_config": "/x"}):
+        with pytest.raises(ValueError, match="takes its prompt"):
+            slot.pin_role({**committed, "wiki": {"author": "gen", **named}}, role)
+    with pytest.raises(ValueError, match="needs config wiki"):
+        slot.pin_role({"state_path": "/s/state.db"}, role)
