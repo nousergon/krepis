@@ -35,8 +35,8 @@ class Connection(Protocol):
 def _sql(name: str, settings: DailySettings) -> str:
     text = Path(__file__).with_name(name).read_text(encoding="utf-8")
     return (text.replace("{schema}", settings.table.split(".")[0]).replace("{table}", settings.table)
-            .replace("{trace_table}", settings.trace_table).replace("{view}", settings.view)
-            .replace("{console_schema}", settings.console_schema))
+            .replace("{trace_table}", settings.trace_table).replace("{router_calls_table}", settings.router_calls_table)
+            .replace("{view}", settings.view).replace("{console_schema}", settings.console_schema))
 
 
 def lock(connection: Connection, settings: DailySettings) -> None:

@@ -1,16 +1,11 @@
-"""Export the router's spend and key metadata to a runtime-neutral artifact.
+"""Export the router's calls to a runtime-neutral artifact.
 
-The router runtime (LiteLLM) keeps spend history and per-consumer keys in its
-own Postgres tables. They are fleet facts that happen to be stored by the
-runtime, so this writes them daily as gzipped JSON with an explicit
-``schema_version`` and field names of our choosing (:data:`SPEND_FIELDS`,
-:data:`TOKEN_FIELDS`), not a ``pg_dump`` and not LiteLLM's column names: a
-runtime swap re-points those maps and every field keeps its meaning. No key,
-key hash or key fragment is selected: a spend row names its caller by the
-key's alias. No text that a caller controls is copied: what it declares about a
-call is kept only in the shape of :data:`DECLARED`, and a failed call's names
-only when the registry knows them (:func:`known_names`). A mapped column that
-disappears from the live schema is reported, not silently dropped.
+:mod:`krepis.router_calls` keeps them in a table of our own. This writes that
+table daily as gzipped JSON with an explicit ``schema_version``, under the names
+of :data:`SPEND_FIELDS`. No key, key hash or key fragment is in it: a record names
+its caller by the key's alias. No text that a caller controls is copied: what it
+declares about a call is kept only in the shape of :data:`DECLARED`, and a failed
+call's names only when the registry knows them (:func:`known_names`).
 
 Each run grades every UTC day that closed since the last day that was measured
 and delivered. A missed, unmeasured or undelivered day is graded again by the
@@ -21,6 +16,7 @@ matches one registry row, that row has a price card and LiteLLM recorded
 whether a fallback answered. A failed call that named no model, or one the
 router does not offer, is counted in ``rejected_requests``, a finding at
 :data:`TRAFFIC_MIN_CALLS` a day. Any other call is ungraded with a reason.
+A day is graded only once the table has a later call (:func:`check_holds`).
 The three counts must equal the rows read, and a day with no graded call is
 unmeasured. It also owes every group asked for in :data:`TRAFFIC_MIN_CALLS`
 calls, graded or not, a finding when callers got errors or mostly a fallback's
@@ -32,7 +28,7 @@ is a finding when calls were priced $0 against a non-zero card.
 :class:`~krepis.router_probes._common.Account` turns that into the check
 status and the exit code.
 
-Nothing purges the spend table, so its rows are read, graded and written one at
+Nothing purges the table, so its rows are read, graded and written one at
 a time: only counts and the compressed file stay in memory.
 """
 from __future__ import annotations
@@ -50,7 +46,6 @@ from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, Optional, Protocol, cast
 
@@ -60,7 +55,6 @@ from krepis.agent_slot.live import atomic_text
 from krepis.model_registry import Registry, entry_transport, litellm_model
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
-from krepis.strict_config import json_document
 
 from ._common import (
     Account,
@@ -83,45 +77,36 @@ logger = logging.getLogger("krepis.router_probes.spend_export")
 
 CHECK_ID = "router-spend-export"
 LABEL = "Router spend export"
+#: 6: ``consumer_records``, the settings of each key, are gone: nothing read them.
 #: 5: nothing a caller can write. ``end_user`` and ``run_id`` are gone (``trace_id`` joins a call
 #: to its run), ``request_id`` is ``request_id_sha256``, ``callsite_id``, ``trace_id`` and ``span_id``
 #: are null unless well-formed, and a failed call names only a group, model or provider we know and
 #: has no ``call_type`` or ``cache_hit``.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 #: Of the findings, these two kinds are alerted, though the check stays ``attention``.
 NOTICE = Notice(impact="callers in a traffic item got errors or another model than they asked for; "
                        "the spend of a zero_priced item is missing from every total",
                 auto_fix="the router falls back within each group; a missing price has none",
                 action="repair that group's first model, or its price in the registry")
-SPEND_TABLE = "LiteLLM_SpendLogs"
-TOKEN_TABLE = "LiteLLM_VerificationToken"
-#: LiteLLM column -> our field. Their schema is theirs to change; ours is the contract.
+#: Column of the table -> field of the export.
 SPEND_FIELDS = {
-    "request_id": "request_id_sha256", "call_type": "call_type",
-    "spend": "spend_usd", "total_tokens": "tokens_total", "prompt_tokens": "tokens_prompt",
-    "completion_tokens": "tokens_completion", "startTime": "started_at", "endTime": "ended_at",
-    "model": "model_served", "model_group": "model_group_requested", "custom_llm_provider": "provider",
-    "cache_hit": "cache_hit", "status": "status",
+    "request_id": "request_id_sha256", "call_type": "call_type", "spend_usd": "spend_usd",
+    "total_tokens": "tokens_total", "input_tokens": "tokens_prompt", "output_tokens": "tokens_completion",
+    "cached_tokens": "tokens_cached", "started_at": "started_at", "ended_at": "ended_at", "model": "model_served",
+    "group_asked": "model_group_requested", "fallbacks": "attempted_fallbacks", "provider": "provider",
+    "cache_hit": "cache_hit", "status": "status", "app": "consumer", "callsite": "callsite_id", "trace_id": "trace_id",
+    "span_id": "span_id",
 }
-#: Key metadata only: never ``token`` (the key's hash) or ``key_name`` (its last characters).
-TOKEN_FIELDS = {
-    "key_alias": "consumer", "spend": "spend_usd", "max_budget": "max_budget_usd",
-    "tpm_limit": "tpm_limit", "rpm_limit": "rpm_limit", "budget_duration": "budget_duration",
-    "created_at": "created_at", "expires": "expires_at",
-}
-#: Read for attribution, never copied: an allowlist of keys inside them is.
-ATTRIBUTION_COLUMNS = ("metadata", "request_tags")
 #: What a request may declare about itself, and the one shape each is kept in: words joined into a
 #: program name, none long or mixed enough to be a token, and the W3C ids ``krepis.llm`` sends.
 _WORD = "[a-z]{1,16}[0-9]{0,3}"
 DECLARED = {"callsite_id": re.compile(rf"(?=.{{1,64}}\Z){_WORD}([._:/-]{_WORD})*"),
             "trace_id": re.compile("[0-9a-f]{32}"), "span_id": re.compile("[0-9a-f]{16}")}
-CALLSITE_TAG = "callsite:"
 #: Fewer calls than this in a day say too little to grade a group, or to call refused names a finding.
 TRAFFIC_MIN_CALLS = 10
 TRAFFIC_ERROR_SHARE = 0.10
 TRAFFIC_FALLBACK_SHARE = 0.50
-#: A day is graded once its last calls have had time to be written.
+#: A day is graded once its last calls are written. LiteLLM writes a call when it ends, so this is longer than one may take.
 SETTLE = timedelta(hours=1)
 #: A closed day is graded, or graded again, until it is this old.
 MAX_DAYS = 7
@@ -134,7 +119,7 @@ Record = dict[str, object]
 
 
 class Cursor(Protocol):
-    def execute(self, sql: str, params: Sequence[object] | None = ...) -> object: ...
+    def execute(self, sql: str) -> object: ...
 
     def __iter__(self) -> Iterator[tuple[object, ...]]: ...
 
@@ -142,108 +127,48 @@ class Cursor(Protocol):
 
 
 class Connection(Protocol):
-    def cursor(self, name: str | None = ...) -> Cursor:
-        """Without a *name*, the driver holds the whole result; with one, the server does."""
+    def cursor(self, name: str) -> Cursor:
+        """With a *name* the server holds the result, not the driver."""
         ...
 
     def close(self) -> None: ...
 
 
-def _json(value: object) -> object:
-    if isinstance(value, str):
-        try:
-            return json_document(value)
-        except ValueError:
-            return None
-    return value
-
-
-def _mapping(value: object) -> Mapping[str, object]:
-    parsed = _json(value)
-    return cast("Mapping[str, object]", parsed) if isinstance(parsed, dict) else {}
-
-
-def _text(value: object) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
-def _declared(field: str, value: object) -> str | None:
-    return value if isinstance(value, str) and DECLARED[field].fullmatch(value) else None
-
-
-def attribution(metadata: object, request_tags: object) -> Record:
-    """The key alias the router recorded, and the call site and trace the request
-    declared; ``None`` per field it did not send in its shape."""
-    declared = _mapping(_mapping(metadata).get("spend_logs_metadata"))
-    out: Record = {f: _declared(f, declared.get(f)) for f in DECLARED}
-    out["consumer"] = _text(_mapping(metadata).get("user_api_key_alias"))
-    tags = _json(request_tags)
-    if out["callsite_id"] is None and isinstance(tags, list):
-        out["callsite_id"] = next((_declared("callsite_id", t[len(CALLSITE_TAG):]) for t in cast("list[object]", tags)
-                                   if isinstance(t, str) and t.startswith(CALLSITE_TAG)), None)
-    return out
-
-
-def cached_tokens(metadata: object) -> int | None:
-    """Provider prompt-cache read tokens (OpenAI or Anthropic usage shape), or None."""
-    usage = _mapping(_mapping(metadata).get("usage_object"))
-    for value in (_mapping(usage.get("prompt_tokens_details")).get("cached_tokens"), usage.get("cache_read_input_tokens")):
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            return value
-    return None
-
-
 def _jsonable(value: object) -> object:
     if isinstance(value, datetime):
-        # LiteLLM's timestamps carry no zone and are UTC.
-        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
-    if isinstance(value, (float, Decimal)):
-        return float(value) if math.isfinite(value) else None  # JSON has no NaN or infinity
+        return value.astimezone(timezone.utc).isoformat()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None  # JSON has no NaN or infinity
     return value
 
 
-def export_table(conn: Connection, table: str, fields: Mapping[str, str],
-                 attribution_columns: Sequence[str] = (), *, empty_ok: bool = False) -> Iterator[Record]:
-    """Every row of *table* under our field names, as the server sends it. Raises :class:`Unmeasured` for
-    an absent table, a mapped column the live schema no longer has or, unless *empty_ok*, an empty table."""
-    with closing(conn.cursor()) as cur:
-        _ = cur.execute("select column_name from information_schema.columns "
-                        "where table_schema = 'public' and table_name = %s", (table,))
-        present = {str(r[0]) for r in cur}
-    if not present:
-        raise Unmeasured(f"{table} does not exist")
-    missing = sorted((set(fields) | set(attribution_columns)) - present)
-    if missing:
-        raise Unmeasured(f"{table}: mapped columns absent from the live schema: {', '.join(missing)}")
-    columns = [*fields, *attribution_columns]
-    with closing(conn.cursor(f"export_{table}")) as cur:
-        _ = cur.execute("select " + ", ".join(f'"{c}"' for c in columns) + f' from "{table}"')
-        empty = True
+def copied_until(conn: Connection, table: str) -> datetime:
+    """Every call that started before this is in *table*. Each pass of the copy compares all the router's calls, in the
+    order of their start, so one that sent this newest call also sent what the router had written until about then; and
+    a call is written within SETTLE of its start."""
+    with closing(conn.cursor("newest_call")) as cur:
+        _ = cur.execute(f"select max(started_at) from {table}")
+        newest = cast("datetime | None", next(iter(cur))[0])
+    if newest is None:
+        raise Unmeasured(f"{table} has no rows")
+    return newest.astimezone(timezone.utc) - SETTLE
+
+
+def spend_records(conn: Connection, table: str) -> Iterator[Record]:
+    """Every row of *table* under the export's names, as the server sends it."""
+    with closing(conn.cursor("spend_export")) as cur:
+        _ = cur.execute(f"select {', '.join(SPEND_FIELDS)} from {table}")
         for row in cur:
-            empty = False
-            values = dict(zip(columns, row))
-            rec: Record = {}
-            if attribution_columns:
-                rec.update(attribution(values["metadata"], values["request_tags"]))
-                metadata = _mapping(values["metadata"])
-                fallbacks = metadata.get("attempted_fallbacks")
-                rec["attempted_fallbacks"] = fallbacks if type(fallbacks) is int and fallbacks >= 0 else None
-                # LiteLLM overwrites ``model_group`` with the group that answered; what the caller asked for
-                # is in its metadata. A call refused before routing has neither, and no fallback.
-                asked = _text(metadata.get("original_model_group"))
-                if asked or fallbacks:
-                    values["model_group"] = asked
-                cached = cached_tokens(metadata)
-                if cached is not None:
-                    rec["tokens_cached"] = cached
-                # A caller sets it with a header when no answer brings one. A digest still tells rows apart,
-                # and its prefix keeps it from being the stored hash of a key sent there.
-                values["request_id"] = hashlib.sha256(f"request_id:{values['request_id']}".encode()).hexdigest()
-            for column, name in fields.items():
-                rec[name] = _jsonable(values[column])
+            rec: Record = dict(zip(SPEND_FIELDS.values(), map(_jsonable, row)))
+            for field, shape in DECLARED.items():
+                if not (isinstance(value := rec[field], str) and shape.fullmatch(value)):
+                    rec[field] = None
+            if rec["tokens_cached"] is None:
+                del rec["tokens_cached"]
+            # A caller can choose it. A digest still tells rows apart, and its prefix keeps it from being the
+            # stored hash of a key sent there.
+            rec["request_id_sha256"] = hashlib.sha256(f"request_id:{rec['request_id_sha256']}".encode()).hexdigest()
             yield rec
-        if empty and not empty_ok:
-            raise Unmeasured(f"{table} has no rows")
 
 
 Count = Annotated[int, Field(ge=0)]
@@ -296,10 +221,8 @@ class ServedModels:
 def known_names(r: Record, routes: Mapping[str, Route], models: ServedModels) -> None:
     """Keep on a call that was not served only names we know. LiteLLM 1.114.2 builds such a row from
     the request body and headers, so a caller can write any of these five fields; a served one gets
-    them from the route that answered.
-
-    It also leaves ``model_group`` blank on a call it refused before routing (a spent budget, a
-    malformed request) and puts the requested name in ``model``; an offered one goes to our field for it."""
+    them from the route that answered. The name such a call asked for is also in ``model``, so when the
+    group is a name that the caller made up, an offered one there counts."""
     if r["status"] == "success":
         return
     group, served = str(r["model_group_requested"] or ""), str(r["model_served"] or "")
@@ -441,20 +364,13 @@ class Grades:
     def __init__(self, days: Sequence[date], registry: Registry, routes: Mapping[str, Route], models: ServedModels) -> None:
         self.days = {day: Day(day) for day in days}
         self.registry, self.routes, self.models = registry, routes, models
-        self.undated = 0
 
     def add(self, r: Mapping[str, object]) -> None:
-        try:
-            day = datetime.fromisoformat(str(r["started_at"])).date()
-        except ValueError:
-            self.undated += 1
-            return
+        day = datetime.fromisoformat(str(r["started_at"])).date()
         if day in self.days:
             self.days[day].add(r, self.routes, self.models)
 
     def close(self, account: Account) -> list[Record]:
-        if self.undated:
-            account.tally("calls:undated", read=self.undated, graded=0, ungraded={"without a usable started_at": self.undated})
         graded = [grade_day(account, day) for day in self.days.values()]
         # Nothing is owed for a group nobody called, but the check says which they were.
         return [{**d, "groups_without_calls": sorted(
@@ -480,29 +396,29 @@ def run(settings: RouterProbeSettings, io: HostIO, *, dry_run: bool, now: dateti
             atomic_text(state, covered.model_dump_json())
         registry = load_registry(settings)
         routes, models = wire_routes(registry), ServedModels(registry)
-        grades = Grades(days, registry, routes, models)
         body = _io.BytesIO()
         with closing(cast(Connection, io.connect())) as conn, gzip.GzipFile(fileobj=body, mode="wb", mtime=0) as gz:
+            until = copied_until(conn, settings.router_calls_table)
+            grades = Grades([day for day in days if day < until.date()], registry, routes, models)
             head = {"schema_version": SCHEMA_VERSION, "exported_at": now.isoformat(),
                     "source": {"runtime": "litellm", "field_maps": "krepis.router_probes.spend_export"}}
             opening = _dumps(head)[:-1] + ',"spend_records":['
-            for r in export_table(conn, SPEND_TABLE, SPEND_FIELDS, ATTRIBUTION_COLUMNS):
+            for r in spend_records(conn, settings.router_calls_table):
                 known_names(r, routes, models)
                 grades.add(r)
                 _ = gz.write((opening + _dumps(r)).encode())
                 opening = ","
-            # A router whose callers share its master key has no keys: true, worth saying, no reason to lose the spend.
-            keys = list(export_table(conn, TOKEN_TABLE, TOKEN_FIELDS, empty_ok=True))
-            if not keys:
-                account.owe("consumer keys")
-                account.find("consumer keys", f"{TOKEN_TABLE} has no rows: no call can be told apart by its key")
             graded = grades.close(account)
+            for day in days:
+                if day not in grades.days:
+                    account.owe(f"calls:{day}")
+                    account.unmeasured(f"calls:{day}", f"{settings.router_calls_table} may lack calls of {day}: its copy is behind")
             given_up = (start - since).days - 1
             if given_up:
                 account.owe("days given up")
                 account.unmeasured("days given up", f"{since + timedelta(days=1)} to {start - timedelta(days=1)}, "
                                                     f"not measured within {MAX_DAYS} days")
-            tail = {"consumer_records": keys, "days": graded, "coverage": account.coverage}
+            tail = {"days": graded, "coverage": account.coverage}
             _ = gz.write(("]," + _dumps(tail)[1:]).encode())
     except Exception as exc:  # noqa: BLE001 - reported as unmeasurable, never as an empty store
         return Account.refused(logger, run_id, exc).finish(published, check_id=CHECK_ID, label=LABEL)
