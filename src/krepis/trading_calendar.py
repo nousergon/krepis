@@ -230,13 +230,13 @@ class TradingCalendarPrecedesCoverageError(TradingCalendarRangeError):
 
 
 def is_trading_day(d: date | None = None) -> bool:
-    """Return True if ``d`` (default: today) is an NYSE trading day.
+    """Return True if ``d`` (default: today in New York) is an NYSE trading day.
 
     Raises :class:`TradingCalendarRangeError` for a date that the tables do not
     cover. Every function of this module that asks for a trading day does the same.
     """
     if d is None:
-        d = date.today()
+        d = _today_new_york()
     if d < NYSE_CALENDAR_COVERS_FROM:
         raise TradingCalendarPrecedesCoverageError(
             f"is_trading_day({d.isoformat()}): NYSE_HOLIDAYS starts at "
@@ -264,7 +264,7 @@ def is_trading_day(d: date | None = None) -> bool:
 def next_trading_day(d: date | None = None) -> date:
     """Return the next NYSE trading day after the given date."""
     if d is None:
-        d = date.today()
+        d = _today_new_york()
     d = d + timedelta(days=1)
     while not is_trading_day(d):
         d = d + timedelta(days=1)
@@ -274,7 +274,7 @@ def next_trading_day(d: date | None = None) -> date:
 def previous_trading_day(d: date | None = None) -> date:
     """Return the most recent NYSE trading day strictly before the given date."""
     if d is None:
-        d = date.today()
+        d = _today_new_york()
     d = d - timedelta(days=1)
     while not is_trading_day(d):
         d = d - timedelta(days=1)
@@ -398,6 +398,15 @@ def _new_york(now: datetime | None) -> datetime:
     return now.astimezone(_NYSE_TZ)
 
 
+def _today_new_york() -> date:
+    """Return the current date in New York, in which NYSE trading days are defined.
+
+    Uses ``_new_york`` (the module's IANA ``America/New_York`` zone) rather than the
+    server's UTC date, which runs a day ahead of New York in the evening.
+    """
+    return _new_york(None).date()
+
+
 def is_market_hours(
     now: datetime | None = None,
     *,
@@ -502,7 +511,7 @@ def last_closed_trading_day(now: datetime | None = None) -> date:
 
 
 if __name__ == "__main__":
-    check_date = date.today()
+    check_date = _today_new_york()
     if len(sys.argv) > 1:
         check_date = date.fromisoformat(sys.argv[1])
 

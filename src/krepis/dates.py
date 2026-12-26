@@ -124,7 +124,16 @@ def expected_last_close(run_date: date | str) -> date:
     it. ``run_date`` is a date or an ISO string.
     """
     if isinstance(run_date, str):
-        run_date = datetime.strptime(run_date, "%Y-%m-%d").date()
+        raw = run_date
+        try:
+            parsed = date.fromisoformat(raw)
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.isoformat() != raw:
+            raise ValueError(
+                "expected_last_close: run_date must be a date as YYYY-MM-DD"
+            )
+        run_date = parsed
     anchor = datetime.combine(run_date, time(23, 0), tzinfo=timezone.utc)
     return last_closed_trading_day(anchor)
 

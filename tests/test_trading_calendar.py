@@ -61,6 +61,30 @@ class TestIsTradingDay:
         # The boundary itself is not expired.
         is_trading_day(NYSE_CALENDAR_COVERS_THROUGH)
 
+    def test_today_is_new_yorks_day_when_utc_is_already_tomorrow(self, monkeypatch):
+        """The server's UTC date is already Christmas, but New York is still on
+        Thursday 2026-12-24, which is a trading day."""
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2026, 12, 25, 1, 30, tzinfo=timezone.utc)
+                return (
+                    instant.replace(tzinfo=None)
+                    if tz is None
+                    else instant.astimezone(tz)
+                )
+
+        class _FrozenDate(date):
+            @classmethod
+            def today(cls):
+                return date(2026, 12, 25)
+
+        monkeypatch.setattr(trading_calendar, "datetime", _FrozenDatetime)
+        monkeypatch.setattr(trading_calendar, "date", _FrozenDate)
+
+        assert is_trading_day() is True
+
 
 class TestNextTradingDay:
     def test_skips_weekend(self):
