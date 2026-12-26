@@ -49,7 +49,7 @@ class Registration(BaseModel):
 
 
 def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str, unit: str,
-             job_name: str | None = None) -> tuple[str, int, str]:
+             job_name: str | None = None, *, op: str = "check") -> tuple[str, int, str]:
     """The check id, cadence and label the unit's own run publishes under."""
     if unit == "slot":
         return slot.check_id(agent), settings.slot_cadence, slot.label(agent)
@@ -63,7 +63,7 @@ def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str,
         # the default cadence then.
         leads = deployment.leads if deployment is not None else None
         minutes = leads.check_minutes if leads is not None else LeadSettings.model_fields["check_minutes"].default
-        return lead.check_id(agent), minutes, lead.label(agent)
+        return lead.check_id(agent, op), lead.cadence(op, minutes), lead.label(agent, op)
     if unit == "wiki":
         # A night's run pages under its fixed check id, also after a deploy took the wiki out of the config.
         return wiki.check_id(agent), 24 * 60, wiki.label(agent)
@@ -161,9 +161,10 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, p
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--job")
+    parser.add_argument("--op", default="check", help="a lead unit's instance name: a run pages under its own check")
     args = parser.parse_args(argv)
     settings, agents = Settings.load(args.config)
-    check_id, cadence, label = identity(settings, agents, args.agent, args.unit, args.job)
+    check_id, cadence, label = identity(settings, agents, args.agent, args.unit, args.job, op=args.op)
     line = stop_post(settings=settings, check_id=check_id, cadence=cadence, label=label, env=os.environ,
                      s3=s3 or slot.s3_client(settings.region), page=page, now=datetime.now(timezone.utc))
     print(json.dumps(line, sort_keys=True))
