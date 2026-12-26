@@ -176,13 +176,13 @@ def test_reports_publish_every_hour_with_no_credentials_and_an_hour_with_nothing
 
 
 def test_the_night_s_unit_runs_on_its_timer_and_cleans_up_after_a_killed_run():
-    units = dict(render.wiki_units(agent=AGENT, python="/usr/bin/python3", config="--config /etc/x.yaml",
+    units = dict(render.wiki_units(53, agent=AGENT, python="/usr/bin/python3", config="--config /etc/x.yaml",
                                    path="PATH=/usr/bin", failure_page="/usr/bin/page", registry="/etc/r",
                                    limits=Memory(high="96M", max="128M")))
     service, timer = units[f"agent-wiki-{AGENT}.service"], units[f"agent-wiki-{AGENT}.timer"]
     assert f"-m krepis.agent_slot.wiki --config /etc/x.yaml --agent {AGENT} --cleanup" in service
     assert f"/usr/bin/page wiki --config /etc/x.yaml --agent {AGENT}" in service
-    assert f"TimeoutStartSec={wiki.UNIT_LIMIT_S}" in service and "OnCalendar=*-*-* *:23:00 UTC" in timer
+    assert f"TimeoutStartSec={wiki.UNIT_LIMIT_S}" in service and "OnCalendar=*-*-* *:53:00 UTC" in timer
 
 
 def test_a_key_repository_inside_a_live_mount_is_refused(setup):
@@ -195,7 +195,8 @@ def test_a_key_repository_inside_a_live_mount_is_refused(setup):
 
 def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirror_s_hooks(tmp_path):
     """Real git: an unfinished first clone is redone, the model side's commit reaches the remote, a hook planted
-    in the model-writable mirror never runs in a key step, and a remote that moved apart is refused."""
+    in the model-writable mirror never runs in a key step, another agent's push is replayed onto, and only a
+    conflicting edit is refused."""
     def git(*args):
         return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -226,9 +227,33 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
     assert git("--git-dir", str(remote), "log", "--format=%s", "main").split() == ["two", "one"]
     assert not marker.exists()
-    git("-C", str(seed), *who, "commit", "-q", "--amend", "-m", "rewritten")
-    git("-C", str(seed), "push", "-qf", "origin", "main")
-    assert sh(wiki.SYNC, str(key), str(remote)) == wiki.DIVERGED
+    # Another agent pushes to the same wiki between this agent's sync and push: the push replays this agent's commit
+    # on top and goes out, and the mirror follows the replayed history at the next run, with no person.
+    git("-C", str(seed), "pull", "-q")
+    (seed / "other.md").write_text("other agent\n")
+    git("-C", str(seed), "add", ".")
+    git("-C", str(seed), *who, "commit", "-qm", "other")
+    git("-C", str(seed), "push", "-q", "origin", "main")
+    (work / "mine.md").write_text("mine\n")
+    git("-C", str(work), "add", ".")
+    git("-C", str(work), *who, "commit", "-qm", "mine")
+    git("-C", str(work), "push", "-q", "origin", "main")
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == 0
+    assert git("--git-dir", str(remote), "log", "--format=%s", "main").split() == ["mine", "other", "two", "one"]
+    assert sh(wiki.SYNC, str(key), str(remote)) == 0
+    assert sh(wiki.MERGE, str(key), str(mirror), str(work), "true") == 0
+    assert git("--git-dir", str(mirror), "rev-parse", "main") == git("--git-dir", str(remote), "rev-parse", "main")
+    # Two agents editing the same lines is the one case a person settles.
+    git("-C", str(seed), "pull", "-q")
+    (seed / "index.md").write_text("theirs\n")
+    git("-C", str(seed), *who, "commit", "-qam", "theirs")
+    git("-C", str(seed), "push", "-q", "origin", "main")
+    git("-C", str(work), "fetch", "-q")
+    git("-C", str(work), "reset", "-q", "--hard", "origin/main")
+    (work / "index.md").write_text("ours\n")
+    git("-C", str(work), *who, "commit", "-qam", "ours")
+    git("-C", str(work), "push", "-q", "origin", "main")
+    assert sh(wiki.PUSH, str(key), str(mirror), str(remote)) == wiki.DIVERGED
 
 
 @pytest.mark.parametrize("finished", [{"oldest_pending_seconds": "soon"}, {"oldest_pending_seconds": ...}])
