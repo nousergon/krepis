@@ -246,10 +246,10 @@ def _read_existing_holder(
             return None, None
         raise
     etag = obj.get("ETag")
-    body = obj["Body"].read().decode("utf-8")
+    body = obj["Body"].read()
     try:
-        return LockHolder.from_json(body), etag
-    except (KeyError, TypeError, ValueError) as exc:
+        return LockHolder.from_json(body.decode("utf-8")), etag
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
         logger.warning(
             "Malformed lock body at s3://%s/%s — treating as absent: %s",
             bucket,

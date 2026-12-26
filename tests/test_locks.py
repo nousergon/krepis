@@ -362,12 +362,21 @@ class TestSoftTTLSelfRecovery:
         # Only the release delete happened.
         assert fake_s3.delete_object.call_count == 1
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"NOT_JSON",
+            b"\xff",
+            b'{"writer_id":"w","started_at":"t","ttl_epoch":1e400,"hostname":"h","pid":1}',
+        ],
+        ids=["invalid-json", "invalid-utf8", "overflowing-ttl"],
+    )
     def test_a_malformed_lock_is_replaced_by_the_version_that_was_read(
-        self, fake_s3, frozen_time
+        self, fake_s3, frozen_time, body
     ):
         """A malformed lock body still carries the ETag that was read;
         the replacement uses that exact version in one IfMatch PUT."""
-        fake_s3._state["body"] = b"NOT_JSON"
+        fake_s3._state["body"] = body
         fake_s3._state["etag"] = '"malformed-etag"'
 
         existing, etag = locks._read_existing_holder(
@@ -384,6 +393,7 @@ class TestSoftTTLSelfRecovery:
             assert fake_s3.delete_object.call_count == 0
 
         put_calls = fake_s3.put_object.call_args_list
+        assert len(put_calls) == 2
         assert put_calls[0].kwargs["IfNoneMatch"] == "*"
         assert put_calls[1].kwargs["IfMatch"] == '"malformed-etag"'
         assert "IfNoneMatch" not in put_calls[1].kwargs
