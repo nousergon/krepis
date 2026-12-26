@@ -35,7 +35,8 @@ def test_a_day_of_refused_scans_is_a_finding(tmp_path) -> None:
     assert rec.checks[0]["extra"]["coverage"]["owed"] == 1  # calls only: five scans owe nothing
 
 
-@pytest.mark.parametrize("value", [None, "0.5", True, -0.1, float("nan")], ids=["absent", "text", "boolean", "negative", "nan"])
+@pytest.mark.parametrize("value", [None, "0.5", True, -0.1, float("nan"), 10**400],
+                         ids=["absent", "text", "boolean", "negative", "nan", "huge"])
 def test_a_row_without_a_scan_record_is_not_counted_as_a_good_scan(tmp_path, value) -> None:
     row = _spend()
     if value is not None:

@@ -178,7 +178,8 @@ def _declared(field: str, value: object) -> str | None:
 def _scan_seconds(value: object) -> int | float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value if math.isfinite(value) and value >= 0 else None
+    # Not math.isfinite: it raises on an integer too large for a float, which a caller can send.
+    return value if 0 <= value <= sys.float_info.max else None
 
 
 def attribution(metadata: object, request_tags: object) -> Record:
