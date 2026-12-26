@@ -4,6 +4,7 @@ Runs where systemd and passwordless sudo exist, which every GitHub-hosted Linux 
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import subprocess
@@ -18,6 +19,9 @@ pytestmark = pytest.mark.skipif(not os.environ.get("GITHUB_ACTIONS"), reason="ne
 
 # Not below /tmp or the runner's home, which the units cannot see.
 ROOT, STATE, INSTALLED = Path("/srv/krepis-host-jobs"), Path("/var/lib/krepis-host-jobs"), Path("/run/systemd/system")
+#: Every case installs the same units and folders on the one host, and CI runs tests in parallel workers (`-n auto`),
+#: which may hand two cases to two workers at once: each case holds this lock from install to cleanup.
+HOST_LOCK = Path("/tmp/krepis-host-jobs-systemd.lock")
 STEPS = {"prepare": "requests/prepare", "cli-one": "results/cli-one/cli-one", "native": "results/native-one/native",
          "publish": "requests/publish"}
 #: Records when it ran, and as whom, in the one folder its unit may write. Then ends as the test says.
@@ -39,7 +43,13 @@ def sudo(*argv: str, text: str | None = None) -> subprocess.CompletedProcess[str
 
 @pytest.fixture
 def installed(tmp_path: Path) -> Iterator[Path]:
-    """The folder with the stub, whose units are installed unchanged."""
+    """The folder with the stub, whose units are installed unchanged; one case at a time on the host."""
+    with HOST_LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield from _installed(tmp_path)
+
+
+def _installed(tmp_path: Path) -> Iterator[Path]:
     doc = changed(str(ROOT), "deploy", "root")
     doc["router_probes"]["state_dir"] = str(STATE)
     doc["systemd"]["jobs"]["model-probe"]["user"] = "nobody"
