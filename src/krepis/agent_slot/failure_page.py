@@ -105,7 +105,11 @@ def fresh(s3: slot.ObjectStore, settings: Settings, check_id: str, now: datetime
             latest = cast(dict[str, object], json_document(body.read().decode()))
         finally:
             body.close()
-        at = datetime.strptime(str(latest.get("ran_at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        # ISO 8601 either way: the envelope builder writes `+00:00`, older writers `Z`. A time without a zone is not
+        # one this hook can compare, so it is not fresh.
+        at = datetime.fromisoformat(str(latest.get("ran_at")).replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            return False
     except Exception:  # noqa: BLE001 - no object, no access, malformed: publish the failure
         return False
     return latest.get("status") != "ok" and now - at <= timedelta(seconds=FRESH_S)

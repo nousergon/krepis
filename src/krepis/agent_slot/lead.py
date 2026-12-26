@@ -311,6 +311,14 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
                        mount=partial(secret_files.mount_ramfs, binary=settings.mount),
                        release=partial(secret_files.unmount, binary=settings.umount),
                        s3=s3 or slot.s3_client(settings.region), build=load_builder(), now=datetime.now(timezone.utc))
+    if status:
+        from . import failure_page
+        from .publish_agens_health import publish_failure
+
+        check, cadence, title = failure_page.identity(settings, agents, args.agent, "lead", None)
+        line["failure_published"] = publish_failure(s3 or slot.s3_client(settings.region), settings, load_builder(),
+                                                    check_id=check, label=title, cadence_minutes=cadence, line=line,
+                                                    now=datetime.now(timezone.utc))
     print(json.dumps(line, sort_keys=True))
     return status
 

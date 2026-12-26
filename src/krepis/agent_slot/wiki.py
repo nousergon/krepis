@@ -338,7 +338,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         return failed("publish_failed", error_type=type(error).__name__)
     if status != "ok":
         # The record says attention; the exit status makes the stop hook page, since a backlog waits for a person.
-        return failed("wiki_notes_stale", oldest_pending_seconds=age)
+        return failed("wiki_notes_stale", oldest_pending_seconds=age, verdict_published=True)
     return 0, {**event, "outcome": "ok", "status": status, "oldest_pending_seconds": age,
                "commits": finished.get("commits"), "published": published_count}
 
@@ -376,6 +376,14 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
                        mount=partial(secret_files.mount_ramfs, binary=settings.mount),
                        release=partial(secret_files.unmount, binary=settings.umount),
                        s3=s3 or slot.s3_client(settings.region), build=load_builder(), now=datetime.now(timezone.utc))
+    if status:
+        from . import failure_page
+        from .publish_agens_health import publish_failure
+
+        check, cadence, title = failure_page.identity(settings, agents, args.agent, "wiki", None)
+        line["failure_published"] = publish_failure(s3 or slot.s3_client(settings.region), settings, load_builder(),
+                                                    check_id=check, label=title, cadence_minutes=cadence, line=line,
+                                                    now=datetime.now(timezone.utc))
     print(json.dumps(line, sort_keys=True))
     return status
 
