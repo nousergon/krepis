@@ -758,6 +758,7 @@ def test_a_step_that_crashes_fails_and_logs_no_exception_text(
     assert "LEAKED" not in line
     assert json.loads(line)["outcome"] == "failed" and "OSError" in json.loads(line)["reason"]
 
+
 def test_the_time_of_every_scan_is_on_the_call(monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
     from types import SimpleNamespace
@@ -806,4 +807,3 @@ def test_the_time_of_every_scan_is_on_the_call(monkeypatch: pytest.MonkeyPatch) 
                 assert data["metadata"]["spend_logs_metadata"] is declared
             else:
                 assert data["metadata"] is None
-
