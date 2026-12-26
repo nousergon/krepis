@@ -9,14 +9,18 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
+from typing import cast
+
 import pytest
 import yaml
 
 from krepis.agent_slot import (
     context,
     image,
+    lead,
     live,
     promote,
+    publish_agens_health,
     reply_check,
     secret_files,
     slot,
@@ -1729,3 +1733,69 @@ def test_a_lead_check_without_a_whole_tracks_line_reads_as_unknown_not_idle(stdo
     from krepis.agent_slot import lead
 
     assert lead.idle_tracks(stdout + "\n") == idle
+
+
+class _Puts:
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.bodies: dict[str, dict[str, object]] = {}
+
+    def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+        raise KeyError(Key)
+
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object:
+        if self.fail:
+            raise OSError("down")
+        self.bodies[Key] = json.loads(Body)
+        return None
+
+
+def _envelope(*, check_id: str, label: str, status: str, summary: str, cadence_minutes: int,
+              findings: list[dict[str, str]], now: datetime, grace_minutes: int | None = None) -> dict[str, object]:
+    return {"check_id": check_id, "status": status, "summary": summary, "findings": findings}
+
+
+def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Settings) -> None:
+    """Gen's first wiki run failed (2026-12-26) and its record said only `exit_status=1`: the reason sat in the
+    server's journal, which nobody off the box can read."""
+    store = _Puts()
+    line: dict[str, object] = {"outcome": "error", "reason": "wiki_publish_failed", "step": "publish", "exit_code": 2,
+                               "agens": {"event": "wiki_push_refused", "error": "non_fast_forward", "msg": "text"},
+                               "agens_warnings": [{"event": "lead_silent", "fire": "f1"}], "detail": "free text"}
+    now = datetime(2026, 12, 26, tzinfo=timezone.utc)
+    assert publish_agens_health.publish_failure(store, settings, _envelope, check_id="agent-wiki-gen",
+                                                label="Gen wiki", cadence_minutes=60, line=line, now=now)
+    envelope = store.bodies["checks/agent-wiki-gen/latest.json"]
+    assert envelope["status"] == "error" and "wiki_publish_failed" in str(envelope["summary"])
+    findings = {f["key"]: f["detail"] for f in cast("list[dict[str, str]]", envelope["findings"])}
+    assert findings == {"reason": "wiki_publish_failed", "step": "publish", "exit_code": "2",
+                        "agens_event": "wiki_push_refused", "agens_error": "non_fast_forward",
+                        "agens_warnings": "lead_silent"}
+    # A run that published its own verdict keeps it; a failed write leaves the stop hook's envelope.
+    assert not publish_agens_health.publish_failure(_Puts(), settings, _envelope, check_id="x", label="x",
+                                                    cadence_minutes=60, line={**line, "verdict_published": True},
+                                                    now=now)
+    assert not publish_agens_health.publish_failure(_Puts(fail=True), settings, _envelope, check_id="x", label="x",
+                                                    cadence_minutes=60, line=line, now=now)
+    assert not publish_agens_health.publish_failure(_Puts(), settings, _envelope, check_id="x", label="x",
+                                                    cadence_minutes=60, line={"outcome": "ok"}, now=now)
+
+
+def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: Settings,
+                                                      deployment: live.LiveSettings,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    doc = cast("dict[str, dict[str, dict[str, object]]]", config_document(settings, deployment, agent=AGENT))
+    doc["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
+    config = tmp_path / "lead-config.json"
+    config.write_text(json.dumps(doc))
+    failed: dict[str, object] = {"event": "agent_lead", "outcome": "error", "reason": "lead_tracks_unread"}
+
+    def failing(**_: object) -> tuple[int, dict[str, object]]:
+        return 1, dict(failed)
+
+    monkeypatch.setattr(lead, "run", failing)
+    monkeypatch.setattr(publish_agens_health, "load_builder", lambda: _envelope)
+    store = _Puts()
+    assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"], s3=store) == 1
+    envelope = store.bodies[f"checks/{lead.check_id(AGENT)}/latest.json"]
+    assert "lead_tracks_unread" in str(envelope["summary"])

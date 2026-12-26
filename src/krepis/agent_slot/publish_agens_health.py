@@ -39,6 +39,39 @@ def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, en
                   Body=json.dumps(envelope, sort_keys=True).encode(), ContentType="application/json")
 
 
+#: The fields of a failed run's structured line that its error envelope shows: fixed codes and numbers, never text.
+FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out")
+
+
+def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, *, check_id: str, label: str,
+                    cadence_minutes: int, line: dict[str, object], now: datetime) -> bool:
+    """Publish a failed run's own error envelope, with the reason its structured line gives, so the cause is read off
+    the box and not only in its journal. Skipped when the run already published its verdict (`verdict_published`). Whether it
+    was written; a failed write leaves the stop hook's generic failure envelope as the backstop."""
+    if line.get("outcome") != "error" or line.get("verdict_published") is True:
+        return False
+    findings = [{"key": key, "detail": str(line[key])} for key in FAILURE_FIELDS if line.get(key) is not None]
+    agens = line.get("agens")
+    if isinstance(agens, dict):
+        reported = cast(dict[str, object], agens)
+        findings += [{"key": f"agens_{key}", "detail": str(reported[key])[:120]} for key in ("event", "error", "reason")
+                     if isinstance(reported.get(key), str)]
+    warnings = line.get("agens_warnings")
+    if isinstance(warnings, list):
+        events = [str(cast(dict[str, object], w).get("event")) for w in cast(list[object], warnings)
+                  if isinstance(w, dict) and isinstance(cast(dict[str, object], w).get("event"), str)]
+        if events:
+            findings.append({"key": "agens_warnings", "detail": ", ".join(events)[:300]})
+    try:
+        envelope = build(check_id=check_id, label=label, status="error",
+                         summary=f"{label}: failed ({line.get('reason')})"[:300], cadence_minutes=cadence_minutes,
+                         findings=findings, now=now)
+        publish_envelope(s3, settings, check_id, envelope)
+    except Exception:  # noqa: BLE001 - the stop hook's failure envelope still stands
+        return False
+    return True
+
+
 def tool_failures(heartbeat: dict[str, object]) -> tuple[int, str] | None:
     """The heartbeat's count of tool calls that could not run in its window, and the last fixed reason."""
     tools = heartbeat.get("tools")
