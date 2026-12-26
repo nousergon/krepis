@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -120,6 +121,89 @@ def _start(command: Runner, agent: str, fire: str, started: list[str], failed: l
     except (OSError, subprocess.SubprocessError):
         done = False
     (started if done else failed).append(fire if done else f"run_unit_unstarted: {fire}")
+
+
+#: How long an ended run stays in the agent's leads record.
+LEDGER_KEEP_S = 7 * 24 * 3600
+#: The largest run file the leads record reads: start, claimed and outcome files are one short JSON line.
+LEDGER_FILE = 4 << 10
+STEP = re.compile(r"(start|claimed|done|outcome)-([0-9a-f]{16})\.json")
+
+
+def _stamp(seconds: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
+
+
+def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
+    """One row per lead run, from the run folder's own files, in the shape of the issue ledger's rows: waiting (a start
+    file not yet claimed), working (claimed, no outcome), review (a pull request opened) or stopped (a host step
+    refused, or a claim older than the run unit's limit, which systemd stops). The run picks its item only at its end,
+    so `item` is null until then. Ended runs stay LEDGER_KEEP_S. Raises Refused when the folder cannot be read."""
+    fd = opened(folder)
+    if fd is None:
+        return []
+    files: dict[str, dict[str, tuple[os.stat_result, dict[str, object]]]] = {}
+    try:
+        for name in os.listdir(fd):
+            match = STEP.fullmatch(name)
+            if match is None:
+                continue
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                body: object = json.loads(_read(fd, name, LEDGER_FILE))
+            except (Refused, OSError, ValueError):
+                body, info = None, None
+            if info is None or not isinstance(body, dict):
+                raise Refused("lead_ledger_unreadable", file=name)
+            files.setdefault(match.group(2), {})[match.group(1)] = (info, cast(dict[str, object], body))
+    except OSError:
+        raise Refused("lead_ledger_unreadable") from None
+    finally:
+        os.close(fd)
+    rows: list[dict[str, object]] = []
+    for fire, steps in sorted(files.items()):
+        first = steps.get("start") or steps.get("claimed") or steps.get("done")
+        outcome = steps.get("outcome")
+        taken = first[0].st_mtime if first else None
+        track = first[1].get("track") if first else (outcome[1].get("track") if outcome else None)
+        row: dict[str, object] = {"table": "lead_run", "fire": fire, "item": None,
+                                  "track": track if isinstance(track, str) else None, "who": agent,
+                                  "taken": _stamp(taken) if taken is not None else None, "ended": None, "pull": None,
+                                  "reason": None, "run": None, "runs": None}
+        if first is not None:
+            for key in ("run", "runs"):
+                value = first[1].get(key)
+                row[key] = value if type(value) is int else None
+        claim = steps.get("claimed") or steps.get("done")
+        if outcome is not None:
+            ended = outcome[0].st_mtime
+            if now - ended > LEDGER_KEEP_S:
+                continue
+            body = outcome[1]
+            item, url = body.get("item"), body.get("url")
+            opened_pull = body.get("outcome") == "opened"
+            reason = body.get("reason")
+            row.update(step="review" if opened_pull else "stopped", since=_stamp(ended), ended=_stamp(ended),
+                       pull=url if opened_pull and isinstance(url, str) else None,
+                       reason=None if opened_pull else (reason if isinstance(reason, str) else "outcome_unknown"))
+            if type(item) is int and isinstance(row["track"], str):
+                row["item"] = f"{str(row['track']).partition('#')[0]}#{item}"
+        elif claim is not None:
+            # A rename keeps the start file's mtime; its ctime is when the host claimed it.
+            claimed = claim[0].st_ctime
+            if now - claimed > UNIT_LIMIT_S:
+                lost = claimed + UNIT_LIMIT_S
+                if now - lost > LEDGER_KEEP_S:
+                    continue
+                row.update(step="stopped", since=_stamp(lost), ended=_stamp(lost), reason="run_unit_lost")
+            else:
+                row.update(step="working", since=_stamp(claimed))
+        elif "start" in steps:
+            row.update(step="waiting", since=_stamp(steps["start"][0].st_mtime))
+        else:
+            continue
+        rows.append(row)
+    return rows
 
 
 def _read(folder: int, name: str, limit: int) -> bytes:
@@ -230,7 +314,8 @@ def finish(*, agent: str, fire: str, command: Runner, podman: str, container: st
         except Refused as refused:
             _outcome(fd, fire, {"outcome": "failed", "reason": refused.code})
             raise
-        _outcome(fd, fire, {"outcome": "opened", "pull": done.get("pull"), "url": done.get("url")})
+        _outcome(fd, fire, {"outcome": "opened", "pull": done.get("pull"), "url": done.get("url"),
+                            "item": done.get("item"), "track": done.get("track")})
         return done
     finally:
         os.close(fd)
