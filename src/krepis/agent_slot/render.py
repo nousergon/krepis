@@ -267,7 +267,7 @@ StandardError=journal
         units += state_backup_units(agent.state_backup, agent=name, python=python, config=config,
                                     failure_page=failure_page, registry=registry, limits=limits)
     if agent.wiki is not None:
-        units += wiki_units(agent.wiki.hour_utc, agent=name, python=python, config=config, path=path,
+        units += wiki_units(agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)
     if agent.inputs is not None:
         units += input_units(agent.inputs, agent=name, python=python, config=config, failure_page=failure_page,
@@ -348,10 +348,10 @@ WantedBy=timers.target
     return [(f"agent-lead-{agent}@.service", service), (lead.check_timer(agent), timer)]
 
 
-def wiki_units(hour_utc: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
+def wiki_units(*, agent: str, python: str, config: str, path: str, failure_page: str,
                registry: str, limits: Memory) -> list[tuple[str, str]]:
-    """`agent-wiki-<agent>.service` once a night (`krepis.agent_slot.wiki`): three containers of its own, the deploy key
-    only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
+    """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports hourly, consolidation in `wiki.hour_utc`,
+    in containers of its own, the deploy key only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
     base = wiki.unit(agent)
     service = f"""[Unit]
 Description=Agent {agent}: wiki consolidation
@@ -372,11 +372,11 @@ StandardOutput=journal
 StandardError=journal
 """
     timer = f"""[Unit]
-Description=Consolidate agent {agent}'s wiki notes nightly
+Description=Publish agent {agent}'s reports hourly and consolidate its wiki notes nightly
 X-DeadManStaleness={duration(2 * 24 * 3600)}
 
 [Timer]
-OnCalendar=*-*-* {hour_utc:02d}:23:00 UTC
+OnCalendar=*-*-* *:23:00 UTC
 Persistent=true
 AccuracySec=1min
 Unit={base}.service

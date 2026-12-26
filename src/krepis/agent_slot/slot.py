@@ -191,7 +191,8 @@ def pin_role(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
                           for name, row in jobs.items()}
     config = pin_leads(config, (role_dir / ctx.LEAD_BRIEF).is_file() and pinned(ctx.LEAD_BRIEF) or None)
     staged = (role_dir / ctx.WIKI_PROMPT).is_file() and (role_dir / ctx.WIKI_SCAN_RULES).is_file()
-    return pin_wiki(config, (pinned(ctx.WIKI_PROMPT), pinned(ctx.WIKI_SCAN_RULES)[0]) if staged else None)
+    config = pin_wiki(config, (pinned(ctx.WIKI_PROMPT), pinned(ctx.WIKI_SCAN_RULES)[0]) if staged else None)
+    return pin_reports(config, pinned(ctx.REPORT_RULES) if (role_dir / ctx.REPORT_RULES).is_file() else None)
 
 
 #: The wiki working copy and the notes inbox, under the state directory (`krepis.agent_slot.wiki` mounts only that).
@@ -216,6 +217,25 @@ def pin_wiki(config: dict[str, object], files: tuple[tuple[str, str], str] | Non
     return {**config, "wiki": {**wiki, "repo_path": f"{state}/{WIKI_REPO}", "inbox_path": f"{state}/{WIKI_INBOX}",
                                "prompt_path": prompt_path, "prompt_sha256": prompt_sha256,
                                "secret_scan_config": rules}}
+
+
+#: Saved reports wait here, under the state directory, until the wiki job publishes them.
+REPORTS_OUTBOX = "reports-outbox"
+
+
+def pin_reports(config: dict[str, object], rules: tuple[str, str] | None) -> dict[str, object]:
+    """Reports (`reports`) get the staged rules by path and hash and their outbox under the state directory, which the
+    wiki job mounts: the committed config names none of them. It keeps the link base and word limit."""
+    if "reports" not in config:
+        if rules is not None:
+            raise ValueError("agent.yaml live.reports needs config reports")
+        return config
+    reports = ctx.mapping(config["reports"], "config reports")
+    if rules is None or {"rules_path", "rules_sha256", "outbox_path"} & set(reports):
+        raise ValueError("config reports takes its rules from agent.yaml live.reports, and its outbox from state_path")
+    state = Path(str(config["state_path"])).parent
+    return {**config, "reports": {**reports, "rules_path": rules[0], "rules_sha256": rules[1],
+                                  "outbox_path": f"{state}/{REPORTS_OUTBOX}"}}
 
 
 def pin_leads(config: dict[str, object], brief: tuple[str, str] | None) -> dict[str, object]:

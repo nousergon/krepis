@@ -107,7 +107,7 @@ class LeadSettings(StrictModel):
 
 
 class WikiSettings(StrictModel):
-    """Nightly consolidation of the agent's wiki notes (`krepis.agent_slot.wiki`), in containers of its own: the deploy
+    """Hourly report publishing and nightly consolidation of the agent's wiki notes (`krepis.agent_slot.wiki`), in containers of its own: the deploy
     key goes only to the git steps, never to the step that calls the model."""
 
     #: The wiki's SSH remote, whose main branch takes this deploy key's direct pushes.
@@ -122,7 +122,7 @@ class WikiSettings(StrictModel):
         pattern=r"^[a-z0-9.-]+ (?:ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/=]+$")]], Field(min_length=1)]
     #: Credential file name -> SSM parameter for the consolidation step only, as `live.secrets` (the router key).
     secrets: dict[str, str] = Field(default_factory=dict[str, str])
-    #: The UTC hour the night's run starts.
+    #: The UTC hour whose run also consolidates the notes.
     hour_utc: Annotated[int, Field(strict=True, ge=0, le=23)] = 9
     #: Notes waiting longer than this turn the record to attention.
     stale_after_s: Annotated[int, Field(strict=True, ge=3600)] = 36 * 3600
