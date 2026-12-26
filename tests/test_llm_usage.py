@@ -563,14 +563,14 @@ def test_the_check_says_what_the_table_says_whichever_run_died(
     day, dying = 0, dies_at
     if dies_at != "the start":
         with suppress(SystemExit):
-            assert cli.main(["daily", "--config", str(path)]) == 2
+            assert cli.main(["daily", "--config", str(path)]) == (2 if dies_at else 0)
     dying = None
     stored = dies_at in ("the export", "the check record", None)
     records.clear()
     for day in range(next_run, 9):
         code = cli.main(["daily", "--config", str(path)])
         failing = day < 3 or (day == next_run and not stored)
-        assert (code, records.pop()) == (2 if failing else 0, (failing, True))
+        assert (code, records.pop()) == (0, (failing, True))  # the record is red, and the job did its work
 
 
 def test_calls_that_arrive_late_heal_a_partial_day_and_its_check(connection, settings):

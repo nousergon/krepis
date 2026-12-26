@@ -445,7 +445,7 @@ def publish(settings: RouterProbeSettings, io: HostIO, *, api: Callable[..., mp.
     account.deliver(TABLE, lambda: write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows))
     code = account.finish(io, check_id=mp.CHECK_ID, label=LABEL, extra={
         "results": published, "registry_revision": revision, "krepis_version": _version()})
-    if code != 2:  # everything owed was measured and delivered
+    if account.complete:
         atomic_text(last, Published(id=cycle.id, code=code).model_dump_json())
     return code
 
