@@ -1434,7 +1434,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
         mounts.write_text("".join(line + "\n" for line in mounts.read_text().splitlines()
                                   if line.split()[1] != str(directory)))
 
-    def command_for(exit_code):
+    def command_for(exit_code, stdout='{"outcome": "refused", "reason": "busy"}\n'):
         calls, seen = [], []
 
         def command(argv, *, timeout):
@@ -1444,7 +1444,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
             if argv[1] == "rm":
                 return subprocess.CompletedProcess(argv, 0, "", "")
             seen.append((credentials / AGENT / op_dir[0] / "ROUTINE_TOKEN").read_text())
-            return subprocess.CompletedProcess(argv, exit_code, '{"outcome": "refused", "reason": "busy"}\n', "")
+            return subprocess.CompletedProcess(argv, exit_code, stdout, "")
         return calls, seen, command
 
     op_dir = ["fire-42"]
@@ -1477,6 +1477,16 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     status, line = run(command, op="check")
     assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"outcome": "refused", "reason": "busy"})
     assert calls[-2][-3:] == ["check", "--config", deployment.config_target] and not (credentials / AGENT / "check").exists()
+
+    # A check that exits 0 publishes the tracks with open items and no lead; one without that line is unread, not idle.
+    tracks = {"event": "lead_tracks", "idle": 1, "tracks": [{"track": "acme/widgets#7", "live": True, "open_items": 2},
+                                                            {"track": "acme/widgets#8", "live": False, "open_items": 3},
+                                                            {"track": "acme/widgets#9", "live": False, "open_items": 0}]}
+    published.clear()
+    status, line = run(command_for(0, json.dumps(tracks) + "\n")[2], op="check")
+    assert (status, line["tracks_idle"], published) == (0, ["acme/widgets#8"], [{"status": "ok"}])
+    status, line = run(command_for(0)[2], op="check")
+    assert (status, line["reason"]) == (1, "lead_tracks_unread")
 
     with pytest.raises(ValueError, match="refused"):
         run(command_for(0)[2], op="fire-1;rm")
@@ -1673,3 +1683,18 @@ def test_shared_manifest_defaults_reach_the_slot_and_change_the_release_id(candi
     ids = [context.stage(repo, sha, AGENT, tmp_path / str(n), used, role=ROLE, digest=DIGEST)["agent_inputs_sha256"]
            for n, used in enumerate((settings.layout, layout, context.Layout("images", {"slot": {"proc_unmask": []}})))]
     assert len(set(ids)) == 3
+
+
+@pytest.mark.parametrize(("stdout", "idle"), [
+    ('{"event": "lead_tracks", "tracks": []}', []),
+    ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": null}]}', None),
+    ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": 0, "open_items": 1}]}', None),
+    ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": -1}]}', None),
+    ('{"event": "lead_ended"}', None),
+    ("not json", None),
+])
+def test_a_lead_check_without_a_whole_tracks_line_reads_as_unknown_not_idle(stdout: str, idle: list[str] | None) -> None:
+    """Missing data is unknown: a malformed or absent count never reads as a track with nothing to do."""
+    from krepis.agent_slot import lead
+
+    assert lead.idle_tracks(stdout + "\n") == idle
