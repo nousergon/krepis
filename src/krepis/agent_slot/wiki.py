@@ -187,9 +187,10 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
     live_volumes = [f"--volume={source}:{destination}:{'rw' if writable else 'ro'}"
                     for destination, (source, writable) in sorted(mounts_seen.items())
                     if destination != secret_files.MOUNT]
-    key_repo = PurePosixPath(wiki.key_repo)
-    if any(key_repo == PurePosixPath(source) or PurePosixPath(source) in key_repo.parents
-           or key_repo in PurePosixPath(source).parents for source, _ in mounts_seen.values()):
+    # Compared after resolving `..` and symlinks on the host, so no detour can place the key inside a live mount.
+    key_repo = Path(wiki.key_repo).resolve()
+    if any(key_repo == resolved or resolved in key_repo.parents or key_repo in resolved.parents
+           for resolved in (Path(source).resolve() for source, _ in mounts_seen.values())):
         return failed("wiki_key_repo_refused")
     try:
         config = cast(object, json.loads(Path(sources[deployment.config_target]).read_text(encoding="utf-8")))
@@ -266,8 +267,13 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         return failed("wiki_mirror_diverged")
     if pushed.returncode != 0:
         return failed("wiki_push_failed", exit_code=pushed.returncode)
-    pending = finished.get("oldest_pending_seconds") if finished is not None else None
-    age = pending if type(pending) is int else 0
+    # Agens reports null when no note waits. A missing line or field is unknown, never healthy.
+    if finished is None or "oldest_pending_seconds" not in finished:
+        return failed("wiki_result_unread")
+    pending = finished["oldest_pending_seconds"]
+    if pending is not None and type(pending) is not int:
+        return failed("wiki_result_unread")
+    age = pending or 0
     status = "attention" if age > wiki.stale_after_s else "ok"
     from .publish_agens_health import publish_envelope
 
@@ -283,7 +289,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         # The record says attention; the exit status makes the stop hook page, since a backlog waits for a person.
         return failed("wiki_notes_stale", oldest_pending_seconds=age)
     return 0, {**event, "outcome": "ok", "status": status, "oldest_pending_seconds": age,
-               "commits": finished.get("commits") if finished is not None else None}
+               "commits": finished.get("commits")}
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:

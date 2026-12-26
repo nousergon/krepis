@@ -49,6 +49,7 @@ def runner(config, mounts, codes=None, finished=None):
     calls, seen = [], {}
     line = {"event": "wiki_consolidate_finished", "status": "merged", "commits": 1, "pending_notes": 0,
             "oldest_pending_seconds": 0, **(finished or {})}
+    line = {key: value for key, value in line.items() if value is not ...}  # ... drops a field
 
     def command(argv, *, timeout):
         calls.append(argv)
@@ -206,3 +207,20 @@ def test_the_scripts_carry_a_night_s_commit_to_the_remote_and_never_run_the_mirr
     git("-C", str(seed), *who, "commit", "-q", "--amend", "-m", "rewritten")
     git("-C", str(seed), "push", "-qf", "origin", "main")
     assert sh(wiki.SYNC, str(key), str(remote)) == wiki.DIVERGED
+
+
+@pytest.mark.parametrize("finished", [{"oldest_pending_seconds": "soon"}, {"oldest_pending_seconds": ...}])
+def test_an_unreadable_consolidation_result_fails_instead_of_reading_as_healthy(setup, finished):
+    _, _, config, mounts = setup
+    _, _, command = runner(config, mounts, finished=finished)
+    status, line, published = go(setup, command)
+    assert (status, line["reason"], published) == (1, "wiki_result_unread", [])
+
+
+def test_a_key_repository_reached_through_a_symlink_into_a_live_mount_is_refused(setup, tmp_path):
+    settings, deployment, config, mounts = setup
+    os.symlink("/srv/state", tmp_path / "detour")
+    inside = deployment.model_copy(update={"wiki": WIKI.model_copy(update={"key_repo": str(tmp_path / "detour/key")})})
+    calls, _, command = runner(config, mounts)
+    status, line, _ = go((settings, inside, config, mounts), command)
+    assert (status, line["reason"], runs(calls)) == (1, "wiki_key_repo_refused", [])
