@@ -1484,6 +1484,13 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     # Agens reads a credential only through NAME_FILE: without it every env-named lead credential is missing.
     assert [part for part in argv if part.startswith("--env=")] == [f"--env=ROUTINE_TOKEN_FILE={lead.LEAD_MOUNT}/ROUTINE_TOKEN"]
 
+    # A check ends with its lead_tracks summary, so the cause of a failed check is in its warnings, kept as codes.
+    silent = '{"level": 40, "event": "lead_silent", "fire": "f1", "track": "example/queue#12", "msg": "text"}\n'
+    calls, seen, command = command_for(3, silent + '{"level": 30, "event": "lead_tracks", "tracks": []}\n')
+    status, line = run(command, op="check")
+    assert (status, line["reason"], line["agens"]["event"]) == (1, "lead_failed", "lead_tracks")
+    assert line["agens_warnings"] == [{"event": "lead_silent", "track": "example/queue#12", "fire": "f1"}]
+
     # A check whose own read failed still dispatches the starts Agens wrote before that read.
     (host_state / "lead-runs").mkdir(parents=True)
     (host_state / "lead-runs" / "start-0123456789abcdef.json").write_text("{}")
@@ -1494,6 +1501,13 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert ["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-0123456789abcdef.service"] in calls
     ran = [argv for argv in calls if argv[:2] == ["podman", "run"]]
     assert ran[-1][-3:] == ["check", "--config", deployment.config_target] and not (credentials / AGENT / "check").exists()
+
+    # A failed dispatch keeps the check's own exit and Agens's warnings on the line, so neither failure hides the other.
+    (host_state / "lead-runs" / "start-not-a-fire.json").write_text("{}")
+    status, line = run(command_for(3, silent)[2], op="check")
+    assert (status, line["reason"], line["exit_code"]) == (1, "run_dispatch_failed", 3)
+    assert line["agens_warnings"] == [{"event": "lead_silent", "track": "example/queue#12", "fire": "f1"}]
+    (host_state / "lead-runs" / "start-not-a-fire.json").unlink()
 
     # A check that exits 0 publishes the tracks with open items and no lead; one without that line is unread, not idle.
     tracks = {"event": "lead_tracks", "idle": 1, "tracks": [{"track": "acme/widgets#7", "live": True, "open_items": 2},
