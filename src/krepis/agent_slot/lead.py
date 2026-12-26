@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, cast
 from krepis.safe_arguments import ArgumentParser
 
 from . import lead_run, network, secret_files
-from .job import agens_line
+from .job import agens_line, agens_warnings
 
 if TYPE_CHECKING:
     from . import slot
@@ -191,7 +191,8 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         if unstarted:
             return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200], runs_started=started)
     if result.returncode != 0:
-        return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout), **fields)
+        return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
+                      agens_warnings=agens_warnings(result.stdout), **fields)
     if args[0] == "check":
         idle = idle_tracks(result.stdout)
         if idle is None:

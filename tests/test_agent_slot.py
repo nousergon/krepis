@@ -1484,6 +1484,13 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     # Agens reads a credential only through NAME_FILE: without it every env-named lead credential is missing.
     assert [part for part in argv if part.startswith("--env=")] == [f"--env=ROUTINE_TOKEN_FILE={lead.LEAD_MOUNT}/ROUTINE_TOKEN"]
 
+    # A check ends with its lead_tracks summary, so the cause of a failed check is in its warnings, kept as codes.
+    silent = '{"level": 40, "event": "lead_silent", "fire": "f1", "track": "example/queue#12", "msg": "text"}\n'
+    calls, seen, command = command_for(3, silent + '{"level": 30, "event": "lead_tracks", "tracks": []}\n')
+    status, line = run(command, op="check")
+    assert (status, line["reason"], line["agens"]["event"]) == (1, "lead_failed", "lead_tracks")
+    assert line["agens_warnings"] == [{"event": "lead_silent", "track": "example/queue#12", "fire": "f1"}]
+
     # A check whose own read failed still dispatches the starts Agens wrote before that read.
     (host_state / "lead-runs").mkdir(parents=True)
     (host_state / "lead-runs" / "start-0123456789abcdef.json").write_text("{}")
