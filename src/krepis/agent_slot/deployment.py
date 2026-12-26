@@ -20,6 +20,7 @@ from krepis.unit_memory import Memory
 
 from .context import Layout, mapping, text, with_defaults
 from .lead import check_timer as lead_timer
+from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, deployment_document
 
@@ -76,6 +77,8 @@ class Deployment(StrictModel):
         for name, agent in self.live.items():
             if (agent.leads is not None) != (lead_timer(name) in enabled):
                 raise ValueError(f"live.{name}.leads and {lead_timer(name)} in deploy.enable must be set together")
+            if (agent.wiki is not None) != (f"{wiki_unit(name)}.timer" in enabled):
+                raise ValueError(f"live.{name}.wiki and {wiki_unit(name)}.timer in deploy.enable must be set together")
         return self
 
     @classmethod

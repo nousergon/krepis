@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import job, lead, lead_run, network
+from . import job, lead, lead_run, network, wiki
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -266,6 +266,9 @@ StandardError=journal
     if agent.state_backup is not None:
         units += state_backup_units(agent.state_backup, agent=name, python=python, config=config,
                                     failure_page=failure_page, registry=registry, limits=limits)
+    if agent.wiki is not None:
+        units += wiki_units(agent.wiki.hour_utc, agent=name, python=python, config=config, path=path,
+                            failure_page=failure_page, registry=registry, limits=limits)
     if agent.inputs is not None:
         units += input_units(agent.inputs, agent=name, python=python, config=config, failure_page=failure_page,
                              registry=registry, limits=limits)
@@ -343,6 +346,45 @@ Unit=agent-lead-{agent}@check.service
 WantedBy=timers.target
 """
     return [(f"agent-lead-{agent}@.service", service), (lead.check_timer(agent), timer)]
+
+
+def wiki_units(hour_utc: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
+               registry: str, limits: Memory) -> list[tuple[str, str]]:
+    """`agent-wiki-<agent>.service` once a night (`krepis.agent_slot.wiki`): three containers of its own, the deploy key
+    only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
+    base = wiki.unit(agent)
+    service = f"""[Unit]
+Description=Agent {agent}: wiki consolidation
+Wants=network-online.target
+After=network-online.target {network.GUARD_UNIT}
+BindsTo={network.GUARD_UNIT}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.wiki {config} --agent {agent}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{python} -m krepis.agent_slot.wiki {config} --agent {agent} --cleanup
+ExecStopPost=-{failure_page} wiki {config} --agent {agent}
+TimeoutStartSec={wiki.UNIT_LIMIT_S}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description=Consolidate agent {agent}'s wiki notes nightly
+X-DeadManStaleness={duration(2 * 24 * 3600)}
+
+[Timer]
+OnCalendar=*-*-* {hour_utc:02d}:23:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit={base}.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return [(f"{base}.service", service), (f"{base}.timer", timer)]
 
 
 #: The daily backup's fixed off-peak start, after the overnight batch and before the US day.
