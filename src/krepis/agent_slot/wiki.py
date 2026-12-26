@@ -1,6 +1,9 @@
-"""Consolidate an agent's wiki notes once a night (live `wiki`), with the push key never beside the model.
+"""Publish an agent's saved reports every hour and consolidate its wiki notes once a night (live `wiki`), with the
+push key never beside the model.
 
-The rendered `agent-wiki-<agent>.service` runs this on its timer. Agens's `wiki consolidate` calls the model, then
+The rendered `agent-wiki-<agent>.service` runs this on its hourly timer. Consolidation runs only in the hour
+`wiki.hour_utc`; the other hours publish reports, and an hour with neither (no `reports` in the Agens config) starts
+no container. Agens's `wiki consolidate` calls the model, then
 scans, commits and pushes. Two bare repositories stand between it and the wiki's remote:
 
 * the **key repository**, `<wiki.key_repo>/wiki.git` on the host, outside every folder the live container mounts.
@@ -9,7 +12,7 @@ scans, commits and pushes. Two bare repositories stand between it and the wiki's
   The key steps never run git in it: they only fetch from it, and git's local fetch runs no hook of the source
   repository and ignores its `uploadpack.packObjectsHook` (protected configuration).
 
-One run makes three short-lived containers from the live image, in order:
+One run makes up to four short-lived containers from the live image, in order:
 
 1. `sync` (git only, deploy key, key repository only): on the first run, or after a clone that never finished, it
    clones the key repository into a temporary folder and renames it into place. Every run fetches the remote's main
@@ -18,6 +21,8 @@ One run makes three short-lived containers from the live image, in order:
 2. `consolidate` (only `wiki.secrets`, the router key; every live mount but the live credentials, plus the key
    repository read-only): brings the mirror up to the key repository the same way, clones the working copy if
    it is missing or broken, then runs `agens wiki consolidate`, which pushes to the mirror.
+   `publish` runs before it when the Agens config has `reports`, with no credentials at all: the same mounts and the
+   same mirror step, then `agens wiki publish-reports`, which commits only reports/<author>/ and pushes to the mirror.
 3. `push` (git only, deploy key; key repository read-write, mirror read-only): fast-forwards the key repository to
    the mirror, then pushes its main to the remote with hooks off. It runs whenever step 1 succeeded, so a commit
    that a failed push left behind goes out the next night.
@@ -57,11 +62,11 @@ if TYPE_CHECKING:
 MIRROR = "wiki.git"
 #: The deploy key and known hosts file names on the step's ramfs.
 KEY, KNOWN_HOSTS = "WIKI_DEPLOY_KEY", "KNOWN_HOSTS"
-STEPS = ("sync", "consolidate", "push")
+STEPS = ("sync", "publish", "consolidate", "push")
 #: A git step talks to one remote; consolidation makes one model call per inbox.
 GIT_TIMEOUT_S = 5 * 60
 CONSOLIDATE_TIMEOUT_S = 30 * 60
-UNIT_LIMIT_S = 2 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
+UNIT_LIMIT_S = 3 * GIT_TIMEOUT_S + CONSOLIDATE_TIMEOUT_S + 4 * 60
 
 # Each script takes its paths and remote as positional arguments, never spliced into the text. `fresh` makes a
 # repository that is missing, or not one with a main branch (a clone that never finished), anew in a temporary folder
@@ -119,6 +124,11 @@ def label(agent: str) -> str:
     return f"Agent {agent}: wiki consolidation"
 
 
+def publish_reports(config: dict[str, object]) -> bool:
+    """Whether the Agens config saves reports, which the job then publishes every hour."""
+    return isinstance(config.get("reports"), dict)
+
+
 def credential_dir(agent: str, step: str) -> Path:
     if step not in STEPS:
         raise ValueError("wiki step refused")
@@ -167,7 +177,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         resolve: Callable[[str], str], mount: Callable[[Path], None], release: Callable[[Path], None],
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime, mounts: str = "/proc/self/mounts",
         identity: Callable[[str], tuple[int, int]] | None = None) -> tuple[int, dict[str, object]]:
-    """One night's run: its exit status and the structured line `main` prints."""
+    """One hour's run: its exit status and the structured line `main` prints."""
     wiki = deployment.wiki
     event: dict[str, object] = {"event": "agent_wiki", "agent": agent, "check_id": check_id(agent)}
 
@@ -193,12 +203,16 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
            for resolved in (Path(source).resolve() for source, _ in mounts_seen.values())):
         return failed("wiki_key_repo_refused")
     try:
-        config = cast(object, json.loads(Path(sources[deployment.config_target]).read_text(encoding="utf-8")))
-        repo_path, _ = wiki_paths(cast(dict[str, object], config) if isinstance(config, dict) else {}, state_dir)
+        loaded = cast(object, json.loads(Path(sources[deployment.config_target]).read_text(encoding="utf-8")))
+        config = cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
+        repo_path, _ = wiki_paths(config, state_dir)
     except Refused as refused:
         return failed(refused.code, **refused.detail)
     except (OSError, ValueError):
         return failed("wiki_not_configured")
+    consolidating, publishing = now.hour == wiki.hour_utc, publish_reports(config)
+    if not consolidating and not publishing:
+        return 0, {**event, "outcome": "skipped"}
     uid, gid = (identity or lead.account)(deployment.account)
     mirror = f"{state_dir}/{MIRROR}"
     try:
@@ -252,21 +266,35 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
             return failed("wiki_mirror_diverged")
         if synced.returncode != 0:
             return failed("wiki_sync_failed", exit_code=synced.returncode)
+        published = step("publish", {}, [*shell, MERGE, "publish", KEY_REPO_MOUNT, mirror, repo_path, *entrypoint,
+                                          "wiki", "publish-reports", "--config", deployment.config_target,
+                                          "--run-id", run_id],
+                         GIT_TIMEOUT_S, [*live_volumes, key_ro], {"HOME": "/tmp"}) if publishing else None
         merged = step("consolidate", wiki.secrets,
                       [*shell, MERGE, "consolidate", KEY_REPO_MOUNT, mirror, repo_path, *entrypoint, "wiki",
                        "consolidate", "--config", deployment.config_target, "--run-id", run_id],
-                      CONSOLIDATE_TIMEOUT_S, [*live_volumes, key_ro], {"HOME": "/tmp"})
+                      CONSOLIDATE_TIMEOUT_S, [*live_volumes, key_ro], {"HOME": "/tmp"}) if consolidating else None
         pushed = step("push", key, [*shell, PUSH, "push", KEY_REPO_MOUNT, mirror, wiki.remote], GIT_TIMEOUT_S,
                       [key_rw, mirror_ro], git_env, hosts)
     except Refused as refused:
         return failed(refused.code, **refused.detail)
-    finished = agens_line(merged.stdout)
-    if merged.returncode != 0:
+    # A failed publish leaves its reports in the outbox for the next hour; consolidation and the push still ran.
+    reported = agens_line(published.stdout) if published is not None else None
+    if published is not None and published.returncode != 0:
+        return failed("wiki_publish_failed", exit_code=published.returncode, agens=reported)
+    finished = agens_line(merged.stdout) if merged is not None else None
+    if merged is not None and merged.returncode != 0:
         return failed("wiki_consolidate_failed", exit_code=merged.returncode, agens=finished)
     if pushed.returncode == DIVERGED:
         return failed("wiki_mirror_diverged")
     if pushed.returncode != 0:
         return failed("wiki_push_failed", exit_code=pushed.returncode)
+    published_count = reported.get("published") if reported is not None else None
+    if merged is None:
+        # The nightly record covers the job; an hourly run that fails pages through the unit's stop hook.
+        if type(published_count) is not int:
+            return failed("wiki_result_unread")
+        return 0, {**event, "outcome": "ok", "mode": "reports", "published": published_count}
     # Agens reports null when no note waits. A missing line or field is unknown, never healthy.
     if finished is None or "oldest_pending_seconds" not in finished:
         return failed("wiki_result_unread")
@@ -289,7 +317,7 @@ def run(*, settings: Settings, agent: str, deployment: LiveSettings, command: Ru
         # The record says attention; the exit status makes the stop hook page, since a backlog waits for a person.
         return failed("wiki_notes_stale", oldest_pending_seconds=age)
     return 0, {**event, "outcome": "ok", "status": status, "oldest_pending_seconds": age,
-               "commits": finished.get("commits")}
+               "commits": finished.get("commits"), "published": published_count}
 
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -> int:

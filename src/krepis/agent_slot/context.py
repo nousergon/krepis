@@ -141,10 +141,19 @@ def manifest_document(repo: Path, commit: str, agent: str, layout: Layout) -> tu
     return raw, with_defaults(layout.manifest_defaults, doc, agent)
 
 
-def policies_path(doc: dict[str, object]) -> str | None:
-    """agent.yaml `image.policies`: the policies file, in the same commit, mounted beside the role."""
+def policies_paths(doc: dict[str, object]) -> list[str]:
+    """agent.yaml `image.policies`: one policies file, or a list of them, in the same commit. They are staged as one
+    file, in order, mounted beside the role, so each shared rule keeps one committed home."""
     image = mapping(doc.get("image") or {}, "image")
-    return text(image, "policies", "image") if "policies" in image else None
+    if "policies" not in image:
+        return []
+    raw = image["policies"]
+    if isinstance(raw, str):
+        return [text(image, "policies", "image")]
+    paths = cast(list[object], raw) if isinstance(raw, list) else []
+    if not paths or not all(isinstance(path, str) and path.strip() for path in paths) or len(set(map(str, paths))) != len(paths):
+        raise ValueError("image.policies must be a path or a list of distinct paths")
+    return [str(path) for path in paths]
 
 
 def live_jobs(doc: dict[str, object]) -> dict[str, tuple[str, str]]:
@@ -190,6 +199,21 @@ def wiki_files(doc: dict[str, object]) -> dict[str, str]:
     return {WIKI_PROMPT: text(row, "prompt", "live.wiki"), WIKI_SCAN_RULES: text(row, "scan_rules", "live.wiki")}
 
 
+#: The staged name of the report rules the model reads when it starts a report (agent.yaml `live.reports`).
+REPORT_RULES = "report-rules.md"
+
+
+def report_rules(doc: dict[str, object]) -> str | None:
+    """agent.yaml `live.reports`: the report rules, a path in the same commit, pinned like a job prompt."""
+    live = mapping(doc.get("live") or {}, "live")
+    if "reports" not in live:
+        return None
+    row = mapping(live["reports"], "live.reports")
+    if set(row) != {"rules"}:
+        raise ValueError("live.reports needs exactly rules")
+    return text(row, "rules", "live.reports")
+
+
 def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes) -> dict[str, bytes]:
     """The bench and live inputs besides the image: the manifest, the committed runtime config and
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
@@ -203,9 +227,9 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     if not role.strip():
         raise ValueError("the role brief is empty")
     own["role/CONTEXT.md"] = role
-    policies = policies_path(doc)
+    policies = policies_paths(doc)
     if policies:
-        own["role/pinned-policies.md"] = show(repo, commit, policies)
+        own["role/pinned-policies.md"] = b"\n".join(show(repo, commit, path) for path in policies)
     for name, (prompt, _) in live_jobs(doc).items():
         own[f"role/jobs/{name}.md"] = show(repo, commit, prompt)
     brief = lead_brief(doc)
@@ -213,6 +237,9 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
         own[f"role/{LEAD_BRIEF}"] = show(repo, commit, brief)
     for staged, path in wiki_files(doc).items():
         own[f"role/{staged}"] = show(repo, commit, path)
+    rules = report_rules(doc)
+    if rules:
+        own[f"role/{REPORT_RULES}"] = show(repo, commit, rules)
     return own
 
 

@@ -742,6 +742,16 @@ def test_packaged_context_mounts_the_policies_file_from_the_same_commit(candidat
     before = context.stage(repo, git(repo, "rev-parse", "HEAD~1"), AGENT, tmp_path / "old", settings.layout,
                            role=ROLE, digest=DIGEST)
     assert staged["agent_inputs_sha256"] != before["agent_inputs_sha256"]
+    # A list stages every file, in order, as the one policies file.
+    agent_yaml.write_text(agent_yaml.read_text().replace("policies: policies/core.md", "policies: [policies/core.md, policies/answers.md]"))
+    (repo / "policies/core.md").write_bytes(b"core v1")
+    (repo / "policies/answers.md").write_bytes(b"answers v1")
+    git(repo, "add", ".")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "two policies")
+    context.stage(repo, git(repo, "rev-parse", "HEAD"), AGENT, tmp_path / "two", settings.layout, role=ROLE, digest=DIGEST)
+    assert (tmp_path / "two/role/pinned-policies.md").read_bytes() == b"core v1\nanswers v1"
+    with pytest.raises(ValueError, match="distinct paths"):
+        context.policies_paths({"image": {"policies": ["a.md", "a.md"]}})
 
 
 def test_the_wiki_prompt_and_scan_rules_are_staged_from_the_same_commit(candidate, tmp_path, settings):

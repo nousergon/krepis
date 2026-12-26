@@ -283,3 +283,25 @@ def test_the_wiki_prompt_scan_rules_and_folders_are_pinned_by_the_host_never_nam
             slot.pin_role({**committed, "wiki": {"author": "gen", **named}}, role)
     with pytest.raises(ValueError, match="needs config wiki"):
         slot.pin_role({"state_path": "/s/state.db"}, role)
+
+
+def test_report_rules_and_outbox_are_pinned_by_the_host_never_named_in_the_committed_config(tmp_path):
+    """A committed outbox could drift from the state folder the wiki job mounts, and reports would never publish."""
+    from krepis.agent_slot import slot
+
+    role = tmp_path / "role"
+    (role / "jobs").mkdir(parents=True)
+    (role / "CONTEXT.md").write_text("brief")
+    committed = {"state_path": "/var/lib/agent/state.db", "reports": {"link_base": "https://example.com/reports"}}
+    with pytest.raises(ValueError, match="live.reports"):
+        slot.pin_role(committed, role)
+    (role / "report-rules.md").write_text("one or two pages")
+    reports = slot.pin_role(committed, role)["reports"]
+    assert reports == {"link_base": "https://example.com/reports", "rules_path": f"{slot.ROLE_DIR}/report-rules.md",
+                       "rules_sha256": reports["rules_sha256"], "outbox_path": "/var/lib/agent/reports-outbox"}
+    assert slot.slot_config(committed, role)["reports"]["outbox_path"] == f"{slot.SLOT_MOUNT}/state/reports-outbox"
+    for named in ({"rules_path": "/x"}, {"outbox_path": "/x"}):
+        with pytest.raises(ValueError, match="takes its rules"):
+            slot.pin_role({**committed, "reports": named}, role)
+    with pytest.raises(ValueError, match="needs config reports"):
+        slot.pin_role({"state_path": "/s/state.db"}, role)

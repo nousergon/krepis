@@ -61,11 +61,13 @@ def runner(config, mounts, codes=None, finished=None):
         directory = secret_files.LEAD_ROOT + f"/{AGENT}/wiki-{name}"
         seen[name] = sorted(os.listdir(directory))
         code = (codes or {}).get(name, 0)
-        return subprocess.CompletedProcess(argv, code, json.dumps(line) + "\n" if name == "consolidate" else "", "")
+        out = {"consolidate": json.dumps(line) + "\n",
+               "publish": json.dumps({"event": "reports_publish_finished", "published": 2}) + "\n"}.get(name, "")
+        return subprocess.CompletedProcess(argv, code, out, "")
     return calls, seen, command
 
 
-def go(setup, command):
+def go(setup, command, hour=9):
     settings, deployment, _, mounts = setup
     published = []
 
@@ -83,7 +85,7 @@ def go(setup, command):
     status, line = wiki.run(settings=settings, agent=AGENT, deployment=deployment, command=command,
                             resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=Store(),
                             build=lambda **kwargs: {"status": kwargs["status"]},
-                            now=datetime(2026, 12, 27, 9, 23, tzinfo=timezone.utc), mounts=str(mounts),
+                            now=datetime(2026, 12, 27, hour, 23, tzinfo=timezone.utc), mounts=str(mounts),
                             identity=lambda _: (os.getuid(), os.getgid()))
     return status, line, published
 
@@ -153,14 +155,34 @@ def test_a_working_copy_or_inbox_outside_the_state_folder_or_in_the_mirror_is_re
         wiki.wiki_paths({"wiki": paths}, "/var/lib/agent")
 
 
+def test_reports_publish_every_hour_with_no_credentials_and_an_hour_with_nothing_to_do_starts_no_container(setup):
+    """Reports linked in Slack must resolve within the hour; the publish step never holds the router or deploy key."""
+    _, _, config, mounts = setup
+    calls, _, command = runner(config, mounts)
+    assert go(setup, command, hour=10)[:2] == (0, {"event": "agent_wiki", "agent": AGENT,
+                                                   "check_id": wiki.check_id(AGENT), "outcome": "skipped"})
+    assert runs(calls) == []
+    config.write_text(json.dumps({"wiki": {"repo_path": "/var/lib/agent/wiki", "inbox_path": "/var/lib/agent/notes"},
+                                  "reports": {"outbox_path": "/var/lib/agent/reports-outbox"}}))
+    calls, seen, command = runner(config, mounts)
+    status, line, published = go(setup, command, hour=10)
+    assert (status, line["mode"], line["published"], published) == (0, "reports", 2, [])
+    assert seen == {"sync": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"], "publish": [], "push": ["KNOWN_HOSTS", "WIKI_DEPLOY_KEY"]}
+    assert runs(calls)[1][-6:-2] == ["wiki", "publish-reports", "--config", "/etc/agent/config.json"]
+    # In the consolidation hour both run, publish first; a failed publish still lets the push carry what is ready.
+    calls, seen, command = runner(config, mounts, codes={"publish": 1})
+    status, line, _ = go(setup, command)
+    assert (status, line["reason"], list(seen)) == (1, "wiki_publish_failed", ["sync", "publish", "consolidate", "push"])
+
+
 def test_the_night_s_unit_runs_on_its_timer_and_cleans_up_after_a_killed_run():
-    units = dict(render.wiki_units(9, agent=AGENT, python="/usr/bin/python3", config="--config /etc/x.yaml",
+    units = dict(render.wiki_units(agent=AGENT, python="/usr/bin/python3", config="--config /etc/x.yaml",
                                    path="PATH=/usr/bin", failure_page="/usr/bin/page", registry="/etc/r",
                                    limits=Memory(high="96M", max="128M")))
     service, timer = units[f"agent-wiki-{AGENT}.service"], units[f"agent-wiki-{AGENT}.timer"]
     assert f"-m krepis.agent_slot.wiki --config /etc/x.yaml --agent {AGENT} --cleanup" in service
     assert f"/usr/bin/page wiki --config /etc/x.yaml --agent {AGENT}" in service
-    assert f"TimeoutStartSec={wiki.UNIT_LIMIT_S}" in service and "OnCalendar=*-*-* 09:23:00 UTC" in timer
+    assert f"TimeoutStartSec={wiki.UNIT_LIMIT_S}" in service and "OnCalendar=*-*-* *:23:00 UTC" in timer
 
 
 def test_a_key_repository_inside_a_live_mount_is_refused(setup):
