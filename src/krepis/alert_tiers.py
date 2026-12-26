@@ -63,7 +63,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import Final, Mapping, Protocol, TypedDict, cast
+from typing import Final, Mapping, TypedDict, cast
 
 from krepis import s3_surface
 
@@ -177,26 +177,6 @@ class TierDecision:
     page_after_consecutive: int = 1
 
 
-class _StreamingBody(Protocol):
-    def read(self) -> bytes: ...
-
-
-class _GetObjectResponse(TypedDict):
-    Body: _StreamingBody
-
-
-class _S3Client(Protocol):
-    """The boto3 S3 client methods this module calls (boto3 ships no stubs)."""
-
-    def get_object(self, *, Bucket: str, Key: str) -> _GetObjectResponse: ...
-
-    def put_object(
-        self, *, Bucket: str, Key: str, Body: bytes, ContentType: str
-    ) -> object: ...
-
-    def delete_object(self, *, Bucket: str, Key: str) -> object: ...
-
-
 class _Override(TypedDict, total=False):
     """One ``episode_overrides`` item on a registry row."""
 
@@ -270,13 +250,12 @@ def _load_registry() -> _RegistryDoc | None:
             return None
     else:
         try:
-            import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+            import boto3
 
-            client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
-            body = client.get_object(
+            body = boto3.client("s3").get_object(
                 Bucket=REGISTRY_BUCKET, Key=REGISTRY_OBJECT,
             )["Body"].read()
-            raw = body.decode("utf-8")
+            raw = cast("bytes", body).decode("utf-8")
         except Exception as exc:
             logger.error(
                 "alert_tiers: could not read the delivery-tier registry at "
@@ -517,13 +496,12 @@ def consecutive_count(bucket: str, identity: str) -> int | None:
     unreadable; recording surface: the DEBUG line plus the resulting PAGE.
     """
     try:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        import boto3
 
-        client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
-        body = client.get_object(
+        body = boto3.client("s3").get_object(
             Bucket=bucket, Key=_streak_marker(identity),
         )["Body"].read()
-        return int(json.loads(body).get("consecutive", 0))
+        return int(json.loads(cast("bytes", body)).get("consecutive", 0))
     except Exception as exc:  # missing marker included: this is the first one
         logger.debug("alert_tiers: streak read for %r: %s", identity, exc)
         return 0 if _is_missing(exc) else None
@@ -540,10 +518,9 @@ def _is_missing(exc: Exception) -> bool:
 def record_open(bucket: str, identity: str, count: int) -> None:
     """Persist the new consecutive count after an OPEN emission."""
     try:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        import boto3
 
-        client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
-        client.put_object(
+        boto3.client("s3").put_object(
             Bucket=bucket, Key=_streak_marker(identity),
             Body=json.dumps({"consecutive": count, "at": time.time()}).encode(),
             ContentType="application/json",
@@ -557,10 +534,9 @@ def record_open(bucket: str, identity: str, count: int) -> None:
 def clear_streak(bucket: str, identity: str) -> None:
     """Reset the counter when the condition clears (`publish_clear`)."""
     try:
-        import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
+        import boto3
 
-        client = cast("_S3Client", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
-        client.delete_object(
+        boto3.client("s3").delete_object(
             Bucket=bucket, Key=_streak_marker(identity),
         )
     except Exception as exc:
