@@ -124,6 +124,9 @@ class WikiSettings(StrictModel):
     secrets: dict[str, str] = Field(default_factory=dict[str, str])
     #: The UTC hour whose run also consolidates the notes.
     hour_utc: Annotated[int, Field(strict=True, ge=0, le=23)] = 9
+    #: The minute past each hour the run starts. Agents that push to the same wiki take different minutes, so their
+    #: pushes never race.
+    minute: Annotated[int, Field(strict=True, ge=0, le=59)] = 23
     #: Notes waiting longer than this turn the record to attention.
     stale_after_s: Annotated[int, Field(strict=True, ge=3600)] = 36 * 3600
 
