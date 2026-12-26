@@ -1428,7 +1428,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     leads = LeadSettings(secrets={"ROUTINE_TOKEN": "/example/routine-token"})
     deployment = deployment.model_copy(update={"leads": leads})
     state_dir = str(Path(deployment.state).parent)
-    binds = json.dumps([{"Destination": state_dir, "Source": "/srv/state"},
+    host_state = tmp_path / "srv-state"
+    binds = json.dumps([{"Destination": state_dir, "Source": str(host_state)},
                         {"Destination": deployment.config_target, "Source": "/srv/config.json"},
                         {"Destination": secret_files.MOUNT, "Source": "/srv/live-credentials"}])
     published = []
@@ -1451,7 +1452,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
             calls.append(argv)
             if "inspect" in argv:
                 return subprocess.CompletedProcess(argv, 0, f'"sha256:abc"\t["node", "cli.js"]\t{binds}\n', "")
-            if argv[1] == "rm":
+            if argv[1] == "rm" or argv[0] == "systemctl":
                 return subprocess.CompletedProcess(argv, 0, "", "")
             seen.append((credentials / AGENT / op_dir[0] / "ROUTINE_TOKEN").read_text())
             return subprocess.CompletedProcess(argv, exit_code, stdout, "")
@@ -1477,16 +1478,22 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert argv[:5] == ["podman", "run", "--rm", f"--name=agent-lead-{AGENT}-fire-42", f"--timeout={lead.RUN_TIMEOUT_S}"]
     assert argv[argv.index("sha256:abc") + 1:] == ["lead", "fire", "--track", "42", "--config", deployment.config_target]
     volumes = [part for part in argv if part.startswith("--volume=")]
-    assert volumes == [f"--volume=/srv/state:{state_dir}:rw", f"--volume=/srv/config.json:{deployment.config_target}:ro",
+    assert volumes == [f"--volume={host_state}:{state_dir}:rw", f"--volume=/srv/config.json:{deployment.config_target}:ro",
                        f"--volume={credentials / AGENT / 'fire-42'}:{lead.LEAD_MOUNT}:ro"]
     assert '--entrypoint=["node", "cli.js"]' in argv and "--cap-drop=all" in argv
     # Agens reads a credential only through NAME_FILE: without it every env-named lead credential is missing.
     assert [part for part in argv if part.startswith("--env=")] == [f"--env=ROUTINE_TOKEN_FILE={lead.LEAD_MOUNT}/ROUTINE_TOKEN"]
 
+    # A check whose own read failed still dispatches the starts Agens wrote before that read.
+    (host_state / "lead-runs").mkdir(parents=True)
+    (host_state / "lead-runs" / "start-0123456789abcdef.json").write_text("{}")
     calls, seen, command = command_for(3)
     status, line = run(command, op="check")
     assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"outcome": "refused", "reason": "busy"})
-    assert calls[-2][-3:] == ["check", "--config", deployment.config_target] and not (credentials / AGENT / "check").exists()
+    assert line["runs_started"] == ["0123456789abcdef"]
+    assert ["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-0123456789abcdef.service"] in calls
+    ran = [argv for argv in calls if argv[:2] == ["podman", "run"]]
+    assert ran[-1][-3:] == ["check", "--config", deployment.config_target] and not (credentials / AGENT / "check").exists()
 
     # A check that exits 0 publishes the tracks with open items and no lead; one without that line is unread, not idle.
     tracks = {"event": "lead_tracks", "idle": 1, "tracks": [{"track": "acme/widgets#7", "live": True, "open_items": 2},

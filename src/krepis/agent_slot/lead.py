@@ -180,15 +180,19 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         return failed("credential_cleanup_failed", detail="; ".join(cleanup)[:200], timed_out=result is None)
     if result is None:
         return failed("lead_timeout")
-    if result.returncode != 0:
-        return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout))
     fields: dict[str, object] = {}
     findings: list[dict[str, str]] = []
+    started: list[str] = []
     if args[0] == "check":
+        # Agens writes a start file before any read that can fail, so starts are dispatched whatever the check's own
+        # exit: a failed read of a track never holds back an approved run.
         started, unstarted = lead_run.dispatch(runs, agent, command)
         fields = {"runs_started": started}
         if unstarted:
             return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200], runs_started=started)
+    if result.returncode != 0:
+        return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout), **fields)
+    if args[0] == "check":
         idle = idle_tracks(result.stdout)
         if idle is None:
             return failed("lead_tracks_unread", runs_started=started)
