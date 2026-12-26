@@ -1774,14 +1774,20 @@ def test_a_swap_deferred_for_a_running_lead_neither_pages_nor_reads_as_trouble(
 
 def test_lead_runs_unknown_to_systemd_never_count_as_idle(
         tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
-    def runtime(listed: str, code: int) -> live.BoxRuntime:
+    def runtime(listed: str, code: int, jobs: str = "") -> live.BoxRuntime:
         def run(argv: list[str], timeout: float = 60) -> subprocess.CompletedProcess[str]:
-            assert argv[1] == "list-units" and argv[-1] == f"agent-lead-{AGENT}@run-*.service"
-            return subprocess.CompletedProcess(argv, code, listed, "")
+            assert argv[1] in ("list-units", "list-jobs") and argv[-1] == f"agent-lead-{AGENT}@run-*.service"
+            if argv[1] == "list-units":
+                assert "--state=activating,active,deactivating" in argv
+            return subprocess.CompletedProcess(argv, code, listed if argv[1] == "list-units" else jobs, "")
         return live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run)
 
     line = f"agent-lead-{AGENT}@run-f1.service loaded active running lead run\n"
-    assert runtime(line * 2, 0).leads_running() == 2
+    other = f"agent-lead-{AGENT}@run-f2.service loaded activating start lead run\n"
+    assert runtime(line + other, 0).leads_running() == 2
     assert runtime("", 0).leads_running() == 0
+    # A run started with --no-block is a queued start job before it is activating: it counts, once.
+    queued = f"7 agent-lead-{AGENT}@run-f3.service start waiting\n8 agent-lead-{AGENT}@run-f1.service start running\n"
+    assert runtime(line, 0, queued).leads_running() == 2
     with pytest.raises(swap.Refused):
         runtime("", 1).leads_running()

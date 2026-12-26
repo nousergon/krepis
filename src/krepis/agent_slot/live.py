@@ -399,9 +399,17 @@ class BoxRuntime:
     def leads_running(self) -> int:
         """This agent's lead run units that are starting, running or stopping: each runs inside the live container.
         Refused when systemd cannot list them, so an unknown never counts as idle."""
-        listed = _checked(self.run, ["systemctl", "list-units", "--all", "--plain", "--no-legend",
-                                     "--state=activating,active,deactivating", lead_run.unit(self.agent, "*")])
-        return sum(1 for line in listed.splitlines() if line.strip())
+        pattern = lead_run.unit(self.agent, "*")
+        try:
+            listed = _checked(self.run, ["systemctl", "list-units", "--all", "--plain", "--no-legend",
+                                         "--state=activating,active,deactivating", pattern])
+            # A run the dispatcher just started with --no-block can still be a queued start job, not yet activating.
+            queued = _checked(self.run, ["systemctl", "list-jobs", "--plain", "--no-legend", pattern])
+        except subprocess.TimeoutExpired:
+            raise swap.Refused("lead_units_unread") from None
+        units = {line.split()[0] for line in listed.splitlines() if line.strip()}
+        units |= {line.split()[1] for line in queued.splitlines() if len(line.split()) > 1}
+        return len(units)
 
     def ensure_running(self, pin: ImagePin) -> str | None:
         """The repair made to keep the live release running (a reason code), or None when its image

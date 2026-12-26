@@ -436,3 +436,32 @@ def test_back_to_back_leads_delay_a_release_by_one_wait_at_most(tmp_path: Path) 
     assert run(tmp_path, runtime, clock=clock)["outcome"] == "deferred"
     clock.now += 1
     assert run(tmp_path, runtime, clock=clock)["outcome"] == "kept" and runtime.starts == [NEW]
+
+
+def test_no_lead_run_can_be_dispatched_from_the_last_check_through_the_watch_and_any_rollback(tmp_path: Path) -> None:
+    """A run the dispatcher started between the swap's last lead check and its restart, or during its health watch, was
+    killed by the cutover or by the rollback."""
+    seed(tmp_path)
+    blocked: list[bool] = []
+
+    def dispatchable() -> bool:
+        with swap.leads_lock(tmp_path, shared=True) as held:
+            return held
+
+    class Watched(Runtime):
+        def activate(self, release: str | None) -> None:
+            blocked.append(not dispatchable())
+            super().activate(release)
+
+        def health(self, since: float) -> str | None:
+            blocked.append(not dispatchable())
+            return "unhealthy"
+
+    assert run(tmp_path, Watched())["outcome"] == "rolled_back"
+    assert blocked and all(blocked)  # the cutover, every watch reading and the rollback's restart
+    assert dispatchable()  # and released after
+    # An interrupted watch that `recover` rolls back holds it too.
+    swap.atomic_json(tmp_path / "pointer.json", {**pointer(tmp_path), "pending": True, "previous": OLD})
+    blocked.clear()
+    swap.recover(root=tmp_path, runtime=Watched())
+    assert blocked == [True]

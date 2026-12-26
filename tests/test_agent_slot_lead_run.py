@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from krepis.agent_slot import lead_run, network
+from krepis.agent_slot import lead_run, network, swap
 from krepis.agent_slot.settings import LeadBot
 
 AGENT = "gen"
@@ -28,7 +28,7 @@ def done(argv, stdout="", code=0):
 
 
 @pytest.fixture
-def folder(tmp_path):
+def folder(tmp_path: Path) -> Path:
     runs = tmp_path / "state" / lead_run.RUNS
     runs.mkdir(parents=True)
     return runs
@@ -85,15 +85,16 @@ def finish(folder, config, command, asked, ask=None):
                            folder=folder, runs_target=RUNS_TARGET, bot=BOT, ask=ask or answer)
 
 
-def test_each_start_is_claimed_once_and_starts_its_own_run_unit(folder):
+def test_each_start_is_claimed_once_and_starts_its_own_run_unit(folder: Path) -> None:
     (folder / f"start-{FIRE}.json").write_text("{}")
     (folder / "start-..%2f.json").write_text("{}")
     calls = []
-    started, failed = lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: calls.append(argv) or done(argv))
+    started, failed = lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: calls.append(argv) or done(argv),
+                                      swap_root=folder.parent / "swap")
     assert (started, failed) == ([FIRE], ["start_name_refused"])
     assert calls == [["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-{FIRE}.service"]]
     assert (folder / f"claimed-{FIRE}.json").exists()
-    assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv)) == ([], ["start_name_refused"])
+    assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv), swap_root=folder.parent / "swap") == ([], ["start_name_refused"])
 
 
 def test_a_run_pushes_its_own_branch_and_opens_its_pull_request_through_the_bot(folder, config):
@@ -218,13 +219,13 @@ def test_a_bundle_header_git_would_not_read_pushes_nothing(data):
         lead_run.bundle_refs(data)
 
 
-def test_the_run_folder_replaced_by_a_link_is_never_followed(folder, config, tmp_path):
+def test_the_run_folder_replaced_by_a_link_is_never_followed(folder: Path, config: Path, tmp_path: Path) -> None:
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (elsewhere / f"start-{FIRE}.json").write_text("{}")
     folder.rmdir()
     folder.symlink_to(elsewhere)
-    assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv)) == ([], ["runs_folder_refused"])
+    assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv), swap_root=folder.parent / "swap") == ([], ["runs_folder_refused"])
     assert (elsewhere / f"start-{FIRE}.json").exists()
     with pytest.raises(lead_run.Refused, match="runs_folder_refused"):
         finish(folder, config, lambda argv, *, timeout: done(argv), [])
@@ -245,11 +246,11 @@ def test_a_run_unit_outlasts_its_setup_run_and_both_bot_calls():
     assert lead_run.UNIT_LIMIT_S >= lead_run.SETUP_S + lead_run.RUN_LIMIT_S + 2 * lead_run.BOT_CALL_S
 
 
-def test_a_start_whose_claim_cannot_be_taken_fails_the_check(folder):
+def test_a_start_whose_claim_cannot_be_taken_fails_the_check(folder: Path) -> None:
     (folder / f"start-{FIRE}.json").write_text("{}")
     (folder / f"claimed-{FIRE}.json").mkdir()
     (folder / f"claimed-{FIRE}.json" / "x").write_text("")
-    assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv)) == (
+    assert lead_run.dispatch(folder, AGENT, lambda argv, *, timeout: done(argv), swap_root=folder.parent / "swap") == (
         [], [f"start_claim_failed: {FIRE}"])
 
 
@@ -364,3 +365,18 @@ def test_an_unreadable_run_file_fails_the_record_instead_of_dropping_the_run(tmp
     (runs / ("claimed-" + "b" * 16 + ".json")).write_text("not json")
     with pytest.raises(lead_run.Refused, match="lead_ledger_unreadable"):
         lead_run.ledger(runs, "gen", time.time())
+
+
+def test_a_start_waits_while_a_swap_holds_the_leads_lock(folder: Path) -> None:
+    (folder / ("start-" + "a" * 16 + ".json")).write_text("{}")
+    root = folder.parent / "swap"
+    calls: list[list[str]] = []
+
+    def command(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    with swap.leads_lock(root, shared=False):
+        assert lead_run.dispatch(folder, AGENT, command, swap_root=root) == ([], [])
+    assert (folder / ("start-" + "a" * 16 + ".json")).exists() and not calls
+    assert lead_run.dispatch(folder, AGENT, command, swap_root=root) == (["a" * 16], [])
