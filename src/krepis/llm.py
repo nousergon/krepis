@@ -903,6 +903,70 @@ def _accumulate_openai_stream(
     )
 
 
+@dataclass
+class _AnthropicEvents:
+    """Accumulate Anthropic events until final message assembly."""
+
+    blocks: dict[int, dict[str, object]] = field(default_factory=dict)
+    order: List[int] = field(default_factory=list)
+    model: Optional[str] = None
+    message_id: Optional[str] = None
+    stop_reason: Optional[str] = None
+    start_usage: object = None
+    output_tokens: Optional[int] = None
+
+    def add(self, event: object) -> None:
+        """Apply one event to the accumulated message fields."""
+        etype = getattr(event, "type", None)
+        if etype == "message_start":
+            message = getattr(event, "message", None)
+            self.model = getattr(message, "model", None) or self.model
+            self.start_usage = getattr(message, "usage", None)
+            self.message_id = getattr(message, "id", None) or self.message_id
+        elif etype == "content_block_start":
+            index = int(getattr(event, "index", 0) or 0)
+            block = getattr(event, "content_block", None)
+            if index not in self.blocks:
+                self.order.append(index)
+            self.blocks[index] = {
+                "type": getattr(block, "type", "text"),
+                "name": getattr(block, "name", None),
+                "id": getattr(block, "id", None),
+                "parts": [],
+            }
+        elif etype == "content_block_delta":
+            index = int(getattr(event, "index", 0) or 0)
+            if index not in self.blocks:
+                self.order.append(index)
+                self.blocks[index] = {
+                    "type": "text", "name": None, "id": None, "parts": [],
+                }
+            delta = getattr(event, "delta", None)
+            piece = (
+                getattr(delta, "text", None)
+                or getattr(delta, "partial_json", None)
+            )
+            if piece:
+                cast(list[str], self.blocks[index]["parts"]).append(piece)
+        elif etype == "message_delta":
+            self.stop_reason = (
+                getattr(getattr(event, "delta", None), "stop_reason", None)
+                or self.stop_reason
+            )
+            delta_usage = getattr(event, "usage", None)
+            if delta_usage is not None:
+                reported = getattr(delta_usage, "output_tokens", None)
+                if reported is not None:
+                    self.output_tokens = int(reported)
+
+    def partial_text(self) -> str:
+        """Return accumulated text in content-block order."""
+        return "".join(
+            "".join(cast(list[str], self.blocks[i]["parts"]))
+            for i in self.order if self.blocks[i]["type"] == "text"
+        )
+
+
 def _accumulate_anthropic_stream(
     stream: Any,
     *,
@@ -915,71 +979,20 @@ def _accumulate_anthropic_stream(
     A structured call arrives as ``input_json_delta`` fragments that form JSON
     only once the stream has ended, so blocks are parsed at the end.
     """
-    blocks: dict[int, dict] = {}
-    order: List[int] = []
-    model: Optional[str] = None
-    message_id: Optional[str] = None
-    stop_reason: Optional[str] = None
-    start_usage: Any = None
-    output_tokens: Optional[int] = None
+    events = _AnthropicEvents()
     chunks = 0
     started = _time.monotonic()
-
-    def _partial_text() -> str:
-        return "".join(
-            "".join(blocks[i]["parts"]) for i in order if blocks[i]["type"] == "text"
-        )
 
     try:
         for event in _iter_with_idle_timeout(
             stream, idle_timeout=idle_timeout, total_timeout=total_timeout
         ):
             chunks += 1
-            etype = getattr(event, "type", None)
-            if etype == "message_start":
-                message = getattr(event, "message", None)
-                model = getattr(message, "model", None) or model
-                start_usage = getattr(message, "usage", None)
-                message_id = getattr(message, "id", None) or message_id
-            elif etype == "content_block_start":
-                index = int(getattr(event, "index", 0) or 0)
-                block = getattr(event, "content_block", None)
-                if index not in blocks:
-                    order.append(index)
-                blocks[index] = {
-                    "type": getattr(block, "type", "text"),
-                    "name": getattr(block, "name", None),
-                    "id": getattr(block, "id", None),
-                    "parts": [],
-                }
-            elif etype == "content_block_delta":
-                index = int(getattr(event, "index", 0) or 0)
-                if index not in blocks:
-                    order.append(index)
-                    blocks[index] = {
-                        "type": "text", "name": None, "id": None, "parts": [],
-                    }
-                delta = getattr(event, "delta", None)
-                piece = (
-                    getattr(delta, "text", None)
-                    or getattr(delta, "partial_json", None)
-                )
-                if piece:
-                    blocks[index]["parts"].append(piece)
-            elif etype == "message_delta":
-                stop_reason = (
-                    getattr(getattr(event, "delta", None), "stop_reason", None)
-                    or stop_reason
-                )
-                delta_usage = getattr(event, "usage", None)
-                if delta_usage is not None:
-                    reported = getattr(delta_usage, "output_tokens", None)
-                    if reported is not None:
-                        output_tokens = int(reported)
+            events.add(event)
     except _StreamIdle:
         _close_stream(stream)
         elapsed = _time.monotonic() - started
-        partial = _partial_text()
+        partial = events.partial_text()
         raise StreamIdleTimeoutError(
             f"provider={spec.provider} model={spec.model}: the stream produced "
             f"no event for {idle_timeout:.0f}s after {chunks} event(s) and "
@@ -994,7 +1007,7 @@ def _accumulate_anthropic_stream(
     except _StreamTotalExceeded:
         _close_stream(stream)
         elapsed = _time.monotonic() - started
-        partial = _partial_text()
+        partial = events.partial_text()
         raise StreamTotalTimeoutError(
             f"provider={spec.provider} model={spec.model}: the stream ran for "
             f"{elapsed:.0f}s, past its total_timeout={total_timeout:.0f}s "
@@ -1009,9 +1022,9 @@ def _accumulate_anthropic_stream(
         ) from None
 
     content: List[Any] = []
-    for index in order:
-        block = blocks[index]
-        joined = "".join(block["parts"])
+    for index in events.order:
+        block = events.blocks[index]
+        joined = "".join(cast(list[str], block["parts"]))
         if block["type"] == "tool_use":
             try:
                 tool_input = json.loads(joined) if joined.strip() else {}
@@ -1036,17 +1049,17 @@ def _accumulate_anthropic_stream(
             content.append(SimpleNamespace(type=block["type"], text=joined))
 
     usage = (
-        _StreamedAnthropicUsage(start_usage, output_tokens=output_tokens)
-        if start_usage is not None
+        _StreamedAnthropicUsage(events.start_usage, output_tokens=events.output_tokens)
+        if events.start_usage is not None
         else None
     )
     return _StreamedMessage(
         content=content,
-        model=model or spec.model,
+        model=events.model or spec.model,
         usage=usage,
-        stop_reason=stop_reason,
+        stop_reason=events.stop_reason,
         chunks=chunks,
-        message_id=message_id,
+        message_id=events.message_id,
     )
 
 
@@ -2872,94 +2885,56 @@ class LLMClient:
 
     # ── grounded completion ───────────────────────────────────────────
 
-    @_finalize_result
-    def complete_grounded(
+    def _grounded_anthropic(
         self,
         *,
         system: str,
         user_content: str,
         search: SearchOptions,
-        max_tokens: Optional[int] = None,
-        cache_system: bool = True,
-        attempts: int = 2,
-        sources: Optional[Any] = None,
-        subject: Optional[dict] = None,
-        prompt_id: Optional[str] = None,
-        prompt_version: Optional[str] = None,
-        thinking: Optional[str] = None,
+        limit: int,
+        cache_system: bool,
     ) -> GroundedResult:
-        """One web-search-grounded generation.
-
-        - **anthropic**: the server-side ``web_search`` tool, at most
-          ``search.max_uses`` times. ``search.force_first`` forces a search.
-        - **openrouter**: the ``openrouter:web_search`` server tool.
-          ``searches`` is empty, because the response does not expose queries;
-          ``usage.web_search_requests`` has their number. ``force_first`` is not
-          supported. Set ``spec.reasoning`` for a reasoning model, which can
-          otherwise return an empty text.
-
-        Any other provider has no server-side search. That and ``force_first`` on
-        openrouter raise :exc:`~krepis.llm_config.LLMConfigError`.
-
-        On openrouter, two transient faults are retried up to ``attempts`` times:
-        a tool call that the gateway did not execute, and a body that is not JSON
-        or has no choices. When ``attempts`` is used up, :exc:`LLMError` carries
-        the usage of all of them.
-
-        ``thinking`` and the trace inputs work as in :meth:`complete`. The web
-        citations are traced too, with ``kind: "web"``.
-        """
-        del sources, subject, prompt_id, prompt_version, thinking  # bound in _finalize_result
-        if attempts < 1:
-            raise ValueError("attempts must be >= 1")
-        self._reject_reasoning_on_anthropic()
-        limit = self._effective_max_tokens(max_tokens)
-
-        if self.spec.transport == TRANSPORT_ANTHROPIC:
-            extra: dict = {
-                "tools": [build_web_search_tool(max_uses=search.max_uses)],
-            }
-            if search.force_first:
-                extra["tool_choice"] = {"type": "tool", "name": "web_search"}
-            payload = build_messages_payload(
-                model=self.spec.model,
-                system_prompt=system,
-                user_content=user_content,
-                max_tokens=limit,
-                cache_system=self._emit_cache_breakpoints(cache_system),
-                extra=extra,
-            )
-            self._add_anthropic_thinking(payload)
-            self._dlp_scan_request(payload, context=f"grounded anthropic model={self.spec.model}")
-            msg = self._call_transport(self._transport_client().messages.create, **payload)
-            return GroundedResult(
-                text=final_text_after_last_tool(getattr(msg, "content", [])),
-                model=getattr(msg, "model", self.spec.model),
-                provider=self.spec.provider,
-                registry_id=self.spec.registry_id,
-                usage=self._usage_from_anthropic(msg),
-                raw_request=payload,
-                raw_response=msg,
-                searches=extract_anthropic_search_events(msg),
-                citations=extract_anthropic_citations(msg),
-            )
-
-        if not self._is_openrouter():
-            raise LLMConfigError(
-                f"complete_grounded is only supported on the anthropic "
-                f"provider (server-side web_search tool) or openrouter "
-                f"(openrouter:web_search server tool); provider "
-                f"{self.spec.provider!r} has neither. Ground the call "
-                f"yourself (fetch + inject) or flip the model spec."
-            )
+        """Generate a grounded answer using Anthropic web search."""
+        extra: dict[str, object] = {
+            "tools": [build_web_search_tool(max_uses=search.max_uses)],
+        }
         if search.force_first:
-            raise LLMConfigError(
-                "SearchOptions.force_first is not supported on the "
-                "openrouter transport — the openrouter:web_search server "
-                "tool cannot be forced via tool_choice. Use a prose "
-                "directive plus a citation-count floor instead."
-            )
+            extra["tool_choice"] = {"type": "tool", "name": "web_search"}
+        payload = build_messages_payload(
+            model=self.spec.model,
+            system_prompt=system,
+            user_content=user_content,
+            max_tokens=limit,
+            cache_system=self._emit_cache_breakpoints(cache_system),
+            extra=extra,
+        )
+        self._add_anthropic_thinking(payload)
+        # The shared scanner retains its existing unparameterized payload type.
+        self._dlp_scan_request(payload, context=f"grounded anthropic model={self.spec.model}")  # pyright: ignore[reportUnknownMemberType]
+        msg = self._call_transport(self._transport_client().messages.create, **payload)
+        return GroundedResult(
+            text=final_text_after_last_tool(getattr(msg, "content", [])),
+            model=getattr(msg, "model", self.spec.model),
+            provider=self.spec.provider,
+            registry_id=self.spec.registry_id,
+            usage=self._usage_from_anthropic(msg),
+            raw_request=payload,
+            raw_response=msg,
+            searches=extract_anthropic_search_events(msg),
+            citations=extract_anthropic_citations(msg),
+        )
 
+    def _grounded_openrouter(
+        self,
+        *,
+        system: str,
+        user_content: str,
+        search: SearchOptions,
+        limit: int,
+        cache_system: bool,
+        attempts: int,
+    ) -> GroundedResult:
+        """Generate a grounded answer with bounded OpenRouter retries."""
         tool_params: dict = {}
         if search.engine:
             tool_params["engine"] = search.engine
@@ -3075,6 +3050,77 @@ class LLMClient:
             f"is the caller's cue to escalate to its own cross-provider "
             f"fallback.",
             usage=usage,
+        )
+
+    @_finalize_result
+    def complete_grounded(
+        self,
+        *,
+        system: str,
+        user_content: str,
+        search: SearchOptions,
+        max_tokens: Optional[int] = None,
+        cache_system: bool = True,
+        attempts: int = 2,
+        # Preserve the public signature; these legacy types move with the method.
+        sources: Optional[Any] = None,  # pyright: ignore[reportExplicitAny]
+        subject: Optional[dict] = None,  # pyright: ignore[reportUnknownParameterType, reportMissingTypeArgument]
+        prompt_id: Optional[str] = None,
+        prompt_version: Optional[str] = None,
+        thinking: Optional[str] = None,
+    ) -> GroundedResult:
+        """One web-search-grounded generation.
+
+        - **anthropic**: the server-side ``web_search`` tool, at most
+          ``search.max_uses`` times. ``search.force_first`` forces a search.
+        - **openrouter**: the ``openrouter:web_search`` server tool.
+          ``searches`` is empty, because the response does not expose queries;
+          ``usage.web_search_requests`` has their number. ``force_first`` is not
+          supported. Set ``spec.reasoning`` for a reasoning model, which can
+          otherwise return an empty text.
+
+        Any other provider has no server-side search. That and ``force_first`` on
+        openrouter raise :exc:`~krepis.llm_config.LLMConfigError`.
+
+        On openrouter, two transient faults are retried up to ``attempts`` times:
+        a tool call that the gateway did not execute, and a body that is not JSON
+        or has no choices. When ``attempts`` is used up, :exc:`LLMError` carries
+        the usage of all of them.
+
+        ``thinking`` and the trace inputs work as in :meth:`complete`. The web
+        citations are traced too, with ``kind: "web"``.
+        """
+        del sources, subject, prompt_id, prompt_version, thinking  # bound in _finalize_result
+        if attempts < 1:
+            raise ValueError("attempts must be >= 1")
+        self._reject_reasoning_on_anthropic()
+        limit = self._effective_max_tokens(max_tokens)
+
+        if self.spec.transport == TRANSPORT_ANTHROPIC:
+            return self._grounded_anthropic(
+                system=system, user_content=user_content, search=search,
+                limit=limit, cache_system=cache_system,
+            )
+
+        if not self._is_openrouter():
+            raise LLMConfigError(
+                f"complete_grounded is only supported on the anthropic "
+                f"provider (server-side web_search tool) or openrouter "
+                f"(openrouter:web_search server tool); provider "
+                f"{self.spec.provider!r} has neither. Ground the call "
+                f"yourself (fetch + inject) or flip the model spec."
+            )
+        if search.force_first:
+            raise LLMConfigError(
+                "SearchOptions.force_first is not supported on the "
+                "openrouter transport — the openrouter:web_search server "
+                "tool cannot be forced via tool_choice. Use a prose "
+                "directive plus a citation-count floor instead."
+            )
+
+        return self._grounded_openrouter(
+            system=system, user_content=user_content, search=search,
+            limit=limit, cache_system=cache_system, attempts=attempts,
         )
 
 
