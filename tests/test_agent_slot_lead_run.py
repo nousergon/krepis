@@ -367,7 +367,7 @@ def test_an_unreadable_run_file_fails_the_record_instead_of_dropping_the_run(tmp
         lead_run.ledger(runs, "gen", time.time())
 
 
-def test_a_start_waits_while_a_swap_holds_the_leads_lock(folder: Path) -> None:
+def test_a_start_waits_while_a_swap_holds_the_leads_lock_or_its_transaction_is_pending(folder: Path) -> None:
     (folder / ("start-" + "a" * 16 + ".json")).write_text("{}")
     root = folder.parent / "swap"
     calls: list[list[str]] = []
@@ -379,4 +379,10 @@ def test_a_start_waits_while_a_swap_holds_the_leads_lock(folder: Path) -> None:
     with swap.leads_lock(root, shared=False):
         assert lead_run.dispatch(folder, AGENT, command, swap_root=root) == ([], [])
     assert (folder / ("start-" + "a" * 16 + ".json")).exists() and not calls
+    # A swap killed mid-watch leaves its transaction pending until recover restarts the container: no run starts.
+    swap.atomic_json(root / "pointer.json", {"current": None, "previous": None, "pending": True})
+    assert lead_run.dispatch(folder, AGENT, command, swap_root=root) == ([], []) and not calls
+    (root / "pointer.json").write_text("not json")
+    assert lead_run.dispatch(folder, AGENT, command, swap_root=root) == ([], []) and not calls
+    swap.atomic_json(root / "pointer.json", {"current": None, "previous": None, "pending": False})
     assert lead_run.dispatch(folder, AGENT, command, swap_root=root) == (["a" * 16], [])
