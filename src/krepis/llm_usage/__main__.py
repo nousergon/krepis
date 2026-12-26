@@ -1,7 +1,8 @@
 """Record daily LLM usage. Install the agent-slot-host extra.
 
 Each run publishes a check record with its cadence, so a failed or stopped timer turns red.
-Exit status: 0 measured, 2 when any input was missing, empty or unreadable.
+Exit status: 0 when the table and the check record are out. A day that is not complete turns the record red, not
+the job. 2 when nothing was measured or something was not published.
 """
 from __future__ import annotations
 
@@ -63,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     error: str | None = None
+    worked = True
     with ExitStack() as held:
         try:
             summary = measure(settings, held, cast("date | None", args.since))
@@ -70,12 +72,13 @@ def main(argv: list[str] | None = None) -> int:
             print(exc, file=sys.stderr)
             return 2
         except Exception as exc:  # noqa: BLE001 - every failure is reported on the check and in the exit status
+            worked = isinstance(exc, daily.Partial)
             summary = error = f"daily failed: {failure(exc)}"
             if isinstance(exc, daily.Unmeasured):
                 summary = error = str(exc)
         published = report(settings.daily.check_id, "LLM usage: daily", error, summary, settings.daily.cadence_minutes)
     print(summary if published else f"{summary}; check record not published", file=sys.stderr if error else sys.stdout)
-    return 0 if error is None and published else 2
+    return 0 if worked and published else 2
 
 
 if __name__ == "__main__":

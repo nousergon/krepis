@@ -223,7 +223,7 @@ def account_groups(account: Account, results: Sequence[Entry], pop: Population, 
         if len(providers) >= needed:
             account.ok(item)
         elif "not_probed" in by_member.values():
-            account.unmeasured(item, depth)
+            account.unmeasured(item, depth, condition=group)
         else:
             non_serving = {v for v in by_member.values() if v != "servable"}
             account.find(item, f"{depth} ({needed} required)", failing=not servable, condition="" if servable else group,
@@ -236,8 +236,8 @@ def check_id_for(context: str) -> str:
     return COMPONENT_ID if context == "ec2" else f"{COMPONENT_ID}-{context}"
 
 
-def notice(unfunded: Sequence[str], empty: Sequence[str], groups: Sequence[Mapping[str, object]]) -> Notice:
-    """What to say of the entries out of credit and the groups that serve nothing."""
+def notice(unfunded: Sequence[str], empty: Sequence[str], unknown: Sequence[str], groups: Sequence[Mapping[str, object]]) -> Notice:
+    """What to say of the entries out of credit, the groups that serve nothing and those whose depth is *unknown*."""
     issue = f"{len(unfunded)} entr{'y is' if len(unfunded) == 1 else 'ies are'} out of credit ({', '.join(sorted(unfunded))})" if unfunded else ""
     if empty:
         causes = {str(m["verdict"]) for g in groups if g["group"] in empty
@@ -247,6 +247,10 @@ def notice(unfunded: Sequence[str], empty: Sequence[str], groups: Sequence[Mappi
         head = f"group(s) {', '.join(empty)} can serve NOTHING" + (f"; {issue}" if issue else "")
         return Notice(severity="CRITICAL", issue=f"router: {head}", action=action,
                       impact=f"every call routed to {', '.join(empty)} fails now")
+    if unknown:
+        return Notice(issue=f"router: group(s) {', '.join(unknown)} could not be measured" + (f"; {issue}" if issue else ""),
+                      impact="nobody knows whether those groups can serve", auto_fix="the next run asks again",
+                      action="read the cause of each member in the run record; if it lasts, repair the router or that provider's row")
     return Notice(issue=f"router: {issue}", impact="calls still serve from the group's other providers",
                   auto_fix="the router falls back within each group",
                   action="top up that provider's credit, or ask to retire the entries")
@@ -281,6 +285,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
         account.deliver(TABLE, lambda: write_rows(io.connect, ddl=DDL, table=TABLE, columns=COLUMNS, rows=rows))
     unfunded = [str(r["model"]) for r in results if r["verdict"] == "unfunded" and r["model"] not in pop.chaos]
     empty = [str(g["group"]) for g in groups if f"group:{g['group']}" in account.failing()]
+    unknown = [str(g["group"]) for g in groups if not account.measured(f"group:{g['group']}")]
     record: dict[str, object] = {}
 
     def store() -> None:
@@ -297,7 +302,7 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
                 account.deliver(name, lambda name=name: io.put_object(settings.results_bucket, name, body, None))
 
     return record, account.finish(published, check_id=check_id_for(context), source=COMPONENT_ID, label=LABEL,
-                                  cadence_minutes=CADENCE_MINUTES, deep_link=location, notice=notice(unfunded, empty, groups), record=store)
+                                  cadence_minutes=CADENCE_MINUTES, deep_link=location, notice=notice(unfunded, empty, unknown, groups), record=store)
 
 
 def live_router(settings: RouterProbeSettings, key: str) -> RouterIO:
