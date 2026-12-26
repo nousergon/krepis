@@ -171,12 +171,40 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     if result.returncode != 0:
         return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout))
     fields: dict[str, object] = {}
+    findings: list[dict[str, str]] = []
     if args[0] == "check":
         started, unstarted = lead_run.dispatch(runs, agent, command)
         fields = {"runs_started": started}
         if unstarted:
             return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200], runs_started=started)
-    return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, fields)
+        idle = idle_tracks(result.stdout)
+        if idle is None:
+            return failed("lead_tracks_unread", runs_started=started)
+        fields["tracks_idle"] = idle
+        findings = [{"key": "track_idle", "detail": track} for track in idle]
+    return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, fields, findings)
+
+
+def idle_tracks(stdout: str) -> list[str] | None:
+    """The tracks with open items and no live lead, from the check's last line; None when that line is not there.
+
+    Agens ends `lead check` with `lead_tracks`: each listed track, whether a fire holds it, and its open sub-issues
+    (an unreadable count is null and fails the check, so a check that exits 0 has every count)."""
+    line = agens_line(stdout)
+    rows = line.get("tracks") if line is not None and line.get("event") == "lead_tracks" else None
+    if not isinstance(rows, list):
+        return None
+    idle: list[str] = []
+    for row in cast(list[object], rows):
+        if not isinstance(row, dict):
+            return None
+        entry = cast(dict[str, object], row)
+        track, live, items = entry.get("track"), entry.get("live"), entry.get("open_items")
+        if not isinstance(track, str) or type(live) is not bool or type(items) is not int or items < 0:
+            return None
+        if items and not live:
+            idle.append(track)
+    return idle
 
 
 def _no_bot(_: dict[str, object]) -> dict[str, object]:
@@ -186,13 +214,14 @@ def _no_bot(_: dict[str, object]) -> dict[str, object]:
 def _published(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, agent: str, op: str, minutes: int,
                now: datetime, event: dict[str, object],
                failed: Callable[..., tuple[int, dict[str, object]]],
-               fields: dict[str, object]) -> tuple[int, dict[str, object]]:
+               fields: dict[str, object],
+               findings: list[dict[str, str]] | None = None) -> tuple[int, dict[str, object]]:
     from .publish_agens_health import publish_envelope
 
     try:
         envelope = build(check_id=check_id(agent), label=label(agent), status="ok",
                          summary=f"{label(agent)}: {op} done", cadence_minutes=minutes,
-                         findings=[{"key": "op", "detail": op}], now=now)
+                         findings=[{"key": "op", "detail": op}, *(findings or [])], now=now)
         publish_envelope(s3, settings, check_id(agent), envelope)
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
         return failed("publish_failed", error_type=type(error).__name__)
