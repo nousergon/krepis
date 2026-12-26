@@ -19,7 +19,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "budget_refused_name_not_offered": {
    "app": null,
@@ -40,7 +42,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "chatgpt_models": {
    "app": "praxis",
@@ -61,7 +65,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "chatgpt_refused": {
    "app": "praxis",
@@ -82,7 +88,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "chatgpt_served": {
    "app": "praxis",
@@ -103,7 +111,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "fallback_served": {
    "app": "probe",
@@ -124,7 +134,9 @@
    "input_tokens": 10,
    "total_tokens": 30,
    "cached_tokens": null,
-   "output_tokens": 20
+   "output_tokens": 20,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "name_not_offered": {
    "app": "probe",
@@ -145,7 +157,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "name_not_offered_prose": {
    "app": "probe",
@@ -166,7 +180,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "no_name": {
    "app": "probe",
@@ -187,7 +203,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "served": {
    "app": "probe",
@@ -208,7 +226,9 @@
    "input_tokens": 10,
    "total_tokens": 30,
    "cached_tokens": null,
-   "output_tokens": 20
+   "output_tokens": 20,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "upstream_failed": {
    "app": "probe",
@@ -229,7 +249,9 @@
    "input_tokens": 11,
    "total_tokens": 11,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   }
  },
  "caller_text": {
@@ -252,7 +274,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "budget_refused_name_not_offered": {
    "app": null,
@@ -273,7 +297,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "fallback_served": {
    "app": "probe",
@@ -294,7 +320,9 @@
    "input_tokens": 10,
    "total_tokens": 30,
    "cached_tokens": null,
-   "output_tokens": 20
+   "output_tokens": 20,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "name_not_offered": {
    "app": "probe",
@@ -315,7 +343,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "name_not_offered_messages": {
    "app": "probe",
@@ -336,7 +366,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "provider_unknown": {
    "app": "probe",
@@ -357,7 +389,9 @@
    "input_tokens": 0,
    "total_tokens": 0,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "served": {
    "app": "probe",
@@ -378,7 +412,9 @@
    "input_tokens": 10,
    "total_tokens": 30,
    "cached_tokens": null,
-   "output_tokens": 20
+   "output_tokens": 20,
+   "scan_failed": null,
+   "scan_seconds": null
   },
   "upstream_failed": {
    "app": "probe",
@@ -399,7 +435,9 @@
    "input_tokens": 11,
    "total_tokens": 11,
    "cached_tokens": null,
-   "output_tokens": 0
+   "output_tokens": 0,
+   "scan_failed": null,
+   "scan_seconds": null
   }
  }
 }

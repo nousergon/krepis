@@ -167,6 +167,31 @@ def test_a_call_is_filed_under_the_wrong_group_app_or_call_site(router, run, kin
                 ) == [expected]
 
 
+@pytest.mark.parametrize("scan_seconds", ["slow", True])
+def test_a_scan_time_that_is_not_a_number_is_not_kept_and_stops_nothing(router, run, scan_seconds):
+    serve(router, "a", spend_logs_metadata={"scan_seconds": scan_seconds, "scan_failed": True})
+    assert run()[0] == 0
+    assert ours(router, "scan_seconds, scan_failed") == [(None, True)]
+
+
+def test_a_scan_time_outside_double_precision_does_not_stop_the_copy(router, run):
+    for name in ("a", "b", "c"):
+        serve(router, name, spend_logs_metadata={"scan_seconds": 0, "scan_failed": False})
+    # Keep the JSON numbers out of Python floats, which would already have lost them.
+    router.cursor().execute("""
+        UPDATE "LiteLLM_SpendLogs" SET metadata = jsonb_set(metadata, '{spend_logs_metadata,scan_seconds}',
+            CASE request_id WHEN 'a' THEN '1e-400'::jsonb ELSE '1e400'::jsonb END)
+        WHERE request_id IN ('a', 'b')""")
+    assert run()[0] == 0
+    assert ours(router, "scan_seconds, scan_failed") == [(None, False), (None, False), (0, False)]
+
+
+def test_a_scan_failure_that_is_not_a_boolean_is_not_kept_and_stops_nothing(router, run):
+    serve(router, "a", spend_logs_metadata={"scan_seconds": 0.25, "scan_failed": "true"})
+    assert run()[0] == 0
+    assert ours(router, "scan_seconds, scan_failed") == [(0.25, None)]
+
+
 def test_the_spend_export_is_tested_with_calls_that_the_copy_never_writes(router, run):
     """To make the file again, write `made` to it."""
     path, made = Path(__file__).parent / "fixtures" / "router_call_rows.json", {}

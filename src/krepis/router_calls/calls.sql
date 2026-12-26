@@ -13,7 +13,15 @@ SELECT json_agg(call)::text FROM (
                SELECT nullif(substr(tag, 10), '') FROM jsonb_array_elements_text(
                    CASE jsonb_typeof(request_tags) WHEN 'array' THEN request_tags ELSE '[]' END) tag
                WHERE tag LIKE 'callsite:%%' LIMIT 1)) AS callsite,
-           caller ->> 'trace_id' AS trace_id, caller ->> 'span_id' AS span_id, caller ->> 'run_id' AS run_id, fallbacks,
+           caller ->> 'trace_id' AS trace_id, caller ->> 'span_id' AS span_id, caller ->> 'run_id' AS run_id,
+           CASE WHEN jsonb_typeof(caller -> 'scan_seconds') = 'number'
+                THEN CASE WHEN (caller ->> 'scan_seconds')::numeric = 0
+                            OR abs((caller ->> 'scan_seconds')::numeric) BETWEEN 5e-324 AND 1.7976931348623157e308
+                          THEN (caller ->> 'scan_seconds')::double precision END
+           END AS scan_seconds,
+           CASE WHEN jsonb_typeof(caller -> 'scan_failed') = 'boolean'
+                THEN (caller ->> 'scan_failed')::boolean END AS scan_failed,
+           fallbacks,
            spend AS spend_usd, prompt_tokens AS input_tokens, completion_tokens AS output_tokens, total_tokens,
            coalesce(substring(openai_cached FROM '^\d{1,18}$'), substring(anthropic_cached FROM '^\d{1,18}$')) AS cached_tokens,
            cache_hit
