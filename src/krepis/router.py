@@ -599,9 +599,10 @@ _APPCONFIG_ENV_APPLICATION = "KREPIS_APPCONFIG_APPLICATION"
 _APPCONFIG_ENV_CONFIG_PROFILE = "KREPIS_APPCONFIG_CONFIG_PROFILE"
 _APPCONFIG_ENV_ENVIRONMENT = "KREPIS_APPCONFIG_ENVIRONMENT"
 
-# Cache: the temp file path and its next-poll time (monotonic seconds).
+# Cache: the temp file path, when it was polled and when to poll next (monotonic seconds).
 # Thread-safe behind _router_lock (reused from the Router singleton).
 _appconfig_cached_path: Optional[Path] = None
+_appconfig_polled_s: float = 0.0
 _appconfig_next_poll_s: float = 0.0
 # Minimum poll interval enforced by AppConfig (the service returns a
 # RequiredMinimumPollIntervalInSeconds on start_configuration_session).
@@ -621,7 +622,7 @@ def _find_registry_from_appconfig() -> Optional[Path]:
     callers don't race on the cache file.  Errors are logged and swallowed —
     an existing cached registry can still be served on polling errors.
     """
-    global _appconfig_cached_path, _appconfig_next_poll_s
+    global _appconfig_cached_path, _appconfig_polled_s, _appconfig_next_poll_s
 
     app_id = os.environ.get(_APPCONFIG_ENV_APPLICATION)
     if not app_id:
@@ -693,6 +694,7 @@ def _find_registry_from_appconfig() -> Optional[Path]:
             cache_file.write_bytes(content)
 
             _appconfig_cached_path = cache_file
+            _appconfig_polled_s = now
             _appconfig_next_poll_s = now + max(
                 poll_interval, _APPCONFIG_MIN_POLL_SECONDS
             )
@@ -739,11 +741,9 @@ def _find_registry_from_appconfig() -> Optional[Path]:
             ):
                 logger.warning(
                     "AppConfig unreachable; serving stale cached registry "
-                    "from %s (last poll was %ss ago)",
+                    "from %s (last poll was %ds ago)",
                     _appconfig_cached_path,
-                    now - (_appconfig_next_poll_s - poll_interval)
-                    if poll_interval
-                    else "unknown",
+                    now - _appconfig_polled_s,
                 )
                 return _appconfig_cached_path
             return None
