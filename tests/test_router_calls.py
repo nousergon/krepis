@@ -174,6 +174,18 @@ def test_a_scan_time_that_is_not_a_number_is_not_kept_and_stops_nothing(router, 
     assert ours(router, "scan_seconds, scan_failed") == [(None, True)]
 
 
+def test_a_scan_time_outside_double_precision_does_not_stop_the_copy(router, run):
+    for name in ("a", "b", "c"):
+        serve(router, name, spend_logs_metadata={"scan_seconds": 0, "scan_failed": False})
+    # Keep the JSON numbers out of Python floats, which would already have lost them.
+    router.cursor().execute("""
+        UPDATE "LiteLLM_SpendLogs" SET metadata = jsonb_set(metadata, '{spend_logs_metadata,scan_seconds}',
+            CASE request_id WHEN 'a' THEN '1e-400'::jsonb ELSE '1e400'::jsonb END)
+        WHERE request_id IN ('a', 'b')""")
+    assert run()[0] == 0
+    assert ours(router, "scan_seconds, scan_failed") == [(None, False), (None, False), (0, False)]
+
+
 def test_a_scan_failure_that_is_not_a_boolean_is_not_kept_and_stops_nothing(router, run):
     serve(router, "a", spend_logs_metadata={"scan_seconds": 0.25, "scan_failed": "true"})
     assert run()[0] == 0

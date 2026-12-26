@@ -15,7 +15,8 @@ SELECT json_agg(call)::text FROM (
                WHERE tag LIKE 'callsite:%%' LIMIT 1)) AS callsite,
            caller ->> 'trace_id' AS trace_id, caller ->> 'span_id' AS span_id, caller ->> 'run_id' AS run_id,
            CASE WHEN jsonb_typeof(caller -> 'scan_seconds') = 'number'
-                THEN CASE WHEN (caller ->> 'scan_seconds')::numeric BETWEEN -1e308 AND 1e308
+                THEN CASE WHEN (caller ->> 'scan_seconds')::numeric = 0
+                            OR abs((caller ->> 'scan_seconds')::numeric) BETWEEN 5e-324 AND 1.7976931348623157e308
                           THEN (caller ->> 'scan_seconds')::double precision END
            END AS scan_seconds,
            CASE WHEN jsonb_typeof(caller -> 'scan_failed') = 'boolean'

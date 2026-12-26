@@ -773,7 +773,7 @@ def test_the_time_of_every_scan_is_on_the_call(
     text = "request text that must not be recorded"
     now = iter([10.0, 10.1234])
 
-    def redact(data: dict[str, object], call_type: str) -> DLPVerdict:
+    def redact(data: dict[str, object], block: str | None) -> DLPVerdict:
         if outcome == "exception":
             raise RuntimeError(text)
         if outcome == "blocked":
@@ -813,3 +813,28 @@ def test_the_time_of_every_scan_is_on_the_call(
         assert metadata["spend_logs_metadata"] is logs
     elif block == "litellm_metadata":
         assert "metadata" not in data
+
+
+@pytest.mark.parametrize(("route", "call_type"), [
+    ("/backend-api/codex/responses", "pass_through_endpoint"),
+    ("/v1/messages", "anthropic_messages"), ("/v1/responses", "aresponses"), ("/responses", "aresponses")])
+def test_a_callers_key_hash_does_not_put_scan_times_in_the_provider_request(
+    monkeypatch: pytest.MonkeyPatch, route: str, call_type: str,
+) -> None:
+    from krepis.router_host import request_scan
+    from krepis.session_dlp import DLP_OK, DLPVerdict
+
+    monkeypatch.setattr(request_scan, "_redact", lambda *_: DLPVerdict(DLP_OK, "", 0.0, 1.0))
+    key = SimpleNamespace(request_route=route, key_alias="probe")
+    data: dict[str, object] = {"metadata": {"user_api_key_hash": "caller"}}
+    if call_type != "pass_through_endpoint":
+        data["litellm_metadata"] = {"user_api_key_hash": "hash", "spend_logs_metadata": "bad"}
+    asyncio.run(request_scan.scan.async_pre_call_hook(key, None, data, call_type))
+    assert data["metadata"] == {"user_api_key_hash": "caller"}
+    if call_type == "pass_through_endpoint":
+        assert "litellm_metadata" not in data
+    else:
+        own = data["litellm_metadata"]
+        assert isinstance(own, dict)
+        logs = own["spend_logs_metadata"]
+        assert logs["scan_seconds"] >= 0 and logs["scan_failed"] is False

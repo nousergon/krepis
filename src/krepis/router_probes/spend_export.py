@@ -24,7 +24,7 @@ answer, and unmeasured when a call does not say which it got; a smaller one is
 listed in ``low_traffic``, neither owed nor healthy. A call with a ChatGPT sign-in,
 such as Codex makes, asks for no model of ours and has no bill: it is only counted, in
 ``chatgpt_calls``. A model
-is a finding when calls were priced $0 against a non-zero card. A day in
+is a finding when calls were priced $0 against a non-zero card. A day with at least
 :data:`TRAFFIC_MIN_CALLS` calls that recorded a scan time owes ``scans:<day>``,
 a finding when more than one in 100 scans failed, and its ``scans`` record keeps
 their count, failures and p99 and maximum seconds.
@@ -32,7 +32,7 @@ their count, failures and p99 and maximum seconds.
 status and the exit code.
 
 Nothing purges the table, so its rows are read, graded and written one at
-a time: only counts and the compressed file stay in memory.
+a time: only counts, scan times and the compressed file stay in memory.
 """
 from __future__ import annotations
 
@@ -160,6 +160,12 @@ def copied_until(conn: Connection, table: str) -> datetime:
     return newest.astimezone(timezone.utc) - SETTLE
 
 
+def _scan_seconds(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
 def spend_records(conn: Connection, table: str) -> Iterator[Record]:
     """Every row of *table* under the export's names, as the server sends it."""
     with closing(conn.cursor("spend_export")) as cur:
@@ -171,10 +177,7 @@ def spend_records(conn: Connection, table: str) -> Iterator[Record]:
                     rec[field] = None
             if rec["tokens_cached"] is None:
                 del rec["tokens_cached"]
-            seconds = rec["scan_seconds"]
-            if not (isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
-                    and math.isfinite(seconds) and seconds >= 0):
-                rec["scan_seconds"] = None
+            rec["scan_seconds"] = _scan_seconds(rec["scan_seconds"])
             # A caller can choose it. A digest still tells rows apart, and its prefix keeps it from being the
             # stored hash of a key sent there.
             rec["request_id_sha256"] = hashlib.sha256(f"request_id:{rec['request_id_sha256']}".encode()).hexdigest()
@@ -272,10 +275,8 @@ class Day:
         self.scan_failed = 0
 
     def add(self, r: Mapping[str, object], routes: Mapping[str, Route], models: ServedModels) -> None:
-        seconds = r.get("scan_seconds")
-        if (isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
-                and math.isfinite(seconds) and seconds >= 0):
-            self.scan_times.append(float(seconds))
+        if (seconds := _scan_seconds(r.get("scan_seconds"))) is not None:
+            self.scan_times.append(seconds)
             if r.get("scan_failed") is True:
                 self.scan_failed += 1
         if r["provider"] == CHATGPT:

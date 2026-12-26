@@ -21,8 +21,8 @@ CREATE TABLE IF NOT EXISTS {table} (
     total_tokens bigint NOT NULL,
     cached_tokens bigint,             -- NULL: not reported
     cache_hit text,                   -- True when LiteLLM's own cache answered
-    scan_seconds double precision,    -- NULL: not recorded
-    scan_failed boolean,              -- NULL: not recorded
+    scan_seconds double precision,    -- includes the wait for the scanner
+    scan_failed boolean,              -- true when the scan could not finish
     PRIMARY KEY (request_id, started_at)
 );
 ALTER TABLE {table} ADD COLUMN IF NOT EXISTS scan_seconds double precision;

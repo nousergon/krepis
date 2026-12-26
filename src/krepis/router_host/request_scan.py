@@ -33,9 +33,11 @@ if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache
     from litellm.proxy._types import UserAPIKeyAuth
 
+#: These routes forward the caller's metadata and put litellm's own fields in litellm_metadata.
+SEPARATE_METADATA = frozenset({"/v1/messages", "/responses", "/v1/responses"})
 #: The routes that give the hook their whole body. The last one is for a ChatGPT login.
-SCANNED = frozenset({"/chat/completions", "/v1/chat/completions", "/v1/messages", "/responses", "/v1/responses",
-                     "/embeddings", "/v1/embeddings", "/backend-api/codex/responses"})
+SCANNED = SEPARATE_METADATA | {"/chat/completions", "/v1/chat/completions", "/embeddings", "/v1/embeddings",
+                              "/backend-api/codex/responses"}
 #: Read only: a Codex client asks for its models here.
 CODEX_MODELS = "/backend-api/codex/models"
 #: Keys and budgets. No route below these sends anything to a provider.
@@ -93,23 +95,21 @@ class _Gate:
         await send({"type": "http.response.body", "body": json.dumps({"error": {"message": message}}).encode()})
 
 
-def _record_scan(data: dict[str, object], seconds: float, failed: bool, *, refused: bool) -> None:
+def _record_scan(data: dict[str, object], block: str | None, seconds: float, failed: bool, *, refused: bool) -> None:
     """Put the scan's time and outcome on litellm's metadata block, and before a refusal on the block
     that litellm builds the refused call's row from too. A pass-through route has no block of its own."""
-    own: dict[str, object] | None = None
-    for name in ("metadata", "litellm_metadata"):
-        block = data.get(name)
-        if isinstance(block, dict) and "user_api_key_hash" in block:
-            own = cast("dict[str, object]", block)
-            break
-    if own is None:
+    if block is None:
         return
+    value = data.get(block)
+    if not isinstance(value, dict) or "user_api_key_hash" not in value:
+        return
+    own = cast("dict[str, object]", value)
     existing = own.get("spend_logs_metadata")
     logs: dict[str, object] = cast("dict[str, object]", existing) if isinstance(existing, dict) else {}
     logs["scan_seconds"] = round(seconds, 3)
     logs["scan_failed"] = failed
     own["spend_logs_metadata"] = logs
-    if refused:
+    if refused and block != "metadata":
         existing_metadata = data.get("metadata")
         if isinstance(existing_metadata, dict):
             metadata = cast("dict[str, object]", existing_metadata)
@@ -119,18 +119,20 @@ def _record_scan(data: dict[str, object], seconds: float, failed: bool, *, refus
         metadata["spend_logs_metadata"] = logs
 
 
-def _redact(data: dict[str, object], call_type: str) -> DLPVerdict:
+def _redact(data: dict[str, object], block: str | None) -> DLPVerdict:
     """Redact what the caller sent. litellm adds facts of its own beside it and does not send them on: the hash
     of the caller's key looks like a secret, and a new call id would cost a scan each time. It adds none
     on a pass-through route."""
-    own = {name for name in ("metadata", "litellm_metadata")
-           if isinstance(block := data.get(name), dict) and "user_api_key_hash" in block}
+    if block is None:
+        return redact_request(data)
+    own = data.get(block)
+    added_key = isinstance(own, dict) and "user_api_key_hash" in own
 
     def added(path: tuple[str | int, ...]) -> bool:
         return (path[0] in {"secret_fields", "proxy_server_request", "litellm_call_id"}
-                or len(path) > 1 and path[0] in own and str(path[1]).startswith("user_api_key"))
+                or len(path) > 1 and added_key and path[0] == block and str(path[1]).startswith("user_api_key"))
 
-    return redact_request(data) if call_type == "pass_through_endpoint" else redact_request(data, ignore=added)
+    return redact_request(data, ignore=added)
 
 
 class Scan(CustomLogger):
@@ -148,22 +150,25 @@ class Scan(CustomLogger):
         if route not in SCANNED and route != CODEX_MODELS:
             raise Refusal(403, NOT_SCANNED)
         report = partial(log, "scan_request", route, caller=user_api_key_dict.key_alias)
+        # A caller can put user_api_key_hash in the provider's metadata too.
+        block = None
+        if call_type != "pass_through_endpoint":
+            block = "litellm_metadata" if route in SEPARATE_METADATA else "metadata"
         started = time.monotonic()
         try:
             verdict = await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(SCANS, _redact, data, call_type), SCAN_S)
+                asyncio.get_running_loop().run_in_executor(SCANS, _redact, data, block), SCAN_S)
         except Exception as error:  # noqa: BLE001 - its text can quote the request
-            _record_scan(data, time.monotonic() - started, True, refused=True)
+            _record_scan(data, block, time.monotonic() - started, True, refused=True)
             report("failed", reason=failure(error))
             raise Refusal(503, "the router could not scan the request for secrets") from None
         seconds = time.monotonic() - started
+        _record_scan(data, block, seconds, not (verdict.ok or verdict.blocked), refused=not verdict.ok)
         if verdict.ok:
-            _record_scan(data, seconds, False, refused=False)
             if verdict.redacted:
                 report("redacted", rules=verdict.redacted)
                 TOLD.found(user_api_key_dict.key_alias, route, verdict.redacted)
             return data
-        _record_scan(data, seconds, not verdict.blocked, refused=True)
         report("refused" if verdict.blocked else "failed", reason=verdict.reason)
         if verdict.blocked:
             TOLD.found(user_api_key_dict.key_alias, route, (verdict.reason,))
@@ -177,7 +182,7 @@ scan = Scan()
 def main() -> None:
     secret = "sk-ant-api03-" + "planted" * 3
     data: dict[str, object] = {"messages": [{"role": "user", "content": f"before {secret} after"}]}
-    planted, clean = _redact(data, "acompletion"), _redact({"input": "nothing to hide"}, "acompletion")
+    planted, clean = _redact(data, "metadata"), _redact({"input": "nothing to hide"}, "metadata")
     if not planted.ok or secret in json.dumps(data) or not clean.ok or clean.redacted:
         raise Refused(f"the scan is not in effect: {planted.verdict}, {clean.verdict}")
 

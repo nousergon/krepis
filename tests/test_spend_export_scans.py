@@ -5,12 +5,13 @@ from tests.test_router_probes import EXIT_FINDING, _export, _spend
 
 
 def test_a_day_of_refused_scans_is_a_finding(tmp_path):
-    calls = [_spend(scan_seconds=0.5, scan_failed=True)] * 3 + [_spend(scan_seconds=0.5, scan_failed=False)] * 197
+    calls = [_spend(scan_seconds=seconds, scan_failed=True) for seconds in (0.5, 1, 2)]
+    calls += [_spend(scan_seconds=0.1, scan_failed=False)] * 197
     payload, code, found, rec = _export(tmp_path, calls)
     detail = "3 of 200 requests were refused because the secret scan did not finish; 99 of 100 scans took 0.5 s"
     assert (code, found) == (EXIT_FINDING, {"scans:2026-12-20": detail})
     assert payload["days"][0]["scans"] == {
-        "calls": 200, "failed": 3, "p99_seconds": 0.5, "max_seconds": 0.5}
+        "calls": 200, "failed": 3, "p99_seconds": 0.5, "max_seconds": 2}
     assert [kw["condition"] for _, kw in rec.alerts] == ["router-spend-export:WARNING:scans"]
 
     calls = [_spend(scan_seconds=0.5, scan_failed=True)] + [_spend(scan_seconds=0.5, scan_failed=False)] * 199
