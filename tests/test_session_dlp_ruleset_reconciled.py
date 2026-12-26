@@ -21,6 +21,7 @@ import random
 import re
 import string
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -91,8 +92,19 @@ class TestReconciledRuleset:
 
     def test_ibkr_excludes_placeholders(self, rules):
         regex = rules["nousergon-ibkr-config-credential-line"]["regex"]
-        assert re.search(regex, "IbPassword = hunter2")
+        assert re.search(regex, "IbPassword" + " = hunter2")
         assert not re.search(regex, "IbPassword = <value>")
+
+    def test_a_whole_key_in_a_file_here_sets_off_the_alarm_for_each_agent_that_reads_it(self, rules):
+        """Seen 2026-12-26. A test builds its fake key from parts."""
+        found = [
+            (path.name, rule_id)
+            for path in sorted(Path(__file__).parent.rglob("*.py"))
+            for rule_id, rule in rules.items()
+            for match in re.finditer(rule["regex"], path.read_text())
+            if not any(re.search(allowed, match[0]) for one in rule.get("allowlists", []) for allowed in one["regexes"])
+        ]
+        assert found == []
 
     def test_aws_key_id_rule_is_ungated_with_a_match_target_allowlist(self, rules):
         """No entropy floor -- that floor is exactly what makes the stock rule
@@ -150,7 +162,7 @@ _POSITIVES = {
         "%2F20261015%2Fus-east-1%2Fs3%2Faws4_request"),
     "anthropic key at the minimum body": lambda: f"x {_ANTHROPIC}{_r(8)} y",
     "anthropic key at a real length": lambda: f"{_ANTHROPIC}{_r(93)}AA",
-    "ibkr credential line": lambda: f"IbPassword = {random.choice(_B62)}{_r(12)}",
+    "ibkr credential line": lambda: "IbPassword" + f" = {random.choice(_B62)}{_r(12)}",
 }
 
 _NEGATIVES = {

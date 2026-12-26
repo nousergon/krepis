@@ -560,9 +560,9 @@ def test_redacts_aws_access_key_id():
 
 
 def test_redacts_anthropic_api_key():
-    msg = "Anthropic call failed with key sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv"
-    out = _run_through_filter(msg)
-    assert "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUv" not in out
+    key = "sk-ant-api03-" + "planted" * 3
+    out = _run_through_filter(f"Anthropic call failed with key {key}")
+    assert key not in out
     assert "<ANTHROPIC_KEY_REDACTED>" in out
 
 
