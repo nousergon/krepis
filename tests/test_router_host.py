@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
@@ -12,6 +13,7 @@ import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import pytest
@@ -757,3 +759,57 @@ def test_a_step_that_crashes_fails_and_logs_no_exception_text(
     [line] = capsys.readouterr().err.splitlines()
     assert "LEAKED" not in line
     assert json.loads(line)["outcome"] == "failed" and "OSError" in json.loads(line)["reason"]
+
+
+@pytest.mark.parametrize("block", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(("outcome", "failed"), [
+    ("clean", False), ("redacted", False), ("blocked", False), ("scan_error", True), ("exception", True)])
+def test_the_time_of_every_scan_is_on_the_call(
+    monkeypatch: pytest.MonkeyPatch, block: str, outcome: str, failed: bool,
+) -> None:
+    from krepis.router_host import request_scan
+    from krepis.session_dlp import DLP_BLOCKED, DLP_OK, DLP_SCAN_ERROR, DLPVerdict
+
+    text = "request text that must not be recorded"
+    now = iter([10.0, 10.1234])
+
+    def redact(data: dict[str, object], call_type: str) -> DLPVerdict:
+        if outcome == "exception":
+            raise RuntimeError(text)
+        if outcome == "blocked":
+            return DLPVerdict(DLP_BLOCKED, text, 0.0, 1.0)
+        if outcome == "scan_error":
+            return DLPVerdict(DLP_SCAN_ERROR, text, 0.0, 1.0)
+        if outcome == "redacted":
+            return DLPVerdict(DLP_OK, "", 0.0, 1.0, ("rule",))
+        return DLPVerdict(DLP_OK, "", 0.0, 1.0)
+
+    monkeypatch.setattr(request_scan, "_redact", redact)
+    monkeypatch.setattr(request_scan, "time", SimpleNamespace(monotonic=lambda: next(now)))
+    monkeypatch.setattr(request_scan, "TOLD", SimpleNamespace(found=lambda *_args: None))
+    data: dict[str, object] = {
+        block: {"user_api_key_hash": "hash", "spend_logs_metadata": {
+            "callsite_id": "site", "scan_seconds": 99, "scan_failed": not failed}},
+        "messages": [{"role": "user", "content": text}],
+    }
+    key = SimpleNamespace(request_route="/v1/messages" if block == "litellm_metadata" else "/chat/completions",
+                          key_alias="probe")
+    refused = outcome in {"blocked", "scan_error", "exception"}
+    try:
+        result = asyncio.run(request_scan.scan.async_pre_call_hook(key, None, data, "acompletion"))
+    except request_scan.Refusal as error:
+        assert refused and error.status_code == (400 if outcome == "blocked" else 503)
+        result = data
+    else:
+        assert not refused and result is data
+    own = data[block]
+    assert isinstance(own, dict)
+    logs = own["spend_logs_metadata"]
+    assert logs == {"callsite_id": "site", "scan_seconds": 0.123, "scan_failed": failed}
+    assert text not in json.dumps(logs)
+    if refused:
+        metadata = data["metadata"]
+        assert isinstance(metadata, dict)
+        assert metadata["spend_logs_metadata"] is logs
+    elif block == "litellm_metadata":
+        assert "metadata" not in data

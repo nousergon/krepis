@@ -24,7 +24,10 @@ answer, and unmeasured when a call does not say which it got; a smaller one is
 listed in ``low_traffic``, neither owed nor healthy. A call with a ChatGPT sign-in,
 such as Codex makes, asks for no model of ours and has no bill: it is only counted, in
 ``chatgpt_calls``. A model
-is a finding when calls were priced $0 against a non-zero card.
+is a finding when calls were priced $0 against a non-zero card. A day in
+:data:`TRAFFIC_MIN_CALLS` calls that recorded a scan time owes ``scans:<day>``,
+a finding when more than one in 100 scans failed, and its ``scans`` record keeps
+their count, failures and p99 and maximum seconds.
 :class:`~krepis.router_probes._common.Account` turns that into the check
 status and the exit code.
 
@@ -77,17 +80,20 @@ logger = logging.getLogger("krepis.router_probes.spend_export")
 
 CHECK_ID = "router-spend-export"
 LABEL = "Router spend export"
+#: 7: ``scan_seconds`` and ``scan_failed`` record the secret scan's time and whether it failed.
 #: 6: ``consumer_records``, the settings of each key, are gone: nothing read them.
 #: 5: nothing a caller can write. ``end_user`` and ``run_id`` are gone (``trace_id`` joins a call
 #: to its run), ``request_id`` is ``request_id_sha256``, ``callsite_id``, ``trace_id`` and ``span_id``
 #: are null unless well-formed, and a failed call names only a group, model or provider we know and
 #: has no ``call_type`` or ``cache_hit``.
-SCHEMA_VERSION = 6
-#: Of the findings, these two kinds are alerted, though the check stays ``attention``.
+SCHEMA_VERSION = 7
+#: Of the findings, these kinds are alerted, though the check stays ``attention``.
 NOTICE = Notice(impact="callers in a traffic item got errors or another model than they asked for; "
+                       "requests refused because the secret scan did not finish are not served; "
                        "the spend of a zero_priced item is missing from every total",
-                auto_fix="the router falls back within each group; a missing price has none",
-                action="repair that group's first model, or its price in the registry")
+                auto_fix="the router falls back within each group; a missing price has none; "
+                         "a scan that ran out of time has none",
+                action="repair that group's first model, its price in the registry, or the secret scan's time limit")
 #: Column of the table -> field of the export.
 SPEND_FIELDS = {
     "request_id": "request_id_sha256", "call_type": "call_type", "spend_usd": "spend_usd",
@@ -95,7 +101,7 @@ SPEND_FIELDS = {
     "cached_tokens": "tokens_cached", "started_at": "started_at", "ended_at": "ended_at", "model": "model_served",
     "group_asked": "model_group_requested", "fallbacks": "attempted_fallbacks", "provider": "provider",
     "cache_hit": "cache_hit", "status": "status", "app": "consumer", "callsite": "callsite_id", "trace_id": "trace_id",
-    "span_id": "span_id",
+    "span_id": "span_id", "scan_seconds": "scan_seconds", "scan_failed": "scan_failed",
 }
 #: What a request may declare about itself, and the one shape each is kept in: words joined into a
 #: program name, none long or mixed enough to be a token, and the W3C ids ``krepis.llm`` sends.
@@ -165,6 +171,10 @@ def spend_records(conn: Connection, table: str) -> Iterator[Record]:
                     rec[field] = None
             if rec["tokens_cached"] is None:
                 del rec["tokens_cached"]
+            seconds = rec["scan_seconds"]
+            if not (isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+                    and math.isfinite(seconds) and seconds >= 0):
+                rec["scan_seconds"] = None
             # A caller can choose it. A digest still tells rows apart, and its prefix keeps it from being the
             # stored hash of a key sent there.
             rec["request_id_sha256"] = hashlib.sha256(f"request_id:{rec['request_id_sha256']}".encode()).hexdigest()
@@ -258,8 +268,16 @@ class Day:
         self.groups: dict[str, Counter[str]] = {}
         self.chaos: set[str] = set()
         self.zero: dict[str, Counter[str]] = {}
+        self.scan_times: list[float] = []
+        self.scan_failed = 0
 
     def add(self, r: Mapping[str, object], routes: Mapping[str, Route], models: ServedModels) -> None:
+        seconds = r.get("scan_seconds")
+        if (isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+                and math.isfinite(seconds) and seconds >= 0):
+            self.scan_times.append(float(seconds))
+            if r.get("scan_failed") is True:
+                self.scan_failed += 1
         if r["provider"] == CHATGPT:
             self.chatgpt += 1
             return
@@ -302,9 +320,23 @@ class Day:
 
 
 def grade_day(account: Account, d: Day) -> Record:
-    """Owe and end one closed day: its calls, each group they asked for, and any model priced $0."""
+    """Owe and end one closed day: its calls, its scans, each group they asked for, and any model priced $0."""
     day, groups = d.day, d.groups
     account.tally(f"calls:{day}", read=d.read, graded=d.graded, ungraded=d.reasons, refused=d.rejected)
+    times = sorted(d.scan_times)
+    calls = len(times)
+    scans: Record = {"calls": calls, "failed": d.scan_failed, "p99_seconds": None, "max_seconds": None}
+    if times:
+        rank = (99 * calls + 99) // 100
+        scans["p99_seconds"], scans["max_seconds"] = times[rank - 1], times[-1]
+    if calls >= TRAFFIC_MIN_CALLS:
+        item = f"scans:{day}"
+        account.owe(item)
+        if d.scan_failed * 100 > calls:
+            account.find(item, f"{d.scan_failed} of {calls} requests were refused because the secret scan "
+                               f"did not finish; 99 of 100 scans took {scans['p99_seconds']} s", condition="scans")
+        else:
+            account.ok(item)
     if d.rejected >= TRAFFIC_MIN_CALLS:  # more than a typo: a consumer may depend on a dropped group
         account.owe(f"not_offered:{day}")
         account.find(f"not_offered:{day}", f"{d.rejected} calls refused: no model name, or one the router does not offer")
@@ -330,7 +362,7 @@ def grade_day(account: Account, d: Day) -> Record:
         account.find(f"zero_priced:{model}:{day}", f"{seen['calls']} calls, {seen['tokens']} tokens at $0 against a non-zero card",
                      condition=f"zero_priced:{model}")
     return {"day": str(day), "calls_read": d.read, "calls_graded": d.graded, "calls_ungraded": dict(d.reasons),
-            "rejected_requests": d.rejected, "chatgpt_calls": d.chatgpt,
+            "rejected_requests": d.rejected, "chatgpt_calls": d.chatgpt, "scans": scans,
             "groups": {g: dict(seen) for g, seen in sorted(groups.items()) if g not in low}, "low_traffic": low,
             "zero_priced": {m: dict(seen) for m, seen in sorted(d.zero.items())}}
 

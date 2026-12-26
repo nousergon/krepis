@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -92,6 +93,32 @@ class _Gate:
         await send({"type": "http.response.body", "body": json.dumps({"error": {"message": message}}).encode()})
 
 
+def _record_scan(data: dict[str, object], seconds: float, failed: bool, *, refused: bool) -> None:
+    """Put the scan's time and outcome on litellm's metadata block, and before a refusal on the block
+    that litellm builds the refused call's row from too. A pass-through route has no block of its own."""
+    own: dict[str, object] | None = None
+    for name in ("metadata", "litellm_metadata"):
+        block = data.get(name)
+        if isinstance(block, dict) and "user_api_key_hash" in block:
+            own = cast("dict[str, object]", block)
+            break
+    if own is None:
+        return
+    existing = own.get("spend_logs_metadata")
+    logs: dict[str, object] = cast("dict[str, object]", existing) if isinstance(existing, dict) else {}
+    logs["scan_seconds"] = round(seconds, 3)
+    logs["scan_failed"] = failed
+    own["spend_logs_metadata"] = logs
+    if refused:
+        existing_metadata = data.get("metadata")
+        if isinstance(existing_metadata, dict):
+            metadata = cast("dict[str, object]", existing_metadata)
+        else:
+            metadata = {}
+            data["metadata"] = metadata
+        metadata["spend_logs_metadata"] = logs
+
+
 def _redact(data: dict[str, object], call_type: str) -> DLPVerdict:
     """Redact what the caller sent. litellm adds facts of its own beside it and does not send them on: the hash
     of the caller's key looks like a secret, and a new call id would cost a scan each time. It adds none
@@ -121,17 +148,22 @@ class Scan(CustomLogger):
         if route not in SCANNED and route != CODEX_MODELS:
             raise Refusal(403, NOT_SCANNED)
         report = partial(log, "scan_request", route, caller=user_api_key_dict.key_alias)
+        started = time.monotonic()
         try:
             verdict = await asyncio.wait_for(
                 asyncio.get_running_loop().run_in_executor(SCANS, _redact, data, call_type), SCAN_S)
         except Exception as error:  # noqa: BLE001 - its text can quote the request
+            _record_scan(data, time.monotonic() - started, True, refused=True)
             report("failed", reason=failure(error))
             raise Refusal(503, "the router could not scan the request for secrets") from None
+        seconds = time.monotonic() - started
         if verdict.ok:
+            _record_scan(data, seconds, False, refused=False)
             if verdict.redacted:
                 report("redacted", rules=verdict.redacted)
                 TOLD.found(user_api_key_dict.key_alias, route, verdict.redacted)
             return data
+        _record_scan(data, seconds, not verdict.blocked, refused=True)
         report("refused" if verdict.blocked else "failed", reason=verdict.reason)
         if verdict.blocked:
             TOLD.found(user_api_key_dict.key_alias, route, (verdict.reason,))
