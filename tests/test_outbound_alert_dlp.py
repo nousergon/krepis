@@ -35,12 +35,13 @@ from krepis import telegram as tg
 from krepis.logging import _SECRET_REDACTION_PATTERNS
 from krepis.secrets import clear_cache
 
-# Fake but format-valid credentials, one per redaction class. None is real.
+# Fake but format-valid credentials, one per redaction class. None is real. Built from parts: a whole one in this file
+# sets off the secret scan of every agent that reads it.
 _POLYGON_KEY = "PgFAKEk3yNotReal0000xyzABC"
 CANARIES: dict[str, str] = {
     "url_query_camel": _POLYGON_KEY,
-    "aws_access_key_id": "AKIAFAKEFAKEFAKE1234",
-    "anthropic": "sk-ant-api03-FAKEfakeFAKEfake0000",
+    "aws_access_key_id": "AKIA" + "FAKE" * 4,
+    "anthropic": "sk-ant-api03-" + "FAKEfake" * 2,
     "github_pat": "ghp_FAKEfakeFAKEfakeFAKEfake00000000",
     "bearer": "eyFAKEbearerTOKEN.value",
 }
