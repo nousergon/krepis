@@ -383,7 +383,7 @@ def _attach_flow_doctor(
     _log = logging.getLogger("krepis.logging")
 
     try:
-        import flow_doctor
+        import flow_doctor  # pyright: ignore[reportMissingImports]  # optional flow-doctor extra
     except ImportError as exc:
         msg = (
             # The hyphen in `[flow-doctor]` matters: pip before 23.3 does not
