@@ -2716,6 +2716,18 @@ class TestAppConfigFailureIsObservable:
             assert _router._find_registry_from_appconfig() is None
         assert "EMPTY configuration" in caplog.text
 
+    def test_a_failed_poll_crashes_instead_of_serving_the_saved_copy(self, monkeypatch, caplog, tmp_path):
+        import boto3 as _b3
+
+        self._optin(monkeypatch)
+        saved = tmp_path / "LLM_MODEL_REGISTRY.yaml"
+        saved.write_text("models: []\n")
+        monkeypatch.setattr(_router, "_appconfig_cached_path", saved)
+        monkeypatch.setattr(_b3, "client", mock.Mock(side_effect=RuntimeError("no answer")))
+        with caplog.at_level("WARNING", logger="krepis.router"):
+            assert _router._find_registry_from_appconfig() == saved
+        assert "serving stale cached registry" in caplog.text
+
     def test_no_warning_when_appconfig_was_never_opted_into(self, monkeypatch, caplog):
         """AppConfig stays quiet when the application is not configured."""
         monkeypatch.delenv("KREPIS_APPCONFIG_APPLICATION", raising=False)
