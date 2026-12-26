@@ -189,7 +189,33 @@ def pin_role(committed: dict[str, object], role_dir: Path) -> dict[str, object]:
         config["jobs"] = {name: {**ctx.mapping(row, "config job"),
                                  **dict(zip(("prompt_path", "prompt_sha256"), pinned(f"jobs/{name}.md"), strict=True))}
                           for name, row in jobs.items()}
-    return pin_leads(config, (role_dir / ctx.LEAD_BRIEF).is_file() and pinned(ctx.LEAD_BRIEF) or None)
+    config = pin_leads(config, (role_dir / ctx.LEAD_BRIEF).is_file() and pinned(ctx.LEAD_BRIEF) or None)
+    staged = (role_dir / ctx.WIKI_PROMPT).is_file() and (role_dir / ctx.WIKI_SCAN_RULES).is_file()
+    return pin_wiki(config, (pinned(ctx.WIKI_PROMPT), pinned(ctx.WIKI_SCAN_RULES)[0]) if staged else None)
+
+
+#: The wiki working copy and the notes inbox, under the state directory (`krepis.agent_slot.wiki` mounts only that).
+WIKI_REPO = "wiki"
+WIKI_INBOX = "wiki-inbox"
+
+
+def pin_wiki(config: dict[str, object], files: tuple[tuple[str, str], str] | None) -> dict[str, object]:
+    """The wiki (`wiki`) gets the staged consolidation prompt by path and hash, the staged scan rules, and its working
+    copy and inbox under the state directory: the committed config names none of them, so none can drift, and the
+    bench, whose state directory is its own, never sees the live notes."""
+    if "wiki" not in config:
+        if files is not None:
+            raise ValueError("agent.yaml live.wiki needs config wiki")
+        return config
+    wiki = ctx.mapping(config["wiki"], "config wiki")
+    if files is None or {"repo_path", "inbox_path", "prompt_path", "prompt_sha256", "secret_scan_config"} & set(wiki):
+        raise ValueError("config wiki takes its prompt and scan rules from agent.yaml live.wiki, and its folders from "
+                         "state_path")
+    (prompt_path, prompt_sha256), rules = files
+    state = Path(str(config["state_path"])).parent
+    return {**config, "wiki": {**wiki, "repo_path": f"{state}/{WIKI_REPO}", "inbox_path": f"{state}/{WIKI_INBOX}",
+                               "prompt_path": prompt_path, "prompt_sha256": prompt_sha256,
+                               "secret_scan_config": rules}}
 
 
 def pin_leads(config: dict[str, object], brief: tuple[str, str] | None) -> dict[str, object]:

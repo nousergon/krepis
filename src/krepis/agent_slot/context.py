@@ -172,6 +172,24 @@ def lead_brief(doc: dict[str, object]) -> str | None:
     return text(live, "lead_brief", "live") if "lead_brief" in live else None
 
 
+#: The staged names of the wiki consolidation prompt and the secret-scan rules every note and page is checked with
+#: (agent.yaml `live.wiki`).
+WIKI_PROMPT = "wiki-prompt.md"
+WIKI_SCAN_RULES = "wiki-scan-rules.toml"
+
+
+def wiki_files(doc: dict[str, object]) -> dict[str, str]:
+    """agent.yaml `live.wiki`: the consolidation prompt and the gitleaks rules, paths in the same commit, pinned like a
+    job prompt, as staged name -> committed path."""
+    live = mapping(doc.get("live") or {}, "live")
+    if "wiki" not in live:
+        return {}
+    row = mapping(live["wiki"], "live.wiki")
+    if set(row) != {"prompt", "scan_rules"}:
+        raise ValueError("live.wiki needs exactly prompt and scan_rules")
+    return {WIKI_PROMPT: text(row, "prompt", "live.wiki"), WIKI_SCAN_RULES: text(row, "scan_rules", "live.wiki")}
+
+
 def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes) -> dict[str, bytes]:
     """The bench and live inputs besides the image: the manifest, the committed runtime config and
     the role files, each scheduled job's prompt among them. `role` is the brief from the deployed
@@ -193,6 +211,8 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     brief = lead_brief(doc)
     if brief:
         own[f"role/{LEAD_BRIEF}"] = show(repo, commit, brief)
+    for staged, path in wiki_files(doc).items():
+        own[f"role/{staged}"] = show(repo, commit, path)
     return own
 
 

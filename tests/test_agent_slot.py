@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 
 import pytest
+import yaml
 
 from krepis.agent_slot import (
     context,
@@ -721,6 +722,26 @@ def test_packaged_context_mounts_the_policies_file_from_the_same_commit(candidat
     before = context.stage(repo, git(repo, "rev-parse", "HEAD~1"), AGENT, tmp_path / "old", settings.layout,
                            role=ROLE, digest=DIGEST)
     assert staged["agent_inputs_sha256"] != before["agent_inputs_sha256"]
+
+
+def test_the_wiki_prompt_and_scan_rules_are_staged_from_the_same_commit(candidate, tmp_path, settings):
+    repo, _ = candidate
+    agent_yaml = repo / "images/assistant/agent.yaml"
+    agent_yaml.write_text(agent_yaml.read_text() + "live:\n  wiki: {prompt: wiki/prompt.md, scan_rules: wiki/rules.toml}\n")
+    (repo / "wiki").mkdir()
+    (repo / "wiki/prompt.md").write_bytes(b"merge v1")
+    (repo / "wiki/rules.toml").write_bytes(b"rules v1")
+    git(repo, "add", ".")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "wiki")
+    sha = git(repo, "rev-parse", "HEAD")
+    (repo / "wiki/prompt.md").write_bytes(b"dirty checkout")
+    out = tmp_path / "out"
+    context.stage(repo, sha, AGENT, out, settings.layout, role=ROLE, digest=DIGEST)
+    assert (out / "role/wiki-prompt.md").read_bytes() == b"merge v1"
+    assert (out / "role/wiki-scan-rules.toml").read_bytes() == b"rules v1"
+    agent_yaml.write_text(agent_yaml.read_text().replace("scan_rules: wiki/rules.toml", "rules: x"))
+    with pytest.raises(ValueError, match="exactly prompt and scan_rules"):
+        context.wiki_files(yaml.safe_load(agent_yaml.read_text()))
 
 
 def test_slot_reads_only_the_products_own_checkout(settings):
