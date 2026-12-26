@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
+import time
+from pathlib import Path
 
 import pytest
 
@@ -106,7 +109,8 @@ def test_a_run_pushes_its_own_branch_and_opens_its_pull_request_through_the_bot(
     assert sorted(path.name for path in folder.iterdir()) == [f"done-{FIRE}.json", f"outcome-{FIRE}.json"]
     # Agens settles the fire and posts its pull request from this file.
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
-        "fire": FIRE, "outcome": "opened", "pull": outcome["pull"], "url": "https://example.com/pull/41"}
+        "fire": FIRE, "outcome": "opened", "pull": outcome["pull"], "url": "https://example.com/pull/41",
+        "item": 12, "track": "example/tools#7"}
 
 
 @pytest.mark.parametrize(("written", "code"), [
@@ -311,3 +315,52 @@ def test_report_rules_and_outbox_are_pinned_by_the_host_never_named_in_the_commi
             slot.pin_role({**committed, "reports": named}, role)
     with pytest.raises(ValueError, match="needs config reports"):
         slot.pin_role({"state_path": "/s/state.db"}, role)
+
+
+def _file(folder: Path, name: str, body: dict[str, object], *, mtime: float | None = None) -> None:
+    path = folder / name
+    path.write_text(json.dumps(body))
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+
+
+def test_the_leads_record_shows_each_run_s_step_from_the_host_s_own_files(tmp_path: Path) -> None:
+    """Brian could not see where Gen's lead runs stood (2026-12-26): each run is one row, written without a model."""
+    runs = tmp_path / "lead-runs"
+    runs.mkdir()
+    now = time.time()
+    track = "acme/widgets#7"
+    _file(runs, "start-" + "a" * 16 + ".json", {"fire": "a" * 16, "track": track, "run": 2, "runs": 3})
+    _file(runs, "claimed-" + "b" * 16 + ".json", {"fire": "b" * 16, "track": track})
+    _file(runs, "done-" + "c" * 16 + ".json", {"fire": "c" * 16, "track": track})
+    _file(runs, "outcome-" + "c" * 16 + ".json", {"fire": "c" * 16, "outcome": "opened", "item": 12,
+                                                    "url": "https://example.com/pull/5", "track": track})
+    _file(runs, "claimed-" + "d" * 16 + ".json", {"fire": "d" * 16, "track": track})
+    _file(runs, "outcome-" + "d" * 16 + ".json", {"fire": "d" * 16, "outcome": "failed", "reason": "lead_bundle_refused"})
+    _file(runs, "claimed-" + "e" * 16 + ".json", {"fire": "e" * 16, "track": track})
+    _file(runs, "outcome-" + "e" * 16 + ".json", {"fire": "e" * 16, "outcome": "failed", "reason": "x"},
+          mtime=now - lead_run.LEDGER_KEEP_S - 60)
+    (runs / "notes.txt").write_text("ignored")
+    rows = {row["fire"]: row for row in lead_run.ledger(runs, "gen", now)}
+    assert {fire: row["step"] for fire, row in rows.items()} == {
+        "a" * 16: "waiting", "b" * 16: "working", "c" * 16: "review", "d" * 16: "stopped"}
+    assert (rows["a" * 16]["run"], rows["a" * 16]["runs"], rows["a" * 16]["item"]) == (2, 3, None)
+    assert (rows["c" * 16]["item"], rows["c" * 16]["pull"]) == ("acme/widgets#12", "https://example.com/pull/5")
+    assert rows["d" * 16]["reason"] == "lead_bundle_refused" and rows["d" * 16]["ended"] is not None
+    assert all(row["who"] == "gen" and row["track"] == track for row in rows.values())
+
+
+def test_a_run_whose_unit_died_without_an_outcome_reads_as_stopped_not_working_forever(tmp_path: Path) -> None:
+    runs = tmp_path / "lead-runs"
+    runs.mkdir()
+    _file(runs, "claimed-" + "b" * 16 + ".json", {"fire": "b" * 16, "track": "acme/widgets#7"})
+    [row] = lead_run.ledger(runs, "gen", time.time() + lead_run.UNIT_LIMIT_S + 1)
+    assert (row["step"], row["reason"]) == ("stopped", "run_unit_lost")
+
+
+def test_an_unreadable_run_file_fails_the_record_instead_of_dropping_the_run(tmp_path: Path) -> None:
+    runs = tmp_path / "lead-runs"
+    runs.mkdir()
+    (runs / ("claimed-" + "b" * 16 + ".json")).write_text("not json")
+    with pytest.raises(lead_run.Refused, match="lead_ledger_unreadable"):
+        lead_run.ledger(runs, "gen", time.time())
