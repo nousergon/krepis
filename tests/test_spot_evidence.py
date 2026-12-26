@@ -117,6 +117,21 @@ class TestFailedRun:
         assert result["preserved"] is True
         assert result["deleted"] is False
 
+    def test_a_key_s3_refuses_to_delete_is_reported_as_not_deleted(self):
+        """`DeleteObjects` answers 200 with the refusal listed under `Errors`."""
+
+        class RefusesOne(FakeS3):
+            def delete_objects(self, Bucket, Delete):
+                return {"Errors": [{"Key": "k", "Code": "AccessDenied"}]}
+
+        s3 = RefusesOne({PREFIX + "/k": b"refused", PREFIX + "/kept": b"gone"})
+        ok, detail = spot_evidence._delete_prefix(s3, "b", PREFIX)
+        assert ok is False
+        # Two keys named, one of them `k`: the count excludes it.
+        assert "1 of 2" in detail
+        assert "Code=AccessDenied" in detail
+        assert "Key=k" in detail
+
 
 class TestSuccessfulRun:
     def test_nothing_is_retained_when_the_run_succeeded(self):
