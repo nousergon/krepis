@@ -8,12 +8,18 @@ Telegram transports, so they must opt back in via
 the test that verifies the guard itself unsets it.
 """
 import logging
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from botocore.exceptions import EndpointConnectionError
 from botocore.httpsession import URLLib3Session
 import pytest
+
+# krepis picks its secret rules when it is imported, and prefers those that the machine has in /opt. The tests always
+# use the ones in this checkout, on a server that has others too.
+os.environ["KREPIS_GITLEAKS_DIR"] = str(Path(__file__).parents[1] / "src" / "krepis" / "dlp_config")
 
 
 @pytest.fixture(autouse=True)
