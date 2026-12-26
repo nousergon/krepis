@@ -61,7 +61,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Dict, List, Optional, Tuple, cast
 
 from krepis import s3_surface
 from krepis._process_default import ProcessDefault
@@ -155,8 +155,13 @@ def _is_precondition_failed(exc: BaseException) -> bool:
     response = getattr(exc, "response", None)
     if not isinstance(response, dict):
         return False
-    code = str(response.get("Error", {}).get("Code", ""))
-    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    # botocore leaves it unannotated; its "Error" member maps strings to strings,
+    # and its "ResponseMetadata" member carries the bare HTTP status.
+    body = cast("Mapping[str, object]", response)
+    error = cast("Mapping[str, str]", body.get("Error") or {})
+    code = str(error.get("Code", ""))
+    metadata = cast("Mapping[str, object]", body.get("ResponseMetadata") or {})
+    status = metadata.get("HTTPStatusCode")
     return code in ("PreconditionFailed", "412") or status == 412
 
 
@@ -169,7 +174,7 @@ class InMemoryTraceSink:
     """
 
     def __init__(self) -> None:
-        self.rows: List[Dict[str, Any]] = []
+        self.rows: List[Record] = []
         self.blobs: Dict[str, TraceBlob] = {}
 
     def __call__(self, row: Record, blobs: Mapping[str, TraceBlob]) -> None:
