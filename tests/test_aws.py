@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 
 import pytest
 
@@ -536,6 +537,90 @@ class TestRemoveLambdaEnvironmentKeys:
         client.write_error = RuntimeError("conflict")
         with pytest.raises(LambdaEnvMergeError):
             remove_lambda_environment_keys("f", ["GITHUB_TOKEN"], client=client)
+
+
+def _aws_module_source():
+    """The text of the module under test, for the typing-acceptance checks."""
+    from pathlib import Path
+
+    from krepis import aws
+
+    return Path(aws.__file__).read_text(encoding="utf-8")
+
+
+# An import of a dependency that ships no type stubs (boto3/botocore).
+_STUBLESS_IMPORT = re.compile(r"^\s*(?:from|import)\s+(?:boto3|botocore)(?:\.|\s|$)")
+
+
+def test_review_acceptance_849_b36f269d():
+    """Acceptance line 1: no `reportMissingTypeStubs` row is left for
+    src/krepis/aws.py in the basedpyright baseline.
+
+    The baseline is generated (Praxis rewrites it from the gate's own run) and
+    records only what basedpyright still reports, so the row survives exactly
+    while a stub-less import is left uncovered: the refused draft ignored one
+    boto3 import per line and left `from botocore.exceptions import ClientError`
+    bare, and the baseline kept its row for the file. Assert the precondition
+    that removes the row — the rule is turned off once for the whole file and
+    no line carries a stubs ignore of its own.
+    """
+    lines = _aws_module_source().splitlines()
+
+    # A per-line stubs ignore is what the baseline row is made of.
+    assert not [
+        line.strip()
+        for line in lines
+        if "reportMissingTypeStubs" in line and "pyright: ignore" in line
+    ]
+
+    # Non-vacuous: the module really does import stub-less packages, so the
+    # row can only be gone if the rule is stated for the whole file.
+    assert [line.strip() for line in lines if _STUBLESS_IMPORT.match(line)]
+
+    assert any(
+        line.strip() == "# pyright: reportMissingTypeStubs=false" for line in lines
+    ), (
+        "aws.py imports boto3/botocore, which ship no stubs: with no file-wide "
+        "statement of the rule, basedpyright reports reportMissingTypeStubs for "
+        "this file and the baseline keeps a row for it"
+    )
+
+
+def test_review_acceptance_849_70af108d():
+    """Acceptance line 2: the boto3 client is typed the way locks.py does it
+    — the ONE Protocol this file already had (``_LambdaClient``), a cast to
+    it inside the factory that returns it, and one rule-scoped
+    ``pyright: ignore`` with its reason.
+
+    A second client Protocol, a factory handing callers ``object`` to cast
+    again, or an added per-import missing-stubs ignore are the defects.
+    """
+    import typing
+
+    from krepis import aws
+
+    source = _aws_module_source()
+
+    # The client surface is one Protocol: the `_LambdaClient` this file had.
+    client_protocols = sorted(
+        name
+        for name, obj in vars(aws).items()
+        if isinstance(obj, type)
+        and getattr(obj, "_is_protocol", False)
+        and name.endswith("Client")
+    )
+    assert client_protocols == ["_LambdaClient"]
+
+    # The factory returns that Protocol, so no caller casts a client again.
+    assert typing.get_type_hints(aws._lambda_client)["return"] is aws._LambdaClient
+
+    # Exactly one rule-scoped ignore, with its reason: the boto3 client
+    # factory call.
+    ignores = [
+        line.strip() for line in source.splitlines() if "pyright: ignore" in line
+    ]
+    assert len(ignores) == 1, ignores
+    assert "reportUnknownMemberType" in ignores[0]
 
 
 class TestRemoveLambdaEnvCli:
