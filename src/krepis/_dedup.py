@@ -56,7 +56,11 @@ def marker_key(dedup_key: str, *, marker_prefix: str) -> str:
 
     The key is hashed; the marker's content has the original.
     """
-    digest = hashlib.sha1(dedup_key.encode("utf-8")).hexdigest()[:16]
+    # This only names an S3 object, not a security use; usedforsecurity=False
+    # says so without changing the digest and stranding stored markers.
+    digest = hashlib.sha1(
+        dedup_key.encode("utf-8"), usedforsecurity=False,
+    ).hexdigest()[:16]
     return f"{marker_prefix}/{digest}.json"
 
 
@@ -77,7 +81,7 @@ def check_marker(
     except ImportError as exc:
         return False, f"boto3 unavailable: {exc!r}"
     try:
-        client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         resp = client.get_object(Bucket=bucket, Key=key)
         payload = json.loads(resp["Body"].read())
     except ClientError as exc:
@@ -140,12 +144,12 @@ def write_marker(
             "dedup: marker write skipped — boto3 unavailable: %s", exc,
         )
         return
-    client = boto3.client("s3")
+    client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     first_published_at = now_iso
     publish_count = 1
     try:
-        resp = cast("_S3MarkerClient", client).get_object(Bucket=bucket, Key=key)
+        resp = client.get_object(Bucket=bucket, Key=key)
         prior = json.loads(resp["Body"].read())
         first_published_at = prior.get("first_published_at", now_iso)
         publish_count = int(prior.get("publish_count", 0)) + 1
@@ -168,7 +172,7 @@ def write_marker(
         "message_preview": message_preview[:200],
     }
     try:
-        cast("_S3MarkerClient", client).put_object(
+        client.put_object(
             Bucket=bucket,
             Key=key,
             Body=json.dumps(payload).encode("utf-8"),
@@ -305,7 +309,7 @@ def _claim_marker(
 
     conditions: dict[str, str] = {"IfNoneMatch": "*"}
     try:
-        client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]
+        client = cast("_S3MarkerClient", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
         try:
             resp = cast("Mapping[str, object]", client.get_object(Bucket=bucket, Key=key))
         except ClientError as exc:
