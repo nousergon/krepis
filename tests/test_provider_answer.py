@@ -64,6 +64,7 @@ def test_each_refusal_keeps_its_verdict(status, body, verdict):
     (402, "", True),
     (429, "insufficient_quota", True),
     (400, "Your credit balance is too low to access the API", True),
+    (429, "You have no credits remaining. Add credits to continue using the API", True),
     (429, "You exceeded your current quota per minute", False),
     (401, "invalid x-api-key", False),
     (200, "insufficient_quota", False),
@@ -153,7 +154,7 @@ def test_a_url_that_is_not_http_is_refused(url):
 def test_the_module_holds_only_the_phrases_and_the_three_functions():
     assert set(pa.OUT_OF_CREDIT) == {
         "credit balance is too low", "insufficient balance", "insufficient_quota",
-        "credit_balance_exhausted", "used all available credits", "out of credits",
+        "credit_balance_exhausted", "used all available credits", "out of credits", "no credits remaining",
         "prepayment credits are depleted"}
     assert set(pa.MAYBE_OUT_OF_CREDIT) == {"quota", "payment required", "billing"}
     assert pa.__all__ == ["OUT_OF_CREDIT", "MAYBE_OUT_OF_CREDIT", "out_of_credit", "classify", "ask"]

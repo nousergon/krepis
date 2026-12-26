@@ -259,8 +259,10 @@ def run(settings: RouterProbeSettings, io: HostIO, router: RouterIO, *, dry_run:
     run_id = f"{context}/{run_stamp(ran_at)}"
     published = None if dry_run else io
     try:
-        pop = population(load_registry(settings), offered_ids(router.list_models()), context)
-        account = Account(logger, run_id, [*pop.probe, *(f"group:{g}" for g in pop.production_groups)])
+        registry = load_registry(settings)
+        pop = population(registry, offered_ids(router.list_models()), context)
+        account = Account(logger, run_id, [*pop.probe, *(f"group:{g}" for g in pop.production_groups)],
+                          switched_off=registry.switched_off)
     except Exception as exc:  # noqa: BLE001 - what is owed is unknown: unmeasurable, reported
         return {}, Account.refused(logger, run_id, exc).finish(published, check_id=check_id_for(context),
                                                               label=LABEL, cadence_minutes=CADENCE_MINUTES)

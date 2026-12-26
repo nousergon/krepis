@@ -3,7 +3,7 @@
 A caller names a model by its keyword. The registry's ``keywords`` section says which version that is, and which
 versions it ran before. The daily model probe compares each keyword with OpenRouter's public model list, which needs no
 key, covers every provider and is the one that says when a model came out. A newer version is a finding until the
-registry runs it or names it under ``skip``. Nothing here changes a version.
+registry runs it or names it under ``skip``. A model that is switched off is left out. Nothing here changes a version.
 """
 from __future__ import annotations
 
@@ -72,7 +72,8 @@ def newer_version(keyword: Keyword, listed: list[Mapping[str, object]]) -> Newer
 
 def account_versions(account: Account, registry: Registry, fetch: Callable[[], list[Mapping[str, object]]]) -> None:
     keywords = {name: Keyword.model_validate(entry)
-                for name, entry in cast("Mapping[str, object]", registry.doc.get("keywords") or {}).items()}
+                for name, entry in cast("Mapping[str, object]", registry.doc.get("keywords") or {}).items()
+                if name not in registry.switched_off}
     if not keywords:
         return
     listed: list[Mapping[str, object]] | str

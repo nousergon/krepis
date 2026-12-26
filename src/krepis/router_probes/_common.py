@@ -196,9 +196,12 @@ class Account:
     are failing or that name a condition. It goes out on 2 as well: the failed unit does not name them.
     """
 
-    def __init__(self, logger: logging.Logger, run_id: str, owed: Iterable[str] = ()) -> None:
+    def __init__(self, logger: logging.Logger, run_id: str, owed: Iterable[str] = (), *,
+                 switched_off: Sequence[str] = ()) -> None:
+        """*switched_off*: what the registry says is out of use on purpose. Named in the summary, never owed."""
         self.logger = logger
         self.run_id = run_id
+        self.switched_off = switched_off
         self.published = False
         self._ends: dict[str, _End | None] = {}
         self._undelivered: dict[str, str] = {}
@@ -300,6 +303,8 @@ class Account:
             more = [f"{len(named) - SUMMARY_ITEMS} more"] if len(named) > SUMMARY_ITEMS else []
             if named:
                 parts.append(f"{title}: " + ", ".join(named[:SUMMARY_ITEMS] + more))
+        if self.switched_off:
+            parts.append("off on purpose: " + ", ".join(self.switched_off))
         return "; ".join(parts)
 
     def findings(self) -> list[dict[str, object]]:

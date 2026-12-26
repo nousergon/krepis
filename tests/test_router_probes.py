@@ -644,6 +644,25 @@ def test_a_group_with_fewer_providers_than_the_operator_asked_for_goes_unseen(tm
     assert {f["key"] for f in rec.checks[0]["findings"]} == found
 
 
+def _with_beta_off():
+    models = [{**row, "status": "unavailable"} if row["id"] == "beta" else row for row in REGISTRY["models"]]
+    return {**REGISTRY, "models": models, "model_groups": {"low": ["alpha"], "chaos_probe": ["chaos"]},
+            "keywords": {"beta": {**KEYWORD, "versions": [{**KEYWORD["versions"][0], "model": "m-beta"}]}}}
+
+
+@pytest.mark.parametrize("probe", ["depth", "daily"])
+def test_a_model_that_is_off_on_purpose_reads_as_a_fault(tmp_path, monkeypatch, probe):
+    if probe == "depth":
+        _, code, rec = _funded(tmp_path, ["alpha", "chaos"], {}, registry=_with_beta_off(), group_providers=1)
+    else:
+        lanes = Lanes(tmp_path, _with_beta_off())
+        monkeypatch.setattr(host, "fetch_offers", lambda: [RUNNING, _listed("p1/alpha-6", 14)])
+        assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
+        code, rec = lanes.publish()[0], lanes.rec
+    assert (code, rec.checks[0]["findings"]) == (0, []) and not rec.alerts
+    assert rec.checks[0]["summary"].endswith("ok; off on purpose: beta")
+
+
 def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
     record, code, rec = _funded(tmp_path, ["alpha", "beta", "low", "low-alpha", "chaos", "chaos_probe"],
                                 {"beta": "unfunded", "chaos": "not_served"})
