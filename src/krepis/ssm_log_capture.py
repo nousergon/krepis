@@ -194,8 +194,8 @@ def _ship_log_to_s3(
     try:
         import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-        s3 = boto3.client("s3")
-        cast("_S3Uploader", s3).upload_file(str(log_path), bucket, key)
+        s3 = cast("_S3Uploader", boto3.client("s3"))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+        s3.upload_file(str(log_path), bucket, key)
         return True, f"s3://{bucket}/{key}"
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"

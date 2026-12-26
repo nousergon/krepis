@@ -288,11 +288,19 @@ class _EventsClient(Protocol):
     def put_events(self, *, Entries: List[Dict[str, str]]) -> _PutEventsResponse: ...
 
 
+class _S3FallbackClient(Protocol):
+    """The one boto3 S3 client method :func:`_write_fallback` calls (boto3 ships no stubs)."""
+
+    def put_object(
+        self, *, Bucket: str, Key: str, Body: bytes, ContentType: str
+    ) -> object: ...
+
+
 def _put_event(detail: Dict[str, object]) -> None:
     import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
-    client = boto3.client("events", region_name=_region())
-    resp = cast("_EventsClient", client).put_events(
+    client = cast("_EventsClient", boto3.client("events", region_name=_region()))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+    resp = client.put_events(
         Entries=[
             {
                 "Source": EVENT_SOURCE,
@@ -318,7 +326,8 @@ def _write_fallback(detail: Dict[str, object]) -> None:
         f"{FALLBACK_PREFIX}/{now:%Y-%m-%d}/"
         f"{now:%H%M%S}-{uuid.uuid4().hex[:8]}.json"
     )
-    boto3.client("s3", region_name=_region()).put_object(
+    client = cast("_S3FallbackClient", boto3.client("s3", region_name=_region()))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+    client.put_object(
         Bucket=bucket,
         Key=key,
         Body=json.dumps(
