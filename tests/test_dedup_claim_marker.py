@@ -17,6 +17,9 @@ from packaging.requirements import Requirement
 
 from krepis import _dedup
 
+# Seconds after which a worker counts as stuck. Only a hang may reach it: on a busy machine a new Python alone takes many.
+STUCK = 120
+
 
 class _FakeS3:
     """In-memory S3 with conditional-put semantics (If-None-Match / If-Match)."""
@@ -125,7 +128,7 @@ def test_fifty_calls_across_five_processes_claim_each_transition_once():
                 worker.start()
             try:
                 for worker in workers:
-                    worker.join(timeout=15)
+                    worker.join(timeout=STUCK)
                     assert worker.exitcode == 0
                 assert deliveries.get_nowait() is in_fallback
                 try:
@@ -147,7 +150,7 @@ class _RacingChatS3(_FakeS3):
     def __init__(self, worker_count: int) -> None:
         super().__init__()
         self.worker_count = worker_count
-        self.race = threading.Barrier(worker_count, timeout=15)
+        self.race = threading.Barrier(worker_count, timeout=STUCK)
         self.armed = False
 
     def arm(self) -> None:
@@ -210,7 +213,7 @@ def test_concurrent_keyed_senders_send_exactly_one_page_after_failed_send() -> N
             worker.start()
         try:
             for worker in workers:
-                worker.join(timeout=20)
+                worker.join(timeout=STUCK)
                 assert worker.exitcode == 0
             assert sends.get_nowait() is True
             with pytest.raises(Empty):
