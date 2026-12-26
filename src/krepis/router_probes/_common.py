@@ -188,12 +188,14 @@ class Account:
     An owed item ends once, as measured and ok, as a finding, or as unmeasured
     with a reason. One that never ended is unmeasured, and so is a run that
     owed no measurement: its own writes (:meth:`deliver`) are kept apart and
-    never count as one. Exit 0: all ok. 3: all measured, with a finding (not 1, so a
-    unit with ``SuccessExitStatus=3`` still fails on a crash). 2: something
-    owed was not measured, whatever else was found; the check is ``error``.
+    never count as one. The check is ``error`` when anything owed was not measured.
 
-    A unit that counts 3 as success tells nobody, so :meth:`finish` does: one alert for the findings that
-    are failing or that name a condition. It goes out on 2 as well: the failed unit does not name them.
+    The exit code says whether the job worked, not what it saw. 0: all ok. 3: delivered, with something to
+    tell, be it a finding or one item that was not measured (not 1, so a unit with ``SuccessExitStatus=3``
+    still fails on a crash). 2: it measured nothing at all, or one of its writes did not arrive.
+
+    A unit that counts 3 as success tells nobody. The check does, to whoever reads the checks, and
+    :meth:`finish` sends one alert for the items that are failing or that name a condition, on 2 as well.
     """
 
     def __init__(self, logger: logging.Logger, run_id: str, owed: Iterable[str] = (), *,
@@ -233,8 +235,9 @@ class Account:
         its name in the alert's key, for an item whose own name changes from run to run."""
         self._end(item, _End("error" if failing else "attention", detail, condition or (item if failing else ""), cause))
 
-    def unmeasured(self, item: str, reason: str, *, cause: str = "") -> None:
-        self._end(item, _End("unmeasured", reason, cause=cause))
+    def unmeasured(self, item: str, reason: str, *, condition: str = "", cause: str = "") -> None:
+        """End *item* without a measurement. One with a *condition* is alerted like a finding."""
+        self._end(item, _End("unmeasured", reason, condition, cause))
 
     def tally(self, item: str, *, read: int, graded: int, ungraded: Mapping[str, int], refused: int = 0) -> None:
         """Owe and end a batch of *read* things, each graded, ungraded with a reason, or
@@ -287,8 +290,15 @@ class Account:
         return "attention" if self._ended("attention") else "ok"
 
     @property
+    def complete(self) -> bool:
+        """Everything owed was measured, and every write arrived."""
+        return not self._ended("unmeasured")
+
+    @property
     def code(self) -> int:
-        return 2 if self._ended("unmeasured") else 0 if self.status == "ok" else 3
+        if self._undelivered or len(self._ended("unmeasured")) == len(self._all_ends()):
+            return 2
+        return 0 if self.status == "ok" else 3
 
     @property
     def coverage(self) -> dict[str, object]:
@@ -320,7 +330,8 @@ class Account:
         return out
 
     def _alert(self, io: HostIO, notice: Notice, *, source: str, label: str, details_url: str | None) -> None:
-        told = {item: end for item, end in self._ends.items() if end and end.condition}
+        told = {item: end for item, end in self._ends.items()
+                if end and end.condition and not (end.outcome == "unmeasured" and self.code == 2)}  # then the failed job tells it
         if not told:
             return
         named = [f"{item} ({' '.join(end.detail.split())[:200]})" for item, end in told.items()]

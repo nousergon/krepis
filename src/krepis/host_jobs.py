@@ -121,7 +121,7 @@ class _Units(Units):
 
 
 def _probes(units: _Units, probes: RouterProbeSettings) -> None:
-    host, found = "krepis.router_probes.model_probe_host", "SuccessExitStatus=3"  # 3: measured, with a finding
+    host, found = "krepis.router_probes.model_probe_host", "SuccessExitStatus=3"  # 3: delivered, with something to tell
     state, job = state_directory(probes.state_dir), units.systemd.jobs["model-probe"]
 
     def owns(folder: str) -> tuple[str, ...]:
