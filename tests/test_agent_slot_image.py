@@ -125,8 +125,11 @@ def test_wrong_identity_records_image_signature_unverified_and_never_promotes(ca
         def health(self, since):
             return None
 
+        def leads_running(self):
+            return 0
+
     result = swap.promote(root=tmp_path / "rollout", gate=record, runtime=Runtime(), hold=tmp_path / "hold.json",
-                          agent=base.AGENT, release=lambda: base.RELEASE)
+                          agent=base.AGENT, release=lambda: base.RELEASE, lead_wait_s=0)
     assert result["outcome"] == "refused" and prepared == []
 
 
@@ -253,8 +256,11 @@ def test_image_lost_after_pass_re_pulls_and_re_benches_then_swap_promotes(candid
         def health(self, since):
             return None
 
+        def leads_running(self):
+            return 0
+
     result = swap.promote(root=tmp_path / "rollout", gate=record, runtime=Runtime(), hold=tmp_path / "hold.json",
-                          agent=base.AGENT, release=lambda: base.RELEASE, sleep=lambda _: None,
+                          agent=base.AGENT, release=lambda: base.RELEASE, lead_wait_s=0, sleep=lambda _: None,
                           clock=iter(range(0, 10_000, 1000)).__next__)
     assert result["outcome"] == "kept" and prepared == [PIN.reference]
 

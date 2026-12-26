@@ -32,6 +32,9 @@ LIVE_UNIT_RESTARTED = "live_unit_restarted"
 LIVE_UNIT_RESTORED = "live_unit_restored"
 LIVE_IMAGE_RESTORED = "live_image_restored"
 LIVE_UNIT_NOT_RUNNING = "live_unit_not_running"
+#: A cutover restarts the live container, and a lead run executes inside it, so a swap defers while one runs.
+LEAD_RUNNING = "lead_running"
+DEFERRED = "deferred.json"
 
 
 class Transient(str):
@@ -56,6 +59,30 @@ class Runtime(Protocol):
     def activate(self, release: str | None) -> None: ...
     def health(self, since: float) -> str | None: ...
     def ensure_running(self, pin: ImagePin) -> str | None: ...
+    def leads_running(self) -> int: ...
+
+
+def lead_wait(root: Path, runtime: Runtime, key: str, now: float, limit_s: float) -> dict[str, object] | None:
+    """A `deferred` result while lead runs execute in the live container and this release has waited less than
+    `limit_s`, else None. The wait is counted per release from its first deferral, in DEFERRED, so back-to-back runs
+    delay a deploy by `limit_s` at most and never block it."""
+    running = runtime.leads_running()
+    path = root / DEFERRED
+    prior: dict[str, object] = {}
+    if path.exists():
+        try:
+            loaded: object = json.loads(path.read_text())
+            prior = cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            prior = {}
+    since = prior.get("since") if prior.get("release") == key else None
+    since = float(since) if isinstance(since, (int, float)) else now
+    if running and now - since < limit_s:
+        if since == now:
+            atomic_json(path, {"release": key, "since": since})
+        return {"outcome": "deferred", "reason": LEAD_RUNNING, "release": key, "leads_running": running,
+                "waited_s": round(now - since, 1)}
+    return None
 
 
 def release_dir(root: Path, release: str) -> Path:
@@ -183,7 +210,7 @@ def recover(*, root: Path, runtime: Runtime) -> dict[str, object] | None:
 
 
 def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path,
-            agent: str, release: Callable[[], Release],
+            agent: str, release: Callable[[], Release], lead_wait_s: float,
             clock: Callable[[], float] = time.time,
             sleep: Callable[[float], None] = time.sleep,
             hold_check: Callable[[], bool] | None = None) -> dict[str, object]:
@@ -215,10 +242,17 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
         return {"outcome": "unchanged", "reason": "slot-passed release is already live"}
     if key in cast(list[str], state.get("rejected") or []):
         return {"outcome": "refused", "reason": "release previously rolled back; re-pin or change it"}
+    waiting = lead_wait(root, runtime, key, clock(), lead_wait_s)
+    if waiting is not None:
+        return waiting
     runtime.prepare(gate, deployed)
-    # Loading can take time. A hold that arrived meanwhile must prevent the cutover.
+    # Loading can take time. A hold, or a lead run, that arrived meanwhile must prevent the cutover.
     if hold.exists() or hold.is_symlink() or (hold_check is not None and hold_check()):
         return {"outcome": "held", "reason": "hold.json arrived before cutover"}
+    waiting = lead_wait(root, runtime, key, clock(), lead_wait_s)
+    if waiting is not None:
+        return waiting
+    (root / DEFERRED).unlink(missing_ok=True)
     started = clock()
     state.update(current=key, current_digest=digest, previous=state.get("current"),
                  previous_digest=digest_of(state, "current"), pending=True,
