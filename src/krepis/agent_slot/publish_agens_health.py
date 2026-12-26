@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
@@ -41,6 +42,8 @@ def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, en
 
 #: The fields of a failed run's structured line that its error envelope shows: fixed codes and numbers, never text.
 FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out")
+#: An Agens code: anything else in its fields is left out, so the envelope never carries free text.
+CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, *, check_id: str, label: str,
@@ -54,12 +57,12 @@ def publish_failure(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelo
     agens = line.get("agens")
     if isinstance(agens, dict):
         reported = cast(dict[str, object], agens)
-        findings += [{"key": f"agens_{key}", "detail": str(reported[key])[:120]} for key in ("event", "error", "reason")
-                     if isinstance(reported.get(key), str)]
+        findings += [{"key": f"agens_{key}", "detail": str(reported[key])} for key in ("event", "error", "reason")
+                     if isinstance(reported.get(key), str) and CODE.fullmatch(str(reported[key]))]
     warnings = line.get("agens_warnings")
     if isinstance(warnings, list):
         events = [str(cast(dict[str, object], w).get("event")) for w in cast(list[object], warnings)
-                  if isinstance(w, dict) and isinstance(cast(dict[str, object], w).get("event"), str)]
+                  if isinstance(w, dict) and CODE.fullmatch(str(cast(dict[str, object], w).get("event")))]
         if events:
             findings.append({"key": "agens_warnings", "detail": ", ".join(events)[:300]})
     try:

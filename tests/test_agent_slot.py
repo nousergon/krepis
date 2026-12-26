@@ -5,7 +5,7 @@ import io
 import json
 import subprocess
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 
@@ -1799,3 +1799,27 @@ def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: 
     assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"], s3=store) == 1
     envelope = store.bodies[f"checks/{lead.check_id(AGENT)}/latest.json"]
     assert "lead_tracks_unread" in str(envelope["summary"])
+
+
+def test_the_stop_hook_keeps_a_failure_verdict_the_shared_builder_wrote(settings: Settings) -> None:
+    """The builder writes `ran_at` as `+00:00`; the hook read only `Z`, so it replaced every run's own failure verdict
+    with its generic exit status."""
+    from krepis.agent_slot import failure_page
+
+    class Kept(_Puts):
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+            return {"Body": io.BytesIO(json.dumps(self.bodies[Key]).encode())}
+
+    store = Kept()
+    now = datetime(2026, 12, 26, 20, 23, tzinfo=timezone.utc)
+    line: dict[str, object] = {"outcome": "error", "reason": "wiki_publish_failed",
+                               "agens": {"event": "Free text, not a code"}}
+    assert publish_agens_health.publish_failure(store, settings, publish_agens_health.load_builder(),
+                                                check_id="agent-wiki-gen", label="Gen wiki", cadence_minutes=60,
+                                                line=line, now=now)
+    envelope = store.bodies["checks/agent-wiki-gen/latest.json"]
+    assert str(envelope["ran_at"]).endswith("+00:00")
+    assert [f["key"] for f in cast("list[dict[str, str]]", envelope["findings"])] == ["reason"]
+    assert failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
+    store.bodies["checks/agent-wiki-gen/latest.json"] = {**envelope, "ran_at": "2026-12-26T20:23:00"}
+    assert not failure_page.fresh(store, settings, "agent-wiki-gen", now + timedelta(minutes=1))
