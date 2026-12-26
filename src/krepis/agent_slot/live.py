@@ -406,13 +406,19 @@ class BoxRuntime:
             raise swap.Refused(refused.code) from None
         if self._active():
             return swap.LIVE_IMAGE_RESTORED if restored else None
+        # `root` can reach a new machine without the unit files, which live in /etc: write them again from the release.
+        release = cast("str | None", swap.read_pointer(self.root).get("current"))
+        lost = release is not None and not Path(self.deployment.quadlet_path).is_file()
         try:
-            self._start()
+            if lost:
+                self.activate(release)
+            else:
+                self._start()
         except (swap.Refused, subprocess.TimeoutExpired):
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING) from None
         if not self._active():
             raise swap.Refused(swap.LIVE_UNIT_NOT_RUNNING)
-        return swap.LIVE_UNIT_RESTARTED
+        return swap.LIVE_UNIT_RESTORED if lost else swap.LIVE_UNIT_RESTARTED
 
     def health(self, since: float) -> str | None:
         status = _checked(self.run, ["systemctl", "show", self.deployment.unit,

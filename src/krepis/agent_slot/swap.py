@@ -29,6 +29,7 @@ INPUTS = re.compile(r"[0-9a-f]{64}")
 #: Reason codes for an unchanged release found stopped or without its local image: `repaired`
 #: outcomes, then the `down` one; an image that cannot be restored is `down` with image.py's code.
 LIVE_UNIT_RESTARTED = "live_unit_restarted"
+LIVE_UNIT_RESTORED = "live_unit_restored"
 LIVE_IMAGE_RESTORED = "live_image_restored"
 LIVE_UNIT_NOT_RUNNING = "live_unit_not_running"
 
