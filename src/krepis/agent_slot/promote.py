@@ -10,11 +10,12 @@ from typing import BinaryIO, Callable, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import image, live, metrics, slot
+from . import image, lead_run, live, metrics, slot
 from .image import Release
 from .settings import Settings
 from .swap import (
     INPUTS,
+    LEAD_RUNNING,
     ROLLBACK_FAILED,
     Refused,
     atomic_json,
@@ -28,6 +29,9 @@ from .swap import (
 #: error and pages. A healthy release is kept in the run that first sees it (one health watch,
 #: 15 min), so a lag that outlasts two watches is a refusal or a rollback, not a cutover in progress.
 LAG_S = 30 * 60
+#: The longest one release waits for this agent's lead runs, which execute in the live container that a cutover
+#: restarts: one run's own unit limit, which systemd enforces.
+LEAD_WAIT_S = lead_run.UNIT_LIMIT_S
 #: Since when the agent has been behind: the newest benched release is not live, or not known.
 LAG_STATE = "release-lag.json"
 #: Pages whose lag has ended but whose clear has not been delivered yet; retried every run.
@@ -77,7 +81,11 @@ def release_lag(root: Path, gate: dict[str, object], result: dict[str, object],
 
 
 def lag_due(lag: dict[str, object] | None) -> bool:
+    """A lag pages at LAG_S, except while the swap defers for a running lead: that wait ends by itself within
+    LEAD_WAIT_S, after which the outcome is no longer `deferred` and the same lag pages if it still stands."""
     lag_s = lag.get("lag_s") if lag else None
+    if lag and lag.get("outcome") == "deferred" and lag.get("reason") == LEAD_RUNNING:
+        return False
     return isinstance(lag_s, (int, float)) and lag_s >= LAG_S
 
 
@@ -171,7 +179,7 @@ def publish_result(root: Path, gate: dict[str, object], result: dict[str, object
         if error:
             record["store_error"] = error
     status = "error" if result["outcome"] in ("rolled_back", "down", ROLLBACK_FAILED) else (
-        "ok" if result["outcome"] in ("kept", "unchanged") else "attention")
+        "ok" if result["outcome"] in ("kept", "unchanged", "deferred") else "attention")
     if record.get("store_error") and status == "ok":  # a store failure never hides an error
         status = "attention"
     summary = f"{agent} image: {result['outcome']} — {result['reason']}"
@@ -329,7 +337,7 @@ def _promote_newest(root: Path, s3: slot.ObjectStore, settings: Settings, agent:
         atomic_json(root / "gate.json", gate)
         held, result = transactions(lambda: promote(
             root=root, gate=gate, runtime=runtime, hold=Path(deployment.installed_hold), agent=agent,
-            release=release, hold_check=lambda: live.committed_hold(
+            release=release, lead_wait_s=LEAD_WAIT_S, hold_check=lambda: live.committed_hold(
                 repo, gate.get("ops_sha"), ref=settings.ref, path=deployment.committed_hold)))
         if not held:
             return gate, None

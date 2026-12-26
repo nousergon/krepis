@@ -201,7 +201,7 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     if args[0] == "check":
         # Agens writes a start file before any read that can fail, so starts are dispatched whatever the check's own
         # exit: a failed read of a track never holds back an approved run.
-        started, unstarted = lead_run.dispatch(runs, agent, command)
+        started, unstarted = lead_run.dispatch(runs, agent, command, swap_root=Path(deployment.root))
         fields = {"runs_started": started}
         # The leads record is written whatever the check's exit, so a failed check still shows where each run stands.
         try:

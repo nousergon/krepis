@@ -6,11 +6,13 @@ and the prompts together, so a role-only change is a new release. A pointer writ
 re-key names a release by its image digest, `sha256:<hex>`; it is read, never written."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -32,6 +34,9 @@ LIVE_UNIT_RESTARTED = "live_unit_restarted"
 LIVE_UNIT_RESTORED = "live_unit_restored"
 LIVE_IMAGE_RESTORED = "live_image_restored"
 LIVE_UNIT_NOT_RUNNING = "live_unit_not_running"
+#: A cutover restarts the live container, and a lead run executes inside it, so a swap defers while one runs.
+LEAD_RUNNING = "lead_running"
+DEFERRED = "deferred.json"
 
 
 class Transient(str):
@@ -56,6 +61,55 @@ class Runtime(Protocol):
     def activate(self, release: str | None) -> None: ...
     def health(self, since: float) -> str | None: ...
     def ensure_running(self, pin: ImagePin) -> str | None: ...
+    def leads_running(self) -> int: ...
+
+
+#: The lock between a cutover and the lead dispatcher: a swap holds it exclusively from its last lead check through its
+#: health watch and any rollback, and a dispatch holds it shared while it claims and starts runs, so no run can start in
+#: a container that is about to restart (flock(2), advisory, released when its holder exits).
+LEADS_LOCK = "leads.lock"
+
+
+@contextmanager
+def leads_lock(root: Path, *, shared: bool) -> Generator[bool, None, None]:
+    """Whether the lock is held. The swap waits for it; a dispatch only tries, and skips its tick when a cutover holds
+    it, so the start files stay for the next check."""
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(root / LEADS_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB if shared else fcntl.LOCK_EX)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def lead_wait(root: Path, runtime: Runtime, key: str, now: float, limit_s: float) -> dict[str, object] | None:
+    """A `deferred` result while lead runs execute in the live container and this release has waited less than
+    `limit_s`, else None. The wait is counted per release from its first deferral, in DEFERRED, so back-to-back runs
+    delay a deploy by `limit_s` at most and never block it."""
+    running = runtime.leads_running()
+    path = root / DEFERRED
+    prior: dict[str, object] = {}
+    if path.exists():
+        try:
+            loaded: object = json.loads(path.read_text())
+            prior = cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            prior = {}
+    since = prior.get("since") if prior.get("release") == key else None
+    since = float(since) if isinstance(since, (int, float)) else now
+    if running and now - since < limit_s:
+        if since == now:
+            atomic_json(path, {"release": key, "since": since})
+        return {"outcome": "deferred", "reason": LEAD_RUNNING, "release": key, "leads_running": running,
+                "waited_s": round(now - since, 1)}
+    if not running:
+        path.unlink(missing_ok=True)  # an earlier release's wait never carries over to a later deferral
+    return None
 
 
 def release_dir(root: Path, release: str) -> Path:
@@ -178,12 +232,13 @@ def recover(*, root: Path, runtime: Runtime) -> dict[str, object] | None:
     """An interrupted transaction rolls back even if a hold arrived during its watch."""
     state = read_pointer(root)
     if state.get("pending"):
-        return _rollback(root, runtime, state, "interrupted health watch")
+        with leads_lock(root, shared=False):
+            return _rollback(root, runtime, state, "interrupted health watch")
     return None
 
 
 def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path,
-            agent: str, release: Callable[[], Release],
+            agent: str, release: Callable[[], Release], lead_wait_s: float,
             clock: Callable[[], float] = time.time,
             sleep: Callable[[float], None] = time.sleep,
             hold_check: Callable[[], bool] | None = None) -> dict[str, object]:
@@ -215,10 +270,24 @@ def promote(*, root: Path, gate: dict[str, object], runtime: Runtime, hold: Path
         return {"outcome": "unchanged", "reason": "slot-passed release is already live"}
     if key in cast(list[str], state.get("rejected") or []):
         return {"outcome": "refused", "reason": "release previously rolled back; re-pin or change it"}
+    waiting = lead_wait(root, runtime, key, clock(), lead_wait_s)
+    if waiting is not None:
+        return waiting
     runtime.prepare(gate, deployed)
-    # Loading can take time. A hold that arrived meanwhile must prevent the cutover.
+    # Loading can take time. A hold, or a lead run, that arrived meanwhile must prevent the cutover.
     if hold.exists() or hold.is_symlink() or (hold_check is not None and hold_check()):
         return {"outcome": "held", "reason": "hold.json arrived before cutover"}
+    # From here to the end of the watch no lead run can start: the dispatcher needs this lock to claim one.
+    with leads_lock(root, shared=False):
+        return _cut_over(root, gate, runtime, state, key, digest, lead_wait_s, clock, sleep)
+
+
+def _cut_over(root: Path, gate: dict[str, object], runtime: Runtime, state: dict[str, object], key: str, digest: str,
+              lead_wait_s: float, clock: Callable[[], float], sleep: Callable[[float], None]) -> dict[str, object]:
+    waiting = lead_wait(root, runtime, key, clock(), lead_wait_s)
+    if waiting is not None:
+        return waiting
+    (root / DEFERRED).unlink(missing_ok=True)
     started = clock()
     state.update(current=key, current_digest=digest, previous=state.get("current"),
                  previous_digest=digest_of(state, "current"), pending=True,

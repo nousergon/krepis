@@ -1744,6 +1744,60 @@ def test_a_lead_check_without_a_whole_tracks_line_reads_as_unknown_not_idle(stdo
     assert lead.idle_tracks(stdout + "\n") == idle
 
 
+def test_a_swap_deferred_for_a_running_lead_neither_pages_nor_reads_as_trouble(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
+    """Waiting for a lead run is the swap working; the lag pages again once the wait ends without a cutover."""
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "pending": False})
+    pages: list[tuple[str, str, str]] = []
+    latest: dict[str, bytes] = {}
+
+    class Store:
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+            raise KeyError(Key)
+
+        def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> object:
+            latest[Key] = Body
+            return None
+
+    store = Store()
+    gate: dict[str, object] = {"verdict": "pass", "reason": "10/10 passed", "inputs_sha256": "c" * 64}
+
+    def tick(result: dict[str, object], now: float) -> object:
+        lag = promote.release_lag(tmp_path, gate, result, now)
+        promote.publish_result(tmp_path, gate, result, store, now, lag=lag, settings=settings,
+                               deployment=deployment, agent=AGENT, queue_metrics=lambda _: None)
+        promote.alert_lag(AGENT, tmp_path, lag, page=lambda m, s, k: pages.append((m, s, k)),
+                          clear=lambda m, s, k: None)
+        envelope: dict[str, object] = json.loads(latest["checks/agent-swap-assistant/latest.json"])
+        return envelope["status"]
+
+    deferred: dict[str, object] = {"outcome": "deferred", "reason": swap.LEAD_RUNNING}
+    refused: dict[str, object] = {"outcome": "refused", "reason": "a stored slot pass is required"}
+    assert tick(deferred, 1000) == "ok"
+    assert tick(deferred, 1000 + 2 * promote.LAG_S) == "ok" and pages == []
+    assert tick(refused, 1000 + 3 * promote.LAG_S) == "error" and len(pages) == 1
+
+
+def test_lead_runs_unknown_to_systemd_never_count_as_idle(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
+    def runtime(listed: str, code: int, jobs: str = "") -> live.BoxRuntime:
+        def run(argv: list[str], timeout: float = 60) -> subprocess.CompletedProcess[str]:
+            assert argv[1] in ("list-units", "list-jobs") and argv[-1] == f"agent-lead-{AGENT}@run-*.service"
+            if argv[1] == "list-units":
+                assert "--state=activating,active,deactivating" in argv
+            return subprocess.CompletedProcess(argv, code, listed if argv[1] == "list-units" else jobs, "")
+        return live.BoxRuntime(tmp_path, tmp_path, agent=AGENT, settings=settings, deployment=deployment, run=run)
+
+    line = f"agent-lead-{AGENT}@run-f1.service loaded active running lead run\n"
+    other = f"agent-lead-{AGENT}@run-f2.service loaded activating start lead run\n"
+    assert runtime(line + other, 0).leads_running() == 2
+    assert runtime("", 0).leads_running() == 0
+    # A run started with --no-block is a queued start job before it is activating: it counts, once.
+    queued = f"7 agent-lead-{AGENT}@run-f3.service start waiting\n8 agent-lead-{AGENT}@run-f1.service start running\n"
+    assert runtime(line, 0, queued).leads_running() == 2
+    with pytest.raises(swap.Refused):
+        runtime("", 1).leads_running()
+
 class _Puts:
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail

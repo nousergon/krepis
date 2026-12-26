@@ -22,7 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from . import network
+from . import network, swap
 from .job import agens_line, agens_warnings
 
 if TYPE_CHECKING:
@@ -82,8 +82,25 @@ def opened(folder: Path) -> int | None:
         raise Refused("runs_folder_refused") from None
 
 
-def dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], list[str]]:
-    """Claim each start file once and start its run unit: the fires started, and why any was not."""
+def dispatch(folder: Path, agent: str, command: Runner, *, swap_root: Path) -> tuple[list[str], list[str]]:
+    """Claim each start file once and start its run unit: the fires started, and why any was not. Nothing is claimed
+    while a swap of the agent's live container holds `swap.leads_lock` under `swap_root`, or its transaction is pending:
+    its start files wait for the next check, so no run starts in a container about to restart."""
+    with swap.leads_lock(swap_root, shared=True) as held:
+        if not held:
+            return [], []
+        # A swap killed during its health watch leaves its transaction pending until `recover` rolls it back, which
+        # restarts the container: no run starts before that. An unreadable pointer is the same unknown.
+        try:
+            pending = swap.read_pointer(swap_root).get("pending")
+        except swap.Refused:
+            pending = True
+        if pending:
+            return [], []
+        return _dispatch(folder, agent, command)
+
+
+def _dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], list[str]]:
     started: list[str] = []
     failed: list[str] = []
     try:

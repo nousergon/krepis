@@ -31,6 +31,7 @@ class Runtime:
         self.prepared = False
         self.repair: str | None = None
         self.down: str | None = None
+        self.leads = 0
 
     def prepare(self, record: dict[str, object], release: Release) -> None:
         self.prepared = True
@@ -41,6 +42,9 @@ class Runtime:
 
     def health(self, since: float) -> str | None:
         return self.failure
+
+    def leads_running(self) -> int:
+        return self.leads
 
     def ensure_running(self, pin: object) -> str | None:
         if self.down:
@@ -66,11 +70,14 @@ def gate(**updates: object) -> dict[str, object]:
             "reason": "1/1 passed", "cases": [{"passed": True, "audience": "dm", "case": "who", "failed": []}], **updates}
 
 
+LEAD_WAIT_S = 7200.0
+
+
 def run(root: Path, runtime: Runtime, record: dict[str, object] | None = None,
-        hold: Path | None = None, pinned: str = NEW_DIGEST) -> dict[str, object]:
-    clock = Clock()
+        hold: Path | None = None, pinned: str = NEW_DIGEST, clock: Clock | None = None) -> dict[str, object]:
+    clock = clock or Clock()
     return swap.promote(root=root, gate=record or gate(), runtime=runtime,
-                        agent="example", release=lambda: release(pinned),
+                        agent="example", release=lambda: release(pinned), lead_wait_s=LEAD_WAIT_S,
                         hold=hold or root / "hold.json", clock=clock, sleep=clock.sleep)
 
 
@@ -262,7 +269,7 @@ def test_fetched_hold_arriving_during_prepare_prevents_cutover(tmp_path: Path) -
 
     runtime, clock = Held(), Clock()
     result = swap.promote(root=tmp_path, gate=gate(), runtime=runtime,
-                          agent="example", release=release,
+                          agent="example", release=release, lead_wait_s=LEAD_WAIT_S,
                           hold=tmp_path / "hold.json", hold_check=lambda: held,
                           clock=clock, sleep=clock.sleep)
     assert result["outcome"] == "held"
@@ -391,3 +398,70 @@ def test_an_outage_open_at_the_end_of_the_window_is_watched_until_it_clears(tmp_
     root.mkdir()
     result = run(root, Readings([swap.Transient("candidate disconnected"), "candidate failed a live job"]))
     assert result["outcome"] == "rolled_back" and result["reason"] == "candidate failed a live job"
+
+
+def test_a_swap_never_restarts_the_container_under_a_running_lead(tmp_path: Path) -> None:
+    """A lead run executes inside the live container; a cutover that restarted it killed the run (Gen, 2026-12-26)."""
+    seed(tmp_path)
+    runtime = Runtime()
+    runtime.leads = 1
+    result = run(tmp_path, runtime)
+    assert result["outcome"] == "deferred" and result["reason"] == swap.LEAD_RUNNING
+    assert not runtime.prepared and not runtime.starts and pointer(tmp_path)["current"] == OLD
+    runtime.leads = 0
+    assert run(tmp_path, runtime)["outcome"] == "kept" and runtime.starts == [NEW]
+    assert not (tmp_path / swap.DEFERRED).exists()
+
+
+def test_a_lead_starting_while_the_release_loads_still_defers_the_cutover(tmp_path: Path) -> None:
+    seed(tmp_path)
+
+    class Starts(Runtime):
+        def prepare(self, record: dict[str, object], release: Release) -> None:
+            super().prepare(record, release)
+            self.leads = 1
+
+    runtime = Starts()
+    assert run(tmp_path, runtime)["outcome"] == "deferred"
+    assert pointer(tmp_path)["current"] == OLD and not runtime.starts
+
+
+def test_back_to_back_leads_delay_a_release_by_one_wait_at_most(tmp_path: Path) -> None:
+    """A stuck lead, or one run after another, must not block deploys: the wait counts from the first deferral."""
+    seed(tmp_path)
+    runtime, clock = Runtime(), Clock()
+    runtime.leads = 1
+    assert run(tmp_path, runtime, clock=clock)["outcome"] == "deferred"
+    clock.now += LEAD_WAIT_S - 1
+    assert run(tmp_path, runtime, clock=clock)["outcome"] == "deferred"
+    clock.now += 1
+    assert run(tmp_path, runtime, clock=clock)["outcome"] == "kept" and runtime.starts == [NEW]
+
+
+def test_no_lead_run_can_be_dispatched_from_the_last_check_through_the_watch_and_any_rollback(tmp_path: Path) -> None:
+    """A run the dispatcher started between the swap's last lead check and its restart, or during its health watch, was
+    killed by the cutover or by the rollback."""
+    seed(tmp_path)
+    blocked: list[bool] = []
+
+    def dispatchable() -> bool:
+        with swap.leads_lock(tmp_path, shared=True) as held:
+            return held
+
+    class Watched(Runtime):
+        def activate(self, release: str | None) -> None:
+            blocked.append(not dispatchable())
+            super().activate(release)
+
+        def health(self, since: float) -> str | None:
+            blocked.append(not dispatchable())
+            return "unhealthy"
+
+    assert run(tmp_path, Watched())["outcome"] == "rolled_back"
+    assert blocked and all(blocked)  # the cutover, every watch reading and the rollback's restart
+    assert dispatchable()  # and released after
+    # An interrupted watch that `recover` rolls back holds it too.
+    swap.atomic_json(tmp_path / "pointer.json", {**pointer(tmp_path), "pending": True, "previous": OLD})
+    blocked.clear()
+    swap.recover(root=tmp_path, runtime=Watched())
+    assert blocked == [True]
