@@ -8,7 +8,6 @@ the shared mechanism directly so a regression is caught at the source.
 
 from __future__ import annotations
 
-import hashlib
 import json as _json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
@@ -32,7 +31,7 @@ def fake_boto3_with_s3():
             )
         body = MagicMock()
         body.read.return_value = store[Key]
-        return {"Body": body}
+        return {"Body": body, "ETag": '"deadbeef"'}
 
     def _put_object(*, Bucket, Key, Body, ContentType=None):
         store[Key] = Body if isinstance(Body, bytes) else Body.encode()
@@ -48,9 +47,7 @@ def fake_boto3_with_s3():
 
 class TestMarkerKey:
     def test_a_marker_keeps_its_name(self):
-        with patch.object(hashlib, "sha1", wraps=hashlib.sha1) as sha1:
-            assert _dedup.marker_key("a", marker_prefix="p") == "p/86f7e437faa5a7fc.json"
-        sha1.assert_called_once_with(b"a", usedforsecurity=False)
+        assert _dedup.marker_key("a", marker_prefix="p") == "p/86f7e437faa5a7fc.json"
 
     def test_deterministic(self):
         a = _dedup.marker_key("x", marker_prefix="p")

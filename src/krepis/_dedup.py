@@ -27,6 +27,7 @@ class _StreamingBody(Protocol):
 
 class _GetObjectResponse(TypedDict):
     Body: _StreamingBody
+    ETag: str
 
 
 class _PutObjectResponse(TypedDict, total=False):
@@ -321,14 +322,14 @@ def _claim_marker(
     try:
         client = make_client()
         try:
-            resp = cast("Mapping[str, object]", client.get_object(Bucket=bucket, Key=key))
+            resp = client.get_object(Bucket=bucket, Key=key)
         except ClientError as exc:
             if error_code(exc) != "NoSuchKey":
                 raise
             if state is False:
                 return False, "no open episode", None
         else:
-            payload = cast("Mapping[str, object]", json.loads(cast("_StreamingBody", resp["Body"]).read()))
+            payload = cast("Mapping[str, object]", json.loads(resp["Body"].read()))
             held = _held(
                 payload, now, dedup_window_min=dedup_window_min,
                 state=state, lease_seconds=lease_seconds,
