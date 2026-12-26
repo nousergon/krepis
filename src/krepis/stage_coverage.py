@@ -971,17 +971,17 @@ def assert_stage_coverage(
 
             from krepis.aws_region import resolve_region
 
-            s3_client = cast("_S3CoverageClient", boto3.client("s3", region_name=resolve_region()))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+            s3 = cast("_S3CoverageClient", boto3.client("s3", region_name=resolve_region()))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+        else:
+            s3 = cast("_S3CoverageClient", s3_client)
         if cloudwatch_client is None:
             import boto3  # pyright: ignore[reportMissingTypeStubs]  # boto3 ships no stubs
 
             from krepis.aws_region import resolve_region
 
-            cloudwatch_client = cast("_CloudWatchMetrics", boto3.client("cloudwatch", region_name=resolve_region()))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
-        # boto3 ships no stubs; the clients are used only through the methods
-        # these Protocols name.
-        s3 = cast("_S3CoverageClient", s3_client)
-        cloudwatch = cast("_CloudWatchMetrics", cloudwatch_client)
+            cloudwatch = cast("_CloudWatchMetrics", boto3.client("cloudwatch", region_name=resolve_region()))  # pyright: ignore[reportUnknownMemberType]  # boto3 ships no stubs
+        else:
+            cloudwatch = cast("_CloudWatchMetrics", cloudwatch_client)
 
         try:
             registry = load_registry(
