@@ -23,13 +23,12 @@ import logging
 import os
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Sequence, cast
+from typing import TYPE_CHECKING, Final, Protocol, Sequence, Unpack, cast
 
 from botocore.exceptions import ClientError
 
 if TYPE_CHECKING:
     import boto3
-    from mypy_boto3_ec2.client import EC2Client
     # The Literal aliases live in `literals`; `type_defs` only re-exports them
     # through a star import, which the checker does not follow.
     from mypy_boto3_ec2.literals import (
@@ -40,12 +39,49 @@ if TYPE_CHECKING:
     from mypy_boto3_ec2.type_defs import (
         BlockDeviceMappingTypeDef,
         DescribeInstancesRequestTypeDef,
+        DescribeInstancesResultTypeDef,
         DescribeSpotInstanceRequestsRequestTypeDef,
+        DescribeSpotInstanceRequestsResultTypeDef,
         EbsBlockDeviceTypeDef,
+        ReservationTypeDef,
         RunInstancesRequestTypeDef,
         TagSpecificationTypeDef,
         TagTypeDef,
     )
+
+
+class _EC2Client(Protocol):
+    """The untyped boto3 EC2 client, narrowed to the calls this module makes.
+
+    ``boto3`` ships no types, so the client it returns is cast to this. The
+    request and result shapes are the ``mypy_boto3_ec2`` types the rest of the
+    module already uses, not a hand-written copy.
+    """
+
+    def run_instances(
+        self, **kwargs: Unpack[RunInstancesRequestTypeDef]
+    ) -> ReservationTypeDef: ...
+
+    def describe_instances(
+        self, **kwargs: Unpack[DescribeInstancesRequestTypeDef]
+    ) -> DescribeInstancesResultTypeDef: ...
+
+    def describe_spot_instance_requests(
+        self, **kwargs: Unpack[DescribeSpotInstanceRequestsRequestTypeDef]
+    ) -> DescribeSpotInstanceRequestsResultTypeDef: ...
+
+
+def _ec2_client(session: boto3.Session | None, region: str) -> _EC2Client:
+    """The EC2 client for ``session`` (or boto3's default) in ``region``."""
+    import boto3
+
+    # reason: boto3 is untyped; the value is the EC2 client the published
+    # stubs describe.
+    return cast(
+        _EC2Client,
+        (session or boto3).client("ec2", region_name=region),  # pyright: ignore[reportUnknownMemberType] - reason: boto3 is untyped; the value is the EC2 client the published stubs describe.
+    )
+
 
 logger = logging.getLogger(__name__)
 
@@ -232,12 +268,8 @@ def find_by_idempotency_key(
     Raises whatever DescribeInstances raises: a failed probe is not "no
     instance".
     """
-    import boto3
-
     tokens = _all_tokens(idempotency_key, instance_types, subnets)
-    # reason: boto3 is untyped; the value is the EC2 client the published
-    # stubs describe.
-    ec2: EC2Client = (session or boto3).client("ec2", region_name=region)  # pyright: ignore[reportUnknownMemberType, reportAssignmentType, reportUnknownVariableType]
+    ec2 = _ec2_client(session, region)
     ordered = sorted(tokens)
     for start in range(0, len(ordered), _PROBE_CHUNK):
         chunk = ordered[start : start + _PROBE_CHUNK]
@@ -567,11 +599,7 @@ def launch(
         raise ValueError("subnets must be non-empty")
     _check_user_data(user_data)
 
-    import boto3
-
-    # reason: boto3 is untyped; the value is the EC2 client the published
-    # stubs describe.
-    launch_ec2: EC2Client = (session or boto3).client("ec2", region_name=region)  # pyright: ignore[reportUnknownMemberType, reportAssignmentType, reportUnknownVariableType]
+    launch_ec2 = _ec2_client(session, region)
     sg_ids = list(security_group_ids)
 
     capacity_attempts: list[str] = []
@@ -694,9 +722,7 @@ def classify_termination(
     3. the instance is shutting-down/terminated with a "Service initiated"
        ``StateTransitionReason``.
     """
-    import boto3
-
-    ec2: EC2Client = (session or boto3).client("ec2", region_name=region)  # pyright: ignore[reportUnknownMemberType, reportAssignmentType, reportUnknownVariableType] - reason: boto3 is untyped; the value is the EC2 client the published stubs describe.
+    ec2 = _ec2_client(session, region)
     result = {
         "classification": "unknown",
         "state": "",
