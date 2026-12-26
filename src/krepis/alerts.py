@@ -1767,9 +1767,12 @@ def publish(
         result.tier_reason = (
             f"send={row.send} from the registry row of {row.component_id or row.kind}"
         )
-    result.registry_drift = decision.registry_drift
-    result.registry_unreadable = decision.registry_unreadable
-    if decision.registry_drift:
+    # A component row that decides delivery IS the source's declared route: the tier registry was not consulted for
+    # it, so its missing class is no gap and no fail-upward page (it would log an ERROR on every run of a declared
+    # component).
+    result.registry_drift = decision.registry_drift and not row_decides
+    result.registry_unreadable = decision.registry_unreadable and not row_decides
+    if result.registry_drift:
         # ERROR, not WARNING: an unroutable source is a REGISTRY gap, and the
         # emission paged to cover for it. A WARNING is what this class of gap
         # wore for the whole time nobody counted it.
