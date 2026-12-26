@@ -1628,6 +1628,10 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert failure_page.identity(settings, {AGENT: deployment}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
     # A lead stopped after a deploy removed its leads, or its agent, still pages under its fixed check id.
     assert failure_page.identity(settings, {}, AGENT, "lead") == (lead.check_id(AGENT), 5, lead.label(AGENT))
+    # A run pages under its own check, never stale between runs, so the next check's ok does not cover its failure.
+    instance = "run-0123456789abcdef"
+    assert lead.check_id(AGENT, "check") == lead.check_id(AGENT) != lead.check_id(AGENT, instance)
+    assert lead.check_id(AGENT, "fire-12") == lead.check_id(AGENT)
 
 
 def _first_install(candidate, tmp_path, settings, deployment, monkeypatch):
@@ -1757,7 +1761,7 @@ class _Puts:
 
 def _envelope(*, check_id: str, label: str, status: str, summary: str, cadence_minutes: int,
               findings: list[dict[str, str]], now: datetime, grace_minutes: int | None = None) -> dict[str, object]:
-    return {"check_id": check_id, "status": status, "summary": summary, "findings": findings}
+    return {"check_id": check_id, "status": status, "summary": summary, "findings": findings, "cadence_minutes": cadence_minutes}
 
 
 def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Settings) -> None:
@@ -1804,6 +1808,12 @@ def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: 
     assert lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"], s3=store) == 1
     envelope = store.bodies[f"checks/{lead.check_id(AGENT)}/latest.json"]
     assert "lead_tracks_unread" in str(envelope["summary"])
+    # A failed run pages under its own check, which the next check's ok never overwrites.
+    failed["reason"] = "lead_result_unread"
+    instance = "run-0123456789abcdef"
+    assert lead.main(["--config", str(config), "--agent", AGENT, "--op", instance], s3=store) == 1
+    envelope = store.bodies[f"checks/agent-lead-run-{AGENT}/latest.json"]
+    assert "lead_result_unread" in str(envelope["summary"]) and envelope["cadence_minutes"] == lead.RUN_CADENCE_MINUTES
 
 
 def test_the_stop_hook_keeps_a_failure_verdict_the_shared_builder_wrote(settings: Settings) -> None:

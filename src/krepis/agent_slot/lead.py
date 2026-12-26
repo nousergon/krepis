@@ -40,8 +40,19 @@ OP = re.compile(r"check|fire-([1-9][0-9]{0,8})|run-([0-9a-f]{16})")
 RUN_TIMEOUT_S = 4 * 60
 
 
-def check_id(agent: str) -> str:
-    return f"agent-lead-{agent}"
+#: A run's own envelope is written only when a run ends, which may be days apart: it is never stale before then.
+RUN_CADENCE_MINUTES = 7 * 24 * 60
+
+
+def is_run(op: str) -> bool:
+    match = OP.fullmatch(op)
+    return match is not None and match.group(2) is not None
+
+
+def check_id(agent: str, op: str = "check") -> str:
+    """The check a unit instance publishes under. A run has its own, so the next five-minute check's ok never
+    covers a run that failed: the failure stays up until a later run of that agent ends well."""
+    return f"agent-lead-run-{agent}" if is_run(op) else f"agent-lead-{agent}"
 
 
 def check_timer(agent: str) -> str:
@@ -49,8 +60,12 @@ def check_timer(agent: str) -> str:
     return f"agent-lead-{agent}-check.timer"
 
 
-def label(agent: str) -> str:
-    return f"Agent {agent}: track leads"
+def label(agent: str, op: str = "check") -> str:
+    return f"Agent {agent}: track lead runs" if is_run(op) else f"Agent {agent}: track leads"
+
+
+def cadence(op: str, check_minutes: int) -> int:
+    return RUN_CADENCE_MINUTES if is_run(op) else check_minutes
 
 
 def credential_dir(agent: str, op: str) -> Path:
@@ -118,7 +133,7 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         ask: lead_run.Ask | None = None) -> tuple[int, dict[str, object]]:
     """One lead command: its exit status and the structured line `main` prints."""
     leads = deployment.leads
-    event: dict[str, object] = {"event": "agent_lead", "agent": agent, "op": op, "check_id": check_id(agent)}
+    event: dict[str, object] = {"event": "agent_lead", "agent": agent, "op": op, "check_id": check_id(agent, op)}
 
     def failed(reason: str, **detail: object) -> tuple[int, dict[str, object]]:
         return 1, {**event, "outcome": "error", "reason": reason, **detail}
@@ -144,7 +159,7 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
                 ask=ask or (lead_run.bot_ask(leads.bot, settings.region, agent) if leads.bot else _no_bot))
         except lead_run.Refused as refused:
             return failed(refused.code, **refused.detail)
-        return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, done)
+        return _published(s3, settings, build, agent, op, cadence(op, leads.check_minutes), now, event, failed, done)
     uid, gid = (identity or account)(deployment.account)
     # One ramfs per unit instance: systemd never runs two copies of one instance, so a check and a fire can never
     # unmount each other's credentials mid-write, and the instance's own stop hook empties only its own.
@@ -261,10 +276,10 @@ def _published(s3: slot.ObjectStore, settings: Settings, build: BuildEnvelope, a
     from .publish_agens_health import publish_envelope
 
     try:
-        envelope = build(check_id=check_id(agent), label=label(agent), status="ok",
-                         summary=f"{label(agent)}: {op} done", cadence_minutes=minutes,
+        envelope = build(check_id=check_id(agent, op), label=label(agent, op), status="ok",
+                         summary=f"{label(agent, op)}: {op} done", cadence_minutes=minutes,
                          findings=[{"key": "op", "detail": op}, *(findings or [])], now=now)
-        publish_envelope(s3, settings, check_id(agent), envelope)
+        publish_envelope(s3, settings, check_id(agent, op), envelope)
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
         return failed("publish_failed", error_type=type(error).__name__)
     return 0, {**event, "outcome": "ok", "published": True, **fields}
@@ -315,7 +330,7 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None) -
         from . import failure_page
         from .publish_agens_health import publish_failure
 
-        check, cadence, title = failure_page.identity(settings, agents, args.agent, "lead", None)
+        check, cadence, title = failure_page.identity(settings, agents, args.agent, "lead", None, op=args.op)
         line["failure_published"] = publish_failure(s3 or slot.s3_client(settings.region), settings, load_builder(),
                                                     check_id=check, label=title, cadence_minutes=cadence, line=line,
                                                     now=datetime.now(timezone.utc))
