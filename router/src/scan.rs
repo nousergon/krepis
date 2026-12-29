@@ -22,6 +22,8 @@ const LONGEST_SCAN: usize = 32 << 20;
 const ESCAPED: usize = 3;
 /// Each value is scanned behind the name of its field, so a longer name would cost too much time.
 const LONGEST_NAME: usize = 1000;
+/// Shorter than a line of a key.
+const SHORT: usize = 32;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
 
@@ -158,8 +160,10 @@ impl Scan {
     }
 
     fn look(&self, request: &mut Value, marks: &Marks) -> Result<Found> {
-        let (mut texts, mut values, mut length) = (Vec::new(), Vec::new(), 0);
-        each_text(request, &mut Vec::new(), &mut |name, text| {
+        // The values that are texts stand together behind the names and numbers, and a short one that repeats, such as a
+        // block's type, is there once. So what a rule sees as one isn't torn apart.
+        let (mut texts, mut values, mut short, mut length) = (Vec::new(), Vec::new(), HashSet::new(), 0);
+        each_text(request, &mut Vec::new(), &mut |name, text, is_number| {
             if name.is_none() && text.len() > LONGEST_NAME {
                 return Err(Fault::new("a field's name that is too long"));
             }
@@ -168,8 +172,15 @@ impl Scan {
             if length > LONGEST_SCAN {
                 return Err(Fault::new("a request that is too long to scan"));
             }
-            let to = if name.is_none() { &mut texts } else { &mut values };
-            to.push((name.map(str::to_owned), text.to_owned()));
+            let one = (name.map(str::to_owned), text.to_owned());
+            if text.len() > SHORT || short.insert(one.clone()) {
+                let to = if name.is_none() || is_number {
+                    &mut texts
+                } else {
+                    &mut values
+                };
+                to.push(one);
+            }
             Ok(None)
         })?;
         texts.append(&mut values);
@@ -259,7 +270,7 @@ impl TakeOut {
     }
 
     fn from(&self, request: &mut Value, marks: &mut Marks) -> Result<()> {
-        each_text(request, &mut Vec::new(), &mut |name, text| {
+        each_text(request, &mut Vec::new(), &mut |name, text, _| {
             self.redacted(name, text, marks)
         })
     }
@@ -437,16 +448,16 @@ fn quotes(text: &str) -> usize {
 }
 
 /// Goes to each text, name and number of a request, and puts what `to` returns in its place. A value comes with the name
-/// of its field, a name without one.
+/// of its field, a name without one. The last argument says whether it is a number.
 fn each_text(
     value: &mut Value,
     path: &mut Vec<String>,
-    to: &mut impl FnMut(Option<&str>, &str) -> Result<Option<String>>,
+    to: &mut impl FnMut(Option<&str>, &str, bool) -> Result<Option<String>>,
 ) -> Result<()> {
     let text = match value {
         Value::Object(fields) => {
             for (name, mut value) in std::mem::take(fields) {
-                let new = to(None, &name)?;
+                let new = to(None, &name, false)?;
                 path.push(name);
                 each_text(&mut value, path, to)?;
                 fields.insert(new.or(path.pop()).unwrap_or_default(), value);
@@ -464,7 +475,7 @@ fn each_text(
         Value::Null | Value::Bool(_) => return Ok(()),
     };
     let name = path.iter().rfind(|name| !name.is_empty());
-    match to(Some(name.map_or("", String::as_str)), &text)? {
+    match to(Some(name.map_or("", String::as_str)), &text, value.is_number())? {
         Some(_) if must_stay(path) => return Err(Fault::new("a secret in a field that can't be changed")),
         Some(new) => *value = new.into(),
         None if value.is_string() => *value = text.into(),
@@ -765,6 +776,12 @@ mod tests {
         );
         let command = format!("curl -u \"{secret}\" https://example.org");
         let (out, _) = sent(&json!({"input": [command, json!({secret: 1}).to_string()]})).unwrap();
+        assert!(!out.to_string().contains(secret), "{out}");
+        // Also with other fields between them.
+        let block = |text: &str| json!({"type": "text", "text": text, "box": [0, 1, 2, 3, 4, 5, 6, 7]});
+        let (command, secret) = ("curl https://example.org", concat!("alice", ":q7Zpa9"));
+        let empty = vec![json!({"type": "text", "role": "x"}); 4];
+        let (out, _) = sent(&json!({"input": [block(command), empty, block(&format!("-u {secret}"))]})).unwrap();
         assert!(!out.to_string().contains(secret), "{out}");
         // Also one that is in the mark of another.
         let (out, _) =
