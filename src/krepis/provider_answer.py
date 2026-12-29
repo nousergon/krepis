@@ -11,20 +11,12 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from importlib.resources import files
 
 __all__ = ["OUT_OF_CREDIT", "MAYBE_OUT_OF_CREDIT", "out_of_credit", "classify", "ask"]
 
-#: Phrases that only mean an empty account.
-OUT_OF_CREDIT = (
-    "credit balance is too low",
-    "insufficient balance",
-    "insufficient_quota",
-    "credit_balance_exhausted",
-    "used all available credits",
-    "out of credits",
-    "no credits remaining",
-    "prepayment credits are depleted",
-)
+#: Phrases that only mean an empty account. The router's own program, in router/, reads the same file.
+OUT_OF_CREDIT: tuple[str, ...] = tuple(json.loads(files("krepis").joinpath("out_of_credit.json").read_text(encoding="utf-8")))
 #: Phrases a rate limit can use too: a signal of an empty account, never proof of one.
 MAYBE_OUT_OF_CREDIT = (
     "quota",

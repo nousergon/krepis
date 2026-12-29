@@ -1,0 +1,7 @@
+# Rules that only the router's own scan has, in gitleaks' form. Rules that the Python scan needs too
+# are in src/krepis/dlp_config/gitleaks-custom.toml. A group must be (?:...) unless it is the secret.
+[[rules]]
+id = "password-assignment"
+regex = '''(?i)[\w.-]{0,40}(?:password|passwd)["']?\s{0,3}(?:=|:)\s{0,3}["']?([A-Za-z0-9%_.+/!@#^*-]{12,120})'''
+entropy = 3.3
+keywords = ["password", "passwd"]

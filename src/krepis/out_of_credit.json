@@ -1,0 +1,10 @@
+[
+  "credit balance is too low",
+  "insufficient balance",
+  "insufficient_quota",
+  "credit_balance_exhausted",
+  "used all available credits",
+  "out of credits",
+  "no credits remaining",
+  "prepayment credits are depleted"
+]

@@ -2,3 +2,6 @@ krepis
 Copyright (c) 2026 Brian McMahon
 
 Part of the Nous Ergon project. Licensed under the MIT License (see LICENSE).
+
+router/rules/gitleaks.toml is from gitleaks 8.30.1, Copyright (c) 2019 Zachary Rice, under the MIT License
+(https://github.com/gitleaks/gitleaks/blob/v8.30.1/LICENSE).
