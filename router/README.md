@@ -9,9 +9,9 @@ The secret scan of our next model router. It runs beside [agentgateway](https://
 | `src/serve.rs` | answers agentgateway over Envoy's external processing protocol |
 | `src/fault.rs` | what may be said about a failure: our own words and the kind of error, never its text |
 
-A request in which no rule finds a secret goes on as it came. Any other is refused with 400, and the message names the rules. So is one whose body isn't JSON, or one whose scan takes longer than two minutes. The program never changes a request: a secret has to be taken out where it came from.
+A request in which no rule finds a secret goes on as it came. Any other is refused with 400, and the message names the rules. So is one whose body isn't JSON, one with too much to scan, or one whose scan takes longer than two minutes. The program never changes a request: a secret has to be taken out where it came from.
 
-A request is scanned as it came, with the names of its fields and all signs between them, only with the escapes in its texts undone. The texts that a model reads are scanned once more as consecutive lines, because a secret can go on from one into the next. A request without a body, such as for the model list, goes on.
+A request is scanned as it came, with the names of its fields and all signs between them, only with the escapes in its texts undone. Each text is scanned again behind the name of its field, as `krepis.session_dlp` does. The texts that a model reads are scanned once more one after the other, with and without a line end between them, because a secret can go on from one into the next. A request without a body, such as for the model list, goes on.
 
 It is there for a secret that slipped into the text of our own programs, not against a caller who hides one. Like `krepis.session_dlp` for LiteLLM, it does not look for one in numbers, or for one that is escaped or encoded in another way than its rule knows.
 

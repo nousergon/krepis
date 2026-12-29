@@ -6,12 +6,15 @@ use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
 use serde::de::IgnoredAny;
 use std::{
     collections::BTreeSet,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 /// For the scans of one request. Hundreds of thousands of passwords in one take longer.
 const LONGEST_TIME: Duration = Duration::from_secs(120);
+/// For the text with a name before each value, which can be longer than the request.
+const LONGEST: usize = 64 << 20;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
 /// The fields whose texts a model reads. The rest are ids, kinds and names, which look like secrets next to each other.
@@ -38,15 +41,19 @@ impl Scan {
         Self(Scanner::with_config(Arc::new(rules), config))
     }
 
-    /// The rules that find a secret in the request. An error says why it can't be scanned, and never holds a secret.
+    /// Rules that find a secret in the request, none if there is none. An error says why it can't be scanned, and never holds a secret.
     pub fn rules(&self, body: &[u8]) -> Result<BTreeSet<String>> {
         let body = std::str::from_utf8(body).told("the body")?;
         let _: IgnoredAny = serde_json::from_str(body).told("the body")?;
-        let texts = Texts::of(body).told("the body")?;
+        let texts = Texts::of(body)?;
         let limit = ScanControl::default().with_deadline(Instant::now() + LONGEST_TIME);
-        let mut rules = self.found(&texts.request, &limit)?;
-        rules.extend(self.found(&texts.read, &limit)?);
-        Ok(rules)
+        for text in [&texts.request, &texts.fields, &texts.lines, &texts.joined] {
+            let rules = self.found(text, &limit)?;
+            if !rules.is_empty() {
+                return Ok(rules); // it is refused, and thousands of secrets on one line take minutes
+            }
+        }
+        Ok(BTreeSet::new())
     }
 
     /// Ends the program if the scanner fails, because then no request can be scanned.
@@ -63,34 +70,52 @@ impl Scan {
     }
 }
 
-/// What is scanned of a request. Together the two are at most twice as long as it is.
+/// What is scanned of a request.
 #[derive(Default)]
 struct Texts {
-    /// All of it as it came, except that the escapes in its texts are undone, and that no bracket stands between a field's
-    /// name and the first text of its list.
+    /// All of it as it came, except that the escapes in its texts are undone.
     request: String,
-    /// What a model reads, line after line without anything between, because a secret can go on from one text into the next.
-    read: String,
+    /// Each text in a line of its own, behind the name of its field, which can tell that it is a secret. A text in a list has
+    /// the name of the list. `krepis.session_dlp` scans the same.
+    fields: String,
+    /// What a model reads, line after line, because a secret can go on from one text into the next.
+    lines: String,
+    /// The same without line ends, because a text can also end within a secret.
+    joined: String,
 }
 
 impl Texts {
-    /// None only for a body that isn't JSON.
-    fn of(body: &str) -> Option<Self> {
-        let (mut texts, mut rest, mut name) = (Self::default(), body, String::new());
+    fn of(body: &str) -> Result<Self> {
+        let (mut texts, mut rest) = (Self::default(), body);
+        let (mut name, mut around): (Rc<str>, Vec<Rc<str>>) = ("".into(), Vec::new());
         while let Some((between, after)) = rest.split_once('"') {
             let text;
-            (text, rest) = unescaped(after)?;
-            texts.request.extend([&between.replace('[', ""), "\"", &text, "\""]);
+            (text, rest) = unescaped(after).told("the body")?;
+            texts.request.extend([between, "\"", &text, "\""]);
+            for sign in between.chars() {
+                match sign {
+                    '{' | '[' => around.push(Rc::clone(&name)),
+                    '}' | ']' => name = around.pop().told("the body")?,
+                    _ => {}
+                }
+            }
             if rest.trim_start().starts_with(':') {
-                name = text;
-            } else if text.trim().is_empty() {
-                // Many empty lines would tear a secret apart.
-            } else if !between.trim_end().ends_with(':') || READ.contains(&name.as_str()) {
-                texts.read.extend([&text, "\n"]); // in a list, or in one of these fields
+                name = text.into();
+                continue;
+            }
+            if texts.fields.len() + name.len() + text.len() > LONGEST {
+                return Err(Fault::new("a request that is too long to scan"));
+            }
+            texts.fields.extend(["\"", &name, "\" = ", &text, "\n"]);
+            let read = !between.trim_end().ends_with(':') || READ.contains(&&*name);
+            // Many empty lines would tear a secret apart.
+            if read && !text.trim().is_empty() {
+                texts.lines.extend([&text, "\n"]);
+                texts.joined += &text;
             }
         }
         texts.request += rest;
-        Some(texts)
+        Ok(texts)
     }
 }
 
@@ -169,6 +194,8 @@ pub mod tests {
     fn a_secret_is_found_wherever_a_request_can_hold_it() {
         let key = key();
         let line = |part: &str| format!("-----{part} RSA PRIVATE KEY-----");
+        let guess = "q7Zp2Lx9Vb4Nc8Rt1Ky6Wm3Hd5";
+        let (start, end) = key.split_at(9);
         // Its lines are a list whose first text repeats.
         let pem = [line("BEGIN"), random(1), random(2), line("END")];
         // The lines of one text, which a rule wants to see without anything between them.
@@ -196,6 +223,10 @@ pub mod tests {
             json!({"input": [line("BEGIN"), pem]}).to_string(),
             json!({"input": curl}).to_string(),
             json!({"input": lines}).to_string(),
+            // The name of the list tells that its last text is a key, also after an object with names of its own.
+            json!({"api_keys": [{"note": "a"}, "old", guess]}).to_string(),
+            json!({"input": {"command": concat!("curl https", "://example.org -u alice", ":q7Zpa9")}}).to_string(),
+            json!({"content": [{"type": "text", "text": start}, {"type": "text", "text": end}]}).to_string(),
             json!({"input": {"Name": "/a/b", "Type": "SecureString", "Value": "invented-1"}}).to_string(),
             json!({"content": [{"type": "text", "text": "IbPassword"}, {"type": "text", "text": concat!("= ", "invented-1")}]})
                 .to_string(),
@@ -219,7 +250,8 @@ pub mod tests {
 
     #[test]
     fn what_cannot_be_scanned_whole_is_refused() {
-        for body in [r#"{"input": "a\uZZZZb"}"#, r#"{"input": "a"} "b""#] {
+        let long = json!({"n".repeat(1 << 20): vec!["a"; 64]}).to_string();
+        for body in [r#"{"input": "a\uZZZZb"}"#, r#"{"input": "a"} "b""#, &long] {
             assert!(SCAN.rules(body.as_bytes()).is_err());
         }
         let over = ScanControl::default().with_deadline(Instant::now());
