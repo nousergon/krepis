@@ -1,6 +1,6 @@
 //! Answers agentgateway, over Envoy's external processing protocol.
 
-use crate::scan::Scan;
+use crate::room::Room;
 use envoy_types::pb::envoy::{
     config::core::v3::{HeaderValue, HeaderValueOption},
     service::ext_proc::v3::{
@@ -15,11 +15,11 @@ use std::{sync::Arc, time::Instant};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
 
-pub struct Service(Arc<Scan>);
+pub struct Service(Arc<Room>);
 
 impl Service {
-    pub fn new(scan: Scan) -> Self {
-        Self(Arc::new(scan))
+    pub fn new(room: Arc<Room>) -> Self {
+        Self(room)
     }
 }
 
@@ -33,7 +33,7 @@ impl ExternalProcessor for Service {
     ) -> Result<Response<Self::ProcessStream>, Status> {
         let mut asked = request.into_inner();
         let (answers, stream) = tokio::sync::mpsc::channel(1);
-        let scan = Arc::clone(&self.0);
+        let room = Arc::clone(&self.0);
         tokio::spawn(async move {
             while let Some(message) = asked.next().await {
                 let Ok(message) = message else {
@@ -42,11 +42,7 @@ impl ExternalProcessor for Service {
                 };
                 let answer = match message.request {
                     Some(Asked::RequestHeaders(_)) => Ok(Answer::RequestHeaders(HeadersResponse::default())),
-                    Some(Asked::RequestBody(body)) => {
-                        let scan = Arc::clone(&scan);
-                        let answer = tokio::task::spawn_blocking(move || cleaned(&scan, &body.body));
-                        answer.await.map_err(|_| Status::internal("scan failed"))
-                    }
+                    Some(Asked::RequestBody(body)) => Ok(cleaned(&room, body.body).await),
                     _ => Err(Status::unimplemented("only requests")),
                 };
                 let last = answer.is_err();
@@ -60,20 +56,21 @@ impl ExternalProcessor for Service {
     }
 }
 
-fn cleaned(scan: &Scan, body: &[u8]) -> Answer {
-    let start = Instant::now();
-    let result = scan.clean(body);
+async fn cleaned(room: &Room, body: Vec<u8>) -> Answer {
+    let (start, bytes) = (Instant::now(), body.len());
+    let result = room.clean(body).await;
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     match result {
         Ok(clean) => {
             log(
                 "scan",
-                json!({"bytes": body.len(), "ms": ms, "rules": clean.rules, "refused": Value::Null}),
+                json!({"bytes": bytes, "ms": ms, "rules": clean.rules, "refused": Value::Null}),
             );
             let length = clean.body.len().to_string();
             Answer::RequestBody(made(|r: &mut BodyResponse| {
                 r.response = Some(made(|r: &mut CommonResponse| {
                     r.header_mutation = Some(made(|m: &mut HeaderMutation| {
+                        m.remove_headers.push("content-encoding".into());
                         m.set_headers.push(made(|option: &mut HeaderValueOption| {
                             option.header = Some(made(|h: &mut HeaderValue| {
                                 (h.key, h.raw_value) = ("content-length".into(), length.into())
@@ -86,14 +83,16 @@ fn cleaned(scan: &Scan, body: &[u8]) -> Answer {
                 }));
             }))
         }
-        Err(why) => {
-            log(
-                "scan",
-                json!({"bytes": body.len(), "ms": ms, "refused": why.to_string()}),
-            );
-            let error = json!({"error": {"type": "invalid_request_error", "message": format!("secret scan: {why}")}});
+        Err((code, why)) => {
+            log("scan", json!({"bytes": bytes, "ms": ms, "refused": why.to_string()}));
+            let kind = if code < 500 {
+                "invalid_request_error"
+            } else {
+                "server_error"
+            };
+            let error = json!({"error": {"type": kind, "message": format!("secret scan: {why}")}});
             Answer::ImmediateResponse(made(|r: &mut ImmediateResponse| {
-                r.status = Some(made(|status: &mut HttpStatus| status.code = 400));
+                r.status = Some(made(|status: &mut HttpStatus| status.code = code));
                 r.body = error.to_string().into();
             }))
         }

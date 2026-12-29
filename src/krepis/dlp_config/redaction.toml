@@ -3,6 +3,10 @@
 # Replacing one secret can uncover another, so the result is scanned again, but not forever.
 attempts = 3
 
+# What stands in the place of a secret, and of a whole text.
+mark = "[proxy-redacted:{rule}:{length}chars]"
+whole = "[proxy-redacted: secret-content]"
+
 # Where the provider refuses the request once the field changed: an identifier that another message refers to, or
 # reasoning that the provider signed or encrypted. "*" is an element of a list. A tool's arguments with the same names sit
 # deeper, and can be redacted.

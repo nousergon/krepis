@@ -53,7 +53,7 @@ import threading
 import time as _time
 import tomllib
 from collections import OrderedDict
-from pathlib import Path
+from importlib.resources import files
 from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple, Union, cast
 
 logger = logging.getLogger(__name__)
@@ -708,9 +708,8 @@ def check_request(body: bytes) -> DLPVerdict:
 
 # ── redaction ────────────────────────────────────────────────────────────
 
-_REDACTION = tomllib.loads((Path(__file__).parent / _PACKAGED_CONFIG_DIRNAME / "redaction.toml").read_text("utf-8"))
+_REDACTION = tomllib.loads(files("krepis").joinpath(_PACKAGED_CONFIG_DIRNAME, "redaction.toml").read_text("utf-8"))
 _UNCHANGED = frozenset(tuple(field.split("/")) for field in _REDACTION["unchanged"])
-_WHOLE_LEAF = "[proxy-redacted: secret-content]"
 
 
 def _must_stay(path: _Path) -> bool:
@@ -722,14 +721,14 @@ def _redacted(leaf: _Leaf, hits: Tuple[_Hit, ...]) -> str:
     """The leaf with every secret in it replaced. It is replaced whole if a finding can't be placed in it."""
     label = leaf.labelled()
     if any(hit.text == label and (not hit.secret or hit.secret not in leaf.text) for hit in hits):
-        return _WHOLE_LEAF
+        return _REDACTION["whole"]
     text = leaf.text
     secrets = {hit.secret: hit.rule for hit in hits if hit.secret and hit.secret in text}
     for secret in sorted(secrets, key=len, reverse=True):
         if secret not in text:  # it overlapped a longer one, and a part of it may be left
-            return _WHOLE_LEAF
+            return _REDACTION["whole"]
         rule = re.sub(r"[^a-zA-Z0-9_-]", "-", secrets[secret])
-        text = text.replace(secret, f"[proxy-redacted:{rule}:{len(secret)}chars]")
+        text = text.replace(secret, _REDACTION["mark"].format(rule=rule, length=len(secret)))
     return text
 
 

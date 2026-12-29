@@ -14,8 +14,6 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-const MARK: &str = "[proxy-redacted:";
-const WHOLE: &str = "[proxy-redacted: secret-content]";
 /// The scan of a request reads every value with its field's name, which can make it much longer than the request.
 const LONGEST_SCAN: usize = 32 << 20;
 /// A tool's output can hold JSON that holds JSON.
@@ -33,6 +31,17 @@ struct Redaction {
     /// After this many scans that found something, a text with a secret goes as a whole.
     attempts: usize,
     unchanged: HashSet<String>,
+    /// In the place of a secret, with `{rule}` and `{length}`.
+    mark: String,
+    /// In the place of a whole text.
+    whole: String,
+}
+
+impl Redaction {
+    /// How each mark begins.
+    fn begin(&self) -> &str {
+        self.mark.split('{').next().unwrap_or("")
+    }
 }
 
 #[allow(clippy::expect_used)] // it is a part of the program, and each test reads it
@@ -66,8 +75,11 @@ impl Marks {
         let mut came = HashSet::new();
         // One more, because the request itself is JSON.
         for (read, _) in readings(request.into(), ESCAPED + 1) {
-            let marks = read.split(MARK).skip(1).filter_map(|rest| rest.split_once(']'));
-            came.extend(marks.map(|(inside, _)| format!("{MARK}{inside}]")));
+            let marks = read
+                .split(REDACTION.begin())
+                .skip(1)
+                .filter_map(|rest| rest.split_once(']'));
+            came.extend(marks.map(|(inside, _)| format!("{}{inside}]", REDACTION.begin())));
         }
         Self {
             came,
@@ -280,13 +292,16 @@ impl TakeOut {
         let places = self.places(text)?;
         let one = |(from, to, secret): (usize, usize, usize)| Cut {
             at: from..to,
-            mark: format!("{MARK}{}:{}chars]", self.rules[secret], to - from),
+            mark: REDACTION
+                .mark
+                .replace("{rule}", &self.rules[secret])
+                .replace("{length}", &(to - from).to_string()),
             bare: false,
         };
         let cuts = if self.whole.contains(&line(name, text)) || self.all_whole && !places.is_empty() {
             vec![Cut {
                 at: 0..text.len(),
-                mark: WHOLE.into(),
+                mark: REDACTION.whole.clone(),
                 bare: false,
             }]
         } else if places.is_empty() {
@@ -570,13 +585,16 @@ fn is_model_name(text: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use serde_json::json;
 
     // Compiled once. In parts, so that the repository's own secret scan sees no key here.
-    static SCAN: LazyLock<Scan> =
-        LazyLock::new(|| Scan::new(RulesDatabase::from_rule_collection(crate::rules::all().unwrap()).unwrap()));
+    pub static SCAN: LazyLock<Arc<Scan>> = LazyLock::new(|| {
+        Arc::new(Scan::new(
+            RulesDatabase::from_rule_collection(crate::rules::all().unwrap()).unwrap(),
+        ))
+    });
 
     fn key() -> String {
         format!("sk-ant-{}-{}", "api03", "planted".repeat(3))
@@ -648,7 +666,7 @@ mod tests {
         let (out, _) = sent(&json!({"input": [fields, escaped]})).unwrap();
         let inner: Value = serde_json::from_str(out["input"][1].as_str().unwrap()).unwrap();
         for fields in [&out["input"][0], &inner].map(|fields| fields.as_object().unwrap()) {
-            assert!(fields.keys().all(|name| name.starts_with(MARK)));
+            assert!(fields.keys().all(|name| name.starts_with(REDACTION.begin())));
             assert_eq!(fields.values().collect::<Vec<_>>(), [&json!(1), &json!(2), &json!(3)]);
         }
         let mut request = json!({"input": [{"pin": 20_280_137, "n": 3}]});
@@ -692,13 +710,13 @@ mod tests {
         let sent = |text: &str| out.redacted(Some("a"), text, &mut Marks::default()).unwrap();
         assert_eq!(sent("x abcdefgh y").unwrap(), "x [proxy-redacted:r:8chars] y");
         assert_eq!(sent("xyxyxyxy").unwrap(), "[proxy-redacted:r:8chars]");
-        assert_eq!((sent("x abc y"), sent("b")), (None, Some(WHOLE.into())));
+        assert_eq!((sent("x abc y"), sent("b")), (None, Some(REDACTION.whole.clone())));
         let out = TakeOut::new(found(), true).unwrap();
         assert_eq!(
             out.redacted(None, "x abcdef y", &mut Marks::default())
                 .unwrap()
                 .unwrap(),
-            WHOLE
+            REDACTION.whole
         );
     }
 
@@ -830,8 +848,8 @@ mod tests {
             r#"{"a":"[proxy-redacted:r:5chars]","[proxy-redacted:r:4chars]":3}"#
         );
         out.all_whole = true;
-        let whole = |number: u8| format!("{} {number}]", WHOLE.trim_end_matches(']'));
-        let kept = format!(r#"{{"a":"{WHOLE}","{}":["{}"]}}"#, whole(2), whole(3));
+        let whole = |number: u8| format!("{} {number}]", REDACTION.whole.trim_end_matches(']'));
+        let kept = format!(r#"{{"a":"{}","{}":["{}"]}}"#, REDACTION.whole, whole(2), whole(3));
         assert_eq!(new(&out, r#"{"a":"nine","b:7":[3]}"#), kept);
     }
 
