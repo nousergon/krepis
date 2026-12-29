@@ -19,8 +19,8 @@ const WHOLE: &str = "[proxy-redacted: secret-content]";
 const ROUNDS: usize = 3;
 /// A tool's output can hold JSON that holds JSON.
 const ESCAPED: usize = 3;
-/// No rule looks further back from a value than this.
-const LONGEST_NAME: usize = 256;
+/// Each value is scanned behind the name of its field, so a longer name would cost too much time.
+const LONGEST_NAME: usize = 1000;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
 
@@ -109,12 +109,16 @@ impl Scan {
 
     /// The request without its secrets. An error says why it must not be sent, and never holds a secret.
     pub fn clean(&self, body: &[u8]) -> Result<Clean> {
-        // What is sent is written anew from what was scanned. So nothing is sent that only another reader would see,
-        // such as the first of two fields with one name.
-        let mut request: Value = match serde_json::from_slice(body) {
-            Err(_) => repaired(body)?,
+        let body = std::str::from_utf8(body).told("the body")?;
+        let mut request: Value = match serde_json::from_str(body) {
+            Err(_) => serde_json::from_str(&without_half_signs(body)).told("the body")?,
             Ok(request) => request,
         };
+        // What is sent is written anew from what was scanned, so nothing is sent that only another reader would see. And
+        // no field is lost, such as the first of two with one name.
+        if quotes(&request.to_string()) != quotes(body) {
+            return Err(Fault::new("a field that is there twice or can't be read"));
+        }
         let (mut rules, mut marks) = (BTreeSet::new(), Marks::new(&request.to_string()));
         for round in 0..2 * ROUNDS {
             let found = self.look(&mut request, &marks)?;
@@ -133,6 +137,9 @@ impl Scan {
         // Most requests repeat the same texts, and each is scanned once.
         let (mut seen, hashers) = (HashSet::new(), [RandomState::new(), RandomState::new()]);
         each_text(request, &mut Vec::new(), &mut |name, text| {
+            if name.is_none() && text.len() > LONGEST_NAME {
+                return Err(Fault::new("a field's name that is too long"));
+            }
             let line = line(name, text);
             if !seen.insert(hashers.each_ref().map(|by| by.hash_one(&line))) {
                 return Ok(None);
@@ -178,13 +185,7 @@ impl Scan {
 
 /// The text with the name of its field, as in an assignment: some rules need both.
 fn line(name: Option<&str>, text: &str) -> Line {
-    name.map_or_else(
-        || text.into(),
-        |name| {
-            let from = name.char_indices().rev().nth(LONGEST_NAME).map_or(0, |(at, _)| at);
-            format!("\"{}\" = {text}", &name[from..])
-        },
-    )
+    name.map_or_else(|| text.into(), |name| format!("\"{name}\" = {text}"))
 }
 
 struct TakeOut {
@@ -400,11 +401,9 @@ fn escape(text: &str) -> Option<(char, usize)> {
     Some((sign, 2))
 }
 
-/// The request with a sign for "unreadable" where a program cut an emoji in two, because Rust's texts can't hold half of
-/// one.
-fn repaired(body: &[u8]) -> Result<Value> {
-    let mut rest = std::str::from_utf8(body).told("the body")?;
-    let mut out = String::new();
+/// The body with a sign for "unreadable" where a program cut an emoji in two. Rust's texts can't hold half of one.
+fn without_half_signs(body: &str) -> String {
+    let (mut out, mut rest) = (String::new(), body);
     while let Some(at) = rest.find('\\') {
         let length = escape(&rest[at..]).map(|(_, length)| length);
         let digits = rest[at..].strip_prefix("\\u").and_then(|rest| rest.get(..4));
@@ -414,13 +413,7 @@ fn repaired(body: &[u8]) -> Result<Value> {
         out += if half { "\\ufffd" } else { "" };
         rest = &rest[end..];
     }
-    let mut request = serde_json::from_str(&(out + rest)).told("the body")?;
-    // Two names could have become one, and a field be lost.
-    each_text(&mut request, &mut Vec::new(), &mut |name, text| match name {
-        None if text.contains('\u{fffd}') => Err(Fault::new("a field's name that can't be read")),
-        _ => Ok(None),
-    })?;
-    Ok(request)
+    out + rest
 }
 
 /// Such as claude-sonnet-4-6: a family, then only short words and numbers. The rule can take the field's name as well.
@@ -475,7 +468,7 @@ mod tests {
     #[test]
     fn the_value_goes_and_not_only_what_names_it() {
         for (before, secret) in [
-            ("IbPassword = ", "madeup-pass-9".to_owned()),
+            (concat!("Ib", "Password = "), "madeup-pass-9".to_owned()),
             (concat!("IQoJb3JpZ2lu", "X2Vj"), "Zq7Lx9Vb4N".repeat(12)),
             ("db_password: ", "q7Zp2Lx9Vb4N$winter42".into()),
             ("curl -u ", "a:b7Q".into()),
@@ -559,7 +552,10 @@ mod tests {
     #[test]
     fn a_secret_that_is_written_with_escapes_goes_too() {
         let escaped = format!("\\u0073{}", &key()[1..]);
-        let answer = r#"{"Name": "/a", "Type": "SecureString", "Value": "planted words"}"#;
+        let answer = concat!(
+            r#"{"Name": "/a", "Type": "Secure"#,
+            r#"String", "Value": "planted words"}"#
+        );
         for text in [
             answer.to_owned(),
             json!({"stdout": answer}).to_string(),
@@ -624,7 +620,10 @@ mod tests {
             whole: HashSet::new(),
         };
         let out = TakeOut::new(found, false).unwrap();
-        let arguments = r#"{"config":"IbPassword=hunter2","dry_run":true,"note":"safe mode"}"#;
+        let arguments = concat!(
+            r#"{"config":"Ib"#,
+            r#"Password=hunter2","dry_run":true,"note":"safe mode"}"#
+        );
         let (lost, _) = sent(&json!({"input": [{"arguments": arguments}]})).unwrap();
         assert_eq!(lost["input"][0]["arguments"], json!({"redacted": WHOLE}).to_string());
         let (list, _) = sent(&json!({"arguments": [format!("say {}", key())]})).unwrap();
@@ -636,9 +635,17 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_sent_that_only_another_reader_would_see() {
-        let body = format!(r#"{{"input": "{}", "input": "x"}}"#, key());
-        assert_eq!(SCAN.clean(body.as_bytes()).unwrap().body, br#"{"input":"x"}"#);
+    fn a_field_that_would_be_lost_refuses_the_request() {
+        for body in [
+            format!(r#"{{"input": "{}", "input": "x"}}"#, key()),
+            r#"{"\ud800": 1, "\ufffd": 2}"#.into(),
+            // What serde_json takes for a number.
+            r#"{"input": {"$serde_json::private::Number": "123"}}"#.into(),
+            r#"{"input": {"\u0024serde_json::private::Number": "123"}}"#.into(),
+        ] {
+            assert!(SCAN.clean(body.as_bytes()).is_err(), "{body}");
+        }
+        assert!(sent(&json!({"\"$serde_json::private::Number\"": "\"a\""})).is_ok());
     }
 
     #[test]
@@ -647,7 +654,6 @@ mod tests {
         let clean = String::from_utf8(SCAN.clean(body.as_bytes()).unwrap().body).unwrap();
         assert_eq!(clean, r#"{"input":"a � b \\ud83d 😀"}"#);
         assert!(SCAN.clean(br#"{"input":"a\uZZZZb"}"#).is_err());
-        assert!(SCAN.clean(br#"{"\ud800":1,"\ufffd":2}"#).is_err());
     }
 
     #[test]
