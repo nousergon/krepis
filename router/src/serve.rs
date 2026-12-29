@@ -35,7 +35,11 @@ impl ExternalProcessor for Service {
         let (answers, stream) = tokio::sync::mpsc::channel(1);
         let scan = Arc::clone(&self.0);
         tokio::spawn(async move {
-            while let Some(Ok(message)) = asked.next().await {
+            while let Some(message) = asked.next().await {
+                let Ok(message) = message else {
+                    log("stream broken", serde_json::json!({}));
+                    break;
+                };
                 let answer = match message.request {
                     Some(Asked::RequestHeaders(_)) => Ok(Answer::RequestHeaders(HeadersResponse::default())),
                     Some(Asked::RequestBody(body)) => {
@@ -43,7 +47,10 @@ impl ExternalProcessor for Service {
                         // A scan that panics is an error here, and agentgateway then refuses the request.
                         tokio::task::spawn_blocking(move || cleaned(&scan, &body.body))
                             .await
-                            .map_err(|_| Status::internal("scan failed"))
+                            .map_err(|_| {
+                                log("scan failed", serde_json::json!({}));
+                                Status::internal("scan failed")
+                            })
                     }
                     _ => Err(Status::unimplemented("only requests")),
                 };
@@ -79,7 +86,7 @@ fn cleaned(scan: &Scan, body: &[u8]) -> Answer {
                         }));
                     }));
                     r.body_mutation = Some(made(|m: &mut BodyMutation| {
-                        m.mutation = Some(Mutation::Body(clean.body.into()))
+                        m.mutation = Some(Mutation::Body(clean.body))
                     }));
                 }));
             }))

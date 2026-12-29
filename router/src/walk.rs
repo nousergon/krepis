@@ -1,7 +1,7 @@
 //! The one way through a request, for looking and for taking out, so that nothing is seen by one and not by the other.
 //!
-//! It goes through the JSON as it is written: a field that is there twice is two fields, and what doesn't change stays as it
-//! came. JSON inside a text is part of the way, because a secret can be written there with escapes.
+//! It goes through the JSON as it is written: a field that is there twice is two fields, and a value that doesn't change
+//! stays as it came. JSON inside a text is part of the way, because a secret can be written there with escapes.
 
 use crate::fault::{Fault, Result, Told};
 use serde::{
@@ -9,7 +9,7 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use serde_json::value::RawValue;
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 /// A request nests about ten deep, and each level takes some of the stack.
 const DEEPEST: usize = 128;
@@ -80,6 +80,7 @@ pub fn json(visit: &mut impl Visit, path: &mut Vec<String>, name: &str, json: &s
 fn object(visit: &mut impl Visit, path: &mut Vec<String>, json: &str) -> Result<Option<String>> {
     let fields: Fields = serde_json::from_str(json).told("an object")?;
     visit.object(&fields);
+    let mut names: BTreeSet<String> = fields.0.iter().map(|(name, _)| name.clone()).collect();
     let mut changed = false;
     let mut out: Vec<(String, String)> = Vec::new();
     for (name, value) in fields.0 {
@@ -88,10 +89,10 @@ fn object(visit: &mut impl Visit, path: &mut Vec<String>, json: &str) -> Result<
         let value_now = self::json(visit, path, &path[path.len() - 1].clone(), value.get())?;
         let name = path.pop().unwrap_or_default();
         changed |= new.is_some() || value_now.is_some();
-        // Fields that would get the same name each keep one of their own.
+        // Never the name of another field, or a reader would drop one of the two.
         let name = match new {
             Some(mut new) => {
-                while out.iter().any(|(other, _)| *other == new) {
+                while !names.insert(new.clone()) {
                     new.push('+');
                 }
                 new
@@ -127,46 +128,81 @@ fn text(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old:
 
 /// A text in its parts, and whether each is JSON: an object, a list, or a text in quotes that has an escape.
 fn parts(text: &str) -> Result<Vec<(&str, bool)>> {
-    let mut out = Vec::new();
-    for (part, is_json) in split(text, &['{', '['], DEEPEST, |_| true)? {
-        if is_json {
-            out.push((part, true));
-        } else {
-            // Where one quote never closes, all that follow have a backslash and open nothing.
-            out.extend(split(part, &['"'], 0, |json| json.contains('\\'))?);
+    let mut read = Reader { text, failed: 0 };
+    let (mut out, mut last, mut from) = (Vec::new(), 0, 0);
+    // Every quote before this has a backslash and ends where an earlier one did, so it opens nothing.
+    let mut quotes_from = 0;
+    while let Some(at) = text[from..].find(['{', '[', '"']).map(|at| from + at) {
+        from = at + 1;
+        let is_quote = text[at..].starts_with('"');
+        if is_quote && at < quotes_from {
+            continue;
         }
+        let end = match read.json(at)? {
+            Ok(end) => end,
+            Err(failed) => {
+                if is_quote {
+                    quotes_from = failed;
+                }
+                continue;
+            }
+        };
+        if is_quote {
+            if !text[at..end].contains('\\') {
+                continue;
+            }
+            // It can also be the end of something else. Then an object begins behind it that goes on after its "end".
+            if let Some(object) = read.crossing(at, end)? {
+                quotes_from = object;
+                continue;
+            }
+        }
+        out.extend([(&text[last..at], false), (&text[at..end], true)]);
+        (last, from) = (end, end);
     }
+    out.push((&text[last..], false));
     Ok(out)
 }
 
-/// `open`: so many may begin and never close. Each costs a look at all that follows.
-fn split<'a>(text: &'a str, starts: &[char], open: usize, wanted: fn(&str) -> bool) -> Result<Vec<(&'a str, bool)>> {
-    let (mut out, mut rest, mut from, mut opened) = (Vec::new(), text, 0, 0);
-    while let Some(at) = rest[from..].find(starts).map(|at| from + at) {
-        let read = serde_json::Deserializer::from_str(&rest[at..])
-            .into_iter::<&RawValue>()
-            .next();
-        from = at + 1;
-        match read {
-            Some(Ok(json)) if wanted(json.get()) => {
-                let end = at + json.get().len();
-                out.extend([(&rest[..at], false), (&rest[at..end], true)]);
-                (rest, from) = (&rest[end..], 0);
-            }
-            Some(Err(error)) if error.is_eof() => {
-                opened += 1;
-                if opened > open {
-                    if open == 0 {
-                        break;
-                    }
-                    return Err(Fault::new("nested too deep"));
-                }
-            }
-            _ => {}
+struct Reader<'a> {
+    text: &'a str,
+    /// How many bytes were read for objects and lists that turned out to be none.
+    failed: usize,
+}
+
+impl Reader<'_> {
+    /// Where the JSON ends that begins at `at`, or else where it stops being JSON.
+    fn json(&mut self, at: usize) -> Result<std::result::Result<usize, usize>> {
+        let rest = &self.text[at..];
+        let mut json = serde_json::Deserializer::from_str(rest).into_iter::<&RawValue>();
+        let error = match json.next() {
+            Some(Ok(json)) => return Ok(Ok(at + json.get().len())),
+            Some(Err(error)) => error,
+            None => return Ok(Err(at)),
+        };
+        let lines = rest.split_inclusive('\n').take(error.line() - 1);
+        let read = lines.map(str::len).sum::<usize>() + error.column();
+        if !rest.starts_with('"') {
+            self.failed += read;
         }
+        // Each level of a broken nest is read to where it breaks, so this is a nest of more than so many levels.
+        if self.failed > DEEPEST * self.text.len() {
+            return Err(Fault::new("nested too deep"));
+        }
+        Ok(Err(at + read))
     }
-    out.push((rest, false));
-    Ok(out)
+
+    /// Where an object or a list begins in this part that ends behind it.
+    fn crossing(&mut self, mut from: usize, to: usize) -> Result<Option<usize>> {
+        while let Some(at) = self.text[from..to].find(['{', '[']).map(|at| from + at) {
+            from = match self.json(at)? {
+                Ok(end) if end > to => return Ok(Some(at)),
+                Ok(end) => end,
+                Err(_) => at + 1,
+            };
+        }
+        Ok(None)
+    }
 }
 
 fn quoted(text: &str) -> Result<String> {
