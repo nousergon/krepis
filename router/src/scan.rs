@@ -1,18 +1,21 @@
 //! Takes the secrets out of a request.
 //!
-//! A request is read as names and values, also where JSON stands inside a text. Each round looks at all of them, and then
-//! takes what it found out of the whole request, because a secret that one place gives away can stand in another without a
-//! sign. A request is sent only after a round that found nothing.
+//! Each round looks at every name and value, and then takes what it found out of the whole request, because a secret that
+//! one place gives away can stand in another without a sign. A request is sent only after a round that found nothing.
 
-use crate::fault::{Fault, Result, Told};
+use crate::{
+    fault::{Fault, Result, Told},
+    walk::{self, Fields, Visit},
+};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{Scanner, ScannerConfig};
-use serde_json::{Map, Value, json};
+use serde_json::value::RawValue;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
+const MARK: &str = "[proxy-redacted:";
 const WHOLE: &str = "[proxy-redacted: secret-content]";
 /// After this many rounds that found something, a text with a secret goes as a whole.
 const ROUNDS: usize = 3;
@@ -24,44 +27,43 @@ const SHORTEST: usize = 6;
 pub struct Scan(Scanner);
 
 pub struct Clean {
-    pub body: Vec<u8>,
+    pub body: String,
     /// The rules that found something.
     pub rules: BTreeSet<String>,
 }
 
+/// A value and the name of its field, or a name itself.
+type Place = (Option<String>, String);
+
 /// What a round looks at. Most requests repeat the same names and values, and each is looked at once.
 #[derive(Default)]
 struct Places {
-    /// A name and its value, where the value is a text or a number.
-    values: BTreeSet<(String, String)>,
-    names: BTreeSet<String>,
+    all: BTreeSet<Place>,
     /// AWS's answers for a parameter: a text in the order of AWS, and the value in it. Our rule needs the fields together.
     parameters: BTreeSet<(String, String)>,
 }
 
-impl Places {
-    fn read(&mut self, name: &str, value: &Value) {
-        match value {
-            Value::String(text) => {
-                self.values.insert((name.into(), text.clone()));
-                for (_, inside) in parts(text) {
-                    if let Some(inside) = inside {
-                        self.read("", &inside);
-                    }
-                }
+impl Visit for Places {
+    fn text(&mut self, name: Option<&str>, text: &str) -> Option<String> {
+        self.all.insert((name.map(str::to_owned), text.to_owned()));
+        None
+    }
+
+    fn object(&mut self, fields: &Fields) {
+        let each = |wanted: &'static str| {
+            fields
+                .0
+                .iter()
+                .filter(move |(name, _)| name == wanted)
+                .map(|(_, raw)| raw.get())
+        };
+        for value in each("Value").filter_map(|raw| serde_json::from_str::<String>(raw).ok()) {
+            // A quote would end the value for the rule, so another sign takes its place.
+            let plain = value.replace(['"', '\\'], "_");
+            for (name, kind) in each("Name").flat_map(|name| each("Type").map(move |kind| (name, kind))) {
+                let text = format!(r#""Name": {name}, "Type": {kind}, "Value": "{plain}""#);
+                self.parameters.insert((text, value.clone()));
             }
-            Value::Number(number) => {
-                self.values.insert((name.into(), number.to_string()));
-            }
-            Value::Array(items) => items.iter().for_each(|item| self.read(name, item)),
-            Value::Object(fields) => {
-                self.parameters.extend(parameter(fields));
-                for (name, value) in fields {
-                    self.names.insert(name.clone());
-                    self.read(name, value);
-                }
-            }
-            Value::Null | Value::Bool(_) => {}
         }
     }
 }
@@ -71,8 +73,8 @@ impl Places {
 struct Found {
     /// Each secret, and its rule.
     secrets: BTreeMap<String, String>,
-    /// Texts that set off a rule together with their name. No part of them can stay.
-    texts: BTreeMap<String, String>,
+    /// Values that are too short to go elsewhere, or that a rule found only together with their name.
+    places: BTreeMap<Place, String>,
 }
 
 impl Scan {
@@ -88,50 +90,50 @@ impl Scan {
 
     /// The request without its secrets. An error says why it must not be sent, and never holds a secret.
     pub fn clean(&self, body: &[u8]) -> Result<Clean> {
-        let mut request: Value = serde_json::from_slice(body).told("the body")?;
+        let mut body = serde_json::from_slice::<&RawValue>(body)
+            .told("the body")?
+            .get()
+            .to_owned();
         let mut rules = BTreeSet::new();
         for round in 0..=ROUNDS {
             let mut places = Places::default();
-            places.read("", &request);
-            let found = self.look(&places)?;
-            if found.secrets.is_empty() && found.texts.is_empty() {
-                // Always what was scanned: a repeated key, for example, is dropped by the parser and was never seen.
-                let body = serde_json::to_vec(&request).told("the clean request")?;
+            walk::json(&mut places, &mut Vec::new(), "", &body)?;
+            let found = self.look(places)?;
+            if found.secrets.is_empty() && found.places.is_empty() {
                 return Ok(Clean { body, rules });
             }
-            rules.extend(found.secrets.values().chain(found.texts.values()).cloned());
-            // What replaced a secret can set off a rule itself. Refusing would block the conversation for good.
-            found.take_out(&mut request, &mut Vec::new(), round + 1 >= ROUNDS)?;
+            rules.extend(found.secrets.values().chain(found.places.values()).cloned());
+            // What is left can set off a rule again. Refusing would block the conversation for good.
+            let whole = round + 1 >= ROUNDS;
+            if let Some(clean) = walk::json(&mut TakeOut { found, whole }, &mut Vec::new(), "", &body)? {
+                body = clean;
+            }
         }
         Err(Fault::new("a text that never scans clean"))
     }
 
-    fn look(&self, places: &Places) -> Result<Found> {
+    fn look(&self, places: Places) -> Result<Found> {
         let mut found = Found::default();
-        for (name, value) in &places.values {
-            if is_ours(value) {
-                continue; // its name would set off the same rule again
-            }
-            for (secret, rule) in self.secrets(&format!("{name} = {value}"))? {
-                let alone: Vec<_> = assigned(&secret)
-                    .filter(|part| value.contains(part))
-                    .map(str::to_owned)
-                    .collect();
-                found.secrets.extend(alone.into_iter().map(|part| (part, rule.clone())));
-                if value.contains(&secret) || name.contains(&secret) {
+        for place in places.all {
+            let (name, text) = &place;
+            let line = name.as_ref().map(|name| format!("{name} = {text}"));
+            for (secret, rule) in self.secrets(line.as_ref().unwrap_or(text))? {
+                let alone = assigned(&secret).filter(|part| text.contains(part)).map(str::to_owned);
+                found.secrets.extend(alone.map(|part| (part, rule.clone())));
+                // The name of a field is a place of its own, and what is in it alone is found there.
+                if text.contains(&secret) {
                     found.secrets.insert(secret, rule);
-                } else {
-                    found.texts.insert(value.clone(), rule);
+                } else if name.as_ref().is_none_or(|name| !name.contains(&secret)) {
+                    if text.chars().count() >= SHORTEST {
+                        found.secrets.insert(text.clone(), rule.clone());
+                    }
+                    found.places.insert(place.clone(), rule);
                 }
             }
         }
-        for name in &places.names {
-            found.secrets.extend(self.secrets(name)?);
-        }
-        for (text, value) in &places.parameters {
-            found
-                .secrets
-                .extend(self.secrets(text)?.into_iter().map(|(_, rule)| (value.clone(), rule)));
+        for (text, value) in places.parameters {
+            let rules = self.secrets(&text)?.into_iter().map(|(_, rule)| rule);
+            found.secrets.extend(rules.map(|rule| (value.clone(), rule)));
         }
         Ok(found)
     }
@@ -140,94 +142,43 @@ impl Scan {
     fn secrets(&self, text: &str) -> Result<Vec<(String, String)>> {
         let findings = self
             .0
-            .scan_bytes(text.as_bytes())
+            .scan_bytes(without_marks(text).as_bytes())
             .map_err(|_| Fault::new("the scan failed"))?;
         let visible = findings.into_iter().filter(|finding| finding.rule().visible());
         Ok(visible
             .map(|finding| (finding.secret.clone(), finding.rule_id.clone()))
-            .filter(|(secret, rule)| !is_ours(secret) && !(rule == GUESS && is_model_name(secret)))
+            .filter(|(secret, rule)| !(rule == GUESS && is_model_name(secret)))
             .collect())
     }
 }
 
-impl Found {
-    /// Whether it changed anything.
-    fn take_out(&self, value: &mut Value, path: &mut Vec<String>, whole: bool) -> Result<bool> {
-        let mut changed = false;
-        match value {
-            Value::String(text) => {
-                let mut clean = String::new();
-                for (part, mut inside) in parts(text) {
-                    // Parsed, because a secret is written there with escapes.
-                    path.push("{}".into());
-                    let mut part = part.to_owned();
-                    if let Some(json) = &mut inside
-                        && self.take_out(json, path, whole)?
-                    {
-                        part = json.to_string();
-                    }
-                    clean += &part;
-                    path.pop();
-                }
-                let clean = self.without(&clean, whole).unwrap_or(clean);
-                changed = clean != *text;
-                if changed && must_stay(path) {
-                    return Err(Fault::new("a secret in a field that can't be changed"));
-                }
-                *text = clean;
-            }
-            Value::Number(number) => {
-                if let Some(clean) = self.without(&number.to_string(), whole) {
-                    *value = Value::String(clean);
-                    changed = true;
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    path.push(String::new());
-                    changed |= self.take_out(item, path, whole)?;
-                    path.pop();
-                }
-            }
-            Value::Object(fields) => {
-                for (key, mut field) in std::mem::take(fields) {
-                    let clean = self.without(&key, whole);
-                    changed |= clean.is_some();
-                    path.push(key.clone());
-                    changed |= self.take_out(&mut field, path, whole)?;
-                    path.pop();
-                    // Fields that would get the same name each keep one of their own.
-                    let mut name = clean.unwrap_or(key);
-                    while fields.contains_key(&name) {
-                        name.push('+');
-                    }
-                    fields.insert(name, field);
-                }
-            }
-            Value::Null | Value::Bool(_) => {}
-        }
-        Ok(changed)
-    }
+struct TakeOut {
+    found: Found,
+    whole: bool,
+}
 
-    /// The text without the secrets, or none if it has none. Places that overlap are one.
-    fn without(&self, text: &str, whole: bool) -> Option<String> {
-        if self.texts.contains_key(text) {
+impl Visit for TakeOut {
+    fn text(&mut self, name: Option<&str>, text: &str) -> Option<String> {
+        if self
+            .found
+            .places
+            .contains_key(&(name.map(str::to_owned), text.to_owned()))
+        {
             return Some(WHOLE.into());
         }
         let mut places: Vec<_> = self
+            .found
             .secrets
             .iter()
-            .flat_map(|(secret, rule)| {
-                text.match_indices(secret.as_str())
-                    .map(move |(at, _)| (at, at + secret.len(), rule))
-            })
+            .flat_map(|(secret, rule)| occurrences(text, secret).map(move |at| (at, at + secret.len(), rule)))
             .collect();
         if places.is_empty() {
             return None;
         }
-        if whole {
+        if self.whole {
             return Some(WHOLE.into());
         }
+        // Places that overlap are one.
         places.sort_unstable();
         places.dedup_by(|next, kept| {
             let joins = next.0 < kept.1;
@@ -238,64 +189,55 @@ impl Found {
         });
         let (mut out, mut last) = (String::new(), 0);
         for (start, end, rule) in places {
-            out += &format!("{}[proxy-redacted:{rule}:{}chars]", &text[last..start], end - start);
+            out += &format!("{}{MARK}{rule}:{}chars]", &text[last..start], end - start);
             last = end;
         }
         Some(out + &text[last..])
     }
 }
 
-/// A text in its parts: JSON objects, parsed, and what stands around them.
-fn parts(text: &str) -> Vec<(&str, Option<Value>)> {
-    let (mut out, mut rest, mut from) = (Vec::new(), text, 0);
-    while let Some(at) = rest[from..].find('{').map(|at| from + at) {
-        let mut read = serde_json::Deserializer::from_str(&rest[at..]).into_iter::<Value>();
-        let Some(Ok(value)) = read.next() else {
-            from = at + 1;
-            continue;
-        };
-        let end = at + read.byte_offset();
-        out.push((&rest[..at], None));
-        out.push((&rest[at..end], Some(value)));
-        (rest, from) = (&rest[end..], 0);
-    }
-    out.push((rest, None));
-    out
+/// Also those that overlap: `aa` is twice in `aaa`.
+fn occurrences(text: &str, secret: &str) -> impl Iterator<Item = usize> {
+    let step = secret.chars().next().map_or(1, char::len_utf8);
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = from + text.get(from..)?.find(secret)?;
+        from = at + step;
+        Some(at)
+    })
 }
 
-/// AWS's answer for a parameter, as AWS writes it, whatever the order of the fields was. A quote would end the value for
-/// the rule, so another sign takes its place.
-fn parameter(fields: &Map<String, Value>) -> Option<(String, String)> {
-    let value = fields.get("Value")?.as_str().filter(|value| !is_ours(value))?;
-    let plain = value.replace(['"', '\\'], "_");
-    let text = format!(
-        r#""Name": {}, "Type": {}, "Value": {}"#,
-        fields.get("Name")?,
-        fields.get("Type")?,
-        json!(plain)
-    );
-    Some((text, value.into()))
-}
-
-/// Some rules take an assignment for the secret, with the name. Elsewhere the value can stand alone: all of it, or up to
-/// where a list or a line of settings goes on.
+/// Some rules take an assignment for the secret, with the name, and all that follows without a space. Elsewhere each value
+/// can stand alone: up to where a list or a line of settings goes on, or all of it, if such a sign is a part of it.
 fn assigned(secret: &str) -> impl Iterator<Item = &str> {
-    let around = |c: char| c.is_whitespace() || "\"',;".contains(c);
-    let value = secret
-        .split_once(['=', ':'])
-        .map(|(_, value)| value.trim_matches(around));
-    let first = value.and_then(|value| value.split(['"', '\'', ',', ';']).next());
-    value
-        .into_iter()
+    let ends = |c: char| c.is_whitespace() || "\"',;&".contains(c);
+    let after_name = |text: &'_ str| text.find(['=', ':']).map(|at| at + 1);
+    let all = after_name(secret).map(|at| secret[at..].trim_matches(ends));
+    let each = secret
+        .split(ends)
+        .filter_map(move |one| after_name(one).map(|at| &one[at..]));
+    let first = all.and_then(|all| all.split(ends).next());
+    all.into_iter()
         .chain(first)
-        .filter(|part| part.chars().count() >= SHORTEST && !is_ours(part))
+        .chain(each)
+        .filter(|part| part.chars().count() >= SHORTEST)
 }
 
-/// Whether the whole text is what we put in a secret's place.
-fn is_ours(text: &str) -> bool {
-    let inside = text
-        .strip_prefix("[proxy-redacted:")
-        .and_then(|rest| rest.strip_suffix("chars]"));
+/// What the rules see: a mark that we put in a secret's place is no secret, and must not set off a rule again.
+fn without_marks(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find(MARK) {
+        let end = rest[at..].find(']').map_or(rest.len(), |length| at + length + 1);
+        let ours = is_mark(&rest[at..end]);
+        out += &rest[..at];
+        out += if ours { "<>" } else { &rest[at..end] };
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+fn is_mark(text: &str) -> bool {
+    let inside = text.strip_prefix(MARK).and_then(|rest| rest.strip_suffix("chars]"));
     let rule_and_length = inside.and_then(|inside| inside.rsplit_once(':'));
     text == WHOLE
         || rule_and_length.is_some_and(|(rule, length)| {
@@ -314,35 +256,10 @@ fn is_model_name(text: &str) -> bool {
     matches!(parts.next(), Some("claude" | "gpt" | "gemini" | "deepseek")) && parts.all(word)
 }
 
-/// Whether the provider refuses the request once this field changed: an identifier that another message refers
-/// to, or reasoning that the provider signed or encrypted. A tool's arguments with the same names sit deeper.
-/// An element of a list has no name.
-fn must_stay(path: &[String]) -> bool {
-    matches!(
-        path.iter().map(String::as_str).collect::<Vec<_>>()[..],
-        ["previous_response_id" | "conversation"]
-            | ["conversation", "id"]
-            | [
-                "input",
-                "",
-                "id" | "call_id" | "item_id" | "approval_request_id" | "encrypted_content"
-            ]
-            | ["messages", "", "tool_call_id"]
-            | ["messages" | "input", "", "tool_calls", "", "id"]
-            | [
-                "messages" | "input",
-                "",
-                "content" | "thinking_blocks",
-                "",
-                "id" | "tool_use_id" | "signature" | "data"
-            ]
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::LazyLock;
 
     // Compiled once. In parts, so that the repository's own secret scan sees no key here.
@@ -355,7 +272,7 @@ mod tests {
 
     fn sent(request: &Value) -> Result<(Value, BTreeSet<String>)> {
         let clean = SCAN.clean(&serde_json::to_vec(request).unwrap())?;
-        Ok((serde_json::from_slice(&clean.body).unwrap(), clean.rules))
+        Ok((serde_json::from_str(&clean.body).unwrap(), clean.rules))
     }
 
     #[test]
@@ -378,11 +295,8 @@ mod tests {
 
     #[test]
     fn a_request_without_a_secret_is_sent_as_it_came() {
-        let body = r#"{"model":"m","temperature":0.10,"seed":12345678901234567890123,"messages":[{"role":"user","content":"a \"b\" é"}]}"#;
-        assert_eq!(
-            String::from_utf8(SCAN.clean(body.as_bytes()).unwrap().body).unwrap(),
-            body
-        );
+        let body = r#"{"model": "m","temperature":0.10,"seed":12345678901234567890123,"messages":[{"role":"user","content":"a \"b\" \u00e9 {\"c\": [1, 2]}"}]}"#;
+        assert_eq!(SCAN.clean(body.as_bytes()).unwrap().body, body);
     }
 
     #[test]
@@ -422,6 +336,7 @@ mod tests {
             (json!("fixloginid=\"trader7\", next"), "trader7"),
             (json!("FIXLoginId=trader7;FIXPassword=x"), "trader7"),
             (json!("FIXPassword = winter:42"), "winter:42"),
+            (json!("FIXLoginId=abc&FIXPassword=winter-42"), "winter-42"),
             (json!("FIXPassword = winter42=="), "winter42=="),
             (json!({"FIXLoginId": "trader7"}), "trader7"),
             (json!(r#"{"a":[{"FIXLoginId":"trader7","n":1}]}"#), "trader7"),
@@ -510,16 +425,48 @@ mod tests {
     }
 
     #[test]
-    fn no_part_of_a_secret_stays_where_two_findings_overlap_or_one_is_not_in_the_text() {
-        let map = |all: &[&str]| all.iter().map(|s| ((*s).to_owned(), "r".to_owned())).collect();
+    fn no_part_of_a_secret_stays_where_findings_overlap() {
+        let secrets = ["cdefgh", "abcdef", "xyxy"].map(|secret| (secret.to_owned(), "r".to_owned()));
         let found = Found {
-            secrets: map(&["cdefgh", "abcdef"]),
-            texts: map(&["odd"]),
+            secrets: secrets.into(),
+            ..Default::default()
         };
-        let without = |text| found.without(text, false);
-        assert_eq!(without("x abcdefgh y").unwrap(), "x [proxy-redacted:r:8chars] y");
-        assert_eq!(without("odd").unwrap(), WHOLE);
-        assert_eq!(without("x abc y"), None);
-        assert_eq!(found.without("x abcdef y", true).unwrap(), WHOLE);
+        let mut out = TakeOut { found, whole: false };
+        assert_eq!(out.text(None, "x abcdefgh y").unwrap(), "x [proxy-redacted:r:8chars] y");
+        assert_eq!(out.text(None, "xyxyxy").unwrap(), "[proxy-redacted:r:6chars]");
+        assert_eq!(out.text(None, "x abc y"), None);
+        out.whole = true;
+        assert_eq!(out.text(None, "x abcdef y").unwrap(), WHOLE);
+    }
+
+    #[test]
+    fn a_secret_that_is_written_in_an_unusual_way_goes_too() {
+        let escaped = format!("\\u0073{}", &key()[1..]);
+        let parameter = r#"{"Name": "/a", "Type": "SecureString", "Value": "planted words", "Value": "x"}"#;
+        for text in [
+            json!(parameter).to_string(),
+            parameter.to_owned(),
+            json!(format!("[\"{escaped}\"]")).to_string(),
+            json!(format!("got \"{escaped}\"")).to_string(),
+            json!(format!("5\" wide \"{escaped}\"")).to_string(),
+            json!({format!("[\"{escaped}\"]"): 1}).to_string(),
+            json!([{"IbPassword = planted-9": 1}, "planted-9"]).to_string(),
+        ] {
+            let clean = SCAN.clean(format!(r#"{{"input": {text}}}"#).as_bytes()).unwrap().body;
+            assert!(
+                clean.contains("[proxy-redacted:") && !clean.contains("planted"),
+                "{clean}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_value_goes_only_where_its_name_tells() {
+        let request =
+            json!({"n": 12345, "input": [{"role": "user", "arguments": {"IbLoginId": "user", "IbPassword": 12345}}]});
+        let (out, _) = sent(&request).unwrap();
+        let expected =
+            json!({"n": 12345, "input": [{"role": "user", "arguments": {"IbLoginId": WHOLE, "IbPassword": WHOLE}}]});
+        assert_eq!(out, expected);
     }
 }

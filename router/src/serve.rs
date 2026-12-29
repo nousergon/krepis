@@ -79,7 +79,7 @@ fn cleaned(scan: &Scan, body: &[u8]) -> Answer {
                         }));
                     }));
                     r.body_mutation = Some(made(|m: &mut BodyMutation| {
-                        m.mutation = Some(Mutation::Body(clean.body))
+                        m.mutation = Some(Mutation::Body(clean.body.into()))
                     }));
                 }));
             }))

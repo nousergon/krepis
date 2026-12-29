@@ -4,7 +4,8 @@ The secret scan of our next model router. It runs beside [agentgateway](https://
 
 | File | What it does |
 |---|---|
-| `src/scan.rs`, `src/rules.rs` | takes secrets out of a request, also from JSON inside a text, with [Kingfisher](https://github.com/mongodb/kingfisher), by its own rules, those of gitleaks and ours. A request that can't be scanned is refused |
+| `src/scan.rs`, `src/rules.rs` | takes secrets out of a request with [Kingfisher](https://github.com/mongodb/kingfisher), by its own rules, those of gitleaks and ours. A request that can't be scanned is refused |
+| `src/walk.rs` | the one way through a request, for looking and for taking out. It also goes into JSON inside a text |
 | `src/serve.rs` | answers agentgateway over Envoy's external processing protocol. |
 | `src/fault.rs` | what may be said about a failure: our own words and the kind of error, never its text |
 

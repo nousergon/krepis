@@ -34,13 +34,21 @@ struct File {
     rules: Vec<Rule>,
     /// What gitleaks never reports. Without it more is found, not less.
     #[serde(rename = "allowlist")]
-    _allowlist: Option<IgnoredAny>,
+    _allowlist: Option<Allowlist>,
     #[serde(rename = "title")]
     _title: Option<IgnoredAny>,
     #[serde(rename = "minVersion")]
     _min_version: Option<IgnoredAny>,
     #[serde(rename = "extend")]
-    _extend: Option<IgnoredAny>,
+    _extend: Option<Extend>,
+}
+
+/// gitleaks' own rules are always read here.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Extend {
+    #[serde(rename = "useDefault")]
+    _use_default: bool,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +179,8 @@ mod tests {
             "[[rules]]\nid = 'a'\nregex = ['b']",
             "[[rules]]\nid = 'a'\nregex = 'b'\n[[rule]]\nid = 'c'\nregex = 'd'",
             "[[rules]]\nid = 'a'\nregex = 'b'\n[[rules.allowlists]]\nregexTarget = 'secrets'",
+            "rules = []\n[extend]\nuseDefaults = true",
+            "rules = []\n[allowlist]\nregex = ['a']",
         ] {
             assert!(translated(wrong).is_err(), "{wrong}");
         }

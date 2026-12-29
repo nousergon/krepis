@@ -4,6 +4,7 @@ mod fault;
 mod rules;
 mod scan;
 mod serve;
+mod walk;
 
 use envoy_types::pb::envoy::service::ext_proc::v3::external_processor_server::ExternalProcessorServer;
 use fault::{Fault, Result, Told};
