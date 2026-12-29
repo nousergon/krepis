@@ -8,11 +8,12 @@ use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{Scanner, ScannerConfig};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{BuildHasher, RandomState},
     sync::Arc,
 };
 
+const MARK: &str = "[proxy-redacted:";
 const WHOLE: &str = "[proxy-redacted: secret-content]";
 /// After this many scans that found something, a text with a secret goes as a whole.
 const ROUNDS: usize = 3;
@@ -31,6 +32,54 @@ pub struct Clean {
     pub body: Vec<u8>,
     /// The rules that found something.
     pub rules: BTreeSet<String>,
+}
+
+/// What stands in the place of each secret or whole text. No two have the same, and none has one that came with the
+/// request, so that two names stay two.
+#[derive(Default)]
+struct Marks {
+    /// By what it hides.
+    put: HashMap<String, String>,
+    /// How many there are of each before a number makes them differ.
+    alike: HashMap<String, usize>,
+    came: HashSet<String>,
+}
+
+impl Marks {
+    fn new(request: &str) -> Self {
+        let marks = request.split(MARK).skip(1).filter_map(|rest| rest.split_once(']'));
+        Self {
+            came: marks.map(|(inside, _)| format!("{MARK}{inside}]")).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn of(&mut self, hidden: &str, mark: &str) -> String {
+        if let Some(mark) = self.put.get(hidden) {
+            return mark.clone();
+        }
+        let number = self.alike.entry(mark.into()).or_default();
+        let mark = loop {
+            *number += 1;
+            let mark = match number {
+                1 => mark.into(),
+                _ => format!("{} {number}]", mark.trim_end_matches(']')),
+            };
+            if !self.came.contains(&mark) {
+                break mark;
+            }
+        };
+        self.put.insert(hidden.into(), mark.clone());
+        mark
+    }
+
+    /// Whether this is a part of one that was put here. It can set off a rule again, but holds nothing of the request.
+    fn have(&self, secret: &str) -> bool {
+        let number = |end: &str| end.trim_end_matches(']').bytes().all(|b| b.is_ascii_digit());
+        let part = secret.rsplit_once(' ').filter(|(_, end)| number(end));
+        let part = part.map_or(secret, |(part, _)| part);
+        self.alike.keys().any(|mark| mark.contains(part))
+    }
 }
 
 /// The text to scan: a value behind the name of its field, or a name.
@@ -62,7 +111,7 @@ impl Scan {
             Err(_) => serde_json::from_str(&without_half_signs(body)?).told("the body")?,
             Ok(request) => request,
         };
-        let (mut rules, mut marks) = (BTreeSet::new(), [WHOLE.to_owned()].into());
+        let (mut rules, mut marks) = (BTreeSet::new(), Marks::new(&request.to_string()));
         for round in 0..2 * ROUNDS {
             let found = self.look(&mut request, &marks)?;
             if found.secrets.is_empty() && found.whole.is_empty() {
@@ -75,7 +124,7 @@ impl Scan {
         Err(Fault::new("a text that never scans clean"))
     }
 
-    fn look(&self, request: &mut Value, marks: &BTreeSet<String>) -> Result<Found> {
+    fn look(&self, request: &mut Value, marks: &Marks) -> Result<Found> {
         let mut found = Found::default();
         // Most requests repeat the same texts, and each is scanned once.
         let (mut seen, hashers) = (HashSet::new(), [RandomState::new(), RandomState::new()]);
@@ -88,10 +137,8 @@ impl Scan {
             for _ in 0..=ESCAPED {
                 let Some(written) = read else { break };
                 for (secret, rule) in self.secrets(&written)? {
-                    // A name is a text of its own, and a secret in it is found there. What a scan put in the place of a
-                    // secret can set off a rule again, but holds nothing of the request.
-                    if name.is_some_and(|name| name.contains(&secret) && !text.contains(&secret))
-                        || marks.iter().any(|mark| mark.contains(&secret))
+                    // A name is a text of its own, and a secret in it is found there.
+                    if name.is_some_and(|name| name.contains(&secret) && !text.contains(&secret)) || marks.have(&secret)
                     {
                         continue;
                     }
@@ -162,35 +209,44 @@ impl TakeOut {
         })
     }
 
-    /// `marks` gets what now stands in the place of each.
-    fn from(&self, request: &mut Value, marks: &mut BTreeSet<String>) -> Result<()> {
+    fn from(&self, request: &mut Value, marks: &mut Marks) -> Result<()> {
         each_text(request, &mut Vec::new(), &mut |name, text| {
             self.redacted(name, text, marks)
         })
     }
 
     /// The text without the secrets, or none if it has none.
-    fn redacted(&self, name: Option<&str>, text: &str, marks: &mut BTreeSet<String>) -> Result<Option<String>> {
-        let places = self.places(text)?;
-        let whole = self.whole.contains(&line(name, text));
-        if places.is_empty() && !whole {
-            return Ok(None);
-        }
+    fn redacted(&self, name: Option<&str>, text: &str, marks: &mut Marks) -> Result<Option<String>> {
         let (mut out, mut last) = (String::new(), 0);
-        for (from, to, secret) in places {
-            let mark = format!("[proxy-redacted:{}:{}chars]", self.rules[secret], to - from);
+        for (from, to, secret) in self.places(text)? {
+            let mark = format!("{MARK}{}:{}chars]", self.rules[secret], to - from);
             out += &text[last..from];
-            out += &mark;
-            marks.insert(mark);
+            out += &marks.of(&text[from..to], &mark);
             last = to;
         }
         out += &text[last..];
+        let mut whole = self.whole.contains(&line(name, text)) || self.all_whole && last > 0;
+        // One that is written with other escapes than ours can't be cut out.
+        let mut read = unescaped(&out);
+        for _ in 0..ESCAPED {
+            let Some(text) = read else { break };
+            whole |= !self.places(&text)?.is_empty();
+            read = unescaped(&text);
+        }
+        if last == 0 && !whole {
+            return Ok(None);
+        }
         // A tool's arguments are an object in a text, and have to stay one.
         let object = |text: &str| serde_json::from_str::<Map<String, Value>>(text).is_ok();
-        Ok(Some(match whole || self.all_whole {
-            _ if object(text) && (whole || self.all_whole || !object(&out)) => json!({"redacted": WHOLE}).to_string(),
-            true => WHOLE.into(),
-            false => out,
+        let is_object = object(text);
+        if !whole && (!is_object || object(&out)) {
+            return Ok(Some(out));
+        }
+        let mark = marks.of(text, WHOLE);
+        Ok(Some(if is_object {
+            json!({"redacted": mark}).to_string()
+        } else {
+            mark
         }))
     }
 
@@ -239,12 +295,7 @@ fn each_text(
                 let new = to(None, &name)?;
                 path.push(name);
                 each_text(&mut value, path, to)?;
-                let mut name = new.or(path.pop()).unwrap_or_default();
-                // Two secrets of one rule and length have the same mark.
-                if fields.contains_key(&name) {
-                    name = format!("{name}+{}", fields.len());
-                }
-                fields.insert(name, value);
+                fields.insert(new.or(path.pop()).unwrap_or_default(), value);
             }
             return Ok(());
         }
@@ -340,7 +391,8 @@ fn without_half_signs(body: &[u8]) -> Result<String> {
     let mut out = String::new();
     while let Some(at) = rest.find('\\') {
         let length = escape(&rest[at..]).map(|(_, length)| length);
-        let half = length.is_none() && rest[at..].starts_with("\\u") && rest.is_char_boundary(at + 6);
+        let digits = rest[at..].strip_prefix("\\u").and_then(|rest| rest.get(..4));
+        let half = length.is_none() && digits.is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
         let end = at + length.unwrap_or(if half { 6 } else { 1 });
         out += &rest[..if half { at } else { end }];
         out += if half { "\\ufffd" } else { "" };
@@ -392,7 +444,7 @@ mod tests {
 
     #[test]
     fn a_request_without_a_secret_keeps_its_fields_and_their_order() {
-        let body = r#"{"model":"m","temperature":0.1,"seed":1234567890123,"messages":[{"role":"user","content":"a \"b\" é {\"c\": [1, 2]}"}],"a":null}"#;
+        let body = r#"{"model":"m","temperature":0.10,"seed":18446744073709551617,"messages":[{"role":"user","content":"a \"b\" é {\"c\": [1, 2]}"}],"a":null}"#;
         assert_eq!(SCAN.clean(body.as_bytes()).unwrap().body, body.as_bytes());
         let request = json!({"input": "failing: api key claude-credit-sonnet-4-6 (stream_broken), key claude-sonnet-5, api_key=gemini-3.5-flash"});
         assert_eq!(sent(&request).unwrap(), (request, BTreeSet::new()));
@@ -418,13 +470,15 @@ mod tests {
     #[test]
     fn a_secret_that_is_a_name_or_a_number_goes_and_no_field_is_lost() {
         let other = key().replace("planted", "another");
-        let (out, _) = sent(&json!({"input": {key(): 1, other: 2, "last": null}})).unwrap();
-        let fields = out["input"].as_object().unwrap();
-        assert!(fields.keys().take(2).all(|name| name.starts_with("[proxy-redacted:")));
-        assert_eq!(
-            fields.values().collect::<Vec<_>>(),
-            [&json!(1), &json!(2), &json!(null)]
-        );
+        let (out, _) = sent(&json!({"input": key()})).unwrap();
+        let mark = out["input"].as_str().unwrap();
+        let fields = json!({key(): 1, other: 2, mark: 3});
+        let (out, _) = sent(&json!({"input": [fields, fields.to_string()]})).unwrap();
+        let inner: Value = serde_json::from_str(out["input"][1].as_str().unwrap()).unwrap();
+        for fields in [&out["input"][0], &inner].map(|fields| fields.as_object().unwrap()) {
+            assert!(fields.keys().all(|name| name.starts_with(MARK)));
+            assert_eq!(fields.values().collect::<Vec<_>>(), [&json!(1), &json!(2), &json!(3)]);
+        }
         let mut request = json!({"input": [{"pin": 20_280_137, "n": 3}]});
         let secrets = [("20280137".to_owned(), "r".to_owned())].into();
         let found = Found {
@@ -433,7 +487,7 @@ mod tests {
         };
         TakeOut::new(found, false)
             .unwrap()
-            .from(&mut request, &mut BTreeSet::new())
+            .from(&mut request, &mut Marks::default())
             .unwrap();
         assert_eq!(
             request,
@@ -463,13 +517,15 @@ mod tests {
             whole: [line(Some("a"), "b")].into(),
         };
         let out = TakeOut::new(found(), false).unwrap();
-        let sent = |text: &str| out.redacted(Some("a"), text, &mut BTreeSet::new()).unwrap();
+        let sent = |text: &str| out.redacted(Some("a"), text, &mut Marks::default()).unwrap();
         assert_eq!(sent("x abcdefgh y").unwrap(), "x [proxy-redacted:r:8chars] y");
         assert_eq!(sent("xyxyxyxy").unwrap(), "[proxy-redacted:r:8chars]");
         assert_eq!((sent("x abc y"), sent("b")), (None, Some(WHOLE.into())));
         let out = TakeOut::new(found(), true).unwrap();
         assert_eq!(
-            out.redacted(None, "x abcdef y", &mut BTreeSet::new()).unwrap().unwrap(),
+            out.redacted(None, "x abcdef y", &mut Marks::default())
+                .unwrap()
+                .unwrap(),
             WHOLE
         );
     }
@@ -492,6 +548,18 @@ mod tests {
     }
 
     #[test]
+    fn a_known_secret_goes_also_where_it_is_written_in_another_way() {
+        let password = "q7Zp2/Lx9&Vb4N$winter42";
+        let copies =
+            [r"q7Zp2/Lx9\u0026Vb4N$winter42", r"q7Zp2\/Lx9&Vb4N$winter42"].map(|copy| format!("so \"{copy}\""));
+        let (out, _) = sent(&json!({"input": [format!("password={password}"), copies]})).unwrap();
+        assert!(!out.to_string().contains("winter42"), "{out}");
+        // Also one that is a part of what we put in the place of another.
+        let (out, _) = sent(&json!({"input": "password=proxy-redacted now"})).unwrap();
+        assert!(out["input"].as_str().unwrap().starts_with("password=[proxy-redacted:"));
+    }
+
+    #[test]
     fn a_tools_arguments_stay_an_object() {
         let secrets = [(r#"1,"b":"cd""#.to_owned(), "r".to_owned())];
         let found = Found {
@@ -499,7 +567,7 @@ mod tests {
             whole: HashSet::new(),
         };
         let out = TakeOut::new(found, false).unwrap();
-        let new = out.redacted(Some("arguments"), r#"{"a":1,"b":"cd"}"#, &mut BTreeSet::new());
+        let new = out.redacted(Some("arguments"), r#"{"a":1,"b":"cd"}"#, &mut Marks::default());
         assert_eq!(new.unwrap().unwrap(), json!({"redacted": WHOLE}).to_string());
     }
 
@@ -514,6 +582,7 @@ mod tests {
         let body = r#"{"input":"a \ud83d b \\ud83d \ud83d\ude00"}"#;
         let clean = String::from_utf8(SCAN.clean(body.as_bytes()).unwrap().body).unwrap();
         assert_eq!(clean, r#"{"input":"a � b \\ud83d 😀"}"#);
+        assert!(SCAN.clean(br#"{"input":"a\uZZZZb"}"#).is_err());
     }
 
     #[test]
