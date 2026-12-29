@@ -1,0 +1,40 @@
+name: Router
+
+# The tests of the program in router/, for each change to it or to the rules that it shares, and for each commit that is about
+# to reach main.
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  merge_group:
+
+jobs:
+  test:
+    name: krepis-router
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A change to nothing here has nothing to prove.
+      - id: changed
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+        run: |
+          if ! git diff --quiet "$BASE...HEAD" -- router src/krepis/dlp_config/gitleaks-custom.toml .github/workflows/router.yml; then
+            echo "yes=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        if: steps.changed.outputs.yes
+        with:
+          workspaces: router
+      - if: steps.changed.outputs.yes
+        working-directory: router
+        run: |
+          cargo fmt --check
+          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo test --release --locked
