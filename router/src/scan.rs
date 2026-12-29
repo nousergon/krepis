@@ -5,7 +5,7 @@
 use crate::fault::{Fault, Result, Told};
 use aho_corasick::{Anchored, automaton::Automaton, nfa::contiguous::NFA};
 use kingfisher_rules::RulesDatabase;
-use kingfisher_scanner::{Scanner, ScannerConfig};
+use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
 use serde::{
     Deserialize,
     de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor},
@@ -16,10 +16,13 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::{Arc, LazyLock},
+    time::{Duration, Instant},
 };
 
 /// The scan of a request reads every value with its field's name, which can make it much longer than the request.
 const LONGEST_SCAN: usize = 32 << 20;
+/// For one request. A password that fills one takes 30 seconds, and hundreds of thousands of them much longer.
+const LONGEST_TIME: Duration = Duration::from_secs(120);
 /// A tool's output can hold JSON that holds JSON.
 const ESCAPED: usize = 3;
 /// Each value is scanned behind the name of its field, so a longer name would cost too much time.
@@ -162,9 +165,10 @@ impl Scan {
         if quotes(&request.to_string()) != quotes(body) {
             return Err(Fault::new("a field that is there twice or can't be read"));
         }
+        let limit = ScanControl::default().with_deadline(Instant::now() + LONGEST_TIME);
         let (mut rules, mut marks) = (BTreeSet::new(), Marks::new(&request.to_string()));
         for round in 0..2 * REDACTION.attempts {
-            let found = self.look(&mut request, &marks)?;
+            let found = self.look(&mut request, &marks, &limit)?;
             if found.secrets.is_empty() && found.whole.is_empty() {
                 let body = serde_json::to_vec(&request).told("the body")?;
                 return Ok(Clean { body, rules });
@@ -175,10 +179,10 @@ impl Scan {
         Err(Fault::new("a text that never scans clean"))
     }
 
-    fn look(&self, request: &mut Value, marks: &Marks) -> Result<Found> {
-        // The values that are texts stand together behind the names and numbers, and a plain word that repeats, such as a
-        // block's type, is there once. Any other can be a part of a key each time, such as the line it begins with. So what a rule sees as one isn't torn apart.
-        let (mut texts, mut values, mut words, mut length) = (Vec::new(), Vec::new(), HashSet::new(), 0);
+    fn look(&self, request: &mut Value, marks: &Marks, limit: &ScanControl) -> Result<Found> {
+        // The values that are texts stand together behind the names and numbers, so that what a rule sees as one isn't torn
+        // apart.
+        let (mut texts, mut values, mut length) = (Vec::new(), Vec::new(), 0);
         each_text(request, &mut Vec::new(), &mut |name, text, is_number| {
             if name.is_none() && text.len() > LONGEST_NAME {
                 return Err(Fault::new("a field's name that is too long"));
@@ -188,43 +192,55 @@ impl Scan {
             if length > LONGEST_SCAN {
                 return Err(Fault::new("a request that is too long to scan"));
             }
-            let one = (name.map(str::to_owned), text.to_owned());
-            let word = text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
-            if !word || words.insert(one.clone()) {
-                let to = if name.is_none() || is_number {
-                    &mut texts
-                } else {
-                    &mut values
-                };
-                to.push(one);
-            }
+            let to = if name.is_none() || is_number {
+                &mut texts
+            } else {
+                &mut values
+            };
+            to.push((name.map(str::to_owned), text.to_owned()));
             Ok(None)
         })?;
         texts.append(&mut values);
-        // All in one, because a secret can go on from one value into the next, such as a key whose lines are a list.
+        // Each text once, as today, because one that repeats, such as a block's type, can tear a secret apart. And each time
+        // that it is there, because it can belong to more than one, such as the line that a key begins with.
+        let mut seen = HashSet::new();
+        let once: Vec<_> = texts.iter().filter(|text| seen.insert(*text)).collect();
+        let mut found = Found::default();
+        self.look_at(&once, marks, limit, &mut found)?;
+        if once.len() < texts.len() {
+            self.look_at(&texts.iter().collect::<Vec<_>>(), marks, limit, &mut found)?;
+        }
+        Ok(found)
+    }
+
+    /// At all in one, because a secret can go on from one value into the next, such as a key whose lines are a list.
+    fn look_at(
+        &self,
+        texts: &[&(Option<String>, String)],
+        marks: &Marks,
+        limit: &ScanControl,
+        found: &mut Found,
+    ) -> Result<()> {
         let (mut all, mut begins, mut labels) = (String::new(), Vec::new(), Vec::new());
-        for (name, text) in &texts {
+        for (name, text) in texts {
             begins.push(all.len());
             all += &line(name.as_deref(), text);
             labels.push(name.as_ref().map_or(0, |_| all.len() - text.len()));
             all.push('\n');
         }
-        let mut found = Found::default();
+        let mut whole = BTreeSet::new();
         for (read, from) in readings(all, ESCAPED) {
             let place = |at: usize| from.as_ref().map_or(at, |from| from[at]);
             let index = |at: usize| begins.partition_point(|begin| *begin <= place(at)) - 1;
-            for (at, secret, rule) in self.secrets(&read) {
+            for (at, secret, rule) in self.secrets(&read, limit)? {
                 let (first, last) = (index(at.start), index(at.end - 1));
                 // The name before a value isn't one: the names are scanned by themselves.
                 if marks.have(&read, &at) || place(at.end) <= labels[last] && first == last {
                     continue;
                 }
-                let has = |text: &str| readings(text.into(), ESCAPED).any(|(read, _)| read.contains(&secret));
-                if first != last || !has(&texts[last].1) {
-                    let within = texts[first..=last].iter();
-                    found
-                        .whole
-                        .extend(within.map(|(name, text)| line(name.as_deref(), text)));
+                // A rule can also decode what it found, and then the secret isn't in the text as such.
+                if first != last || place(at.start) < labels[last] || read.get(at) != Some(&secret) {
+                    whole.extend(first..=last);
                 }
                 // Another text can hold it as it reads without its escapes. And its last backslash can belong to the
                 // quote behind it: `places` sees which.
@@ -236,15 +252,23 @@ impl Scan {
                 }
             }
         }
-        Ok(found)
+        let whole = whole.into_iter().map(|index| texts[index]);
+        found
+            .whole
+            .extend(whole.map(|(name, text)| line(name.as_deref(), text)));
+        Ok(())
     }
 
     /// Each with its place and its rule. Ends the program if the scanner fails, because then no request can be scanned.
-    fn secrets(&self, text: &str) -> Vec<(Range<usize>, String, String)> {
-        let findings = self.0.scan_bytes(text.as_bytes());
-        let findings = findings.unwrap_or_else(|_| crate::serve::end("the scanner"));
+    fn secrets(&self, text: &str, limit: &ScanControl) -> Result<Vec<(Range<usize>, String, String)>> {
+        let findings = match self.0.scan_bytes_with_control(text.as_bytes(), limit) {
+            Err(error) if error.is::<ScanAborted>() => {
+                return Err(Fault::new("a request that takes too long to scan"));
+            }
+            findings => findings.unwrap_or_else(|_| crate::serve::end("the scanner")),
+        };
         let visible = findings.into_iter().filter(|finding| finding.rule().visible());
-        visible
+        Ok(visible
             .map(|finding| {
                 // The line's end around a secret is none of it, and can be one that `look` put there.
                 let secret = finding.secret.trim_start_matches('\n');
@@ -256,7 +280,7 @@ impl Scan {
                 let secret = secret.trim_end_matches('\\');
                 !secret.is_empty() && !(rule == GUESS && is_model_name(secret))
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -715,6 +739,12 @@ pub mod tests {
     }
 
     #[test]
+    fn a_scan_that_takes_too_long_ends_and_not_the_program() {
+        let over = ScanControl::default().with_deadline(Instant::now());
+        assert!(SCAN.secrets("text", &over).is_err());
+    }
+
+    #[test]
     fn a_request_without_a_secret_keeps_its_fields_and_their_order() {
         let body = r#"{"model":"m","temperature":0.10,"seed":18446744073709551617,"messages":[{"role":"user","content":"a \"b\" é {\"c\": [1, 2]}"}],"a":null}"#;
         assert_eq!(SCAN.clean(body.as_bytes()).unwrap().body, body.as_bytes());
@@ -868,6 +898,19 @@ pub mod tests {
             (&out["input"][0], &out["input"][3]),
             (&json!("before"), &json!("after"))
         );
+        // Also where a text that repeats stands between its parts, more often than its rule allows.
+        let parts = [
+            concat!("curl https", "://example.org"),
+            " ",
+            " ",
+            " ",
+            " ",
+            " ",
+            " ",
+            concat!("-u alice", ":q7Zpa9"),
+        ];
+        let (out, _) = sent(&json!({"input": parts})).unwrap();
+        assert!(!out.to_string().contains("q7Zpa9"), "{out}");
         // Also one that is found with its quotes and stands elsewhere as a name.
         let secret = concat!("alice", ":q7Zp2Lx9");
         let word = "aZbYcXdWeVfUgThS";

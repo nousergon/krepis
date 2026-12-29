@@ -1,4 +1,4 @@
-//! Runs the scans: no more at once than the memory holds, each to its end, and one of its own every minute.
+//! Runs the scans: no more at once than the memory holds, and one of its own every minute.
 
 use crate::{
     fault::{Fault, Result, Told},
@@ -7,15 +7,15 @@ use crate::{
 };
 use std::{io::Read, sync::Arc, time::Duration};
 use tokio::{
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     time::{sleep, timeout},
 };
 
 /// Of one request, and of the text of all that are scanned at once: a scan can need almost 30 times its size.
 pub const LARGEST_REQUEST: usize = 32 << 20;
-/// Of all that are here, with those that wait.
+/// Of all that are here, from when they come until their answer has left.
 const HELD: usize = 4 * LARGEST_REQUEST;
-/// The slowest request known takes 8 seconds alone.
+/// `Scan` itself ends one that takes long, so this one is stuck.
 const LONGEST: Duration = Duration::from_secs(300);
 /// Codex compresses what it sends on a ChatGPT plan. No JSON begins like this.
 const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -27,7 +27,7 @@ pub struct Room {
     /// In bytes of the text to scan.
     scanning: Semaphore,
     /// In bytes of the requests.
-    held: Semaphore,
+    held: Arc<Semaphore>,
 }
 
 /// The status that says it to the caller, and why.
@@ -40,7 +40,7 @@ impl Room {
             scan,
             first: Mutex::new(()),
             scanning: Semaphore::new(LARGEST_REQUEST),
-            held: Semaphore::new(HELD),
+            held: Arc::new(Semaphore::new(HELD)),
         });
         room.check().await;
         let checked = Arc::clone(&room);
@@ -68,16 +68,21 @@ impl Room {
         clean.is_ok_and(|clean| !clean.rules.is_empty() && !String::from_utf8_lossy(&clean.body).contains(secret))
     }
 
-    /// The request without its secrets, and never compressed.
-    pub async fn clean(&self, body: Vec<u8>) -> std::result::Result<Clean, Refused> {
+    /// Its share of the memory, to keep until the answer has left.
+    pub fn hold(&self, bytes: usize) -> std::result::Result<OwnedSemaphorePermit, Refused> {
+        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+        let held = Arc::clone(&self.held).try_acquire_many_owned(bytes);
+        held.map_err(|_| (503, Fault::new("too many large requests at once")))
+    }
+
+    /// The request without its secrets, and never compressed. It is `held` with its size.
+    pub async fn clean(&self, body: Vec<u8>, held: &mut OwnedSemaphorePermit) -> std::result::Result<Clean, Refused> {
         // One at a time until it is counted, because a small one can become large.
         let first = self.first.lock().await;
         let weighed = tokio::task::spawn_blocking(move || weighed(body)).await;
         let weighed = weighed.unwrap_or_else(|_| end("weighing a request"));
-        let (body, size, weight) = weighed.map_err(|why| (400, why))?;
-        let Ok(_held) = self.held.try_acquire_many(size) else {
-            return Err((503, Fault::new("too many large requests at once")));
-        };
+        let (body, weight) = weighed.map_err(|why| (400, why))?;
+        held.merge(self.hold(body.len().saturating_sub(held.num_permits()))?);
         drop(first);
         let _turn = self.scanning.acquire_many(weight).await;
         self.scanned(body).await.map_err(|why| (400, why))
@@ -93,8 +98,8 @@ impl Room {
     }
 }
 
-/// The request as it reads, its size, and that of the text to scan.
-fn weighed(mut body: Vec<u8>) -> Result<(Vec<u8>, u32, u32)> {
+/// The request as it reads, and the size of the text to scan.
+fn weighed(mut body: Vec<u8>) -> Result<(Vec<u8>, u32)> {
     if body.starts_with(&ZSTD) {
         body = decompressed(&body)?;
     }
@@ -102,8 +107,7 @@ fn weighed(mut body: Vec<u8>) -> Result<(Vec<u8>, u32, u32)> {
     if weight > LARGEST_REQUEST {
         return Err(Fault::new("a request that is too long to scan"));
     }
-    let size = u32::try_from(body.len()).told("the size")?;
-    Ok((body, size, u32::try_from(weight).told("the size")?))
+    Ok((body, u32::try_from(weight).told("the size")?))
 }
 
 fn decompressed(body: &[u8]) -> Result<Vec<u8>> {
@@ -124,28 +128,33 @@ mod tests {
     use crate::scan::tests::SCAN;
     use kingfisher_rules::RulesDatabase;
 
+    async fn cleaned(room: &Room, body: Vec<u8>) -> std::result::Result<Clean, Refused> {
+        let mut held = room.hold(body.len())?;
+        room.clean(body, &mut held).await
+    }
+
     #[tokio::test]
     async fn a_compressed_request_is_scanned_and_one_that_grows_too_large_refused() {
         let room = Room::open(Arc::clone(&SCAN)).await;
         let key = concat!("sk-ant-", "api03-", "anotheranotheranother");
         let body = format!(r#"{{"input":"use {key} now"}}"#);
         let small = zstd::encode_all(body.as_bytes(), 0).unwrap();
-        let clean = room.clean(small).await.ok().unwrap().body;
-        assert_eq!(clean, room.clean(body.into_bytes()).await.ok().unwrap().body);
+        let clean = cleaned(&room, small).await.ok().unwrap().body;
+        assert_eq!(clean, cleaned(&room, body.into_bytes()).await.ok().unwrap().body);
         assert!(!String::from_utf8(clean).unwrap().contains(key));
         let large = zstd::encode_all(&vec![b' '; LARGEST_REQUEST + 1][..], 0).unwrap();
         // Many small values take much more memory than their text, and so do a few behind a long name.
         let dense = format!("[0{}]", ",0".repeat(LARGEST_REQUEST / 8)).into_bytes();
         let named = format!(r#"{{"{}":[0{}]}}"#, "n".repeat(900), ",0".repeat(LARGEST_REQUEST / 800)).into_bytes();
         for wrong in [large, dense, named, ZSTD.to_vec()] {
-            assert_eq!(room.clean(wrong).await.err().unwrap().0, 400);
+            assert_eq!(cleaned(&room, wrong).await.err().unwrap().0, 400);
         }
     }
 
     #[tokio::test]
     async fn large_requests_wait_for_each_other_and_too_many_are_refused() {
         let room = Room::open(Arc::clone(&SCAN)).await;
-        let clean = || timeout(Duration::from_secs(2), room.clean(br#"{"a":1}"#.to_vec()));
+        let clean = || timeout(Duration::from_secs(2), cleaned(&room, br#"{"a":1}"#.to_vec()));
         let turn = room.scanning.acquire_many(LARGEST_REQUEST as u32).await.unwrap();
         assert!(clean().await.is_err());
         let held = room.held.acquire_many(HELD as u32).await.unwrap();
@@ -163,7 +172,7 @@ mod tests {
             scan,
             first: Mutex::new(()),
             scanning: Semaphore::new(1),
-            held: Semaphore::new(1),
+            held: Arc::new(Semaphore::new(1)),
         };
         assert!(!room(Arc::new(blind)).finds_a_secret().await);
         assert!(room(Arc::clone(&SCAN)).finds_a_secret().await);

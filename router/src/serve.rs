@@ -12,6 +12,7 @@ use envoy_types::pb::envoy::{
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -40,25 +41,31 @@ impl ExternalProcessor for Service {
                     log("stream broken", serde_json::json!({}));
                     break;
                 };
+                let mut held = None;
                 let answer = match message.request {
                     Some(Asked::RequestHeaders(_)) => Ok(Answer::RequestHeaders(HeadersResponse::default())),
-                    Some(Asked::RequestBody(body)) => Ok(cleaned(&room, body.body).await),
+                    Some(Asked::RequestBody(body)) => Ok(cleaned(&room, body.body, &mut held).await),
                     _ => Err(Status::unimplemented("only requests")),
                 };
                 let last = answer.is_err();
                 let answer = answer.map(|answer| made(|r: &mut ProcessingResponse| r.response = Some(answer)));
-                if answers.send(answer).await.is_err() || last {
+                // There is room for the next once this one has left.
+                if answers.send(answer).await.is_err() || last || answers.reserve().await.is_err() {
                     break;
                 }
+                drop(held);
             }
         });
         Ok(Response::new(ReceiverStream::new(stream)))
     }
 }
 
-async fn cleaned(room: &Room, body: Vec<u8>) -> Answer {
+async fn cleaned(room: &Room, body: Vec<u8>, held: &mut Option<OwnedSemaphorePermit>) -> Answer {
     let (start, bytes) = (Instant::now(), body.len());
-    let result = room.clean(body).await;
+    let result = match room.hold(bytes) {
+        Ok(share) => room.clean(body, held.insert(share)).await,
+        Err(why) => Err(why),
+    };
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     match result {
         Ok(clean) => {
