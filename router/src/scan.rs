@@ -163,7 +163,8 @@ impl Scan {
             if name.is_none() && text.len() > LONGEST_NAME {
                 return Err(Fault::new("a field's name that is too long"));
             }
-            length += name.map_or(0, str::len) + text.len();
+            // At most six signs come with it.
+            length += name.map_or(0, str::len) + text.len() + 6;
             if length > LONGEST_SCAN {
                 return Err(Fault::new("a request that is too long to scan"));
             }
@@ -285,8 +286,39 @@ impl TakeOut {
         // An object in a text, as a tool's arguments are, has to stay one, with all its fields.
         Ok(Some(match parts(text) {
             None => without(text, cuts, marks),
-            Some(parts) => without(text, inside(cuts, text, &parts), marks),
+            Some(parts) => without(text, self.inside(cuts, text, &parts)?, marks),
         }))
+    }
+
+    /// The same cuts, so that the object keeps its form: one that goes over several parts takes from each what is in it. Only
+    /// a name that is a plain word and holds no secret stays then, such as `dry_run`, to say what its value is for.
+    fn inside(&self, cuts: Vec<Cut>, text: &str, parts: &[(Range<usize>, Part)]) -> Result<Vec<Cut>> {
+        let mut out = Vec::new();
+        for cut in cuts {
+            let first = parts.partition_point(|(at, _)| at.end <= cut.at.start);
+            let count = parts[first..]
+                .iter()
+                .take_while(|(at, _)| at.start < cut.at.end)
+                .count();
+            for (at, part) in &parts[first..first + count] {
+                let word = text[at.clone()]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-');
+                if *part == Part::Name && count > 1 && word && self.places(&text[at.clone()])?.is_empty() {
+                    continue;
+                }
+                let bare = *part == Part::Number;
+                let both = at.start.max(cut.at.start)..at.end.min(cut.at.end);
+                out.push(Cut {
+                    at: if bare { at.clone() } else { both },
+                    bare,
+                    ..cut.clone()
+                });
+            }
+        }
+        // Two can touch the same number.
+        out.dedup_by(|next, one| next.at == one.at);
+        Ok(out)
     }
 
     /// Where the secrets are, however they are escaped, in order. Two that overlap are one.
@@ -391,37 +423,6 @@ fn parts(text: &str) -> Option<Vec<(Range<usize>, Part)>> {
         }
     }
     Some(out)
-}
-
-/// The same cuts, so that the object keeps its form: one that goes over several parts takes from each what is in it. Only
-/// a name that is a plain word stays then, such as `dry_run`, to say what its value is for.
-fn inside(cuts: Vec<Cut>, text: &str, parts: &[(Range<usize>, Part)]) -> Vec<Cut> {
-    let mut out = Vec::new();
-    for cut in cuts {
-        let first = parts.partition_point(|(at, _)| at.end <= cut.at.start);
-        let count = parts[first..]
-            .iter()
-            .take_while(|(at, _)| at.start < cut.at.end)
-            .count();
-        for (at, part) in &parts[first..first + count] {
-            let word = text[at.clone()]
-                .bytes()
-                .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-');
-            if *part == Part::Name && count > 1 && word {
-                continue;
-            }
-            let bare = *part == Part::Number;
-            let both = at.start.max(cut.at.start)..at.end.min(cut.at.end);
-            out.push(Cut {
-                at: if bare { at.clone() } else { both },
-                bare,
-                ..cut.clone()
-            });
-        }
-    }
-    // Two can touch the same number.
-    out.dedup_by(|next, one| next.at == one.at);
-    out
 }
 
 /// How many quotes a JSON text has around its names and values.
@@ -755,6 +756,13 @@ mod tests {
         );
         // Also one that is found with its quotes and stands elsewhere as a name.
         let secret = concat!("alice", ":q7Zp2Lx9");
+        let word = "aZbYcXdWeVfUgThS";
+        let run_on = concat!(r#"{"config":"IbLogin"#, r#"Id=bob",""#).to_owned() + word + r#"":1}"#;
+        let (out, _) = sent(&json!({"input": [format!("password={word}"), run_on]})).unwrap();
+        assert!(
+            !out.to_string().contains(word) && out["input"][1].as_str().unwrap().contains("config"),
+            "{out}"
+        );
         let command = format!("curl -u \"{secret}\" https://example.org");
         let (out, _) = sent(&json!({"input": [command, json!({secret: 1}).to_string()]})).unwrap();
         assert!(!out.to_string().contains(secret), "{out}");
