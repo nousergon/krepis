@@ -1686,6 +1686,7 @@ dependencies = [
 name = "krepis-router"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "envoy-types",
  "kingfisher-rules",
  "kingfisher-scanner",

@@ -12,7 +12,7 @@ use kingfisher_rules::{RuleCacheConfig, RulesDatabase};
 use std::{net::SocketAddr, time::Instant};
 use tonic::transport::server::TcpIncoming;
 
-const LARGEST_REQUEST: usize = 64 << 20;
+const LARGEST_REQUEST: usize = 32 << 20;
 
 #[tokio::main]
 async fn main() -> Result<()> {

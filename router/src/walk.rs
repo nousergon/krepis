@@ -1,7 +1,8 @@
 //! The one way through a request, for looking and for taking out, so that nothing is seen by one and not by the other.
 //!
 //! It goes through the JSON as it is written: a field that is there twice is two fields, and a value that doesn't change
-//! stays as it came. JSON inside a text is part of the way, because a secret can be written there with escapes.
+//! stays as it came. An object or a list inside a text is part of the way, and so is each text as it reads without its
+//! escapes, because a secret can be written with them.
 
 use crate::fault::{Fault, Result, Told};
 use serde::{
@@ -9,16 +10,37 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use serde_json::value::RawValue;
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 /// A request nests about ten deep, and each level takes some of the stack.
 const DEEPEST: usize = 128;
 
+/// Escapes inside escapes double the work each time. A text with more goes as a whole.
+const MOST_ESCAPED: usize = 8;
+
 pub trait Visit {
-    fn object(&mut self, _fields: &Fields) {}
-    /// A text, a number or the name of a field (then `name` is none), and what should stand there instead.
-    fn text(&mut self, name: Option<&str>, text: &str) -> Option<String>;
+    fn object(&mut self, _fields: &Fields) -> Result<()> {
+        Ok(())
+    }
+    /// A text, a number or the name of a field (then `name` is none), and what has to go from it.
+    fn text(&mut self, name: Option<&str>, text: &str) -> Result<Vec<Cut>>;
+    /// What stands in the place of this many bytes.
+    fn mark(&mut self, _rule: &str, _bytes: usize) -> String {
+        String::new()
+    }
+    /// How a text with marks reads in the end.
+    fn shown(&self, text: &str) -> String {
+        text.into()
+    }
 }
+
+/// From where to where in a text, and the rule that wants it.
+pub type Cut = (usize, usize, String);
+/// The rule of a cut that takes a text as a whole.
+pub const ALL_OF_IT: &str = "";
 
 pub struct Fields<'a>(pub Vec<(String, &'a RawValue)>);
 
@@ -52,15 +74,19 @@ pub fn json(visit: &mut impl Visit, path: &mut Vec<String>, name: &str, json: &s
         Some(b'[') => {
             let items: Vec<&RawValue> = serde_json::from_str(json).told("a list")?;
             let mut changed = false;
-            let mut out = Vec::new();
-            for item in items {
+            let mut out: Vec<Option<String>> = Vec::new();
+            for item in &items {
                 path.push(String::new());
                 let new = self::json(visit, path, name, item.get())?;
                 path.pop();
                 changed |= new.is_some();
-                out.push(new.unwrap_or_else(|| item.get().into()));
+                out.push(new);
             }
-            Ok(changed.then(|| format!("[{}]", out.join(","))))
+            let now = out
+                .iter()
+                .zip(items)
+                .map(|(new, old)| new.as_deref().unwrap_or(old.get()));
+            Ok(changed.then(|| format!("[{}]", now.collect::<Vec<_>>().join(","))))
         }
         Some(b'"') => {
             let old: String = serde_json::from_str(json).told("a text")?;
@@ -72,15 +98,20 @@ pub fn json(visit: &mut impl Visit, path: &mut Vec<String>, name: &str, json: &s
             }
             quoted(&new).map(Some)
         }
-        Some(b'-' | b'0'..=b'9') => visit.text(Some(name), json).map(|new| quoted(&new)).transpose(),
+        Some(b'-' | b'0'..=b'9') => {
+            let cuts = visit.text(Some(name), json)?;
+            cut(visit, json, cuts).map(|new| quoted(&new)).transpose()
+        }
         _ => Ok(None), // true, false or null
     }
 }
 
 fn object(visit: &mut impl Visit, path: &mut Vec<String>, json: &str) -> Result<Option<String>> {
     let fields: Fields = serde_json::from_str(json).told("an object")?;
-    visit.object(&fields);
-    let mut names: BTreeSet<String> = fields.0.iter().map(|(name, _)| name.clone()).collect();
+    visit.object(&fields)?;
+    let mut names: BTreeSet<String> = fields.0.iter().map(|(name, _)| visit.shown(name)).collect();
+    // How many of each new name there are already.
+    let mut numbers: BTreeMap<String, usize> = BTreeMap::new();
     let mut changed = false;
     let mut out: Vec<(String, String)> = Vec::new();
     for (name, value) in fields.0 {
@@ -91,11 +122,14 @@ fn object(visit: &mut impl Visit, path: &mut Vec<String>, json: &str) -> Result<
         changed |= new.is_some() || value_now.is_some();
         // Never the name of another field, or a reader would drop one of the two.
         let name = match new {
-            Some(mut new) => {
-                while !names.insert(new.clone()) {
-                    new.push('+');
+            Some(new) => {
+                let same = numbers.entry(visit.shown(&new)).or_insert(0);
+                let mut free = new.clone();
+                while !names.insert(visit.shown(&free)) {
+                    *same += 1;
+                    free = format!("{new}+{same}");
                 }
-                new
+                free
             }
             None => name,
         };
@@ -109,100 +143,160 @@ fn object(visit: &mut impl Visit, path: &mut Vec<String>, json: &str) -> Result<
 }
 
 fn text(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old: &str) -> Result<Option<String>> {
-    let mut new = String::new();
     path.push("a text".into());
-    for (part, is_json) in parts(old)? {
-        let changed = if is_json {
-            json(visit, path, name.unwrap_or(""), part)?
-        } else {
-            None
-        };
-        new += changed.as_deref().unwrap_or(part);
-    }
+    let within = inside(visit, path, name, old)?;
+    let now = within.as_deref().unwrap_or(old);
+    let cuts = cuts(visit, path, name, now, 0)?;
     path.pop();
-    if let Some(clean) = visit.text(name, &new) {
-        new = clean;
-    }
-    Ok((new != old).then_some(new))
+    Ok(cut(visit, now, cuts).or(within))
 }
 
-/// A text in its parts, and whether each is JSON: an object, a list, or a text in quotes that has an escape.
-fn parts(text: &str) -> Result<Vec<(&str, bool)>> {
-    let mut read = Reader { text, failed: 0 };
-    let (mut out, mut last, mut from) = (Vec::new(), 0, 0);
-    // Every quote before this has a backslash and ends where an earlier one did, so it opens nothing.
-    let mut quotes_from = 0;
-    while let Some(at) = text[from..].find(['{', '[', '"']).map(|at| from + at) {
-        from = at + 1;
-        let is_quote = text[at..].starts_with('"');
-        if is_quote && at < quotes_from {
-            continue;
+/// The text with what changed in its objects and lists.
+fn inside(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, text: &str) -> Result<Option<String>> {
+    let (mut out, mut last) = (String::new(), 0);
+    for (start, end) in objects(text)? {
+        if let Some(new) = json(visit, path, name.unwrap_or(""), &text[start..end])? {
+            out += &text[last..start];
+            out += &new;
+            last = end;
         }
-        let end = match read.json(at)? {
-            Ok(end) => end,
-            Err(failed) => {
-                if is_quote {
-                    quotes_from = failed;
-                }
-                continue;
-            }
-        };
-        if is_quote {
-            if !text[at..end].contains('\\') {
-                continue;
-            }
-            // It can also be the end of something else. Then an object begins behind it that goes on after its "end".
-            if let Some(object) = read.crossing(at, end)? {
-                quotes_from = object;
-                continue;
-            }
-        }
-        out.extend([(&text[last..at], false), (&text[at..end], true)]);
-        (last, from) = (end, end);
     }
-    out.push((&text[last..], false));
-    Ok(out)
+    Ok((last > 0).then(|| out + &text[last..]))
 }
 
-struct Reader<'a> {
-    text: &'a str,
-    /// How many bytes were read for objects and lists that turned out to be none.
-    failed: usize,
+/// What has to go from the text, as it is written and as it reads without its escapes.
+fn cuts(
+    visit: &mut impl Visit,
+    path: &mut Vec<String>,
+    name: Option<&str>,
+    text: &str,
+    escaped: usize,
+) -> Result<Vec<Cut>> {
+    let mut all = visit.text(name, text)?;
+    let Some(read) = Unescaped::new(text) else {
+        return Ok(all);
+    };
+    if escaped == MOST_ESCAPED {
+        return Ok(vec![(0, text.len(), ALL_OF_IT.into())]);
+    }
+    let mut more = cuts(visit, path, name, &read.text, escaped + 1)?;
+    // An object in here can't be written back in its place. What only its field's name tells takes the text as a whole.
+    if more.is_empty() && inside(visit, path, name, &read.text)?.is_some() {
+        more.push((0, read.text.len(), ALL_OF_IT.into()));
+    }
+    all.extend(
+        more.into_iter()
+            .map(|(from, to, rule)| (read.at(from), read.at(to), rule)),
+    );
+    Ok(all)
 }
 
-impl Reader<'_> {
-    /// Where the JSON ends that begins at `at`, or else where it stops being JSON.
-    fn json(&mut self, at: usize) -> Result<std::result::Result<usize, usize>> {
-        let rest = &self.text[at..];
+/// The text without its cuts, or none if there are none. Those that overlap are one.
+fn cut(visit: &mut impl Visit, text: &str, mut cuts: Vec<Cut>) -> Option<String> {
+    if cuts.is_empty() {
+        return None;
+    }
+    cuts.sort_unstable();
+    cuts.dedup_by(|next, kept| {
+        let joins = next.0 < kept.1;
+        if joins {
+            kept.1 = kept.1.max(next.1);
+        }
+        joins
+    });
+    let (mut out, mut last) = (String::new(), 0);
+    for (from, to, rule) in cuts {
+        out += &text[last..from];
+        out += &visit.mark(&rule, to - from);
+        last = to;
+    }
+    Some(out + &text[last..])
+}
+
+/// A text as it reads without its escapes, and where each part of it was.
+struct Unescaped {
+    text: String,
+    /// Behind each escape: the place in here, and in the text as it is written.
+    places: Vec<(usize, usize)>,
+}
+
+impl Unescaped {
+    /// None if there is no escape in it.
+    fn new(written: &str) -> Option<Self> {
+        let (mut text, mut places, mut last) = (String::new(), Vec::new(), 0);
+        while let Some(at) = written[last..].find('\\').map(|at| last + at) {
+            text += &written[last..at];
+            let (sign, end) = match escape(&written[at..]) {
+                Some((sign, length)) => (sign, at + length),
+                None => ('\\', at + 1),
+            };
+            text.push(sign);
+            places.push((text.len(), end));
+            last = end;
+        }
+        text += &written[last..];
+        (text != written).then_some(Self { text, places })
+    }
+
+    fn at(&self, place: usize) -> usize {
+        let before = self.places.partition_point(|(here, _)| *here <= place);
+        let (here, there) = before.checked_sub(1).map_or((0, 0), |last| self.places[last]);
+        there + place - here
+    }
+}
+
+/// The sign that JSON's escape at the start of this text stands for, and the escape's length.
+fn escape(text: &str) -> Option<(char, usize)> {
+    let sign = match text.as_bytes().get(1)? {
+        b'u' => {
+            let unit = |at: usize| {
+                let digits = text.get(at..at + 6)?.strip_prefix("\\u")?;
+                let digits = digits.bytes().all(|b| b.is_ascii_hexdigit()).then_some(digits)?;
+                u16::from_str_radix(digits, 16).ok()
+            };
+            let first = unit(0)?;
+            if let Some(sign) = char::from_u32(first.into()) {
+                return Some((sign, 6));
+            }
+            let both = char::decode_utf16([first, unit(6)?]).next()?;
+            return Some((both.ok()?, 12));
+        }
+        b'n' => '\n',
+        b't' => '\t',
+        b'r' => '\r',
+        b'b' => '\u{8}',
+        b'f' => '\u{c}',
+        sign @ (b'"' | b'\\' | b'/') => char::from(*sign),
+        _ => return None,
+    };
+    Some((sign, 2))
+}
+
+/// Where the objects and lists of a text begin and end.
+fn objects(text: &str) -> Result<Vec<(usize, usize)>> {
+    let (mut out, mut from, mut failed) = (Vec::new(), 0, 0);
+    while let Some(at) = text[from..].find(['{', '[']).map(|at| from + at) {
+        let rest = &text[at..];
         let mut json = serde_json::Deserializer::from_str(rest).into_iter::<&RawValue>();
-        let error = match json.next() {
-            Some(Ok(json)) => return Ok(Ok(at + json.get().len())),
-            Some(Err(error)) => error,
-            None => return Ok(Err(at)),
+        from = match json.next() {
+            Some(Ok(json)) => {
+                let end = at + json.get().len();
+                out.push((at, end));
+                end
+            }
+            Some(Err(error)) => {
+                let lines = rest.split_inclusive('\n').take(error.line() - 1);
+                failed += lines.map(str::len).sum::<usize>() + error.column();
+                at + 1
+            }
+            None => at + 1,
         };
-        let lines = rest.split_inclusive('\n').take(error.line() - 1);
-        let read = lines.map(str::len).sum::<usize>() + error.column();
-        if !rest.starts_with('"') {
-            self.failed += read;
-        }
         // Each level of a broken nest is read to where it breaks, so this is a nest of more than so many levels.
-        if self.failed > DEEPEST * self.text.len() {
+        if failed > DEEPEST * text.len() {
             return Err(Fault::new("nested too deep"));
         }
-        Ok(Err(at + read))
     }
-
-    /// Where an object or a list begins in this part that ends behind it.
-    fn crossing(&mut self, mut from: usize, to: usize) -> Result<Option<usize>> {
-        while let Some(at) = self.text[from..to].find(['{', '[']).map(|at| from + at) {
-            from = match self.json(at)? {
-                Ok(end) if end > to => return Ok(Some(at)),
-                Ok(end) => end,
-                Err(_) => at + 1,
-            };
-        }
-        Ok(None)
-    }
+    Ok(out)
 }
 
 fn quoted(text: &str) -> Result<String> {
