@@ -44,13 +44,8 @@ impl ExternalProcessor for Service {
                     Some(Asked::RequestHeaders(_)) => Ok(Answer::RequestHeaders(HeadersResponse::default())),
                     Some(Asked::RequestBody(body)) => {
                         let scan = Arc::clone(&scan);
-                        // A scan that panics is an error here, and agentgateway then refuses the request.
-                        tokio::task::spawn_blocking(move || cleaned(&scan, &body.body))
-                            .await
-                            .map_err(|_| {
-                                log("scan failed", serde_json::json!({}));
-                                Status::internal("scan failed")
-                            })
+                        let answer = tokio::task::spawn_blocking(move || cleaned(&scan, &body.body));
+                        answer.await.map_err(|_| Status::internal("scan failed"))
                     }
                     _ => Err(Status::unimplemented("only requests")),
                 };
@@ -116,4 +111,11 @@ fn made<T: Default>(set: impl FnOnce(&mut T)) -> T {
 pub fn log(step: &str, mut facts: Value) {
     facts["step"] = step.into();
     println!("{facts}");
+}
+
+/// Ends the program after a failure that isn't the request's, because it can happen each time. So the address stops
+/// answering, which the health check sees, and systemd starts it anew.
+pub fn end(at: &str) -> ! {
+    log("failed", json!({"at": at}));
+    std::process::exit(1)
 }

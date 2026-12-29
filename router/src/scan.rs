@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{BuildHasher, RandomState},
+    ops::Range,
     sync::Arc,
 };
 
@@ -41,6 +42,8 @@ struct Marks {
     /// How many there are of each before a number makes them differ.
     alike: HashMap<String, usize>,
     came: HashSet<String>,
+    /// All in `put`.
+    placed: HashSet<String>,
 }
 
 impl Marks {
@@ -73,16 +76,25 @@ impl Marks {
             }
         };
         self.put.insert(hidden.into(), mark.clone());
+        self.placed.insert(mark.clone());
         mark
     }
 
-    /// Whether this is a part of one that was put here. It can set off a rule again, but holds nothing of the request.
-    fn have(&self, secret: &str) -> bool {
-        let secret = secret.trim_end_matches('\\');
-        let number = |end: &str| end.trim_end_matches(']').bytes().all(|b| b.is_ascii_digit());
-        let part = secret.rsplit_once(' ').filter(|(_, end)| number(end));
-        let part = part.map_or(secret, |(part, _)| part);
-        self.alike.keys().any(|mark| mark.contains(part))
+    /// Whether a finding at this place of a text is in one that was put here. It can set off a rule again, but holds
+    /// nothing of the request.
+    fn have(&self, text: &str, at: &Range<usize>) -> bool {
+        // Names of rules are short, so none is longer than this.
+        let near = at.start.saturating_sub(200);
+        let begin = text.as_bytes()[near..=at.start].iter().rposition(|b| *b == b'[');
+        let mark = begin.and_then(|begin| {
+            text[near + begin..]
+                .split_inclusive(']')
+                .next()
+                .map(|mark| (near + begin, mark))
+        });
+        // A backslash behind it can belong to a quote.
+        let end = at.start + text[at.clone()].trim_end_matches('\\').len();
+        mark.is_some_and(|(begin, mark)| end <= begin + mark.len() && self.placed.contains(mark))
     }
 }
 
@@ -145,8 +157,8 @@ impl Scan {
                 return Ok(None);
             }
             for (read, _) in readings(line.clone(), ESCAPED) {
-                for (secret, rule) in self.secrets(&read)? {
-                    if marks.have(&secret) {
+                for (at, secret, rule) in self.secrets(&read) {
+                    if marks.have(&read, &at) {
                         continue;
                     }
                     let has = |text: &str| readings(text.into(), ESCAPED).any(|(read, _)| read.contains(&secret));
@@ -168,18 +180,21 @@ impl Scan {
         Ok(found)
     }
 
-    /// Each with its rule.
-    fn secrets(&self, text: &str) -> Result<Vec<(String, String)>> {
+    /// Each with its place and its rule. Ends the program if the scanner fails, because then no request can be scanned.
+    fn secrets(&self, text: &str) -> Vec<(Range<usize>, String, String)> {
         let findings = self.0.scan_bytes(text.as_bytes());
-        let findings = findings.map_err(|_| Fault::new("the scan failed"))?;
+        let findings = findings.unwrap_or_else(|_| crate::serve::end("the scanner"));
         let visible = findings.into_iter().filter(|finding| finding.rule().visible());
-        Ok(visible
-            .map(|finding| (finding.secret.to_owned(), finding.rule_id.clone()))
-            .filter(|(secret, rule)| {
+        visible
+            .map(|finding| {
+                let at = finding.location.start_offset..finding.location.end_offset;
+                (at, finding.secret, finding.rule_id)
+            })
+            .filter(|(_, secret, rule)| {
                 let secret = secret.trim_end_matches('\\');
                 !secret.is_empty() && !(rule == GUESS && is_model_name(secret))
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -228,9 +243,10 @@ impl TakeOut {
         if last == 0 && !whole {
             return Ok(None);
         }
-        // A tool's arguments are an object in a text, and have to stay one.
+        // An object in a text, as a tool's arguments are, has to stay one, also if serde_json can't read it.
         let object = |text: &str| serde_json::from_str::<Map<String, Value>>(text).is_ok();
-        let is_object = object(text) || name == Some("arguments") && text.trim_start().starts_with('{');
+        let inside = text.trim().strip_prefix('{').and_then(|text| text.strip_suffix('}'));
+        let is_object = inside.is_some_and(|inside| inside.trim_start().starts_with('"'));
         // A finding can go on behind the value that it began in.
         if !whole && (!is_object || object(&out) && quotes(&out) == quotes(text)) {
             return Ok(Some(out));
@@ -600,6 +616,11 @@ mod tests {
             "{out}"
         );
         assert!(texts[3].ends_with("]\\\" now\"}"), "{out}");
+        // Also one that is in the mark of another.
+        let (out, _) =
+            sent(&json!({"input": concat!("curl -u us", "er:7chars https://a ; curl -u a", ":b7Qxxx https://b")}))
+                .unwrap();
+        assert!(!out.to_string().contains("user:7chars"), "{out}");
         // Also where a part of the copy sets off a rule by itself.
         let text = format!("{} and {} end", key(), key().replace('-', r"\u002d"));
         let (out, _) = sent(&json!({"input": text})).unwrap();
@@ -622,10 +643,10 @@ mod tests {
         let out = TakeOut::new(found, false).unwrap();
         let arguments = concat!(
             r#"{"config":"Ib"#,
-            r#"Password=hunter2","dry_run":true,"note":"safe mode"}"#
+            r#"Password=hunter2","dry_run":true,"note":"safe mode","emoji":"\ud800"}"#
         );
-        let (lost, _) = sent(&json!({"input": [{"arguments": arguments}]})).unwrap();
-        assert_eq!(lost["input"][0]["arguments"], json!({"redacted": WHOLE}).to_string());
+        let (lost, _) = sent(&json!({"input": [{"content": arguments}]})).unwrap();
+        assert_eq!(lost["input"][0]["content"], json!({"redacted": WHOLE}).to_string());
         let (list, _) = sent(&json!({"arguments": [format!("say {}", key())]})).unwrap();
         assert!(list["arguments"][0].as_str().unwrap().starts_with("say ["), "{list}");
         for arguments in [r#"{"a":1,"b":"cd"}"#, r#"{"a":1,"b":"cd","c":"\ud800"}"#] {

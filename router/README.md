@@ -14,7 +14,7 @@ What a rule calls a secret goes from every text, name and number of the request.
 - keep every text that was JSON as JSON. Only one that is an object, as a tool's arguments are, stays an object;
 - keep the way a request was written. It is sent as the scan read it.
 
-Start it with `krepis-router 127.0.0.1:8982`. In agentgateway's settings, `llm.policies.extProc` names that address, with `failureMode: failClosed`, `processingOptions: {requestBodyMode: buffered, responseBodyMode: none, responseHeaderMode: skip}`. It is ready when its address answers and its log says `ready`; without it agentgateway refuses every request. `KF_RULE_CACHE_DIR` keeps the compiled rules (about 6 MB), so that a start takes two seconds and not sixteen. Each start also needs a writable `TMPDIR`: it writes the translated rules to temporary files, which hold no secret, and deletes them. It writes nothing else.
+Start it with `krepis-router 127.0.0.1:8982`. In agentgateway's settings, `llm.policies.extProc` names that address, with `failureMode: failClosed`, `processingOptions: {requestBodyMode: buffered, responseBodyMode: none, responseHeaderMode: skip}`. It is ready when its address answers and its log says `ready`; without it agentgateway refuses every request. After a failure that isn't a request's, it logs `failed` and ends, so something has to start it again. `KF_RULE_CACHE_DIR` keeps the compiled rules (about 6 MB), so that a start takes two seconds and not sixteen. Each start also needs a writable `TMPDIR`: it writes the translated rules to temporary files, which hold no secret, and deletes them. It writes nothing else.
 
 Before a push: `cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release`.
 

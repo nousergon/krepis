@@ -17,6 +17,10 @@ const LARGEST_REQUEST: usize = 32 << 20;
 async fn main() -> Result<()> {
     let address = std::env::args().nth(1).told("usage: krepis-router <address:port>")?;
     let address: SocketAddr = address.parse().told("the address")?;
+    // The words of a panic can quote a request, so only its place is told.
+    std::panic::set_hook(Box::new(|panic| {
+        serve::end(&panic.location().map(ToString::to_string).unwrap_or_default());
+    }));
     let start = Instant::now();
     // The compiled rules are kept in KF_RULE_CACHE_DIR, because compiling them takes about 15 seconds.
     let rules = RulesDatabase::from_rule_collection_with_cache(rules::all()?, &RuleCacheConfig::from_dir_or_env(None))
