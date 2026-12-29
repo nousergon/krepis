@@ -54,8 +54,8 @@ impl<'de> Deserialize<'de> for Fields<'de> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
                 let mut fields = Vec::new();
-                while let Some(field) = map.next_entry()? {
-                    fields.push(field);
+                while let Some((name, value)) = map.next_entry::<&RawValue, _>()? {
+                    fields.push((read(name.get()), value));
                 }
                 Ok(Fields(fields))
             }
@@ -89,7 +89,7 @@ pub fn json(visit: &mut impl Visit, path: &mut Vec<String>, name: &str, json: &s
             Ok(changed.then(|| format!("[{}]", now.collect::<Vec<_>>().join(","))))
         }
         Some(b'"') => {
-            let old: String = serde_json::from_str(json).told("a text")?;
+            let old = read(json);
             let Some(new) = text(visit, path, Some(name), &old)? else {
                 return Ok(None);
             };
@@ -297,6 +297,13 @@ fn objects(text: &str) -> Result<Vec<(usize, usize)>> {
         }
     }
     Ok(out)
+}
+
+/// What a text in JSON says. Half a sign, as where a program cut an emoji in two, stays as it is written.
+pub fn read(json: &str) -> String {
+    let inside = json.strip_prefix('"').and_then(|text| text.strip_suffix('"'));
+    let inside = inside.unwrap_or(json);
+    Unescaped::new(inside).map_or_else(|| inside.into(), |read| read.text)
 }
 
 fn quoted(text: &str) -> Result<String> {

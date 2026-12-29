@@ -7,7 +7,7 @@ use crate::{
     fault::{Fault, Result, Told},
     walk::{self, ALL_OF_IT, Cut, Fields, Visit},
 };
-use aho_corasick::{AhoCorasick, AhoCorasickKind};
+use aho_corasick::{Anchored, automaton::Automaton, nfa::contiguous::NFA};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{Scanner, ScannerConfig};
 use serde_json::value::RawValue;
@@ -50,8 +50,8 @@ struct Found {
     places: BTreeMap<Place, String>,
 }
 
-/// What stands in the place of a secret while the rounds go on: `<`, more `~` than follow each other anywhere in this
-/// request, a number and `>`. So nothing that came with the request is taken for one, and JSON needs no escape for it.
+/// What stands in the place of a secret while the rounds go on: `<7~2>`, where nothing in this request reads `<7~`. So
+/// nothing that came with it is taken for one, and JSON needs no escape for it.
 #[derive(Default)]
 struct Marks {
     begin: String,
@@ -112,12 +112,12 @@ impl Scan {
                 marks: &marks,
                 seen: HashSet::new(),
                 hashers: Default::default(),
-                longest: 0,
+                taken: BTreeSet::new(),
                 found: Found::default(),
             };
             // The walk itself also takes out what it can't read to the end.
             let unread = walk::json(&mut look, &mut Vec::new(), "", &request)?.is_some();
-            let (found, longest) = (look.found, look.longest);
+            let (found, taken) = (look.found, look.taken);
             if !unread && found.secrets.is_empty() && found.places.is_empty() {
                 let body = if round == 0 {
                     body.to_vec()
@@ -128,7 +128,8 @@ impl Scan {
             }
             rules.extend(found.secrets.values().chain(found.places.values()).cloned());
             if round == 0 {
-                marks.begin = format!("<{}", "~".repeat(longest + 1));
+                let free = (0..).find(|number| !taken.contains(number)).unwrap_or(0);
+                marks.begin = format!("<{free}~");
             }
             // What is left can set off a rule again. Refusing would block the conversation for good.
             let whole = round + 1 >= ROUNDS;
@@ -161,8 +162,8 @@ struct Look<'a> {
     /// Most requests repeat the same names and values, and each is looked at once.
     seen: HashSet<[u64; 2]>,
     hashers: [RandomState; 2],
-    /// The most `~` that follow each other.
-    longest: usize,
+    /// The numbers that no mark may begin with, because the request has them between a `<` and a `~`.
+    taken: BTreeSet<u64>,
     found: Found,
 }
 
@@ -182,8 +183,10 @@ impl Visit for Look<'_> {
         {
             return Ok(Vec::new());
         }
-        let run = text.split(|c| c != '~').map(str::len).max().unwrap_or(0);
-        self.longest = self.longest.max(run);
+        let numbers = text
+            .split('~')
+            .filter_map(|before| before.rsplit_once('<')?.1.parse::<u64>().ok());
+        self.taken.extend(numbers);
         let line = name.map_or_else(|| text.into(), |name| Cow::from(format!("{name} = {text}")));
         for (secret, rule) in self.secrets(&line)? {
             for alone in assigned(&secret).filter(|part| text.contains(part)) {
@@ -206,7 +209,10 @@ impl Visit for Look<'_> {
     fn object(&mut self, fields: &Fields) -> Result<()> {
         let each = |wanted: &str| {
             let named = fields.0.iter().filter(|(name, _)| name == wanted);
-            let texts = named.filter_map(|(_, raw)| serde_json::from_str::<String>(raw.get()).ok());
+            let texts = named
+                .map(|(_, raw)| raw.get())
+                .filter(|raw| raw.starts_with('"'))
+                .map(walk::read);
             texts.collect::<Vec<_>>()
         };
         let (names, kinds, values) = (each("Name"), each("Type"), each("Value"));
@@ -222,9 +228,16 @@ impl Visit for Look<'_> {
             // One of them is there twice, and which one counts depends on the reader.
             _ => true,
         };
-        if is_secret {
-            let long = values.into_iter().filter(|value| value.chars().count() >= SHORTEST);
-            self.found.secrets.extend(long.map(|value| (value, PARAMETER.into())));
+        for value in values.into_iter().filter(|_| is_secret) {
+            let read = self.marks.replaced(&value, |_, _| "<>");
+            if read == value && value.chars().count() >= SHORTEST {
+                self.found.secrets.insert(value.clone(), PARAMETER.into());
+            }
+            if read != "<>" {
+                self.found
+                    .places
+                    .insert((Some("Value".into()), value), PARAMETER.into());
+            }
         }
         Ok(())
     }
@@ -238,7 +251,7 @@ fn end_of_name(name: &str) -> &str {
 
 struct TakeOut {
     /// All secrets at once, and the rule of each.
-    secrets: AhoCorasick,
+    secrets: NFA,
     rules: Vec<String>,
     places: BTreeMap<Place, String>,
     whole: bool,
@@ -248,28 +261,48 @@ struct TakeOut {
 impl TakeOut {
     fn new(found: Found, whole: bool, marks: Marks) -> Result<Self> {
         let (secrets, rules): (Vec<_>, _) = found.secrets.into_iter().unzip();
-        // The other kinds take minutes or much memory to build for a long secret.
-        let kind = Some(AhoCorasickKind::ContiguousNFA);
         Ok(Self {
-            secrets: AhoCorasick::builder().kind(kind).build(secrets).told("the secrets")?,
+            secrets: NFA::new(secrets).told("the secrets")?,
             rules,
             places: found.places,
             whole,
             marks,
         })
     }
+
+    /// Where the secrets are, in order and none in another. Two that overlap are one.
+    fn secrets_in(&self, text: &str) -> Result<Vec<Cut>> {
+        let mut state = self.secrets.start_state(Anchored::No).told("the secrets")?;
+        let mut out: Vec<(usize, usize, usize)> = Vec::new();
+        for (at, byte) in text.bytes().enumerate() {
+            state = self.secrets.next_state(Anchored::No, state, byte);
+            if !self.secrets.is_match(state) {
+                continue;
+            }
+            // Of those that end here, the first is the longest, and the others are in it.
+            let secret = self.secrets.match_pattern(state, 0);
+            let end = at + 1;
+            let mut one = (end - self.secrets.pattern_len(secret), end, secret.as_usize());
+            while let Some(last) = out.pop_if(|last| one.0 < last.1) {
+                one = (one.0.min(last.0), end, last.2);
+            }
+            out.push(one);
+        }
+        let ruled = out
+            .into_iter()
+            .map(|(from, to, secret)| (from, to, self.rules[secret].clone()));
+        Ok(ruled.collect())
+    }
 }
 
 impl Visit for TakeOut {
     fn text(&mut self, name: Option<&str>, text: &str) -> Result<Vec<Cut>> {
         let place = (name.map(|name| end_of_name(name).into()), text.into());
-        let mut found = self.secrets.find_overlapping_iter(text).peekable();
-        if self.places.contains_key(&place) || self.whole && found.peek().is_some() {
+        let found = self.secrets_in(text)?;
+        if self.places.contains_key(&place) || self.whole && !found.is_empty() {
             return Ok(vec![(0, text.len(), ALL_OF_IT.into())]);
         }
-        Ok(found
-            .map(|at| (at.start(), at.end(), self.rules[at.pattern()].clone()))
-            .collect())
+        Ok(found)
     }
 
     fn mark(&mut self, rule: &str, bytes: usize) -> String {
@@ -507,7 +540,7 @@ mod tests {
             ..Default::default()
         };
         let marks = Marks {
-            begin: "<~".into(),
+            begin: "<0~".into(),
             ..Default::default()
         };
         let mut out = TakeOut::new(found, false, marks).unwrap();
@@ -577,10 +610,10 @@ mod tests {
 
     #[test]
     fn a_text_that_reads_like_a_mark_hides_nothing_and_stays() {
-        let text = "a <~0> b ~~~~ <~~~~~0> c";
+        let text = "a <0~0> b ~~~~ <1~0> <2~ c";
         let deep = "\\".repeat(512);
         assert_eq!(sent(&json!({"input": deep})).unwrap().0, json!({"input": WHOLE}));
-        let request = json!({"input": [text, {"IbLoginId": format!("{WHOLE}planted-8")}, format!("<~~~~~{}>", key())]});
+        let request = json!({"input": [text, {"IbLoginId": format!("{WHOLE}planted-8")}, format!("<3~{}>", key())]});
         let (out, _) = sent(&request).unwrap();
         assert_eq!(
             (&out["input"][0], &out["input"][1]["IbLoginId"]),
@@ -600,6 +633,23 @@ mod tests {
             let (out, _) = sent(&json!({"input": [line, format!("so {value} it is")]})).unwrap();
             assert!(!out["input"][1].as_str().unwrap().contains(value), "{out}");
         }
+    }
+
+    #[test]
+    fn each_value_goes_where_aws_answers_a_field_twice() {
+        let answer = r#"{"Name": "/a", "Type": "SecureString", "Value": "planted words ~~", "Value": "90210"}"#;
+        let (out, _) = sent(&json!({"input": [answer, "~~old~~ 90210 <0~"]})).unwrap();
+        assert!(!out["input"][0].as_str().unwrap().contains("90210") && !out.to_string().contains("planted"));
+        assert_eq!(out["input"][1], "~~old~~ 90210 <0~");
+    }
+
+    #[test]
+    fn half_an_emoji_does_not_stop_a_request() {
+        let body = |id: &str| format!(r#"{{"input": "{{\"a \\ud83d\": \"b \\ud83d\", \"IbLoginId\": \"{id}\"}}"}}"#);
+        let same = body("").replace(r#", \"IbLoginId\": \"\""#, "");
+        assert_eq!(SCAN.clean(same.as_bytes()).unwrap().body, same.as_bytes());
+        let clean = String::from_utf8(SCAN.clean(body("planted-9").as_bytes()).unwrap().body).unwrap();
+        assert!(clean.contains("ud83d") && !clean.contains("planted"), "{clean}");
     }
 
     #[test]
