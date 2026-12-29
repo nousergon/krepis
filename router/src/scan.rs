@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    iter,
     ops::Range,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
@@ -17,12 +18,14 @@ use std::{
 
 /// The text to scan holds the name of its field before each value, which can make it longer than the request.
 const LONGEST: usize = 64 << 20;
-/// Each value takes memory beside its text, and stands before a comma.
-const MOST_COMMAS: usize = 1_000_000;
+/// Each value takes memory beside its text.
+const MOST_VALUES: usize = 1_000_000;
 /// For the scans of one request. Hundreds of thousands of passwords in one take longer.
 const LONGEST_TIME: Duration = Duration::from_secs(120);
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
+
+const IN_A_NAME: &str = "a secret in the name of a field";
 
 /// What both routers follow.
 #[derive(Deserialize)]
@@ -62,8 +65,8 @@ struct Leaf<'a> {
 struct Found {
     /// Each secret, and its rule.
     secrets: BTreeMap<String, String>,
-    /// The texts that go as a whole, because a finding isn't only in their text.
-    whole: BTreeSet<usize>,
+    /// The texts that go as a whole, wherever they are, because a finding isn't only in their text.
+    whole: HashSet<String>,
 }
 
 impl Scan {
@@ -78,20 +81,15 @@ impl Scan {
     /// An error says why the request must not be sent, and never holds a secret.
     pub fn clean(&self, body: &[u8]) -> Result<Clean> {
         let body = std::str::from_utf8(body).told("the body")?;
-        if body.bytes().filter(|b| *b == b',').count() > MOST_COMMAS {
-            return Err(Fault::new("a request with too many values"));
-        }
-        let mut request: Value = match serde_json::from_str(body) {
-            Err(_) => serde_json::from_str(&without_half_signs(body)).told("the body")?,
-            Ok(request) => request,
-        };
-        // Such as the first of two fields with one name: nothing may be sent that wasn't scanned.
-        if quotes(&request.to_string()) != quotes(body) {
-            return Err(Fault::new("a field that is there twice or can't be read"));
+        let mut request = read(body)?;
+        let limit = ScanControl::default().with_deadline(Instant::now() + LONGEST_TIME);
+        let names: BTreeSet<_> = shape(&request).into_iter().map(|name| format!("{name}\n")).collect();
+        let names = String::from_iter(names);
+        if !self.secrets(&names, &limit)?.is_empty() {
+            return Err(Fault::new(IN_A_NAME));
         }
         let mut leaves = Vec::new();
         collect(&mut request, &mut Vec::new(), &mut leaves);
-        let limit = ScanControl::default().with_deadline(Instant::now() + LONGEST_TIME);
         let (mut rules, mut marks) = (BTreeSet::new(), BTreeSet::new());
         for _ in 0..=REDACTION.attempts {
             let found = self.look(&leaves, &marks, &limit)?;
@@ -105,7 +103,7 @@ impl Scan {
                 });
             }
             rules.extend(found.secrets.values().cloned());
-            take_out(found, &mut leaves, &mut marks)?;
+            take_out(found, &names, &mut leaves, &mut marks)?;
         }
         Err(Fault::new("a text that never scans clean"))
     }
@@ -144,12 +142,13 @@ impl Scan {
                 let place = |at: usize| begins.partition_point(|begin| *begin <= at) - 1;
                 let (first, last) = (place(at.start), place(at.end - 1));
                 if first == last && first % 2 == 0 {
-                    return Err(Fault::new("a secret in the name of a field"));
+                    return Err(Fault::new(IN_A_NAME));
                 }
                 // A secret that a rule decoded, or that has a mark in it, can't be found in the text to cut it out.
                 let marked = blanks.get(blanks.partition_point(|blank| *blank < at.start));
                 if first != last || all[at.clone()] != secret || marked.is_some_and(|blank| *blank < at.end) {
-                    found.whole.extend(&part[first / 2..=last / 2]);
+                    let touched = part[first / 2..=last / 2].iter();
+                    found.whole.extend(touched.map(|index| leaves[*index].text.clone()));
                 }
                 found.secrets.insert(secret, rule);
             }
@@ -207,11 +206,14 @@ fn collect<'a>(value: &'a mut Value, path: &mut Vec<&'a str>, leaves: &mut Vec<L
 }
 
 /// Puts a mark in the place of each secret, in every text.
-fn take_out(found: Found, leaves: &mut [Leaf], marks: &mut BTreeSet<String>) -> Result<()> {
+fn take_out(found: Found, names: &str, leaves: &mut [Leaf], marks: &mut BTreeSet<String>) -> Result<()> {
     let (secrets, rules): (Vec<_>, Vec<_>) = found.secrets.into_iter().unzip();
     let secrets = AhoCorasick::new(secrets).told("the secrets")?;
-    for (index, leaf) in leaves.iter_mut().enumerate() {
-        let new = if found.whole.contains(&index) {
+    if secrets.is_match(names) {
+        return Err(Fault::new(IN_A_NAME));
+    }
+    for leaf in leaves {
+        let new = if found.whole.contains(leaf.text) {
             marks.insert(REDACTION.whole.clone());
             REDACTION.whole.clone()
         } else {
@@ -244,42 +246,66 @@ fn take_out(found: Found, leaves: &mut [Leaf], marks: &mut BTreeSet<String>) -> 
         if leaf.stays {
             return Err(Fault::new("a secret in a field that can't be changed"));
         }
-        if leaf.arguments && names(leaf.text) != names(&new) {
-            return Err(Fault::new("a secret that can't be cut out of a tool's arguments"));
+        // A tool's arguments keep each field and each element: without its `dry_run`, the tool would do something else.
+        if leaf.arguments && leaf.text.trim_start().starts_with(['{', '[']) {
+            let (before, after) = (read(leaf.text), read(&new));
+            if !matches!((&before, &after), (Ok(before), Ok(after)) if shape(before) == shape(after)) {
+                return Err(Fault::new("a secret that can't be cut out of a tool's arguments"));
+            }
         }
         *leaf.text = new;
     }
     Ok(())
 }
 
-/// The names of all fields, in order. None if the text isn't JSON.
-fn names(json: &str) -> Option<Vec<String>> {
-    fn add(value: Value, to: &mut Vec<String>) {
-        match value {
-            Value::Object(fields) => {
-                for (name, value) in fields {
-                    to.push(name);
-                    add(value, to);
-                }
-            }
-            Value::Array(items) => items.into_iter().for_each(|item| add(item, to)),
+/// The JSON, with every field and value of its text.
+fn read(text: &str) -> Result<Value> {
+    let (quotes, values) = count(text);
+    if values > MOST_VALUES {
+        return Err(Fault::new("a request with too many values"));
+    }
+    let json: Value = match serde_json::from_str(text) {
+        Err(_) => serde_json::from_str(&without_half_signs(text)).told("the body")?,
+        Ok(json) => json,
+    };
+    // Such as the first of two fields with one name: nothing may be sent that wasn't scanned.
+    if count(&json.to_string()).0 != quotes {
+        return Err(Fault::new("a field that is there twice or can't be read"));
+    }
+    Ok(json)
+}
+
+/// The quotes around the names and texts of a JSON text, and at least as many as its values: each stands at its begin, or
+/// after one of these signs.
+fn count(json: &str) -> (usize, usize) {
+    let (mut quotes, mut values, mut inside, mut escaped) = (0, 1, false, false);
+    for byte in json.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => (quotes, inside) = (quotes + 1, !inside),
+            b',' | b'[' | b'{' if !inside => values += 1,
             _ => {}
         }
     }
-    let mut all = Vec::new();
-    add(serde_json::from_str(json).ok()?, &mut all);
-    Some(all)
+    (quotes, values)
 }
 
-/// How many quotes a JSON text has around its names and values.
-fn quotes(text: &str) -> usize {
-    let mut escaped = false;
-    let around = text.bytes().filter(|byte| {
-        let quote = *byte == b'"' && !escaped;
-        escaped = *byte == b'\\' && !escaped;
-        quote
-    });
-    around.count()
+/// The names of all fields, and a sign for each other value, in order.
+fn shape(json: &Value) -> Vec<&str> {
+    match json {
+        Value::Object(fields) => {
+            let fields = fields
+                .iter()
+                .flat_map(|(name, value)| iter::once(&**name).chain(shape(value)));
+            iter::once("{").chain(fields).chain(["}"]).collect()
+        }
+        Value::Array(items) => iter::once("[")
+            .chain(items.iter().flat_map(shape))
+            .chain(["]"])
+            .collect(),
+        _ => vec!["."],
+    }
 }
 
 /// The body with a sign for "unreadable" in the place of half an emoji, which a program leaves that cuts a text, and which
@@ -382,7 +408,7 @@ pub mod tests {
             " ",
             concat!("-u alice", ":q7Zpa9"),
         ];
-        let out = sent(&json!({"input": ["before", pem(1), pem(3), curl, "after"]})).unwrap();
+        let out = sent(&json!({"input": ["before", pem(1), pem(3), curl, "after"], "copy": random(1)})).unwrap();
         let text = out.to_string();
         for gone in [
             line("BEGIN"),
@@ -426,7 +452,7 @@ pub mod tests {
             secrets: secrets.into(),
             ..Default::default()
         };
-        take_out(found, &mut leaves, &mut BTreeSet::new()).unwrap();
+        take_out(found, "", &mut leaves, &mut BTreeSet::new()).unwrap();
         assert_eq!(
             texts,
             ["x [proxy-redacted:r:8chars] y", "[proxy-redacted:r:8chars]", "x abc y"]
@@ -439,11 +465,14 @@ pub mod tests {
         let eaten = format!(r#"{{"config":"{ends}","dry_run":true,"note":"safe mode"}}"#);
         for request in [
             json!({"previous_response_id": key()}),
-            json!({"input": {key(): "x"}}),
+            json!({"input": {key(): 1}}),
+            json!({"input": [{"password": random(0)}, {random(0): 1}]}),
             json!({"input": [{"type": "reasoning", "encrypted_content": key()}]}),
             json!({"messages": [{"role": "assistant", "content": [{"type": "thinking", "signature": key()}]}]}),
             // The finding goes on to the note, and the tool would run without `dry_run`.
             json!({"input": [{"type": "function_call", "arguments": eaten}]}),
+            json!({"input": [{"type": "function_call", "arguments": eaten.replace("config", "c\\ud800")}]}),
+            json!({"input": [{"type": "function_call", "arguments": format!(r#"["{ends}","--dry-run","x"]"#)}]}),
         ] {
             assert!(!sent(&request).unwrap_err().to_string().contains("planted"));
         }
@@ -452,7 +481,7 @@ pub mod tests {
             r#"{"\ud800": "a", "\ufffd": "b"}"#.into(),
             r#"{"input": {"$serde_json::private::Number": "123"}}"#.into(),
             r#"{"input": "a\uZZZZb"}"#.into(),
-            format!("[1{}]", ",1".repeat(MOST_COMMAS + 1)),
+            format!("[1{}]", ",1".repeat(MOST_VALUES - 1)),
             json!({"n".repeat(1000): vec!["a"; 100_000]}).to_string(),
         ] {
             assert!(SCAN.clean(body.as_bytes()).is_err());
