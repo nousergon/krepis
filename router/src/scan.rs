@@ -271,15 +271,12 @@ impl TakeOut {
             mark: format!("{MARK}{}:{}chars]", self.rules[secret], to - from),
             bare: false,
         };
-        let everything = || {
+        let cuts = if self.whole.contains(&line(name, text)) || self.all_whole && !places.is_empty() {
             vec![Cut {
                 at: 0..text.len(),
                 mark: WHOLE.into(),
                 bare: false,
             }]
-        };
-        let cuts = if self.whole.contains(&line(name, text)) || self.all_whole && !places.is_empty() {
-            everything()
         } else if places.is_empty() {
             return Ok(None);
         } else {
@@ -288,20 +285,13 @@ impl TakeOut {
         // An object in a text, as a tool's arguments are, has to stay one, with all its fields.
         Ok(Some(match parts(text) {
             None => without(text, cuts, marks),
-            Some(parts) => {
-                let out = without(text, inside(cuts, &parts), marks);
-                // Not if a rule began in the middle of an escape.
-                match self::parts(&out) {
-                    None => without(text, inside(everything(), &parts), marks),
-                    Some(_) => out,
-                }
-            }
+            Some(parts) => without(text, inside(cuts, text, &parts), marks),
         }))
     }
 
     /// Where the secrets are, however they are escaped, in order. Two that overlap are one.
     fn places(&self, text: &str) -> Result<Vec<(usize, usize, usize)>> {
-        let mut all = Vec::new();
+        let (mut all, mut signs) = (Vec::new(), None);
         for (read, from) in readings(text.into(), ESCAPED) {
             let at = |place: usize| from.as_ref().map_or(place, |from| from[place]);
             let mut state = self.secrets.start_state(Anchored::No).told("the secrets")?;
@@ -318,6 +308,14 @@ impl TakeOut {
                     let secret = self.secrets.match_pattern(state, 0);
                     all.push((at(end - self.secrets.pattern_len(secret)), at(end), secret.as_usize()));
                 }
+            }
+            signs = signs.or(from);
+        }
+        // An escape goes as a whole.
+        if let Some(signs) = signs {
+            for (from, to, _) in &mut all {
+                *from = signs[signs.partition_point(|sign| sign <= from) - 1];
+                *to = signs[signs.partition_point(|sign| *sign < *to)];
             }
         }
         all.sort_unstable();
@@ -370,15 +368,7 @@ fn parts(text: &str) -> Option<Vec<(Range<usize>, Part)>> {
             b'"' => {
                 at += 1;
                 while *bytes.get(at)? != b'"' {
-                    at += match (bytes[at], bytes.get(at + 1)) {
-                        (b'\\', Some(b'u')) => {
-                            let digits = text.get(at + 2..at + 6)?;
-                            digits.bytes().all(|b| b.is_ascii_hexdigit()).then_some(6)?
-                        }
-                        (b'\\', Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) => 2,
-                        (b'\\', _) => return None,
-                        _ => 1,
-                    };
+                    at += if bytes[at] == b'\\' { escape(&text[at..])?.1 } else { 1 };
                 }
                 at += 1;
                 let is_name = text[at..].trim_start().starts_with(':');
@@ -403,29 +393,31 @@ fn parts(text: &str) -> Option<Vec<(Range<usize>, Part)>> {
     Some(out)
 }
 
-/// The same cuts, so that the object keeps its form: one that goes over several parts takes from each value what is in
-/// it, and leaves their names, which are scanned by themselves.
-fn inside(cuts: Vec<Cut>, parts: &[(Range<usize>, Part)]) -> Vec<Cut> {
+/// The same cuts, so that the object keeps its form: one that goes over several parts takes from each what is in it. Only
+/// a name that is a plain word stays then, such as `dry_run`, to say what its value is for.
+fn inside(cuts: Vec<Cut>, text: &str, parts: &[(Range<usize>, Part)]) -> Vec<Cut> {
     let mut out = Vec::new();
     for cut in cuts {
         let first = parts.partition_point(|(at, _)| at.end <= cut.at.start);
-        let touched = || parts[first..].iter().take_while(|(at, _)| at.start < cut.at.end);
-        let within = |(at, part): &(Range<usize>, Part)| {
-            *part != Part::Number && at.start <= cut.at.start && cut.at.end <= at.end
-        };
-        if touched().any(within) {
-            out.push(cut);
-            continue;
-        }
-        out.extend(touched().filter(|(_, part)| *part != Part::Name).map(|(at, part)| {
+        let count = parts[first..]
+            .iter()
+            .take_while(|(at, _)| at.start < cut.at.end)
+            .count();
+        for (at, part) in &parts[first..first + count] {
+            let word = text[at.clone()]
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'-');
+            if *part == Part::Name && count > 1 && word {
+                continue;
+            }
             let bare = *part == Part::Number;
             let both = at.start.max(cut.at.start)..at.end.min(cut.at.end);
-            Cut {
+            out.push(Cut {
                 at: if bare { at.clone() } else { both },
                 bare,
                 ..cut.clone()
-            }
-        }));
+            });
+        }
     }
     // Two can touch the same number.
     out.dedup_by(|next, one| next.at == one.at);
@@ -526,8 +518,10 @@ fn escape(text: &str) -> Option<(char, usize)> {
             if let Some(sign) = char::from_u32(first.into()) {
                 return Some((sign, 6));
             }
-            let both = char::decode_utf16([first, unit(6)?]).next()?;
-            return Some((both.ok()?, 12));
+            // Rust's texts can't hold half an emoji, which a program leaves that cuts a text.
+            let half = Some((char::REPLACEMENT_CHARACTER, 6));
+            let both = unit(6).and_then(|second| char::decode_utf16([first, second]).next()?.ok());
+            return both.map_or(half, |sign| Some((sign, 12)));
         }
         b'n' => '\n',
         b't' => '\t',
@@ -540,17 +534,15 @@ fn escape(text: &str) -> Option<(char, usize)> {
     Some((sign, 2))
 }
 
-/// The body with a sign for "unreadable" where a program cut an emoji in two. Rust's texts can't hold half of one.
+/// The body with a sign for "unreadable" in the place of half an emoji.
 fn without_half_signs(body: &str) -> String {
     let (mut out, mut rest) = (String::new(), body);
     while let Some(at) = rest.find('\\') {
-        let length = escape(&rest[at..]).map(|(_, length)| length);
-        let digits = rest[at..].strip_prefix("\\u").and_then(|rest| rest.get(..4));
-        let half = length.is_none() && digits.is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
-        let end = at + length.unwrap_or(if half { 6 } else { 1 });
-        out += &rest[..if half { at } else { end }];
-        out += if half { "\\ufffd" } else { "" };
-        rest = &rest[end..];
+        let (sign, length) = escape(&rest[at..]).unwrap_or(('\\', 1));
+        let half = sign == char::REPLACEMENT_CHARACTER;
+        out += &rest[..at];
+        out += if half { "\\ufffd" } else { &rest[at..at + length] };
+        rest = &rest[at + length..];
     }
     out + rest
 }
@@ -761,6 +753,11 @@ mod tests {
             (&out["input"][0], &out["input"][2]),
             (&json!("before"), &json!("after"))
         );
+        // Also one that is found with its quotes and stands elsewhere as a name.
+        let secret = concat!("alice", ":q7Zp2Lx9");
+        let command = format!("curl -u \"{secret}\" https://example.org");
+        let (out, _) = sent(&json!({"input": [command, json!({secret: 1}).to_string()]})).unwrap();
+        assert!(!out.to_string().contains(secret), "{out}");
         // Also one that is in the mark of another.
         let (out, _) =
             sent(&json!({"input": concat!("curl -u us", "er:7chars https://a ; curl -u a", ":b7Qxxx https://b")}))
@@ -800,11 +797,17 @@ mod tests {
         let mark = "[proxy-redacted:r:10chars";
         let kept = format!(r#"{{"a":"{mark}]","b":"{mark} 2]","c":null}}"#);
         assert_eq!(new(&out, r#"{"a":-1,"b":"cd","c":null}"#), kept);
-        // As a whole it keeps its names, also after a rule that began in the middle of an escape.
-        let whole = format!(r#"{{"a":"{WHOLE}","c":["{} 2]"]}}"#, WHOLE.trim_end_matches(']'));
-        assert_eq!(new(&out, r#"{"a":"\nine","c":[3]}"#), whole);
+        // Its names go too, unless they are plain words that stand with others in a finding.
+        assert_eq!(new(&out, r#"{"nine":1}"#), r#"{"[proxy-redacted:r:4chars]":1}"#);
+        // An escape goes as a whole.
+        assert_eq!(
+            new(&out, r#"{"a":"\nine","nine":3}"#),
+            r#"{"a":"[proxy-redacted:r:5chars]","[proxy-redacted:r:4chars]":3}"#
+        );
         out.all_whole = true;
-        assert_eq!(new(&out, r#"{"a":"1,\"b\":\"cd\"","c":[3]}"#), whole);
+        let whole = |number: u8| format!("{} {number}]", WHOLE.trim_end_matches(']'));
+        let kept = format!(r#"{{"a":"{WHOLE}","{}":["{}"]}}"#, whole(2), whole(3));
+        assert_eq!(new(&out, r#"{"a":"nine","b:7":[3]}"#), kept);
     }
 
     #[test]
