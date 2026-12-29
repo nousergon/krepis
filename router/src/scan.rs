@@ -1,23 +1,31 @@
-//! Finds the secrets in a request: every value that is a text is scanned with the name of its field. The request itself is
-//! never changed. It goes on as it came, or it is refused.
+//! Finds the secrets in a request. It is scanned as it came, and never taken apart or changed: it goes on, or it is refused.
 
 use crate::fault::{Fault, Result, Told};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{ScanAborted, ScanControl, Scanner, ScannerConfig};
-use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::de::IgnoredAny;
 use std::{
-    collections::{BTreeSet, HashSet},
-    fmt,
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-/// For each text that is scanned. The one with the names of the fields can be longer than the request.
-const LONGEST: usize = 64 << 20;
 /// For the scans of one request. Hundreds of thousands of passwords in one take longer.
 const LONGEST_TIME: Duration = Duration::from_secs(120);
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
+/// The fields whose texts a model reads. The rest are ids, kinds and names, which look like secrets next to each other.
+const READ: [&str; 9] = [
+    "text",
+    "content",
+    "input",
+    "output",
+    "arguments",
+    "system",
+    "instructions",
+    "thinking",
+    "reasoning_content",
+];
 
 pub struct Scan(Scanner);
 
@@ -33,16 +41,11 @@ impl Scan {
     /// The rules that find a secret in the request. An error says why it can't be scanned, and never holds a secret.
     pub fn rules(&self, body: &[u8]) -> Result<BTreeSet<String>> {
         let body = std::str::from_utf8(body).told("the body")?;
-        let texts = match Texts::of(body) {
-            Err(_) => Texts::of(&without_half_signs(body)).told("the body")?,
-            Ok(texts) => texts,
-        };
+        let _: IgnoredAny = serde_json::from_str(body).told("the body")?;
+        let texts = Texts::of(body).told("the body")?;
         let limit = ScanControl::default().with_deadline(Instant::now() + LONGEST_TIME);
-        let mut rules = self.found(&texts.named.text, &limit)?;
-        rules.extend(self.found(&texts.once.text, &limit)?);
-        if texts.all != texts.once.text {
-            rules.extend(self.found(&texts.all, &limit)?);
-        }
+        let mut rules = self.found(&texts.request, &limit)?;
+        rules.extend(self.found(&texts.read, &limit)?);
         Ok(rules)
     }
 
@@ -60,158 +63,73 @@ impl Scan {
     }
 }
 
-/// What a request says, as texts to scan.
+/// What is scanned of a request. Together the two are at most twice as long as it is.
 #[derive(Default)]
 struct Texts {
-    /// Each value behind the name of its field, which can tell that it is a secret, and the names.
-    named: Lines,
-    /// The same without the names before the texts of a list, because these can be the lines of one text, and a secret can go
-    /// on from one line into the next. Each is there once, because one that repeats, such as an empty line, can tear a
-    /// secret apart.
-    once: Lines,
-    /// Like `once`, but with every repeat, because a line can belong to more than one secret, such as the one that a key
-    /// begins with.
-    all: String,
-}
-
-/// Different lines, in the order in which they came.
-#[derive(Default)]
-struct Lines {
-    text: String,
-    seen: HashSet<String>,
-}
-
-impl Lines {
-    fn add<E: Error>(&mut self, line: String) -> std::result::Result<(), E> {
-        if !self.seen.contains(&line) {
-            append(&mut self.text, &line)?;
-            self.seen.insert(line);
-        }
-        Ok(())
-    }
-}
-
-fn append<E: Error>(text: &mut String, line: &str) -> std::result::Result<(), E> {
-    if text.len() + line.len() > LONGEST {
-        return Err(E::custom("too long"));
-    }
-    *text += line;
-    Ok(())
+    /// All of it as it came, except that the escapes in its texts are undone, and that no bracket stands between a field's
+    /// name and the first text of its list.
+    request: String,
+    /// What a model reads, line after line without anything between, because a secret can go on from one text into the next.
+    read: String,
 }
 
 impl Texts {
-    fn of(body: &str) -> serde_json::Result<Self> {
-        let mut texts = Self::default();
-        let mut json = serde_json::Deserializer::from_str(body);
-        Add {
-            name: "",
-            in_list: false,
-            to: &mut texts,
+    /// None only for a body that isn't JSON.
+    fn of(body: &str) -> Option<Self> {
+        let (mut texts, mut rest, mut name) = (Self::default(), body, String::new());
+        while let Some((between, after)) = rest.split_once('"') {
+            let text;
+            (text, rest) = unescaped(after)?;
+            texts.request.extend([&between.replace('[', ""), "\"", &text, "\""]);
+            if rest.trim_start().starts_with(':') {
+                name = text;
+            } else if text.trim().is_empty() {
+                // Many empty lines would tear a secret apart.
+            } else if !between.trim_end().ends_with(':') || READ.contains(&name.as_str()) {
+                texts.read.extend([&text, "\n"]); // in a list, or in one of these fields
+            }
         }
-        .deserialize(&mut json)?;
-        json.end()?;
-        Ok(texts)
+        texts.request += rest;
+        Some(texts)
     }
 }
 
-/// Reads a value. An element of a list has the name of the list.
-struct Add<'a> {
-    name: &'a str,
-    in_list: bool,
-    to: &'a mut Texts,
-}
-
-impl<'de> DeserializeSeed<'de> for Add<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, json: D) -> std::result::Result<(), D::Error> {
-        json.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Add<'_> {
-    type Value = ();
-
-    fn expecting(&self, to: &mut fmt::Formatter) -> fmt::Result {
-        to.write_str("JSON")
-    }
-
-    fn visit_str<E: Error>(self, text: &str) -> std::result::Result<(), E> {
-        let named = format!("\"{}\" = {text}\n", self.name);
-        let line = if self.in_list {
-            format!("{text}\n")
-        } else {
-            named.clone()
-        };
-        self.to.named.add(named)?;
-        append(&mut self.to.all, &line)?;
-        self.to.once.add(line)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<(), A::Error> {
-        while items
-            .next_element_seed(Add {
-                name: self.name,
-                in_list: true,
-                to: self.to,
-            })?
-            .is_some()
-        {}
-        Ok(())
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> std::result::Result<(), A::Error> {
-        while let Some(name) = fields.next_key::<String>()? {
-            fields.next_value_seed(Add {
-                name: &name,
-                in_list: false,
-                to: self.to,
-            })?;
-            self.to.named.add(name + "\n")?;
+/// A text of JSON up to its end, and what comes after it. Half an emoji, which a program leaves that cuts a text, becomes the
+/// sign for "unreadable", because Rust's texts can't hold it.
+fn unescaped(mut rest: &str) -> Option<(String, &str)> {
+    let unit = |digits: &str| u16::from_str_radix(digits.get(..4)?, 16).ok();
+    let mut text = String::new();
+    loop {
+        let at = rest.find(['"', '\\'])?;
+        text += &rest[..at];
+        if rest[at..].starts_with('"') {
+            return Some((text, &rest[at + 1..]));
         }
-        Ok(())
+        let mut signs = rest[at + 1..].chars();
+        let sign = signs.next()?;
+        rest = signs.as_str();
+        text.push(match sign {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'b' => '\u{8}',
+            'f' => '\u{c}',
+            'u' => {
+                let first = unit(rest)?;
+                rest = &rest[4..];
+                let second = rest.strip_prefix("\\u").and_then(unit);
+                let both = second.and_then(|second| String::from_utf16(&[first, second]).ok());
+                match both.filter(|both| both.chars().count() == 1) {
+                    Some(emoji) => {
+                        rest = &rest[6..];
+                        emoji.chars().next()?
+                    }
+                    None => char::from_u32(first.into()).unwrap_or(char::REPLACEMENT_CHARACTER),
+                }
+            }
+            itself => itself,
+        });
     }
-
-    // No rule finds a secret in these.
-    fn visit_unit<E>(self) -> std::result::Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
-        Ok(())
-    }
-}
-
-/// The body with a sign for "unreadable" in the place of half an emoji, which a program leaves that cuts a text, and which
-/// Rust's texts can't hold.
-fn without_half_signs(body: &str) -> String {
-    let (mut out, mut rest) = (String::new(), body);
-    while let Some(at) = rest.find('\\') {
-        out += &rest[..at];
-        rest = &rest[at..];
-        let unit = |at: usize| u16::from_str_radix(rest.get(at..at + 6)?.strip_prefix("\\u")?, 16).ok();
-        let (half, length) = match (unit(0), unit(6)) {
-            (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff)) => (false, 12),
-            (Some(0xd800..=0xdfff), _) => (true, 6),
-            _ => (false, 2),
-        };
-        let (sign, after) = rest.split_at_checked(length).unwrap_or((rest, ""));
-        out += if half { "\\ufffd" } else { sign };
-        rest = after;
-    }
-    out + rest
 }
 
 /// Such as claude-sonnet-4-6: a family, then only short words and numbers. The rule can take the field's name as well.
@@ -251,7 +169,7 @@ pub mod tests {
     fn a_secret_is_found_wherever_a_request_can_hold_it() {
         let key = key();
         let line = |part: &str| format!("-----{part} RSA PRIVATE KEY-----");
-        // Its lines are a list whose first text repeats, and one between its parts repeats more often than the rule allows.
+        // Its lines are a list whose first text repeats.
         let pem = [line("BEGIN"), random(1), random(2), line("END")];
         // The lines of one text, which a rule wants to see without anything between them.
         let lines = [
@@ -278,7 +196,9 @@ pub mod tests {
             json!({"input": [line("BEGIN"), pem]}).to_string(),
             json!({"input": curl}).to_string(),
             json!({"input": lines}).to_string(),
-            json!({"input": ["IbPassword", concat!("= ", "invented-1")]}).to_string(),
+            json!({"input": {"Name": "/a/b", "Type": "SecureString", "Value": "invented-1"}}).to_string(),
+            json!({"content": [{"type": "text", "text": "IbPassword"}, {"type": "text", "text": concat!("= ", "invented-1")}]})
+                .to_string(),
             // The provider can take the first of two fields, or the second.
             format!(r#"{{"input": "{key}", "input": "x"}}"#),
             format!(r#"{{"input": "\ud83d {key}"}}"#),
@@ -299,12 +219,7 @@ pub mod tests {
 
     #[test]
     fn what_cannot_be_scanned_whole_is_refused() {
-        for body in [
-            r#"{"input": "a\uZZZZb"}"#.into(),
-            r#"{"input": "a"} "b""#.into(),
-            json!({"n".repeat(1000): (0..70_000).map(|i| i.to_string()).collect::<Vec<_>>()}).to_string(),
-            json!({"n".repeat(1 << 20): (0..63).map(|i| i.to_string()).collect::<Vec<_>>()}).to_string(),
-        ] {
+        for body in [r#"{"input": "a\uZZZZb"}"#, r#"{"input": "a"} "b""#] {
             assert!(SCAN.rules(body.as_bytes()).is_err());
         }
         let over = ScanControl::default().with_deadline(Instant::now());
