@@ -58,7 +58,9 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "DLPVerdict",
+    "MADE_UP_SECRET",
     "check_request",
+    "finds_made_up_secret",
     "redact_request",
     "scan_request",
     "DLP_DISABLED",
@@ -769,6 +771,17 @@ def redact_request(payload: Dict[str, object], *, ignore: Callable[[_Path], bool
                 continue
             reason += " in a field that can't be changed"
         return DLPVerdict(found.verdict, reason, scan_ms, found.cache_ratio, tuple(sorted(rules)))
+
+
+#: Nobody's key, and shaped like one: what every check of the scan looks for.
+MADE_UP_SECRET = "sk-ant-api03-" + "planted" * 3
+
+
+def finds_made_up_secret(scan: Callable[[Dict[str, object]], DLPVerdict] = redact_request) -> bool:
+    """Whether *scan* takes the made-up secret out of a request, whichever rules find it, and leaves a clean one alone."""
+    request: Dict[str, object] = {"messages": [{"role": "user", "content": f"before {MADE_UP_SECRET} after"}]}
+    found, clean = scan(request), scan({"input": "nothing to hide"})
+    return found.ok and MADE_UP_SECRET not in json.dumps(request) and clean.ok and not clean.rules
 
 
 # ── preflight ────────────────────────────────────────────────────────────

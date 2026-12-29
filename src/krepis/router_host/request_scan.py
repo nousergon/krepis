@@ -31,7 +31,7 @@ from litellm.proxy._types import ProxyException
 from krepis.llm_errors import split_fallback_noise
 from krepis.provider_answer import out_of_credit
 from krepis.safe_errors import failure
-from krepis.session_dlp import DLPVerdict, redact_request
+from krepis.session_dlp import DLPVerdict, finds_made_up_secret, redact_request
 
 from . import identity
 from .plan_line import PlanLine
@@ -312,11 +312,8 @@ scan = Scan()
 
 
 def main() -> None:
-    secret = "sk-ant-api03-" + "planted" * 3
-    data: dict[str, object] = {"messages": [{"role": "user", "content": f"before {secret} after"}]}
-    planted, clean = _redact(data, "metadata"), _redact({"input": "nothing to hide"}, "metadata")
-    if not planted.ok or secret in json.dumps(data) or not clean.ok or clean.rules:
-        raise Refused(f"the scan is not in effect: {planted.verdict}, {clean.verdict}")
+    if not finds_made_up_secret(partial(_redact, block="metadata")):
+        raise Refused("the scan is not in effect; `python -m krepis.session_dlp preflight` says whether it can run")
 
 
 if __name__ == "__main__":

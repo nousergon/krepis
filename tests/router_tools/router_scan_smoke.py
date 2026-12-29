@@ -23,8 +23,9 @@ from backports import zstd
 
 from krepis.router_host.serve import qualify, serve
 from krepis.router_host.settings import Router
+from krepis.session_dlp import MADE_UP_SECRET
 
-SECRET = "sk-ant-api03-" + "planted" * 3
+SECRET = MADE_UP_SECRET
 MASTER = {"Authorization": "Bearer sk-smoke-master"}
 #: Codex keeps its ChatGPT login in Authorization. Its address is fixed in litellm, so the start changes it.
 CHATGPT = {"Authorization": "Bearer chatgpt-login", "x-litellm-api-key": "Bearer sk-smoke-master"}

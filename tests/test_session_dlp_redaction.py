@@ -17,7 +17,7 @@ import pytest
 
 from krepis import session_dlp as dlp
 
-KEY = "sk-ant-api03-" + "planted" * 3
+KEY = dlp.MADE_UP_SECRET
 PRIVATE = "RSA PRIVATE" + " KEY"  # in parts, so the repository's own secret scan does not see a key here
 MARK = "[proxy-redacted:nousergon-anthropic-api-key:34chars]"
 needs_gitleaks = pytest.mark.skipif(not shutil.which("gitleaks"), reason="test.yml installs gitleaks")
