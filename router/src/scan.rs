@@ -19,8 +19,6 @@ const WHOLE: &str = "[proxy-redacted: secret-content]";
 const ROUNDS: usize = 3;
 /// A tool's output can hold JSON that holds JSON.
 const ESCAPED: usize = 3;
-/// A shorter one goes only where a rule found it. Elsewhere the same characters mean something else.
-const SHORTEST: usize = 6;
 /// No rule looks further back from a value than this.
 const LONGEST_NAME: usize = 256;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
@@ -47,9 +45,14 @@ struct Marks {
 
 impl Marks {
     fn new(request: &str) -> Self {
-        let marks = request.split(MARK).skip(1).filter_map(|rest| rest.split_once(']'));
+        let mut came = HashSet::new();
+        // One more, because the request itself is JSON.
+        for read in readings(request.into(), ESCAPED + 1) {
+            let marks = read.split(MARK).skip(1).filter_map(|rest| rest.split_once(']'));
+            came.extend(marks.map(|(inside, _)| format!("{MARK}{inside}]")));
+        }
         Self {
-            came: marks.map(|(inside, _)| format!("{MARK}{inside}]")).collect(),
+            came,
             ..Default::default()
         }
     }
@@ -133,22 +136,17 @@ impl Scan {
             if !seen.insert(hashers.each_ref().map(|by| by.hash_one(&line))) {
                 return Ok(None);
             }
-            let mut read = Some(line.clone());
-            for _ in 0..=ESCAPED {
-                let Some(written) = read else { break };
-                for (secret, rule) in self.secrets(&written)? {
-                    // A name is a text of its own, and a secret in it is found there.
-                    if name.is_some_and(|name| name.contains(&secret) && !text.contains(&secret)) || marks.have(&secret)
-                    {
+            for read in readings(line.clone(), ESCAPED) {
+                for (secret, rule) in self.secrets(&read)? {
+                    if marks.have(&secret) {
                         continue;
                     }
-                    let known = secret.chars().count() >= SHORTEST;
-                    if !known || !as_written(&secret).iter().any(|secret| text.contains(secret)) {
+                    let in_name = name.is_some_and(|name| name.contains(&secret));
+                    if !in_name && !as_written(&secret).iter().any(|secret| text.contains(secret)) {
                         found.whole.insert(line.clone());
                     }
                     found.secrets.insert(secret, rule);
                 }
-                read = unescaped(&written);
             }
             Ok(None)
         })?;
@@ -195,11 +193,8 @@ struct TakeOut {
 
 impl TakeOut {
     fn new(found: Found, all_whole: bool) -> Result<Self> {
-        let long = found
-            .secrets
-            .iter()
-            .filter(|(secret, _)| secret.chars().count() >= SHORTEST);
-        let forms = long.flat_map(|(secret, rule)| as_written(secret).map(|form| (form, rule.clone())));
+        let each = found.secrets.iter();
+        let forms = each.flat_map(|(secret, rule)| as_written(secret).map(|form| (form, rule.clone())));
         let (secrets, rules): (Vec<_>, _) = forms.unzip();
         Ok(Self {
             secrets: NFA::new(secrets).told("the secrets")?,
@@ -227,11 +222,8 @@ impl TakeOut {
         out += &text[last..];
         let mut whole = self.whole.contains(&line(name, text)) || self.all_whole && last > 0;
         // One that is written with other escapes than ours can't be cut out.
-        let mut read = unescaped(&out);
-        for _ in 0..ESCAPED {
-            let Some(text) = read else { break };
-            whole |= !self.places(&text)?.is_empty();
-            read = unescaped(&text);
+        for read in readings(out.clone(), ESCAPED).skip(1) {
+            whole |= !self.places(&read)?.is_empty();
         }
         if last == 0 && !whole {
             return Ok(None);
@@ -342,6 +334,11 @@ fn must_stay(path: &[String]) -> bool {
                 "id" | "tool_use_id" | "signature" | "data"
             ]
     )
+}
+
+/// The text as it is written, and as it reads without its escapes, up to so many deep.
+fn readings(text: String, deep: usize) -> impl Iterator<Item = String> {
+    std::iter::successors(Some(text), |text| unescaped(text)).take(deep + 1)
 }
 
 /// The text as it reads without its escapes, or none if it has none.
@@ -456,10 +453,13 @@ mod tests {
             ("IbPassword = ", "madeup-pass-9".to_owned()),
             (concat!("IQoJb3JpZ2lu", "X2Vj"), "Zq7Lx9Vb4N".repeat(12)),
             ("db_password: ", "q7Zp2Lx9Vb4N$winter42".into()),
+            ("curl -u ", "a:b7Q".into()),
             // Its rule names the group that is the secret; the first one is only the word "token".
             ("sonar_token = ", "q7zp2lx9vb4nc8rt".repeat(3)[..40].to_owned()),
         ] {
-            let (out, _) = sent(&json!({"input": format!("x {before}{secret} y")})).unwrap();
+            // Where a rule also takes the name, a bare copy stays.
+            let bare = if before.contains("curl") { secret.as_str() } else { "" };
+            let (out, _) = sent(&json!({"input": [format!("x {before}{secret} https://y"), bare]})).unwrap();
             assert!(!out.to_string().contains(&secret), "{out}");
         }
         let random = concat!("q7Zp2Lx9Vb4N", "c8Rt1Ky6Wm3Hd5");
@@ -473,7 +473,8 @@ mod tests {
         let (out, _) = sent(&json!({"input": key()})).unwrap();
         let mark = out["input"].as_str().unwrap();
         let fields = json!({key(): 1, other: 2, mark: 3});
-        let (out, _) = sent(&json!({"input": [fields, fields.to_string()]})).unwrap();
+        let escaped = fields.to_string().replace("\"[", "\"\\u005b");
+        let (out, _) = sent(&json!({"input": [fields, escaped]})).unwrap();
         let inner: Value = serde_json::from_str(out["input"][1].as_str().unwrap()).unwrap();
         for fields in [&out["input"][0], &inner].map(|fields| fields.as_object().unwrap()) {
             assert!(fields.keys().all(|name| name.starts_with(MARK)));
