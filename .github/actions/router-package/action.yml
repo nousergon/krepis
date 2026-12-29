@@ -22,6 +22,7 @@ runs:
       run: |
         sed -i "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
         cargo update --quiet --workspace
+        mkdir dist  # made by the container, the folder would belong to root
     # In PyPA's image, whose C library is as old as a server's.
     - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
       with:
