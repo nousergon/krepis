@@ -1,0 +1,16 @@
+# Packs the program so that nousergon_lib.host_deploy can install it from one file that locks it by hash. No Python is in it.
+[build-system]
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
+
+[project]
+name = "krepis-router"
+description = "What agentgateway lacks for our router: secret scan, settings, usage line and keyless sign-in"
+requires-python = ">=3.9"
+license = "MIT"
+dynamic = ["version"]
+
+[tool.maturin]
+bindings = "bin"
+strip = true
+locked = true

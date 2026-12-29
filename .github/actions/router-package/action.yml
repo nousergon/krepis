@@ -1,0 +1,38 @@
+name: Router package
+description: Packs the program in router/ as a wheel for Linux servers with glibc 2.34 or newer, and locks it for a host
+inputs:
+  version:
+    description: The version it gets, without the v
+    required: true
+outputs:
+  folder:
+    description: Holds the wheel and gateway-host.lock
+    value: router/dist
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      with:
+        python-version: "3.12"
+    # The Git tag is the version's only home, so this change is never committed.
+    - shell: bash
+      working-directory: router
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        sed -i "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+        cargo update --quiet --workspace
+    # In PyPA's image, whose C library is as old as a server's.
+    - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
+      with:
+        maturin-version: v1.17.3
+        target: x86_64
+        manylinux: "2_34"
+        working-directory: router
+        args: --release --locked --out dist
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        python -m pip install --quiet uv==0.13.17
+        router/package.sh "$VERSION" router/dist

@@ -1,0 +1,54 @@
+name: Router
+
+# The tests of the program in router/, on each change to it or to the secret rules that it shares, and on each commit that
+# is about to reach main. publish.yml packs it for each release.
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths: [router/**, src/krepis/dlp_config/gitleaks-custom.toml, .github/workflows/router.yml, .github/actions/router-package/**]
+  merge_group:  # takes no paths
+
+jobs:
+  test:
+    name: krepis-router
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A commit in the queue that changes nothing here has nothing to prove.
+      - id: changed
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+        run: |
+          if ! git diff --quiet "$BASE" HEAD -- router src/krepis/dlp_config/gitleaks-custom.toml .github/workflows/router.yml .github/actions/router-package; then
+            echo "yes=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        if: steps.changed.outputs.yes
+        with:
+          workspaces: router
+      - if: steps.changed.outputs.yes
+        working-directory: router
+        run: |
+          cargo fmt --check
+          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo test --release --locked
+
+  package:
+    name: krepis-router package
+    if: github.event_name == 'pull_request'  # a release packs it again, and turns red if it can't
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/router-package
+        with:
+          version: 0.0.1

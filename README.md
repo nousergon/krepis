@@ -76,6 +76,9 @@ Each release carries two hash locks for Python 3.12 hosts, compiled from `locks/
 `router-host.lock` (the LiteLLM router) and `jobs-host.lock` (the scheduled host jobs). Install one with
 `pip install --no-deps --require-hashes -r <lock>`.
 
+The next model router needs neither: [`router/`](router/README.md) is a Rust program that runs beside agentgateway, and each
+release carries it as a wheel, with `gateway-host.lock` to install it from.
+
 ## License
 
 MIT — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Contributions accepted

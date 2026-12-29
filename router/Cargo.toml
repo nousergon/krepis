@@ -1,0 +1,29 @@
+[package]
+name = "krepis-router"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "What agentgateway lacks for our router: secret scan, settings, usage line and keyless sign-in."
+publish = false
+
+[dependencies]
+anyhow = "1"
+envoy-types = "0.8"
+humantime = "2"
+kingfisher-rules = "5.0.1"
+kingfisher-scanner = "6.0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync"] }
+tokio-stream = "0.1"
+toml = "1"
+tonic = "0.14"
+ureq = { version = "3", features = ["json"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

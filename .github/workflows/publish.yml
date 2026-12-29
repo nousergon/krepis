@@ -1,7 +1,8 @@
 name: Publish to PyPI
 
 # The one release step. A push to main that changed the package since the last release builds it as the next
-# patch version, tags that commit, publishes it and attaches the host locks and agent package. The Git tag is the version's only home
+# patch version, tags that commit, publishes it and attaches the host locks, the agent package
+# and the router program. The Git tag is the version's only home
 # (setuptools-scm in pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
 # For a minor or major release, push an annotated tag (git tag -a v1.2.0) on the newest main commit and start this
@@ -40,7 +41,7 @@ jobs:
         id: next
         with:
           package: krepis
-          paths: src pyproject.toml locks agent
+          paths: src pyproject.toml locks agent router
 
   tag:
     name: Tag the release
@@ -144,8 +145,53 @@ jobs:
           VERSION: ${{ matrix.version }}
         run: gh release upload "v$VERSION" "$RUNNER_TEMP/krepis-agent.tgz"
 
+  router:
+    name: Attach the router program to the release
+    needs: [build, locks]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.build.outputs.recent) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ matrix.version }}
+    steps:
+      - name: Check for the program
+        id: router
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets="$(gh release view "v$VERSION" --json assets --jq '.assets[].name')"
+          if ! grep -Fxq gateway-host.lock <<< "$assets"; then
+            echo "missing=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.router.outputs.missing
+        with:
+          ref: refs/tags/v${{ matrix.version }}
+          persist-credentials: false
+      # The step that runs what others wrote gets no token.
+      - uses: ./.github/actions/router-package
+        if: steps.router.outputs.missing && hashFiles('router/Cargo.lock') != ''
+        with:
+          version: ${{ matrix.version }}
+      - name: Attach it
+        if: steps.router.outputs.missing && hashFiles('router/Cargo.lock') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The lock last: with it, the program counts as attached.
+        run: |
+          gh release upload "v$VERSION" router/dist/*.whl --clobber
+          gh release upload "v$VERSION" router/dist/gateway-host.lock
+
   notify-main-failure:
-    needs: [build, tag, publish, locks]
+    needs: [build, tag, publish, locks, router]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
     secrets: inherit
