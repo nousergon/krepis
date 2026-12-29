@@ -12,21 +12,19 @@ use envoy_types::pb::envoy::{
     r#type::v3::HttpStatus,
 };
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Instant,
+};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
 
-/// How a provider says that the account is empty, with a status that reads as a fault of the request or its key.
-const NO_CREDIT: [&str; 8] = [
-    "credit balance is too low",
-    "insufficient balance",
-    "insufficient_quota",
-    "credit_balance_exhausted",
-    "used all available credits",
-    "out of credits",
-    "no credits remaining",
-    "prepayment credits are depleted",
-];
+/// How a provider says that the account is empty, with a status that reads as a fault of the request or its key. The
+/// probes read the same file.
+static NO_CREDIT: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let phrases = serde_json::from_str(include_str!("../../src/krepis/out_of_credit.json"));
+    phrases.unwrap_or_default() // a test reads it
+});
 
 pub struct Service(Arc<Scan>);
 
@@ -131,7 +129,7 @@ fn cleaned(scan: &Scan, body: &[u8]) -> Answer {
 /// An empty account always answers 402, so that a caller moves on to its next model.
 fn refusal(body: &[u8]) -> Answer {
     let text = String::from_utf8_lossy(body).to_lowercase();
-    if !NO_CREDIT.iter().any(|phrase| text.contains(phrase)) {
+    if !NO_CREDIT.iter().any(|phrase| text.contains(phrase.as_str())) {
         return Answer::ResponseBody(BodyResponse::default());
     }
     log("no_credit", json!({}));
@@ -152,4 +150,19 @@ fn made<T: Default>(set: impl FnOnce(&mut T)) -> T {
 pub fn log(step: &str, mut facts: Value) {
     facts["step"] = step.into();
     println!("{facts}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_account_answers_402_and_another_refusal_stays() {
+        let empty = br#"{"error": {"message": "Your credit balance is too low."}}"#;
+        let Answer::ImmediateResponse(answer) = refusal(empty) else {
+            panic!("the refusal stays as it was")
+        };
+        assert_eq!((answer.status.unwrap().code, &answer.body[..]), (402, &empty[..]));
+        assert!(matches!(refusal(b"slow down"), Answer::ResponseBody(_)));
+    }
 }

@@ -46,6 +46,13 @@ pub struct Provider {
     pub sign_in: Option<SignIn>,
 }
 
+impl Provider {
+    /// The parameter that it can't be used without.
+    pub fn parameter(&self) -> Option<&String> {
+        self.key.as_ref().or(self.sign_in.as_ref().map(|with| &with.ids))
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {

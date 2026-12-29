@@ -7,7 +7,6 @@ description = "What agentgateway lacks for our router: secret scan, settings, us
 publish = false
 
 [dependencies]
-anyhow = "1"
 envoy-types = "0.8"
 humantime = "2"
 kingfisher-rules = "5.0.1"

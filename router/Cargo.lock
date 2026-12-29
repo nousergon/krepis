@@ -1865,7 +1865,6 @@ dependencies = [
 name = "krepis-router"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "envoy-types",
  "humantime",
  "kingfisher-rules",

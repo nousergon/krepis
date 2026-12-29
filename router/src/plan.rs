@@ -2,8 +2,11 @@
 //!
 //! A plan's use for the week may be on a straight line: from nothing when its week began to `percent` after `hours`.
 //! New work starts below that line. Work that has begun goes on: the router says how things stand and refuses nothing.
+//!
+//! `src/krepis/router_host/plan_line.py` says the same for LiteLLM, and goes with it. Until then `tests/plan_line_cases.json`
+//! holds both to the same answers.
 
-use anyhow::{Context, Result};
+use crate::fault::{Fault, Result, Told};
 use serde::{Deserialize, Deserializer, de::Error};
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime};
@@ -34,40 +37,46 @@ struct Week {
     resets_at: SystemTime,
 }
 
-fn time<'a, D: Deserializer<'a>>(from: D) -> Result<SystemTime, D::Error> {
+fn time<'a, D: Deserializer<'a>>(from: D) -> std::result::Result<SystemTime, D::Error> {
     humantime::parse_rfc3339_weak(&String::deserialize(from)?.replace("+00:00", "Z")).map_err(D::Error::custom)
 }
 
 impl Line {
     pub fn read(text: &str, table: &str) -> Result<Self> {
         let line: Self = text
-            .parse::<toml::Table>()?
+            .parse::<toml::Table>()
+            .told("the usage line's file")?
             .remove(table)
-            .context("no usage line")?
-            .try_into()?;
-        anyhow::ensure!(
-            line.percent > 0.0 && line.percent <= 100.0 && line.hours > 0.0 && line.hours <= 168.0,
-            "not a usage line"
-        );
+            .told("no usage line")?
+            .try_into()
+            .told("the usage line")?;
+        if !(line.percent > 0.0 && line.percent <= 100.0 && line.hours > 0.0 && line.hours <= 168.0) {
+            return Err(Fault::new("not a usage line"));
+        }
         Ok(line)
+    }
+}
+
+/// Why a record says nothing about now.
+pub fn unusable(record: &Record, now: SystemTime) -> Option<&'static str> {
+    let week = &record.weekly;
+    if record.utc + FRESH < now {
+        Some("stale")
+    } else if now < week.week_start || now >= week.resets_at {
+        Some("another week")
+    } else if week.used_percent.is_nan() || week.used_percent < 0.0 {
+        Some("not a use")
+    } else {
+        None
     }
 }
 
 /// `open` is true or false, or null if it can't be told; then nothing may start either.
 pub fn standing(record: Option<&Record>, line: Option<Line>, now: SystemTime) -> Value {
-    let unknown = json!({"open": null});
-    let (Some(record), Some(line)) = (record, line) else {
-        return unknown;
+    let (Some(record), Some(line)) = (record.filter(|r| unusable(r, now).is_none()), line) else {
+        return json!({"open": null});
     };
     let week = &record.weekly;
-    if record.utc + FRESH < now
-        || now < week.week_start
-        || now >= week.resets_at
-        || week.used_percent.is_nan()
-        || week.used_percent < 0.0
-    {
-        return unknown;
-    }
     let mut until = week.resets_at;
     if week.used_percent < line.percent {
         until = until
@@ -84,42 +93,27 @@ pub fn standing(record: Option<&Record>, line: Option<Line>, now: SystemTime) ->
 mod tests {
     use super::*;
 
-    fn at(text: &str) -> SystemTime {
-        humantime::parse_rfc3339(text).unwrap()
-    }
-
-    fn record(used: f64) -> Record {
-        serde_json::from_value(json!({"utc": "2028-01-05T11:00:00.5+00:00", "weekly": {
-            "used_percent": used, "week_start": "2028-01-03T00:00:00Z", "resets_at": "2028-01-10T00:00:00Z"}}))
-        .unwrap()
-    }
-
-    #[test]
-    fn a_plan_opens_when_its_line_reaches_what_is_used() {
-        let line = Line::read("[x]\npercent = 98\nhours = 153", "x").unwrap();
-        let now = at("2028-01-05T12:00:00Z"); // 60 of 153 hours: 38.4 percent
-        assert_eq!(standing(Some(&record(38.0)), Some(line), now), json!({"open": true}));
-        assert_eq!(
-            standing(Some(&record(49.0)), Some(line), now),
-            json!({"open": false, "resets_at": "2028-01-06T04:30:00Z"})
-        );
-        assert_eq!(
-            standing(Some(&record(99.0)), Some(line), now),
-            json!({"open": false, "resets_at": "2028-01-10T00:00:00Z"})
-        );
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        record: Option<Record>,
+        limits: String,
+        #[serde(deserialize_with = "time")]
+        now: SystemTime,
+        said: Value,
     }
 
     #[test]
-    fn a_plan_is_not_open_when_its_use_or_line_is_unknown() {
-        let line = Line::read("[x]\npercent = 98\nhours = 153", "x").unwrap();
-        for (record, line, now) in [
-            (Some(record(1.0)), Some(line), "2028-01-05T17:00:01Z"),
-            (None, Some(line), "2028-01-05T12:00:00Z"),
-            (Some(record(1.0)), None, "2028-01-05T12:00:00Z"),
-            (Some(record(1.0)), Some(line), "2028-01-02T12:00:00Z"),
-        ] {
-            assert_eq!(standing(record.as_ref(), line, at(now)), json!({"open": null}));
+    fn new_work_starts_only_below_the_line_and_never_when_that_is_unknown() {
+        let cases: Vec<Case> = serde_json::from_str(include_str!("../../tests/plan_line_cases.json")).unwrap();
+        for case in cases {
+            let line = Line::read(&case.limits, "x-usage-line").ok();
+            assert_eq!(
+                standing(case.record.as_ref(), line, case.now),
+                case.said,
+                "{}",
+                case.name
+            );
         }
-        assert!(Line::read("[x]\npercent = 0\nhours = 153", "x").is_err());
     }
 }

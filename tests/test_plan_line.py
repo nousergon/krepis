@@ -49,29 +49,19 @@ def _said(line: PlanLine) -> dict[str, object]:
     return json.loads(value)["claude-plan"]
 
 
-@pytest.mark.parametrize(("used", "hours", "said"), [
-    (0, 0, {"open": True}),
-    (49, 76.6, {"open": True}),
-    (49, 76, {"open": False, "resets_at": "2030-01-10T08:30:00Z"}),  # 49% is due 76.5 hours after the week began
-    (97.9, 160, {"open": True}),
-    (98, 160, {"open": False, "resets_at": "2030-01-14T04:00:00Z"}),
-    (100, 153, {"open": False, "resets_at": "2030-01-14T04:00:00Z"}),
-    (0, 168, {"open": None}),  # the week is over and the meter has not seen the new one yet
-    (0, -1, {"open": None}),
-], ids=["a new week", "below the line", "above it", "the line's end", "at the limit", "past the limit", "next week", "before"])
-def test_new_work_waits_until_the_line_reaches_the_use(tmp_path: Path, used: float, hours: float, said: object) -> None:
-    now = START + timedelta(hours=hours)
-    assert _said(_line(tmp_path, Store(_record(used, written=now)), now)) == said
+CASES = json.loads((Path(__file__).parent / "plan_line_cases.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case["name"] for case in CASES])
+def test_new_work_starts_only_below_the_line_and_never_when_that_is_unknown(tmp_path: Path, case: dict[str, Any]) -> None:
+    body = json.dumps(case["record"]).encode() if case["record"] else None
+    assert _said(_line(tmp_path, Store(body), datetime.fromisoformat(case["now"]), case["limits"])) == case["said"]
 
 
 @pytest.mark.parametrize(("body", "limits"), [
-    (None, LIMITS), (b"{", LIMITS), (_record(None, written=START), LIMITS),
-    (_record(0, written=START - timedelta(hours=5)), LIMITS),
-    (_record(0, written=START + timedelta(hours=1)), None),
-    (_record(0, written=START + timedelta(hours=1)), "write = ['a']"),
-    (_record(0, written=START + timedelta(hours=1)), LIMITS.replace("98", "980")),
-], ids=["no record", "half a record", "a meter that failed", "an old record", "no limits file", "no line in it", "a wrong line"])
-def test_no_work_starts_when_the_use_or_the_line_is_unknown(tmp_path: Path, body: bytes | None, limits: str | None) -> None:
+    (b"{", LIMITS), (_record(None, written=START), LIMITS), (_record(0, written=START + timedelta(hours=1)), None),
+], ids=["half a record", "a meter that failed", "no limits file"])
+def test_no_work_starts_when_the_use_or_the_line_is_unknown(tmp_path: Path, body: bytes, limits: str | None) -> None:
     assert _said(_line(tmp_path, Store(body), START + timedelta(hours=2), limits)) == {"open": None}
 
 
