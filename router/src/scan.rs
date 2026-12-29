@@ -111,7 +111,7 @@ impl Scan {
         // What is sent is written anew from what was scanned. So nothing is sent that only another reader would see,
         // such as the first of two fields with one name.
         let mut request: Value = match serde_json::from_slice(body) {
-            Err(_) => serde_json::from_str(&without_half_signs(body)?).told("the body")?,
+            Err(_) => repaired(body)?,
             Ok(request) => request,
         };
         let (mut rules, mut marks) = (BTreeSet::new(), Marks::new(&request.to_string()));
@@ -145,7 +145,10 @@ impl Scan {
                     if !has(text) && !name.is_some_and(has) {
                         found.whole.insert(line.clone());
                     }
-                    found.secrets.insert(secret, rule);
+                    // Another text can hold it as it reads without its escapes.
+                    found
+                        .secrets
+                        .extend(readings(secret, ESCAPED).map(|(read, _)| (read, rule.clone())));
                 }
             }
             Ok(None)
@@ -224,7 +227,7 @@ impl TakeOut {
         }
         // A tool's arguments are an object in a text, and have to stay one.
         let object = |text: &str| serde_json::from_str::<Map<String, Value>>(text).is_ok();
-        let is_object = object(text);
+        let is_object = name == Some("arguments") || object(text);
         if !whole && (!is_object || object(&out)) {
             return Ok(Some(out));
         }
@@ -378,21 +381,27 @@ fn escape(text: &str) -> Option<(char, usize)> {
     Some((sign, 2))
 }
 
-/// The body with a sign for "unreadable" where a program cut an emoji in two, because Rust's texts can't hold half of
-/// one. The half's number stays behind it, so that two names stay two.
-fn without_half_signs(body: &[u8]) -> Result<String> {
+/// The request with a sign for "unreadable" where a program cut an emoji in two, because Rust's texts can't hold half of
+/// one.
+fn repaired(body: &[u8]) -> Result<Value> {
     let mut rest = std::str::from_utf8(body).told("the body")?;
     let mut out = String::new();
     while let Some(at) = rest.find('\\') {
         let length = escape(&rest[at..]).map(|(_, length)| length);
         let digits = rest[at..].strip_prefix("\\u").and_then(|rest| rest.get(..4));
         let half = length.is_none() && digits.is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
-        let end = at + length.unwrap_or(if half { 2 } else { 1 });
+        let end = at + length.unwrap_or(if half { 6 } else { 1 });
         out += &rest[..if half { at } else { end }];
         out += if half { "\\ufffd" } else { "" };
         rest = &rest[end..];
     }
-    Ok(out + rest)
+    let mut request = serde_json::from_str(&(out + rest)).told("the body")?;
+    // Two names could have become one, and a field be lost.
+    each_text(&mut request, &mut Vec::new(), &mut |name, text| match name {
+        None if text.contains('\u{fffd}') => Err(Fault::new("a field's name that can't be read")),
+        _ => Ok(None),
+    })?;
+    Ok(request)
 }
 
 /// Such as claude-sonnet-4-6: a family, then only short words and numbers. The rule can take the field's name as well.
@@ -553,6 +562,13 @@ mod tests {
         let (out, _) = sent(&json!({"input": [format!("password={password}"), copies]})).unwrap();
         assert!(!out.to_string().contains("winter42"), "{out}");
         assert!(out["input"][1][0].as_str().unwrap().starts_with("so \"["), "{out}");
+        // Also where only the escaped one sets off a rule.
+        let (escaped, bare) = (
+            r#"{"password":"q7Zp2\u0027Lx9&Vb4N$winter42"}"#,
+            "it is q7Zp2'Lx9&Vb4N$winter42 now",
+        );
+        let (out, _) = sent(&json!({"input": [escaped, bare]})).unwrap();
+        assert!(!out.to_string().contains("winter42"), "{out}");
         // Also where a part of the copy sets off a rule by itself.
         let text = format!("{} and {} end", key(), key().replace('-', r"\u002d"));
         let (out, _) = sent(&json!({"input": text})).unwrap();
@@ -573,8 +589,10 @@ mod tests {
             whole: HashSet::new(),
         };
         let out = TakeOut::new(found, false).unwrap();
-        let new = out.redacted(Some("arguments"), r#"{"a":1,"b":"cd"}"#, &mut Marks::default());
-        assert_eq!(new.unwrap().unwrap(), json!({"redacted": WHOLE}).to_string());
+        for arguments in [r#"{"a":1,"b":"cd"}"#, r#"{"a":1,"b":"cd","c":"\ud800"}"#] {
+            let new = out.redacted(Some("arguments"), arguments, &mut Marks::default());
+            assert_eq!(new.unwrap().unwrap(), json!({"redacted": WHOLE}).to_string());
+        }
     }
 
     #[test]
@@ -585,10 +603,11 @@ mod tests {
 
     #[test]
     fn half_an_emoji_does_not_stop_a_request() {
-        let body = r#"{"input":"a \ud83d b \\ud83d \ud83d\ude00","\ud800":1,"\ud801":2}"#;
+        let body = r#"{"input":"a \ud83d b \\ud83d \ud83d\ude00"}"#;
         let clean = String::from_utf8(SCAN.clean(body.as_bytes()).unwrap().body).unwrap();
-        assert_eq!(clean, r#"{"input":"a �d83d b \\ud83d 😀","�d800":1,"�d801":2}"#);
+        assert_eq!(clean, r#"{"input":"a � b \\ud83d 😀"}"#);
         assert!(SCAN.clean(br#"{"input":"a\uZZZZb"}"#).is_err());
+        assert!(SCAN.clean(br#"{"\ud800":1,"\ufffd":2}"#).is_err());
     }
 
     #[test]
