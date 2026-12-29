@@ -27,6 +27,10 @@ pub trait Visit {
     }
     /// A text, a number or the name of a field (then `name` is none), and what has to go from it.
     fn text(&mut self, name: Option<&str>, text: &str) -> Result<Vec<Cut>>;
+    /// Whether a text goes as a whole as soon as anything in it has to go.
+    fn whole(&self) -> bool {
+        false
+    }
     /// What stands in the place of this many bytes.
     fn mark(&mut self, _rule: &str, _bytes: usize) -> String {
         String::new()
@@ -146,7 +150,11 @@ fn text(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old:
     path.push("a text".into());
     let within = inside(visit, path, name, old)?;
     let now = within.as_deref().unwrap_or(old);
-    let cuts = cuts(visit, path, name, now, 0)?;
+    let cuts = if within.is_some() && visit.whole() {
+        vec![(0, now.len(), ALL_OF_IT.into())]
+    } else {
+        cuts(visit, path, name, now, 0)?
+    };
     path.pop();
     Ok(cut(visit, now, cuts).or(within))
 }

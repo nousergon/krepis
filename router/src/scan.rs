@@ -305,6 +305,10 @@ impl Visit for TakeOut {
         Ok(found)
     }
 
+    fn whole(&self) -> bool {
+        self.whole
+    }
+
     fn mark(&mut self, rule: &str, bytes: usize) -> String {
         self.marks.put(if rule == ALL_OF_IT {
             WHOLE.into()
