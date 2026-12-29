@@ -47,7 +47,7 @@ impl Marks {
     fn new(request: &str) -> Self {
         let mut came = HashSet::new();
         // One more, because the request itself is JSON.
-        for read in readings(request.into(), ESCAPED + 1) {
+        for (read, _) in readings(request.into(), ESCAPED + 1) {
             let marks = read.split(MARK).skip(1).filter_map(|rest| rest.split_once(']'));
             came.extend(marks.map(|(inside, _)| format!("{MARK}{inside}]")));
         }
@@ -93,7 +93,7 @@ type Line = String;
 struct Found {
     /// Each secret, and its rule.
     secrets: BTreeMap<String, String>,
-    /// Those that have to go as a whole, because the secret in it can't be found there as it is written.
+    /// Those that have to go as a whole, because the secret is part name and part value.
     whole: HashSet<Line>,
 }
 
@@ -136,13 +136,13 @@ impl Scan {
             if !seen.insert(hashers.each_ref().map(|by| by.hash_one(&line))) {
                 return Ok(None);
             }
-            for read in readings(line.clone(), ESCAPED) {
+            for (read, _) in readings(line.clone(), ESCAPED) {
                 for (secret, rule) in self.secrets(&read)? {
                     if marks.have(&secret) {
                         continue;
                     }
-                    let in_name = name.is_some_and(|name| name.contains(&secret));
-                    if !in_name && !as_written(&secret).iter().any(|secret| text.contains(secret)) {
+                    let has = |text: &str| readings(text.into(), ESCAPED).any(|(read, _)| read.contains(&secret));
+                    if !has(text) && !name.is_some_and(has) {
                         found.whole.insert(line.clone());
                     }
                     found.secrets.insert(secret, rule);
@@ -183,7 +183,7 @@ fn line(name: Option<&str>, text: &str) -> Line {
 }
 
 struct TakeOut {
-    /// Each as it can be written, all looked for at once.
+    /// All looked for at once.
     secrets: NFA,
     rules: Vec<String>,
     whole: HashSet<Line>,
@@ -193,9 +193,7 @@ struct TakeOut {
 
 impl TakeOut {
     fn new(found: Found, all_whole: bool) -> Result<Self> {
-        let each = found.secrets.iter();
-        let forms = each.flat_map(|(secret, rule)| as_written(secret).map(|form| (form, rule.clone())));
-        let (secrets, rules): (Vec<_>, _) = forms.unzip();
+        let (secrets, rules): (Vec<_>, _) = found.secrets.into_iter().unzip();
         Ok(Self {
             secrets: NFA::new(secrets).told("the secrets")?,
             rules,
@@ -220,11 +218,7 @@ impl TakeOut {
             last = to;
         }
         out += &text[last..];
-        let mut whole = self.whole.contains(&line(name, text)) || self.all_whole && last > 0;
-        // One that is written with other escapes than ours can't be cut out.
-        for read in readings(out.clone(), ESCAPED).skip(1) {
-            whole |= !self.places(&read)?.is_empty();
-        }
+        let whole = self.whole.contains(&line(name, text)) || self.all_whole && last > 0;
         if last == 0 && !whole {
             return Ok(None);
         }
@@ -242,36 +236,32 @@ impl TakeOut {
         }))
     }
 
-    /// Where the secrets are, in order and none in another. Two that overlap are one.
+    /// Where the secrets are, however they are escaped, in order. Two that overlap are one.
     fn places(&self, text: &str) -> Result<Vec<(usize, usize, usize)>> {
-        let mut state = self.secrets.start_state(Anchored::No).told("the secrets")?;
-        let mut out: Vec<(usize, usize, usize)> = Vec::new();
-        for (at, byte) in text.bytes().enumerate() {
-            state = self.secrets.next_state(Anchored::No, state, byte);
-            if !self.secrets.is_match(state) {
-                continue;
+        let mut all = Vec::new();
+        for (read, from) in readings(text.into(), ESCAPED) {
+            let at = |place: usize| from.as_ref().map_or(place, |from| from[place]);
+            let mut state = self.secrets.start_state(Anchored::No).told("the secrets")?;
+            for (last, byte) in read.bytes().enumerate() {
+                state = self.secrets.next_state(Anchored::No, state, byte);
+                if self.secrets.is_match(state) {
+                    // Of those that end here, the first is the longest, and the others are in it.
+                    let secret = self.secrets.match_pattern(state, 0);
+                    let end = last + 1;
+                    all.push((at(end - self.secrets.pattern_len(secret)), at(end), secret.as_usize()));
+                }
             }
-            // Of those that end here, the first is the longest, and the others are in it.
-            let secret = self.secrets.match_pattern(state, 0);
-            let end = at + 1;
-            let mut one = (end - self.secrets.pattern_len(secret), end, secret.as_usize());
-            while let Some(last) = out.pop_if(|last| one.0 < last.1) {
-                one = (one.0.min(last.0), end, last.2);
-            }
-            out.push(one);
         }
-        Ok(out)
+        all.sort_unstable();
+        all.dedup_by(|next, one| {
+            let overlap = next.0 < one.1;
+            if overlap {
+                one.1 = one.1.max(next.1);
+            }
+            overlap
+        });
+        Ok(all)
     }
-}
-
-/// A secret as it stands in a text, in JSON in a text, and in JSON in that.
-fn as_written(secret: &str) -> [String; ESCAPED] {
-    let escaped = |text: &str| {
-        let quoted = Value::from(text).to_string();
-        quoted[1..quoted.len() - 1].to_owned()
-    };
-    let once = escaped(secret);
-    [secret.into(), escaped(&once), once]
 }
 
 /// Goes to each text, name and number of a request, and puts what `to` returns in its place. A value comes with the name
@@ -336,27 +326,33 @@ fn must_stay(path: &[String]) -> bool {
     )
 }
 
+/// Where each byte of a reading stands in the text as it is written, and where that ends. None if it is that text.
+type From = Option<Vec<usize>>;
+
 /// The text as it is written, and as it reads without its escapes, up to so many deep.
-fn readings(text: String, deep: usize) -> impl Iterator<Item = String> {
-    std::iter::successors(Some(text), |text| unescaped(text)).take(deep + 1)
+fn readings(text: String, deep: usize) -> impl Iterator<Item = (String, From)> {
+    std::iter::successors(Some((text, None)), |(text, from)| unescaped(text, from)).take(deep + 1)
 }
 
 /// The text as it reads without its escapes, or none if it has none.
-fn unescaped(text: &str) -> Option<String> {
-    let mut rest = text;
-    let mut out = String::new();
-    while let Some(at) = rest.find('\\') {
-        out += &rest[..at];
-        let (sign, length) = escape(&rest[at..]).unwrap_or(('\\', 1));
+fn unescaped(text: &str, from: &From) -> Option<(String, From)> {
+    text.contains('\\').then_some(())?;
+    let (mut out, mut places, mut at) = (String::new(), Vec::new(), 0);
+    let place = |at: usize| from.as_ref().map_or(at, |from| from[at]);
+    while let Some(next) = text[at..].chars().next() {
+        let (sign, length) = escape(&text[at..]).unwrap_or((next, next.len_utf8()));
         out.push(sign);
-        rest = &rest[at + length..];
+        // A sign of several bytes begins and ends as one.
+        places.resize(out.len(), place(at));
+        at += length;
     }
-    out += rest;
-    (out != text).then_some(out)
+    places.push(place(at));
+    (out != text).then_some((out, Some(places)))
 }
 
 /// The sign that JSON's escape at the start of this text stands for, and the escape's length.
 fn escape(text: &str) -> Option<(char, usize)> {
+    text.starts_with('\\').then_some(())?;
     let sign = match text.as_bytes().get(1)? {
         b'u' => {
             let unit = |at: usize| {
@@ -382,7 +378,8 @@ fn escape(text: &str) -> Option<(char, usize)> {
     Some((sign, 2))
 }
 
-/// The body with a sign for "unreadable" where a program cut an emoji in two. Rust's texts can't hold half of one.
+/// The body with a sign for "unreadable" where a program cut an emoji in two, because Rust's texts can't hold half of
+/// one. The half's number stays behind it, so that two names stay two.
 fn without_half_signs(body: &[u8]) -> Result<String> {
     let mut rest = std::str::from_utf8(body).told("the body")?;
     let mut out = String::new();
@@ -390,7 +387,7 @@ fn without_half_signs(body: &[u8]) -> Result<String> {
         let length = escape(&rest[at..]).map(|(_, length)| length);
         let digits = rest[at..].strip_prefix("\\u").and_then(|rest| rest.get(..4));
         let half = length.is_none() && digits.is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
-        let end = at + length.unwrap_or(if half { 6 } else { 1 });
+        let end = at + length.unwrap_or(if half { 2 } else { 1 });
         out += &rest[..if half { at } else { end }];
         out += if half { "\\ufffd" } else { "" };
         rest = &rest[end..];
@@ -555,6 +552,14 @@ mod tests {
             [r"q7Zp2/Lx9\u0026Vb4N$winter42", r"q7Zp2\/Lx9&Vb4N$winter42"].map(|copy| format!("so \"{copy}\""));
         let (out, _) = sent(&json!({"input": [format!("password={password}"), copies]})).unwrap();
         assert!(!out.to_string().contains("winter42"), "{out}");
+        assert!(out["input"][1][0].as_str().unwrap().starts_with("so \"["), "{out}");
+        // Also where a part of the copy sets off a rule by itself.
+        let text = format!("{} and {} end", key(), key().replace('-', r"\u002d"));
+        let (out, _) = sent(&json!({"input": text})).unwrap();
+        assert!(
+            !out.to_string().contains("planted") && out.to_string().contains("] end"),
+            "{out}"
+        );
         // Also one that is a part of what we put in the place of another.
         let (out, _) = sent(&json!({"input": "password=proxy-redacted now"})).unwrap();
         assert!(out["input"].as_str().unwrap().starts_with("password=[proxy-redacted:"));
@@ -580,9 +585,9 @@ mod tests {
 
     #[test]
     fn half_an_emoji_does_not_stop_a_request() {
-        let body = r#"{"input":"a \ud83d b \\ud83d \ud83d\ude00"}"#;
+        let body = r#"{"input":"a \ud83d b \\ud83d \ud83d\ude00","\ud800":1,"\ud801":2}"#;
         let clean = String::from_utf8(SCAN.clean(body.as_bytes()).unwrap().body).unwrap();
-        assert_eq!(clean, r#"{"input":"a � b \\ud83d 😀"}"#);
+        assert_eq!(clean, r#"{"input":"a �d83d b \\ud83d 😀","�d800":1,"�d801":2}"#);
         assert!(SCAN.clean(br#"{"input":"a\uZZZZb"}"#).is_err());
     }
 
