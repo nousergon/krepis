@@ -25,7 +25,7 @@ jobs:
         env:
           BASE: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
         run: |
-          if ! git diff --quiet "$BASE...HEAD" -- router src/krepis/dlp_config/gitleaks-custom.toml .github/workflows/router.yml; then
+          if ! git diff --quiet "$BASE...HEAD" -- router src/krepis/dlp_config .github/workflows/router.yml; then
             echo "yes=yes" >> "$GITHUB_OUTPUT"
           fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3

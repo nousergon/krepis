@@ -97,7 +97,11 @@ enum Target {
 /// An allowlist that depends on a file's path never applies to a request, and is left out.
 fn translated(text: &str) -> Result<String> {
     let mut rules = Vec::new();
-    for rule in toml::from_str::<File>(text).told("not gitleaks' form")?.rules {
+    let file = toml::from_str::<File>(text).told("not gitleaks' form")?;
+    if file.rules.is_empty() {
+        return Err(Fault::new("a file without a rule"));
+    }
+    for rule in file.rules {
         let Some(regex) = rule.regex else {
             rule.path.told("a rule looks at nothing")?;
             continue; // it looks only at a file's name

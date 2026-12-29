@@ -6,23 +6,37 @@ use crate::fault::{Fault, Result, Told};
 use aho_corasick::{Anchored, automaton::Automaton, nfa::contiguous::NFA};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{Scanner, ScannerConfig};
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 const MARK: &str = "[proxy-redacted:";
 const WHOLE: &str = "[proxy-redacted: secret-content]";
-/// After this many scans that found something, a text with a secret goes as a whole.
-const ROUNDS: usize = 3;
+/// The scan of a request reads every value with its field's name, which can make it much longer than the request.
+const LONGEST_SCAN: usize = 32 << 20;
 /// A tool's output can hold JSON that holds JSON.
 const ESCAPED: usize = 3;
 /// Each value is scanned behind the name of its field, so a longer name would cost too much time.
 const LONGEST_NAME: usize = 1000;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
+
+/// What both routers follow.
+#[derive(Deserialize)]
+struct Redaction {
+    /// After this many scans that found something, a text with a secret goes as a whole.
+    attempts: usize,
+    unchanged: HashSet<String>,
+}
+
+#[allow(clippy::expect_used)] // it is a part of the program, and each test reads it
+static REDACTION: LazyLock<Redaction> = LazyLock::new(|| {
+    toml::from_str(include_str!("../../src/krepis/dlp_config/redaction.toml")).expect("redaction.toml")
+});
 
 pub struct Scan(Scanner);
 
@@ -131,23 +145,27 @@ impl Scan {
             return Err(Fault::new("a field that is there twice or can't be read"));
         }
         let (mut rules, mut marks) = (BTreeSet::new(), Marks::new(&request.to_string()));
-        for round in 0..2 * ROUNDS {
+        for round in 0..2 * REDACTION.attempts {
             let found = self.look(&mut request, &marks)?;
             if found.secrets.is_empty() && found.whole.is_empty() {
                 let body = serde_json::to_vec(&request).told("the body")?;
                 return Ok(Clean { body, rules });
             }
             rules.extend(found.secrets.values().cloned());
-            TakeOut::new(found, round >= ROUNDS)?.from(&mut request, &mut marks)?;
+            TakeOut::new(found, round >= REDACTION.attempts)?.from(&mut request, &mut marks)?;
         }
         Err(Fault::new("a text that never scans clean"))
     }
 
     fn look(&self, request: &mut Value, marks: &Marks) -> Result<Found> {
-        let (mut texts, mut values) = (Vec::new(), Vec::new());
+        let (mut texts, mut values, mut length) = (Vec::new(), Vec::new(), 0);
         each_text(request, &mut Vec::new(), &mut |name, text| {
             if name.is_none() && text.len() > LONGEST_NAME {
                 return Err(Fault::new("a field's name that is too long"));
+            }
+            length += name.map_or(0, str::len) + text.len();
+            if length > LONGEST_SCAN {
+                return Err(Fault::new("a request that is too long to scan"));
             }
             let to = if name.is_none() { &mut texts } else { &mut values };
             to.push((name.map(str::to_owned), text.to_owned()));
@@ -247,31 +265,37 @@ impl TakeOut {
 
     /// The text without the secrets, or none if it has none.
     fn redacted(&self, name: Option<&str>, text: &str, marks: &mut Marks) -> Result<Option<String>> {
-        let (mut out, mut last) = (String::new(), 0);
-        for (from, to, secret) in self.places(text)? {
-            let mark = format!("{MARK}{}:{}chars]", self.rules[secret], to - from);
-            out += &text[last..from];
-            out += &marks.of(&text[from..to], &mark);
-            last = to;
-        }
-        out += &text[last..];
-        let whole = self.whole.contains(&line(name, text)) || self.all_whole && last > 0;
-        if last == 0 && !whole {
+        let places = self.places(text)?;
+        let one = |(from, to, secret): (usize, usize, usize)| Cut {
+            at: from..to,
+            mark: format!("{MARK}{}:{}chars]", self.rules[secret], to - from),
+            bare: false,
+        };
+        let everything = || {
+            vec![Cut {
+                at: 0..text.len(),
+                mark: WHOLE.into(),
+                bare: false,
+            }]
+        };
+        let cuts = if self.whole.contains(&line(name, text)) || self.all_whole && !places.is_empty() {
+            everything()
+        } else if places.is_empty() {
             return Ok(None);
-        }
-        // An object in a text, as a tool's arguments are, has to stay one, also if serde_json can't read it.
-        let object = |text: &str| serde_json::from_str::<Map<String, Value>>(text).is_ok();
-        let inside = text.trim().strip_prefix('{').and_then(|text| text.strip_suffix('}'));
-        let is_object = inside.is_some_and(|inside| inside.trim_start().starts_with('"'));
-        // A finding can go on behind the value that it began in.
-        if !whole && (!is_object || object(&out) && quotes(&out) == quotes(text)) {
-            return Ok(Some(out));
-        }
-        let mark = marks.of(text, WHOLE);
-        Ok(Some(if is_object {
-            json!({"redacted": mark}).to_string()
         } else {
-            mark
+            places.into_iter().map(one).collect()
+        };
+        // An object in a text, as a tool's arguments are, has to stay one, with all its fields.
+        Ok(Some(match parts(text) {
+            None => without(text, cuts, marks),
+            Some(parts) => {
+                let out = without(text, inside(cuts, &parts), marks);
+                // Not if a rule began in the middle of an escape.
+                match self::parts(&out) {
+                    None => without(text, inside(everything(), &parts), marks),
+                    Some(_) => out,
+                }
+            }
         }))
     }
 
@@ -306,6 +330,106 @@ impl TakeOut {
         });
         Ok(all)
     }
+}
+
+/// A part of a text that goes, and what comes in its place.
+#[derive(Clone)]
+struct Cut {
+    at: Range<usize>,
+    mark: String,
+    /// Whether it is a number, which has no quotes for a mark to stand in.
+    bare: bool,
+}
+
+fn without(text: &str, cuts: Vec<Cut>, marks: &mut Marks) -> String {
+    let (mut out, mut last) = (String::new(), 0);
+    for Cut { at, mark, bare } in cuts {
+        let quote = if bare { "\"" } else { "" };
+        let mark = marks.of(&text[at.clone()], &mark);
+        out += &format!("{}{quote}{mark}{quote}", &text[last..at.start]);
+        last = at.end;
+    }
+    out + &text[last..]
+}
+
+/// What a JSON object consists of, besides signs and words such as `true`.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Name,
+    Text,
+    Number,
+}
+
+/// Where the parts of a JSON object in a text are, without their quotes. None if the text is something else.
+fn parts(text: &str) -> Option<Vec<(Range<usize>, Part)>> {
+    text.trim_start().starts_with('{').then_some(())?;
+    let (bytes, mut at, mut out) = (text.as_bytes(), 0, Vec::new());
+    while let Some(byte) = bytes.get(at) {
+        let start = at;
+        match byte {
+            b'"' => {
+                at += 1;
+                while *bytes.get(at)? != b'"' {
+                    at += match (bytes[at], bytes.get(at + 1)) {
+                        (b'\\', Some(b'u')) => {
+                            let digits = text.get(at + 2..at + 6)?;
+                            digits.bytes().all(|b| b.is_ascii_hexdigit()).then_some(6)?
+                        }
+                        (b'\\', Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't')) => 2,
+                        (b'\\', _) => return None,
+                        _ => 1,
+                    };
+                }
+                at += 1;
+                let is_name = text[at..].trim_start().starts_with(':');
+                out.push((start + 1..at - 1, if is_name { Part::Name } else { Part::Text }));
+            }
+            b'-' | b'0'..=b'9' => {
+                let more = bytes[at..]
+                    .iter()
+                    .take_while(|b| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'));
+                at += more.count();
+                out.push((start..at, Part::Number));
+            }
+            b'{' | b'}' | b'[' | b']' | b':' | b',' | b' ' | b'\n' | b'\r' | b'\t' => at += 1,
+            _ => {
+                at += ["true", "false", "null"]
+                    .iter()
+                    .find(|word| text[at..].starts_with(**word))?
+                    .len()
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The same cuts, so that the object keeps its form: one that goes over several parts takes from each value what is in
+/// it, and leaves their names, which are scanned by themselves.
+fn inside(cuts: Vec<Cut>, parts: &[(Range<usize>, Part)]) -> Vec<Cut> {
+    let mut out = Vec::new();
+    for cut in cuts {
+        let first = parts.partition_point(|(at, _)| at.end <= cut.at.start);
+        let touched = || parts[first..].iter().take_while(|(at, _)| at.start < cut.at.end);
+        let within = |(at, part): &(Range<usize>, Part)| {
+            *part != Part::Number && at.start <= cut.at.start && cut.at.end <= at.end
+        };
+        if touched().any(within) {
+            out.push(cut);
+            continue;
+        }
+        out.extend(touched().filter(|(_, part)| *part != Part::Name).map(|(at, part)| {
+            let bare = *part == Part::Number;
+            let both = at.start.max(cut.at.start)..at.end.min(cut.at.end);
+            Cut {
+                at: if bare { at.clone() } else { both },
+                bare,
+                ..cut.clone()
+            }
+        }));
+    }
+    // Two can touch the same number.
+    out.dedup_by(|next, one| next.at == one.at);
+    out
 }
 
 /// How many quotes a JSON text has around its names and values.
@@ -356,29 +480,12 @@ fn each_text(
     Ok(())
 }
 
-/// Whether the provider refuses the request once this field changed: an identifier that another message refers
-/// to, or reasoning that the provider signed or encrypted. A tool's arguments with the same names sit deeper.
-/// An element of a list has no name.
+/// Whether the provider refuses the request once this field changed. An element of a list has no name.
 fn must_stay(path: &[String]) -> bool {
-    matches!(
-        path.iter().map(String::as_str).collect::<Vec<_>>()[..],
-        ["previous_response_id" | "conversation"]
-            | ["conversation", "id"]
-            | [
-                "input",
-                "",
-                "id" | "call_id" | "item_id" | "approval_request_id" | "encrypted_content"
-            ]
-            | ["messages", "", "tool_call_id"]
-            | ["messages" | "input", "", "tool_calls", "", "id"]
-            | [
-                "messages" | "input",
-                "",
-                "content" | "thinking_blocks",
-                "",
-                "id" | "tool_use_id" | "signature" | "data"
-            ]
-    )
+    let name = |step: &String| if step.is_empty() { "*".into() } else { step.clone() };
+    REDACTION
+        .unchanged
+        .contains(&path.iter().map(name).collect::<Vec<_>>().join("/"))
 }
 
 /// Where each byte of a reading stands in the text as it is written, and where that ends. None if it is that text.
@@ -461,7 +568,7 @@ fn is_model_name(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::LazyLock;
+    use serde_json::json;
 
     // Compiled once. In parts, so that the repository's own secret scan sees no key here.
     static SCAN: LazyLock<Scan> =
@@ -673,34 +780,43 @@ mod tests {
 
     #[test]
     fn a_tools_arguments_stay_an_object() {
-        let secrets = [(r#"1,"b":"cd""#.to_owned(), "r".to_owned())];
+        let secrets = [r#"1,"b":"cd""#, "nine"].map(|secret| (secret.to_owned(), "r".to_owned()));
         let found = Found {
             secrets: secrets.into(),
             whole: HashSet::new(),
         };
-        let out = TakeOut::new(found, false).unwrap();
+        let mut out = TakeOut::new(found, false).unwrap();
         let arguments = concat!(
             r#"{"config":"Ib"#,
             r#"Password=hunter2","dry_run":true,"note":"safe mode","emoji":"\ud800"}"#
         );
         let (lost, _) = sent(&json!({"input": [{"content": arguments}]})).unwrap();
-        assert_eq!(lost["input"][0]["content"], json!({"redacted": WHOLE}).to_string());
+        let mark = "[proxy-redacted:custom.nousergon-ibkr-config-credential-line:47chars";
+        let kept = format!(r#"{{"config":"{mark}]","dry_run":true,"note":"{mark} 2] mode","emoji":"\ud800"}}"#);
+        assert_eq!(lost["input"][0]["content"], kept);
         let (list, _) = sent(&json!({"arguments": [format!("say {}", key())]})).unwrap();
         assert!(list["arguments"][0].as_str().unwrap().starts_with("say ["), "{list}");
-        for arguments in [r#"{"a":1,"b":"cd"}"#, r#"{"a":1,"b":"cd","c":"\ud800"}"#] {
-            let new = out.redacted(Some("arguments"), arguments, &mut Marks::default());
-            assert_eq!(new.unwrap().unwrap(), json!({"redacted": WHOLE}).to_string());
-        }
+        let new = |out: &TakeOut, text: &str| out.redacted(None, text, &mut Marks::default()).unwrap().unwrap();
+        let mark = "[proxy-redacted:r:10chars";
+        let kept = format!(r#"{{"a":"{mark}]","b":"{mark} 2]","c":null}}"#);
+        assert_eq!(new(&out, r#"{"a":-1,"b":"cd","c":null}"#), kept);
+        // As a whole it keeps its names, also after a rule that began in the middle of an escape.
+        let whole = format!(r#"{{"a":"{WHOLE}","c":["{} 2]"]}}"#, WHOLE.trim_end_matches(']'));
+        assert_eq!(new(&out, r#"{"a":"\nine","c":[3]}"#), whole);
+        out.all_whole = true;
+        assert_eq!(new(&out, r#"{"a":"1,\"b\":\"cd\"","c":[3]}"#), whole);
     }
 
     #[test]
-    fn a_field_that_would_be_lost_refuses_the_request() {
+    fn a_field_that_would_be_lost_or_a_scan_without_end_refuses_the_request() {
         for body in [
             format!(r#"{{"input": "{}", "input": "x"}}"#, key()),
             r#"{"\ud800": 1, "\ufffd": 2}"#.into(),
             // What serde_json takes for a number.
             r#"{"input": {"$serde_json::private::Number": "123"}}"#.into(),
             r#"{"input": {"\u0024serde_json::private::Number": "123"}}"#.into(),
+            // Each number is scanned with its field's name, which makes 40 MB of this.
+            json!({("a".repeat(LONGEST_NAME)): ([0].repeat(40_000))}).to_string(),
         ] {
             assert!(SCAN.clean(body.as_bytes()).is_err(), "{body}");
         }
