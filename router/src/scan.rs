@@ -78,6 +78,7 @@ impl Marks {
 
     /// Whether this is a part of one that was put here. It can set off a rule again, but holds nothing of the request.
     fn have(&self, secret: &str) -> bool {
+        let secret = secret.trim_end_matches('\\');
         let number = |end: &str| end.trim_end_matches(']').bytes().all(|b| b.is_ascii_digit());
         let part = secret.rsplit_once(' ').filter(|(_, end)| number(end));
         let part = part.map_or(secret, |(part, _)| part);
@@ -145,10 +146,14 @@ impl Scan {
                     if !has(text) && !name.is_some_and(has) {
                         found.whole.insert(line.clone());
                     }
-                    // Another text can hold it as it reads without its escapes.
-                    found
-                        .secrets
-                        .extend(readings(secret, ESCAPED).map(|(read, _)| (read, rule.clone())));
+                    // Another text can hold it as it reads without its escapes. And its last backslash can belong to
+                    // the quote behind it: `places` sees which.
+                    for (read, _) in readings(secret, ESCAPED) {
+                        if let Some(shorter) = read.strip_suffix('\\').filter(|shorter| !shorter.is_empty()) {
+                            found.secrets.insert(shorter.into(), rule.clone());
+                        }
+                        found.secrets.insert(read, rule.clone());
+                    }
                 }
             }
             Ok(None)
@@ -162,14 +167,11 @@ impl Scan {
         let findings = findings.map_err(|_| Fault::new("the scan failed"))?;
         let visible = findings.into_iter().filter(|finding| finding.rule().visible());
         Ok(visible
-            // Behind a secret in JSON in a text, a backslash belongs to the quote that ends it.
-            .map(|finding| {
-                (
-                    finding.secret.trim_end_matches('\\').to_owned(),
-                    finding.rule_id.clone(),
-                )
+            .map(|finding| (finding.secret.to_owned(), finding.rule_id.clone()))
+            .filter(|(secret, rule)| {
+                let secret = secret.trim_end_matches('\\');
+                !secret.is_empty() && !(rule == GUESS && is_model_name(secret))
             })
-            .filter(|(secret, rule)| !secret.is_empty() && !(rule == GUESS && is_model_name(secret)))
             .collect())
     }
 }
@@ -227,8 +229,9 @@ impl TakeOut {
         }
         // A tool's arguments are an object in a text, and have to stay one.
         let object = |text: &str| serde_json::from_str::<Map<String, Value>>(text).is_ok();
-        let is_object = name == Some("arguments") || object(text);
-        if !whole && (!is_object || object(&out)) {
+        let is_object = object(text) || name == Some("arguments") && text.trim_start().starts_with('{');
+        // A finding can go on behind the value that it began in.
+        if !whole && (!is_object || object(&out) && quotes(&out) == quotes(text)) {
             return Ok(Some(out));
         }
         let mark = marks.of(text, WHOLE);
@@ -248,9 +251,14 @@ impl TakeOut {
             for (last, byte) in read.bytes().enumerate() {
                 state = self.secrets.next_state(Anchored::No, state, byte);
                 if self.secrets.is_match(state) {
+                    let end = last + 1;
+                    let before = &read[..end];
+                    let backslashes = end - before.trim_end_matches('\\').len();
+                    if backslashes % 2 == 1 && read[end..].starts_with('"') {
+                        continue;
+                    }
                     // Of those that end here, the first is the longest, and the others are in it.
                     let secret = self.secrets.match_pattern(state, 0);
-                    let end = last + 1;
                     all.push((at(end - self.secrets.pattern_len(secret)), at(end), secret.as_usize()));
                 }
             }
@@ -265,6 +273,17 @@ impl TakeOut {
         });
         Ok(all)
     }
+}
+
+/// How many quotes a JSON text has around its names and values.
+fn quotes(text: &str) -> usize {
+    let mut escaped = false;
+    let around = text.bytes().filter(|byte| {
+        let quote = *byte == b'"' && !escaped;
+        escaped = *byte == b'\\' && !escaped;
+        quote
+    });
+    around.count()
 }
 
 /// Goes to each text, name and number of a request, and puts what `to` returns in its place. A value comes with the name
@@ -569,6 +588,22 @@ mod tests {
         );
         let (out, _) = sent(&json!({"input": [escaped, bare]})).unwrap();
         assert!(!out.to_string().contains("winter42"), "{out}");
+        // Also its last sign, unless that belongs to the quote behind it.
+        let ends = r"q7Zp2Lx9Vb4N$winter42\";
+        let quoted = json!({"password": ends}).to_string();
+        let in_text = json!({"command": "export \"password=q7Zp2Lx9Vb4N$winter42\" now"}).to_string();
+        let (out, _) = sent(&json!({"input": [format!("password={ends}"), ends, quoted, in_text]})).unwrap();
+        let texts: Vec<_> = out["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|text| text.as_str().unwrap())
+            .collect();
+        assert!(
+            texts[0].ends_with(']') && texts[1].ends_with(']') && texts[2].ends_with("]\"}"),
+            "{out}"
+        );
+        assert!(texts[3].ends_with("]\\\" now\"}"), "{out}");
         // Also where a part of the copy sets off a rule by itself.
         let text = format!("{} and {} end", key(), key().replace('-', r"\u002d"));
         let (out, _) = sent(&json!({"input": text})).unwrap();
@@ -589,6 +624,11 @@ mod tests {
             whole: HashSet::new(),
         };
         let out = TakeOut::new(found, false).unwrap();
+        let arguments = r#"{"config":"IbPassword=hunter2","dry_run":true,"note":"safe mode"}"#;
+        let (lost, _) = sent(&json!({"input": [{"arguments": arguments}]})).unwrap();
+        assert_eq!(lost["input"][0]["arguments"], json!({"redacted": WHOLE}).to_string());
+        let (list, _) = sent(&json!({"arguments": [format!("say {}", key())]})).unwrap();
+        assert!(list["arguments"][0].as_str().unwrap().starts_with("say ["), "{list}");
         for arguments in [r#"{"a":1,"b":"cd"}"#, r#"{"a":1,"b":"cd","c":"\ud800"}"#] {
             let new = out.redacted(Some("arguments"), arguments, &mut Marks::default());
             assert_eq!(new.unwrap().unwrap(), json!({"redacted": WHOLE}).to_string());
