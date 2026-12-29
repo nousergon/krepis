@@ -6,9 +6,13 @@ use crate::fault::{Fault, Result, Told};
 use aho_corasick::{Anchored, automaton::Automaton, nfa::contiguous::NFA};
 use kingfisher_rules::RulesDatabase;
 use kingfisher_scanner::{Scanner, ScannerConfig};
-use serde::Deserialize;
+use serde::{
+    Deserialize,
+    de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::{Arc, LazyLock},
@@ -20,8 +24,8 @@ const LONGEST_SCAN: usize = 32 << 20;
 const ESCAPED: usize = 3;
 /// Each value is scanned behind the name of its field, so a longer name would cost too much time.
 const LONGEST_NAME: usize = 1000;
-/// Shorter than a line of a key.
-const SHORT: usize = 32;
+/// What the memory of a value takes beside its text, as if its text were so much longer.
+const EACH: usize = 20;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
 
@@ -172,9 +176,9 @@ impl Scan {
     }
 
     fn look(&self, request: &mut Value, marks: &Marks) -> Result<Found> {
-        // The values that are texts stand together behind the names and numbers, and a short one that repeats, such as a
-        // block's type, is there once. So what a rule sees as one isn't torn apart.
-        let (mut texts, mut values, mut short, mut length) = (Vec::new(), Vec::new(), HashSet::new(), 0);
+        // The values that are texts stand together behind the names and numbers, and a plain word that repeats, such as a
+        // block's type, is there once. Any other can be a part of a key each time, such as the line it begins with. So what a rule sees as one isn't torn apart.
+        let (mut texts, mut values, mut words, mut length) = (Vec::new(), Vec::new(), HashSet::new(), 0);
         each_text(request, &mut Vec::new(), &mut |name, text, is_number| {
             if name.is_none() && text.len() > LONGEST_NAME {
                 return Err(Fault::new("a field's name that is too long"));
@@ -185,7 +189,8 @@ impl Scan {
                 return Err(Fault::new("a request that is too long to scan"));
             }
             let one = (name.map(str::to_owned), text.to_owned());
-            if text.len() > SHORT || short.insert(one.clone()) {
+            let word = text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+            if !word || words.insert(one.clone()) {
                 let to = if name.is_none() || is_number {
                     &mut texts
                 } else {
@@ -252,6 +257,87 @@ impl Scan {
                 !secret.is_empty() && !(rule == GUESS && is_model_name(secret))
             })
             .collect()
+    }
+}
+
+/// How much a scan of the request takes, in bytes of the text to scan. It reads the request without keeping it.
+pub fn weight(body: &[u8]) -> Result<usize> {
+    let body = std::str::from_utf8(body).told("the body")?;
+    let of = |body: &str| {
+        let mut sum = 0;
+        let mut from = serde_json::Deserializer::from_str(body);
+        Weigh { name: 0, sum: &mut sum }.deserialize(&mut from).map(|()| sum)
+    };
+    of(body).or_else(|_| of(&without_half_signs(body))).told("the body")
+}
+
+struct Weigh<'a> {
+    /// How long the name is that stands before each value.
+    name: usize,
+    sum: &'a mut usize,
+}
+
+impl Weigh<'_> {
+    fn add<E>(self, text: usize) -> std::result::Result<(), E> {
+        *self.sum += self.name + text + EACH;
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Weigh<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> std::result::Result<(), D::Error> {
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Weigh<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_unit<E: Error>(self) -> std::result::Result<(), E> {
+        self.add(0)
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> std::result::Result<(), E> {
+        self.add(0)
+    }
+
+    fn visit_u64<E: Error>(self, _: u64) -> std::result::Result<(), E> {
+        self.add(0)
+    }
+
+    fn visit_i64<E: Error>(self, _: i64) -> std::result::Result<(), E> {
+        self.add(0)
+    }
+
+    fn visit_str<E: Error>(self, text: &str) -> std::result::Result<(), E> {
+        self.add(text.len())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> std::result::Result<(), A::Error> {
+        *self.sum += EACH;
+        let Self { name, sum } = self;
+        while list.next_element_seed(Weigh { name, sum: &mut *sum })?.is_some() {}
+        Ok(())
+    }
+
+    /// A number that isn't a plain integer comes as an object too, with one field.
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> std::result::Result<(), A::Error> {
+        *self.sum += EACH;
+        while let Some(name) = fields.next_key::<Cow<str>>()? {
+            let name = name.len();
+            *self.sum += name + EACH;
+            fields.next_value_seed(Weigh {
+                name,
+                sum: &mut *self.sum,
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -771,16 +857,15 @@ pub mod tests {
             "{out}"
         );
         assert!(texts[3].ends_with("]\\\" now\"}"), "{out}");
-        // Also one that goes on from one value into the next.
+        // Also one that goes on from one value into the next, and a second that begins and ends as it does.
         let block = |part: &str| format!("-----{part} RSA PRIVATE KEY-----");
-        let lines = [block("BEGIN"), random(1), random(2), block("END")];
-        let (out, _) = sent(&json!({"input": ["before", lines, "after"]})).unwrap();
-        assert!(
-            !out.to_string().contains("RSA") && !out.to_string().contains(&random(2)),
-            "{out}"
-        );
+        let pem = |line: usize| [block("BEGIN"), random(line), random(line + 1), block("END")];
+        let (out, _) = sent(&json!({"input": ["before", pem(1), pem(3), "after"]})).unwrap();
+        for gone in [block("BEGIN"), random(1), random(2), random(3), random(4), block("END")] {
+            assert!(!out.to_string().contains(&gone), "{out}");
+        }
         assert_eq!(
-            (&out["input"][0], &out["input"][2]),
+            (&out["input"][0], &out["input"][3]),
             (&json!("before"), &json!("after"))
         );
         // Also one that is found with its quotes and stands elsewhere as a name.

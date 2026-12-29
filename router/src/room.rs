@@ -2,16 +2,16 @@
 
 use crate::{
     fault::{Fault, Result, Told},
-    scan::{Clean, Scan},
+    scan::{Clean, Scan, weight},
     serve::end,
 };
 use std::{io::Read, sync::Arc, time::Duration};
 use tokio::{
-    sync::Semaphore,
+    sync::{Mutex, Semaphore},
     time::{sleep, timeout},
 };
 
-/// Of one request, and of all that are scanned at once: a scan can need almost 30 times its request's size.
+/// Of one request, and of the text of all that are scanned at once: a scan can need almost 30 times its size.
 pub const LARGEST_REQUEST: usize = 32 << 20;
 /// Of all that are here, with those that wait.
 const HELD: usize = 4 * LARGEST_REQUEST;
@@ -22,8 +22,11 @@ const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 pub struct Room {
     scan: Arc<Scan>,
-    /// Both in bytes.
+    /// Of the request that is decompressed and weighed.
+    first: Mutex<()>,
+    /// In bytes of the text to scan.
     scanning: Semaphore,
+    /// In bytes of the requests.
     held: Semaphore,
 }
 
@@ -35,6 +38,7 @@ impl Room {
     pub async fn open(scan: Arc<Scan>) -> Arc<Self> {
         let room = Arc::new(Self {
             scan,
+            first: Mutex::new(()),
             scanning: Semaphore::new(LARGEST_REQUEST),
             held: Semaphore::new(HELD),
         });
@@ -65,18 +69,17 @@ impl Room {
     }
 
     /// The request without its secrets, and never compressed.
-    pub async fn clean(&self, mut body: Vec<u8>) -> std::result::Result<Clean, Refused> {
-        if body.starts_with(&ZSTD) {
-            body = tokio::task::spawn_blocking(move || decompressed(&body))
-                .await
-                .unwrap_or_else(|_| end("decompressing"))
-                .map_err(|why| (400, why))?;
-        }
-        let size = u32::try_from(body.len().min(LARGEST_REQUEST)).unwrap_or(u32::MAX);
+    pub async fn clean(&self, body: Vec<u8>) -> std::result::Result<Clean, Refused> {
+        // One at a time until it is counted, because a small one can become large.
+        let first = self.first.lock().await;
+        let weighed = tokio::task::spawn_blocking(move || weighed(body)).await;
+        let weighed = weighed.unwrap_or_else(|_| end("weighing a request"));
+        let (body, size, weight) = weighed.map_err(|why| (400, why))?;
         let Ok(_held) = self.held.try_acquire_many(size) else {
             return Err((503, Fault::new("too many large requests at once")));
         };
-        let _turn = self.scanning.acquire_many(size).await;
+        drop(first);
+        let _turn = self.scanning.acquire_many(weight).await;
         self.scanned(body).await.map_err(|why| (400, why))
     }
 
@@ -88,6 +91,19 @@ impl Room {
             _ => end("a scan without an end"),
         }
     }
+}
+
+/// The request as it reads, its size, and that of the text to scan.
+fn weighed(mut body: Vec<u8>) -> Result<(Vec<u8>, u32, u32)> {
+    if body.starts_with(&ZSTD) {
+        body = decompressed(&body)?;
+    }
+    let weight = weight(&body)?.max(body.len());
+    if weight > LARGEST_REQUEST {
+        return Err(Fault::new("a request that is too long to scan"));
+    }
+    let size = u32::try_from(body.len()).told("the size")?;
+    Ok((body, size, u32::try_from(weight).told("the size")?))
 }
 
 fn decompressed(body: &[u8]) -> Result<Vec<u8>> {
@@ -118,7 +134,10 @@ mod tests {
         assert_eq!(clean, room.clean(body.into_bytes()).await.ok().unwrap().body);
         assert!(!String::from_utf8(clean).unwrap().contains(key));
         let large = zstd::encode_all(&vec![b' '; LARGEST_REQUEST + 1][..], 0).unwrap();
-        for wrong in [large, ZSTD.to_vec()] {
+        // Many small values take much more memory than their text, and so do a few behind a long name.
+        let dense = format!("[0{}]", ",0".repeat(LARGEST_REQUEST / 8)).into_bytes();
+        let named = format!(r#"{{"{}":[0{}]}}"#, "n".repeat(900), ",0".repeat(LARGEST_REQUEST / 800)).into_bytes();
+        for wrong in [large, dense, named, ZSTD.to_vec()] {
             assert_eq!(room.clean(wrong).await.err().unwrap().0, 400);
         }
     }
@@ -142,6 +161,7 @@ mod tests {
         let blind = Scan::new(RulesDatabase::from_rule_collection(rules).unwrap());
         let room = |scan| Room {
             scan,
+            first: Mutex::new(()),
             scanning: Semaphore::new(1),
             held: Semaphore::new(1),
         };
