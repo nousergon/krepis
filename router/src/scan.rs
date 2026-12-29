@@ -20,7 +20,7 @@ use std::{
 
 const WHOLE: &str = "[proxy-redacted: secret-content]";
 /// After this many rounds that found something, a text with a secret goes as a whole.
-const ROUNDS: usize = 3;
+const ROUNDS: usize = 4;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
 const GUESS: &str = "betterleaks.generic-api-key";
 /// Our rule for AWS's answer for a secret parameter.
@@ -105,8 +105,9 @@ impl Scan {
             .told("the body")?
             .get()
             .to_owned();
-        let (mut rules, mut marks) = (BTreeSet::new(), Marks::default());
-        for round in 0..=ROUNDS {
+        // Each secret stays known to the end, also when the place that gave it away is clean.
+        let (mut known, mut marks) = (Found::default(), Marks::default());
+        for round in 0..2 * ROUNDS {
             let mut look = Look {
                 scan: self,
                 marks: &marks,
@@ -118,26 +119,33 @@ impl Scan {
             // The walk itself also takes out what it can't read to the end.
             let unread = walk::json(&mut look, &mut Vec::new(), "", &request)?.is_some();
             let (found, taken) = (look.found, look.taken);
-            if !unread && found.secrets.is_empty() && found.places.is_empty() {
-                let body = if round == 0 {
-                    body.to_vec()
-                } else {
-                    marks.shown(&request).into_owned().into_bytes()
-                };
-                return Ok(Clean { body, rules });
-            }
-            rules.extend(found.secrets.values().chain(found.places.values()).cloned());
+            let clean = !unread && found.secrets.is_empty() && found.places.is_empty();
             if round == 0 {
+                if clean {
+                    return Ok(Clean {
+                        body: body.to_vec(),
+                        rules: BTreeSet::new(),
+                    });
+                }
                 let free = (0..).find(|number| !taken.contains(number)).unwrap_or(0);
                 marks.begin = format!("<{free}~");
             }
+            known.secrets.extend(found.secrets);
+            known.places.extend(found.places);
             // What is left can set off a rule again. Refusing would block the conversation for good.
-            let whole = round + 1 >= ROUNDS;
-            let mut out = TakeOut::new(found, whole, marks)?;
-            if let Some(clean) = walk::json(&mut out, &mut Vec::new(), "", &request)? {
-                request = clean;
+            let mut out = TakeOut::new(known, round >= ROUNDS, marks)?;
+            let new = walk::json(&mut out, &mut Vec::new(), "", &request)?;
+            (known, marks) = (out.known, out.marks);
+            match new {
+                Some(new) => request = new,
+                None if clean => {
+                    return Ok(Clean {
+                        body: marks.shown(&request).into_owned().into_bytes(),
+                        rules: known.secrets.into_values().chain(known.places.into_values()).collect(),
+                    });
+                }
+                None => {}
             }
-            marks = out.marks;
         }
         Err(Fault::new("a text that never scans clean"))
     }
@@ -206,40 +214,51 @@ impl Visit for Look<'_> {
     }
 
     /// Our rule for AWS's answer needs three fields together, in the order of AWS.
-    fn object(&mut self, fields: &Fields) -> Result<()> {
-        let each = |wanted: &str| {
-            let named = fields.0.iter().filter(|(name, _)| name == wanted);
-            let texts = named
-                .map(|(_, raw)| raw.get())
-                .filter(|raw| raw.starts_with('"'))
-                .map(walk::read);
-            texts.collect::<Vec<_>>()
-        };
-        let (names, kinds, values) = (each("Name"), each("Type"), each("Value"));
-        let is_secret = match (&names[..], &kinds[..], &values[..]) {
-            ([], ..) | (_, [], _) | (.., []) => false,
-            ([name], [kind], [value]) => {
-                // A quote would end a text for the rule, so another sign takes its place.
-                let [name, kind, value] = [name, kind, value].map(|text| text.replace(['"', '\\'], "_"));
-                let found = self.secrets(&format!(r#""Name": "{name}", "Type": "{kind}", "Value": "{value}""#))?;
-                // Another finding in it is a finding of its own place.
-                found.iter().any(|(_, rule)| rule == PARAMETER)
+    fn object(&mut self, fields: &Fields) -> Result<bool> {
+        let answer = Answer::new(fields);
+        if let ([name], [kind], [value]) = (&answer.names[..], &answer.kinds[..], &answer.values[..]) {
+            // A quote would end a text for the rule, so another sign takes its place.
+            let [name, kind, plain] = [name, kind, value].map(|text| text.replace(['"', '\\'], "_"));
+            let found = self.secrets(&format!(r#""Name": "{name}", "Type": "{kind}", "Value": "{plain}""#))?;
+            // Another finding in it is a finding of its own place.
+            if !found.iter().any(|(_, rule)| rule == PARAMETER) {
+                return Ok(false);
             }
-            // One of them is there twice, and which one counts depends on the reader.
-            _ => true,
-        };
-        for value in values.into_iter().filter(|_| is_secret) {
-            let read = self.marks.replaced(&value, |_, _| "<>");
-            if read == value && value.chars().count() >= SHORTEST {
-                self.found.secrets.insert(value.clone(), PARAMETER.into());
-            }
-            if read != "<>" {
-                self.found
-                    .places
-                    .insert((Some("Value".into()), value), PARAMETER.into());
-            }
+        } else if !answer.is_ambiguous() {
+            return Ok(false);
         }
-        Ok(())
+        let long = answer.values.iter().filter(|value| value.chars().count() >= SHORTEST);
+        self.found
+            .secrets
+            .extend(long.map(|value| (value.clone(), PARAMETER.into())));
+        Ok(answer.is_ambiguous())
+    }
+}
+
+/// The fields of AWS's answer for a parameter. What isn't a text stands here as it is written.
+struct Answer {
+    names: Vec<String>,
+    kinds: Vec<String>,
+    values: Vec<String>,
+}
+
+impl Answer {
+    fn new(fields: &Fields) -> Self {
+        let each = |wanted: &str| {
+            let named = fields.0.iter().filter(|field| field.name == wanted);
+            named.map(|field| walk::read(field.value.get())).collect()
+        };
+        Self {
+            names: each("Name"),
+            kinds: each("Type"),
+            values: each("Value"),
+        }
+    }
+
+    /// One of them is there twice, and which one counts depends on the reader.
+    fn is_ambiguous(&self) -> bool {
+        let counts = [&self.names, &self.kinds, &self.values].map(Vec::len);
+        !counts.contains(&0) && counts != [1; 3]
     }
 }
 
@@ -250,21 +269,20 @@ fn end_of_name(name: &str) -> &str {
 }
 
 struct TakeOut {
-    /// All secrets at once, and the rule of each.
+    /// All that are known at once, in their order.
     secrets: NFA,
     rules: Vec<String>,
-    places: BTreeMap<Place, String>,
+    known: Found,
     whole: bool,
     marks: Marks,
 }
 
 impl TakeOut {
-    fn new(found: Found, whole: bool, marks: Marks) -> Result<Self> {
-        let (secrets, rules): (Vec<_>, _) = found.secrets.into_iter().unzip();
+    fn new(known: Found, whole: bool, marks: Marks) -> Result<Self> {
         Ok(Self {
-            secrets: NFA::new(secrets).told("the secrets")?,
-            rules,
-            places: found.places,
+            rules: known.secrets.values().cloned().collect(),
+            secrets: NFA::new(known.secrets.keys()).told("the secrets")?,
+            known,
             whole,
             marks,
         })
@@ -296,10 +314,14 @@ impl TakeOut {
 }
 
 impl Visit for TakeOut {
+    fn object(&mut self, fields: &Fields) -> Result<bool> {
+        Ok(Answer::new(fields).is_ambiguous())
+    }
+
     fn text(&mut self, name: Option<&str>, text: &str) -> Result<Vec<Cut>> {
         let place = (name.map(|name| end_of_name(name).into()), text.into());
         let found = self.secrets_in(text)?;
-        if self.places.contains_key(&place) || self.whole && !found.is_empty() {
+        if self.known.places.contains_key(&place) || self.whole && !found.is_empty() {
             return Ok(vec![(0, text.len(), ALL_OF_IT.into())]);
         }
         Ok(found)
@@ -643,12 +665,35 @@ mod tests {
     fn each_value_goes_where_aws_answers_a_field_twice() {
         let answer = r#"{"Name": "/a", "Type": "SecureString", "Value": "planted words ~~", "Value": "90210"}"#;
         let (out, _) = sent(&json!({"input": [answer, "~~old~~ 90210 <0~"]})).unwrap();
-        assert!(!out["input"][0].as_str().unwrap().contains("90210") && !out.to_string().contains("planted"));
-        assert_eq!(out["input"][1], "~~old~~ 90210 <0~");
+        assert_eq!(out["input"], json!([format!("\"{WHOLE}\""), "~~old~~ 90210 <0~"]));
+        let answer = answer.replace("\"90210\"", "90210");
+        assert!(!sent(&json!({"input": answer})).unwrap().0.to_string().contains("90210"));
     }
 
     #[test]
-    fn half_an_emoji_does_not_stop_a_request() {
+    fn a_secret_that_holds_a_list_with_another_goes_as_a_whole() {
+        let answer = |value: &str| json!({"Name": "/a", "Type": "SecureString", "Value": value});
+        let long = "planted PIN 4321 [12345678]";
+        let escaped = json!(long).to_string().replace('[', "\\u005b");
+        let request =
+            json!({"input": [answer("12345678"), answer(long), format!("a {long} b"), escaped, "[12345678]"]});
+        let (out, _) = sent(&request).unwrap();
+        let text = out.to_string();
+        assert!(
+            !text.contains("4321") && !text.contains("planted") && !text.contains("12345678"),
+            "{text}"
+        );
+        let request = json!({"input": [{"IbPassword": "winter-99"}, {"IbPassword": "a planted [\"winter-99\"] b"}]});
+        assert_eq!(sent(&request).unwrap().0["input"][1], json!({"IbPassword": WHOLE}));
+        // A number in a list becomes a text, so that a tool's arguments stay JSON.
+        assert!(serde_json::from_str::<Value>(out["input"][4].as_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn half_an_emoji_does_not_stop_a_request_or_change_a_name() {
+        let names = r#"{"\ud83d":1,"\\ud83d":2,"IbPassword":"planted-9"}"#;
+        let clean = String::from_utf8(SCAN.clean(names.as_bytes()).unwrap().body).unwrap();
+        assert!(clean.starts_with(r#"{"\ud83d":1,"\\ud83d":2,"#) && !clean.contains("planted"));
         let body = |id: &str| format!(r#"{{"input": "{{\"a \\ud83d\": \"b \\ud83d\", \"IbLoginId\": \"{id}\"}}"}}"#);
         let same = body("").replace(r#", \"IbLoginId\": \"\""#, "");
         assert_eq!(SCAN.clean(same.as_bytes()).unwrap().body, same.as_bytes());

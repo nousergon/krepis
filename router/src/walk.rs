@@ -22,9 +22,8 @@ const DEEPEST: usize = 128;
 const MOST_ESCAPED: usize = 8;
 
 pub trait Visit {
-    fn object(&mut self, _fields: &Fields) -> Result<()> {
-        Ok(())
-    }
+    /// Whether it depends on the reader what the object says. Then it goes as a whole.
+    fn object(&mut self, fields: &Fields) -> Result<bool>;
     /// A text, a number or the name of a field (then `name` is none), and what has to go from it.
     fn text(&mut self, name: Option<&str>, text: &str) -> Result<Vec<Cut>>;
     /// Whether a text goes as a whole as soon as anything in it has to go.
@@ -45,8 +44,16 @@ pub trait Visit {
 pub type Cut = (usize, usize, String);
 /// The rule of a cut that takes a text as a whole.
 pub const ALL_OF_IT: &str = "";
+/// The same, where the object that wants it may also be there without escapes, and is then changed in its place.
+const UNLESS_INSIDE: &str = " ";
 
-pub struct Fields<'a>(pub Vec<(String, &'a RawValue)>);
+pub struct Fields<'a>(pub Vec<Field<'a>>);
+
+pub struct Field<'a> {
+    pub name: String,
+    written: &'a str,
+    pub value: &'a RawValue,
+}
 
 impl<'de> Deserialize<'de> for Fields<'de> {
     fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
@@ -59,7 +66,11 @@ impl<'de> Deserialize<'de> for Fields<'de> {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
                 let mut fields = Vec::new();
                 while let Some((name, value)) = map.next_entry::<&RawValue, _>()? {
-                    fields.push((read(name.get()), value));
+                    fields.push(Field {
+                        name: read(name.get()),
+                        written: name.get(),
+                        value,
+                    });
                 }
                 Ok(Fields(fields))
             }
@@ -112,17 +123,17 @@ pub fn json(visit: &mut impl Visit, path: &mut Vec<String>, name: &str, json: &s
 
 fn object(visit: &mut impl Visit, path: &mut Vec<String>, json: &str) -> Result<Option<String>> {
     let fields: Fields = serde_json::from_str(json).told("an object")?;
-    visit.object(&fields)?;
-    let mut names: BTreeSet<String> = fields.0.iter().map(|(name, _)| visit.shown(name)).collect();
+    let ambiguous = visit.object(&fields)?;
+    let mut names: BTreeSet<String> = fields.0.iter().map(|field| visit.shown(&field.name)).collect();
     // How many of each new name there are already.
     let mut numbers: BTreeMap<String, usize> = BTreeMap::new();
     let mut changed = false;
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (name, value) in fields.0 {
+    let mut out = Vec::new();
+    for Field { name, written, value } in fields.0 {
         let new = text(visit, path, None, &name)?;
-        path.push(name);
-        let value_now = self::json(visit, path, &path[path.len() - 1].clone(), value.get())?;
-        let name = path.pop().unwrap_or_default();
+        path.push(name.clone());
+        let value_now = self::json(visit, path, &name, value.get())?;
+        path.pop();
         changed |= new.is_some() || value_now.is_some();
         // Never the name of another field, or a reader would drop one of the two.
         let name = match new {
@@ -133,30 +144,44 @@ fn object(visit: &mut impl Visit, path: &mut Vec<String>, json: &str) -> Result<
                     *same += 1;
                     free = format!("{new}+{same}");
                 }
-                free
+                quoted(&free)?
             }
-            None => name,
+            None => written.into(),
         };
-        out.push((name, value_now.unwrap_or_else(|| value.get().into())));
+        out.push(format!("{name}:{}", value_now.as_deref().unwrap_or(value.get())));
     }
-    if !changed {
-        return Ok(None);
+    if ambiguous {
+        return quoted(&visit.mark(ALL_OF_IT, json.len())).map(Some);
     }
-    let fields = out.iter().map(|(name, value)| Ok(format!("{}:{value}", quoted(name)?)));
-    Ok(Some(format!("{{{}}}", fields.collect::<Result<Vec<_>>>()?.join(","))))
+    Ok(changed.then(|| format!("{{{}}}", out.join(","))))
 }
 
 fn text(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old: &str) -> Result<Option<String>> {
     path.push("a text".into());
-    let within = inside(visit, path, name, old)?;
-    let now = within.as_deref().unwrap_or(old);
-    let cuts = if within.is_some() && visit.whole() {
-        vec![(0, now.len(), ALL_OF_IT.into())]
+    let before = cuts(visit, path, name, old, 0)?;
+    // Without a part of it, a secret that an object is in would not be found any more. So it goes first.
+    let within = if crosses(&before, &objects(old)?) {
+        None
     } else {
-        cuts(visit, path, name, now, 0)?
+        inside(visit, path, name, old)?
+    };
+    let new = if visit.whole() && (within.is_some() || !before.is_empty()) {
+        cut(visit, old, vec![(0, old.len(), ALL_OF_IT.into())])
+    } else if let Some(now) = within {
+        let cuts = cuts(visit, path, name, &now, 0)?;
+        cut(visit, &now, cuts).or(Some(now))
+    } else {
+        cut(visit, old, before)
     };
     path.pop();
-    Ok(cut(visit, now, cuts).or(within))
+    Ok(new)
+}
+
+/// Whether one of the cuts takes more than a part of an object.
+fn crosses(cuts: &[Cut], objects: &[(usize, usize)]) -> bool {
+    let known = cuts.iter().filter(|(.., rule)| rule != UNLESS_INSIDE);
+    let mut first = known.map(|cut| (cut, objects.get(objects.partition_point(|(_, end)| *end <= cut.0))));
+    first.any(|((from, to, _), object)| object.is_some_and(|(start, end)| start < to && (from <= start || end <= to)))
 }
 
 /// The text with what changed in its objects and lists.
@@ -190,7 +215,7 @@ fn cuts(
     let mut more = cuts(visit, path, name, &read.text, escaped + 1)?;
     // An object in here can't be written back in its place. What only its field's name tells takes the text as a whole.
     if more.is_empty() && inside(visit, path, name, &read.text)?.is_some() {
-        more.push((0, read.text.len(), ALL_OF_IT.into()));
+        more.push((0, read.text.len(), UNLESS_INSIDE.into()));
     }
     all.extend(
         more.into_iter()
@@ -215,7 +240,7 @@ fn cut(visit: &mut impl Visit, text: &str, mut cuts: Vec<Cut>) -> Option<String>
     let (mut out, mut last) = (String::new(), 0);
     for (from, to, rule) in cuts {
         out += &text[last..from];
-        out += &visit.mark(&rule, to - from);
+        out += &visit.mark(rule.trim(), to - from);
         last = to;
     }
     Some(out + &text[last..])
