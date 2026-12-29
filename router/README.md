@@ -10,7 +10,7 @@ The secret scan of our next model router. It runs beside [agentgateway](https://
 
 What a rule calls a secret goes from every text, name and number of the request. The scan promises what `krepis.session_dlp` promises for LiteLLM, and no more, because its callers are our own programs: it is there for a secret that slipped into their text, not against a caller who hides one. So it does not:
 
-- judge several fields of the request together, or take a rule's finding apart. Of `IbPassword = x`, the rule's finding is the whole line, and a bare `x` elsewhere stays;
+- put the parts of a secret together that no rule sees as one, or take a rule's finding apart. Of `IbPassword = x`, the rule's finding is the whole line, and a bare `x` elsewhere stays;
 - keep every text that was JSON as JSON. Only one that is an object, as a tool's arguments are, stays an object;
 - keep the way a request was written. It is sent as the scan read it.
 

@@ -9,7 +9,6 @@ use kingfisher_scanner::{Scanner, ScannerConfig};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    hash::{BuildHasher, RandomState},
     ops::Range,
     sync::Arc,
 };
@@ -106,7 +105,7 @@ type Line = String;
 struct Found {
     /// Each secret, and its rule.
     secrets: BTreeMap<String, String>,
-    /// Those that have to go as a whole, because the secret is part name and part value.
+    /// Those that have to go as a whole, because the secret is only partly in it.
     whole: HashSet<Line>,
 }
 
@@ -145,38 +144,51 @@ impl Scan {
     }
 
     fn look(&self, request: &mut Value, marks: &Marks) -> Result<Found> {
-        let mut found = Found::default();
-        // Most requests repeat the same texts, and each is scanned once.
-        let (mut seen, hashers) = (HashSet::new(), [RandomState::new(), RandomState::new()]);
+        let (mut texts, mut values) = (Vec::new(), Vec::new());
         each_text(request, &mut Vec::new(), &mut |name, text| {
             if name.is_none() && text.len() > LONGEST_NAME {
                 return Err(Fault::new("a field's name that is too long"));
             }
-            let line = line(name, text);
-            if !seen.insert(hashers.each_ref().map(|by| by.hash_one(&line))) {
-                return Ok(None);
-            }
-            for (read, _) in readings(line.clone(), ESCAPED) {
-                for (at, secret, rule) in self.secrets(&read) {
-                    if marks.have(&read, &at) {
-                        continue;
-                    }
-                    let has = |text: &str| readings(text.into(), ESCAPED).any(|(read, _)| read.contains(&secret));
-                    if !has(text) && !name.is_some_and(has) {
-                        found.whole.insert(line.clone());
-                    }
-                    // Another text can hold it as it reads without its escapes. And its last backslash can belong to
-                    // the quote behind it: `places` sees which.
-                    for (read, _) in readings(secret, ESCAPED) {
-                        if let Some(shorter) = read.strip_suffix('\\').filter(|shorter| !shorter.is_empty()) {
-                            found.secrets.insert(shorter.into(), rule.clone());
-                        }
-                        found.secrets.insert(read, rule.clone());
-                    }
-                }
-            }
+            let to = if name.is_none() { &mut texts } else { &mut values };
+            to.push((name.map(str::to_owned), text.to_owned()));
             Ok(None)
         })?;
+        texts.append(&mut values);
+        // All in one, because a secret can go on from one value into the next, such as a key whose lines are a list.
+        let (mut all, mut begins, mut labels) = (String::new(), Vec::new(), Vec::new());
+        for (name, text) in &texts {
+            begins.push(all.len());
+            all += &line(name.as_deref(), text);
+            labels.push(name.as_ref().map_or(0, |_| all.len() - text.len()));
+            all.push('\n');
+        }
+        let mut found = Found::default();
+        for (read, from) in readings(all, ESCAPED) {
+            let place = |at: usize| from.as_ref().map_or(at, |from| from[at]);
+            let index = |at: usize| begins.partition_point(|begin| *begin <= place(at)) - 1;
+            for (at, secret, rule) in self.secrets(&read) {
+                let (first, last) = (index(at.start), index(at.end - 1));
+                // The name before a value isn't one: the names are scanned by themselves.
+                if marks.have(&read, &at) || place(at.end) <= labels[last] && first == last {
+                    continue;
+                }
+                let has = |text: &str| readings(text.into(), ESCAPED).any(|(read, _)| read.contains(&secret));
+                if first != last || !has(&texts[last].1) {
+                    let within = texts[first..=last].iter();
+                    found
+                        .whole
+                        .extend(within.map(|(name, text)| line(name.as_deref(), text)));
+                }
+                // Another text can hold it as it reads without its escapes. And its last backslash can belong to the
+                // quote behind it: `places` sees which.
+                for (read, _) in readings(secret, ESCAPED) {
+                    if let Some(shorter) = read.strip_suffix('\\').filter(|shorter| !shorter.is_empty()) {
+                        found.secrets.insert(shorter.into(), rule.clone());
+                    }
+                    found.secrets.insert(read, rule.clone());
+                }
+            }
+        }
         Ok(found)
     }
 
@@ -187,8 +199,11 @@ impl Scan {
         let visible = findings.into_iter().filter(|finding| finding.rule().visible());
         visible
             .map(|finding| {
-                let at = finding.location.start_offset..finding.location.end_offset;
-                (at, finding.secret, finding.rule_id)
+                // The line's end around a secret is none of it, and can be one that `look` put there.
+                let secret = finding.secret.trim_start_matches('\n');
+                let start = finding.location.start_offset + finding.secret.len() - secret.len();
+                let secret = secret.trim_end_matches('\n');
+                (start..start + secret.len(), secret.to_owned(), finding.rule_id)
             })
             .filter(|(_, secret, rule)| {
                 let secret = secret.trim_end_matches('\\');
@@ -198,9 +213,10 @@ impl Scan {
     }
 }
 
-/// The text with the name of its field, as in an assignment: some rules need both.
+/// The text with the name of its field, as in an assignment: some rules need both. A name stands in quotes too, so that
+/// a finding before it doesn't run on into it.
 fn line(name: Option<&str>, text: &str) -> Line {
-    name.map_or_else(|| text.into(), |name| format!("\"{name}\" = {text}"))
+    name.map_or_else(|| format!("\"{text}\""), |name| format!("\"{name}\" = {text}"))
 }
 
 struct TakeOut {
@@ -455,6 +471,16 @@ mod tests {
         format!("sk-ant-{}-{}", "api03", "planted".repeat(3))
     }
 
+    fn random(seed: usize) -> String {
+        "q7Zp2Lx9Vb4Nc8Rt1Ky6Wm3Hd5"
+            .chars()
+            .cycle()
+            .skip(seed)
+            .step_by(5)
+            .take(64)
+            .collect()
+    }
+
     fn sent(request: &Value) -> Result<(Value, BTreeSet<String>)> {
         let clean = SCAN.clean(&serde_json::to_vec(request).unwrap())?;
         Ok((serde_json::from_slice(&clean.body).unwrap(), clean.rules))
@@ -616,6 +642,18 @@ mod tests {
             "{out}"
         );
         assert!(texts[3].ends_with("]\\\" now\"}"), "{out}");
+        // Also one that goes on from one value into the next.
+        let block = |part: &str| format!("-----{part} RSA PRIVATE KEY-----");
+        let lines = [block("BEGIN"), random(1), random(2), block("END")];
+        let (out, _) = sent(&json!({"input": ["before", lines, "after"]})).unwrap();
+        assert!(
+            !out.to_string().contains("RSA") && !out.to_string().contains(&random(2)),
+            "{out}"
+        );
+        assert_eq!(
+            (&out["input"][0], &out["input"][2]),
+            (&json!("before"), &json!("after"))
+        );
         // Also one that is in the mark of another.
         let (out, _) =
             sent(&json!({"input": concat!("curl -u us", "er:7chars https://a ; curl -u a", ":b7Qxxx https://b")}))
