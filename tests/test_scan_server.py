@@ -53,9 +53,10 @@ def test_a_secret_is_named_each_time_and_never_quoted(port: int) -> None:
     b'{"content": "%s", "content": "clean"}' % KEY.encode(),
     b'[{"content": "clean"}]',
     b"not json",
+    b'{"temperature": NaN}',
     json.dumps({"content": "clean"}).encode("utf-16"),
     b'{"a":' * 100_000,
-], ids=["a name twice", "no object", "no JSON", "not UTF-8", "too deep"])
+], ids=["a name twice", "no object", "no JSON", "no number", "not UTF-8", "too deep"])
 def test_what_would_be_scanned_in_part_or_not_at_all_is_an_error(port: int, body: bytes) -> None:
     said = ask(port, body)
     assert list(said) == ["error"] and KEY not in str(said)
@@ -66,3 +67,22 @@ def test_a_scan_that_did_not_run_is_an_error(port: int, monkeypatch: pytest.Monk
     assert list(ask(port, b'{"content": "new text"}')) == ["error"]
     monkeypatch.setenv("KREPIS_DLP_DISABLED", "1")
     assert list(ask(port, b'{"content": "new text"}')) == ["error"]
+
+
+def test_a_failure_shows_only_its_type(port: int, capfd: pytest.CaptureFixture[str]) -> None:
+    """The error of a refused argument, a refused header or a caller that went away can quote what was sent."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    connection.request("POST", "/", headers={"Content-Length": KEY})
+    assert connection.getresponse().status == 413
+    for arguments in ([KEY], ["1", KEY], ["99999"], [str(port)]):
+        with pytest.raises(SystemExit) as stopped:
+            scan_server.main(arguments)
+        assert stopped.value.code == 2
+    server = scan_server.Server(0)
+    try:
+        raise ValueError(KEY)
+    except ValueError:
+        server.handle_error(None, None)
+    server.server_close()
+    said = capfd.readouterr().err
+    assert KEY not in said and "ValueError at" in said

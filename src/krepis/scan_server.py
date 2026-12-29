@@ -9,29 +9,26 @@ only one of the two values would be scanned.
 """
 from __future__ import annotations
 
-import argparse
 import json
+import re
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
 
+from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure
 from krepis.session_dlp import redact_request
+from krepis.strict_config import json_document
 
 #: The size that Anthropic's API takes. Without a limit one request could use up the host's memory.
 MAX_BYTES = 32 * 1024 * 1024
-
-
-def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("a name is in an object twice")
-    return fields
+NOT_SCANNED = "the scan did not run or took too long; `python -m krepis.session_dlp preflight` says whether it can run"
 
 
 def answer(body: bytes) -> dict[str, object]:
     try:
         # As UTF-8, because json.loads guesses the encoding of bytes, and the provider may not.
-        request = cast(object, json.loads(body.decode(), object_pairs_hook=_object))
+        request = json_document(body.decode())
         if not isinstance(request, dict):
             return {"error": "the request is not a JSON object"}
         verdict = redact_request(cast("dict[str, object]", request))
@@ -39,15 +36,16 @@ def answer(body: bytes) -> dict[str, object]:
         return {"error": failure(error)}
     if verdict.ok or verdict.blocked:
         return {"rules": verdict.rules or (() if verdict.ok else ("unknown",))}
-    return {"error": verdict.reason}
+    return {"error": NOT_SCANNED}
 
 
 class _Handler(BaseHTTPRequestHandler):
     timeout = 30  # seconds for a caller that stops sending
 
     def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", "-1"))
-        if not 0 <= length <= MAX_BYTES:
+        said_length = self.headers.get("Content-Length", "")
+        length = int(said_length) if re.fullmatch("[0-9]{1,8}", said_length) else MAX_BYTES + 1
+        if length > MAX_BYTES:
             return self.send_error(413)
         body = self.rfile.read(length)
         if len(body) != length:
@@ -69,12 +67,21 @@ class Server(ThreadingHTTPServer):
     def __init__(self, port: int) -> None:
         super().__init__(("127.0.0.1", port), _Handler)
 
+    def handle_error(self, request: object, client_address: object) -> None:
+        """The inherited one prints the error's own text. A caller that got no answer sends nothing on."""
+        if error := sys.exception():
+            print(json.dumps({"step": "scan_request", "outcome": "failed", "reason": failure(error)}), file=sys.stderr)
 
-def main() -> None:
-    parser = argparse.ArgumentParser(prog="python -m krepis.scan_server", description=__doc__)
+
+def main(arguments: list[str] | None = None) -> None:
+    parser = ArgumentParser(prog="python -m krepis.scan_server", description=__doc__)
     _ = parser.add_argument("port", type=int)
-    port = cast(int, parser.parse_args().port)
-    Server(port).serve_forever()
+    port = cast(int, parser.parse_args(arguments).port)
+    try:
+        server = Server(port)
+    except (OSError, OverflowError) as error:
+        parser.refuse(f"can't listen on the port: {failure(error)}")
+    server.serve_forever()
 
 
 if __name__ == "__main__":
