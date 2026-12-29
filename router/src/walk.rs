@@ -42,6 +42,8 @@ pub trait Visit {
 
 /// From where to where in a text, and the rule that wants it.
 pub type Cut = (usize, usize, String);
+/// From where to where in a text, and what stands there instead.
+type Edit = (usize, usize, String);
 /// The rule of a cut that takes a text as a whole.
 pub const ALL_OF_IT: &str = "";
 /// The same, where the object that wants it may also be there without escapes, and is then changed in its place.
@@ -115,7 +117,8 @@ pub fn json(visit: &mut impl Visit, path: &mut Vec<String>, name: &str, json: &s
         }
         Some(b'-' | b'0'..=b'9') => {
             let cuts = visit.text(Some(name), json)?;
-            cut(visit, json, cuts).map(|new| quoted(&new)).transpose()
+            let edits = marked(visit, joined(cuts));
+            edited(json, edits).map(|new| quoted(&new)).transpose()
         }
         _ => Ok(None), // true, false or null
     }
@@ -158,43 +161,87 @@ fn object(visit: &mut impl Visit, path: &mut Vec<String>, json: &str) -> Result<
 
 fn text(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old: &str) -> Result<Option<String>> {
     path.push("a text".into());
-    let before = cuts(visit, path, name, old, 0)?;
-    // Without a part of it, a secret that an object is in would not be found any more. So it goes first.
-    let within = if crosses(&before, &objects(old)?) {
-        None
-    } else {
-        inside(visit, path, name, old)?
-    };
-    let new = if visit.whole() && (within.is_some() || !before.is_empty()) {
-        cut(visit, old, vec![(0, old.len(), ALL_OF_IT.into())])
-    } else if let Some(now) = within {
-        let cuts = cuts(visit, path, name, &now, 0)?;
-        cut(visit, &now, cuts).or(Some(now))
-    } else {
-        cut(visit, old, before)
-    };
+    let edits = edits(visit, path, name, old)?;
     path.pop();
-    Ok(new)
+    let whole = edits.iter().any(|_| visit.whole());
+    Ok(if whole {
+        Some(visit.mark(ALL_OF_IT, old.len()))
+    } else {
+        edited(old, edits)
+    })
 }
 
-/// Whether one of the cuts takes more than a part of an object.
-fn crosses(cuts: &[Cut], objects: &[(usize, usize)]) -> bool {
-    let known = cuts.iter().filter(|(.., rule)| rule != UNLESS_INSIDE);
-    let mut first = known.map(|cut| (cut, objects.get(objects.partition_point(|(_, end)| *end <= cut.0))));
-    first.any(|((from, to, _), object)| object.is_some_and(|(start, end)| start < to && (from <= start || end <= to)))
-}
-
-/// The text with what changed in its objects and lists.
-fn inside(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, text: &str) -> Result<Option<String>> {
-    let (mut out, mut last) = (String::new(), 0);
-    for (start, end) in objects(text)? {
-        if let Some(new) = json(visit, path, name.unwrap_or(""), &text[start..end])? {
-            out += &text[last..start];
-            out += &new;
-            last = end;
+/// What changes in a text. More can be left for the next round, which knows of each secret too.
+fn edits(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old: &str) -> Result<Vec<Edit>> {
+    let cuts = cuts(visit, path, name, old, 0)?;
+    if cuts.iter().any(|(.., rule)| rule == ALL_OF_IT) {
+        return Ok(vec![(0, old.len(), visit.mark(ALL_OF_IT, old.len()))]);
+    }
+    let objects = objects(old)?;
+    let (unless_inside, cuts): (Vec<_>, _) = cuts.into_iter().partition(|(.., rule)| rule == UNLESS_INSIDE);
+    let (mut outside, mut crossing) = (Vec::new(), Vec::new());
+    let mut within: BTreeMap<usize, Vec<Cut>> = BTreeMap::new();
+    for cut in joined(cuts) {
+        let number = objects.partition_point(|(_, end)| *end <= cut.0);
+        match objects.get(number).filter(|(start, _)| *start < cut.1) {
+            None => outside.push(cut),
+            Some((start, end)) if cut.0 < *start || *end < cut.1 => crossing.push(cut),
+            Some(_) => within.entry(number).or_default().push(cut),
         }
     }
-    Ok((last > 0).then(|| out + &text[last..]))
+    // Without a part of it, a secret that an object is in would not be found any more. So it goes first.
+    if !crossing.is_empty() {
+        return Ok(marked(visit, crossing));
+    }
+    let mut edits = marked(visit, outside);
+    for (number, (start, end)) in objects.into_iter().enumerate() {
+        let object = &old[start..end];
+        let cuts = within.remove(&number).unwrap_or_default();
+        let new = if in_values(object, start, &cuts) {
+            json(visit, path, name.unwrap_or(""), object)?
+        } else {
+            None
+        };
+        // A secret that is more than one value, or a part of the JSON itself, can't go alone: the rest has to stay JSON.
+        let new = match new {
+            None if !cuts.is_empty() => Some(quoted(&visit.mark(ALL_OF_IT, object.len()))?),
+            new => new,
+        };
+        edits.extend(new.map(|new| (start, end, new)));
+    }
+    if edits.is_empty() {
+        edits = marked(visit, unless_inside);
+    }
+    Ok(edits)
+}
+
+/// Whether each of the cuts is in one text or number of this object, which begins at `start`.
+fn in_values(object: &str, start: usize, cuts: &[Cut]) -> bool {
+    if cuts.is_empty() {
+        return true;
+    }
+    let (mut values, mut from) = (Vec::new(), 0);
+    let is_value = |c: char| c == '"' || c == '-' || c.is_ascii_digit();
+    while let Some(at) = object[from..].find(is_value).map(|at| from + at) {
+        let mut json = serde_json::Deserializer::from_str(&object[at..]).into_iter::<&RawValue>();
+        let length = json.next().and_then(|json| Some(json.ok()?.get().len())).unwrap_or(1);
+        from = at + length;
+        let quote = usize::from(object[at..].starts_with('"'));
+        values.push((start + at + quote, start + from - quote));
+    }
+    cuts.iter().all(|(from, to, _)| {
+        let value = values.get(values.partition_point(|(_, end)| end <= from));
+        value.is_some_and(|(start, end)| start <= from && to <= end)
+    })
+}
+
+/// Whether anything in the objects and lists of the text changes.
+fn inside(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, text: &str) -> Result<bool> {
+    let mut changed = false;
+    for (start, end) in objects(text)? {
+        changed |= json(visit, path, name.unwrap_or(""), &text[start..end])?.is_some();
+    }
+    Ok(changed)
 }
 
 /// What has to go from the text, as it is written and as it reads without its escapes.
@@ -214,7 +261,7 @@ fn cuts(
     }
     let mut more = cuts(visit, path, name, &read.text, escaped + 1)?;
     // An object in here can't be written back in its place. What only its field's name tells takes the text as a whole.
-    if more.is_empty() && inside(visit, path, name, &read.text)?.is_some() {
+    if more.is_empty() && inside(visit, path, name, &read.text)? {
         more.push((0, read.text.len(), UNLESS_INSIDE.into()));
     }
     all.extend(
@@ -224,11 +271,8 @@ fn cuts(
     Ok(all)
 }
 
-/// The text without its cuts, or none if there are none. Those that overlap are one.
-fn cut(visit: &mut impl Visit, text: &str, mut cuts: Vec<Cut>) -> Option<String> {
-    if cuts.is_empty() {
-        return None;
-    }
+/// The cuts in order, and those that overlap as one.
+fn joined(mut cuts: Vec<Cut>) -> Vec<Cut> {
     cuts.sort_unstable();
     cuts.dedup_by(|next, kept| {
         let joins = next.0 < kept.1;
@@ -237,13 +281,24 @@ fn cut(visit: &mut impl Visit, text: &str, mut cuts: Vec<Cut>) -> Option<String>
         }
         joins
     });
+    cuts
+}
+
+fn marked(visit: &mut impl Visit, cuts: Vec<Cut>) -> Vec<Edit> {
+    let mark = |(from, to, rule): Cut| (from, to, visit.mark(rule.trim(), to - from));
+    cuts.into_iter().map(mark).collect()
+}
+
+/// The text with its edits, or none if there are none. No two of them overlap.
+fn edited(text: &str, mut edits: Vec<Edit>) -> Option<String> {
+    edits.sort_unstable();
     let (mut out, mut last) = (String::new(), 0);
-    for (from, to, rule) in cuts {
-        out += &text[last..from];
-        out += &visit.mark(rule.trim(), to - from);
-        last = to;
+    for (from, to, new) in &edits {
+        out += &text[last..*from];
+        out += new;
+        last = *to;
     }
-    Some(out + &text[last..])
+    (!edits.is_empty()).then(|| out + &text[last..])
 }
 
 /// A text as it reads without its escapes, and where each part of it was.

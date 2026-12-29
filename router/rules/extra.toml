@@ -2,6 +2,10 @@
 # are in src/krepis/dlp_config/gitleaks-custom.toml. A group must be (?:...) unless it is the secret.
 [[rules]]
 id = "password-assignment"
-regex = '''(?i)[\w.-]{0,40}(?:password|passwd)["']?\s{0,3}(?:=|:)\s{0,3}["']?([A-Za-z0-9%_.+/!@#^*-]{12,120})'''
+# To the end of the word, because a password can hold any sign.
+regex = '''(?i)[\w.-]{0,40}(?:password|passwd)["']?\s{0,3}(?:=|:)\s{0,3}["']?([^\s"'`]{12,})'''
 entropy = 3.3
 keywords = ["password", "passwd"]
+[[rules.allowlists]]
+# A name that something else puts a value in for: ${DB_PASSWORD}, {{ password }}, <your-password>.
+regexes = ['''^(?:\$?\{+[\w.-]+\}+|<[\w-]+>)(?:\\n)?$''']

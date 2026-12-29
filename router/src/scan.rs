@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
 };
 
-const WHOLE: &str = "[proxy-redacted: secret-content]";
+pub const WHOLE: &str = "[proxy-redacted: secret-content]";
 /// After this many rounds that found something, a text with a secret goes as a whole.
 const ROUNDS: usize = 4;
 /// The rule that takes any random-looking text for a key. gitleaks' own form of it still sees everything.
@@ -438,6 +438,7 @@ mod tests {
         for (before, secret) in [
             ("IbPassword = ", "madeup-pass-9".to_owned()),
             (concat!("IQoJb3JpZ2lu", "X2Vj"), "Zq7Lx9Vb4N".repeat(12)),
+            ("db_password: ", "q7Zp2Lx9Vb4N$winter42".into()),
             // Its rule names the group that is the secret; the first one is only the word "token".
             ("sonar_token = ", "q7zp2lx9vb4nc8rt".repeat(3)[..40].to_owned()),
         ] {
@@ -685,6 +686,14 @@ mod tests {
         );
         let request = json!({"input": [{"IbPassword": "winter-99"}, {"IbPassword": "a planted [\"winter-99\"] b"}]});
         assert_eq!(sent(&request).unwrap().0["input"][1], json!({"IbPassword": WHOLE}));
+        for (secret, arguments) in [
+            ("12345678,87654321", r#"{"codes":[12345678,87654321],"n":1}"#),
+            ("[12345678]", r#"{"codes":[12345678]}"#),
+        ] {
+            let (out, _) = sent(&json!({"input": [answer(secret), answer("12345678"), arguments]})).unwrap();
+            let arguments = out["input"][2].as_str().unwrap();
+            assert!(serde_json::from_str::<Value>(arguments).is_ok() && !arguments.contains("87654321"));
+        }
         // A number in a list becomes a text, so that a tool's arguments stay JSON.
         assert!(serde_json::from_str::<Value>(out["input"][4].as_str().unwrap()).is_ok());
     }

@@ -1,6 +1,8 @@
 //! The secret scan of our router: agentgateway asks it about each request before a provider gets it.
 
 mod fault;
+#[cfg(test)]
+mod random_test;
 mod rules;
 mod scan;
 mod serve;
