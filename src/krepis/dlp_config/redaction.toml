@@ -1,0 +1,41 @@
+# What both routers follow when they take secrets out of a request: krepis.session_dlp and the program in router/.
+
+# Replacing one secret can uncover another, so the result is scanned again, but not forever.
+attempts = 3
+
+# What stands in the place of a secret, and of a whole text.
+mark = "[proxy-redacted:{rule}:{length}chars]"
+whole = "[proxy-redacted: secret-content]"
+
+# Where the provider refuses the request once the field changed: an identifier that another message refers to, or
+# reasoning that the provider signed or encrypted. "*" is an element of a list. A tool's arguments with the same names sit
+# deeper, and can be redacted.
+unchanged = [
+    "previous_response_id",
+    "conversation",
+    "conversation/id",
+    "input/*/id",
+    "input/*/call_id",
+    "input/*/item_id",
+    "input/*/approval_request_id",
+    "input/*/encrypted_content",
+    "input/*/tool_calls/*/id",
+    "input/*/content/*/id",
+    "input/*/content/*/tool_use_id",
+    "input/*/content/*/signature",
+    "input/*/content/*/data",
+    "input/*/thinking_blocks/*/id",
+    "input/*/thinking_blocks/*/tool_use_id",
+    "input/*/thinking_blocks/*/signature",
+    "input/*/thinking_blocks/*/data",
+    "messages/*/tool_call_id",
+    "messages/*/tool_calls/*/id",
+    "messages/*/content/*/id",
+    "messages/*/content/*/tool_use_id",
+    "messages/*/content/*/signature",
+    "messages/*/content/*/data",
+    "messages/*/thinking_blocks/*/id",
+    "messages/*/thinking_blocks/*/tool_use_id",
+    "messages/*/thinking_blocks/*/signature",
+    "messages/*/thinking_blocks/*/data",
+]

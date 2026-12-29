@@ -51,7 +51,9 @@ import subprocess
 import tempfile
 import threading
 import time as _time
+import tomllib
 from collections import OrderedDict
+from importlib.resources import files
 from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple, Union, cast
 
 logger = logging.getLogger(__name__)
@@ -706,40 +708,27 @@ def check_request(body: bytes) -> DLPVerdict:
 
 # ── redaction ────────────────────────────────────────────────────────────
 
-#: Replacing one secret can uncover another, so the result is scanned again, but not forever.
-REDACTION_ATTEMPTS = 3
-_WHOLE_LEAF = "[proxy-redacted: secret-content]"
+_REDACTION = tomllib.loads(files("krepis").joinpath(_PACKAGED_CONFIG_DIRNAME, "redaction.toml").read_text("utf-8"))
+_UNCHANGED = frozenset(tuple(field.split("/")) for field in _REDACTION["unchanged"])
 
 
 def _must_stay(path: _Path) -> bool:
-    """Whether the provider refuses the request once this field changed: an identifier that another
-    message refers to, or reasoning that the provider signed or encrypted. Arguments of a tool that use
-    the same names sit deeper, and can be redacted."""
-    if path in {("previous_response_id",), ("conversation",), ("conversation", "id")}:
-        return True
-    if len(path) == 3:
-        return (path[0] == "input" and path[2] in {
-                    "id", "call_id", "item_id", "approval_request_id", "encrypted_content"}
-                or path[0] == "messages" and path[2] == "tool_call_id")
-    if len(path) == 5 and path[0] in {"messages", "input"}:
-        return (path[2] == "tool_calls" and path[4] == "id"
-                or path[2] in {"content", "thinking_blocks"}
-                and path[4] in {"id", "tool_use_id", "signature", "data"})
-    return False
+    """Whether the provider refuses the request once this field changed."""
+    return tuple("*" if isinstance(step, int) else step for step in path) in _UNCHANGED
 
 
 def _redacted(leaf: _Leaf, hits: Tuple[_Hit, ...]) -> str:
     """The leaf with every secret in it replaced. It is replaced whole if a finding can't be placed in it."""
     label = leaf.labelled()
     if any(hit.text == label and (not hit.secret or hit.secret not in leaf.text) for hit in hits):
-        return _WHOLE_LEAF
+        return _REDACTION["whole"]
     text = leaf.text
     secrets = {hit.secret: hit.rule for hit in hits if hit.secret and hit.secret in text}
     for secret in sorted(secrets, key=len, reverse=True):
         if secret not in text:  # it overlapped a longer one, and a part of it may be left
-            return _WHOLE_LEAF
+            return _REDACTION["whole"]
         rule = re.sub(r"[^a-zA-Z0-9_-]", "-", secrets[secret])
-        text = text.replace(secret, f"[proxy-redacted:{rule}:{len(secret)}chars]")
+        text = text.replace(secret, _REDACTION["mark"].format(rule=rule, length=len(secret)))
     return text
 
 
@@ -760,7 +749,7 @@ def redact_request(payload: Dict[str, object], *, ignore: Callable[[_Path], bool
         scan_ms += found.scan_ms
         reason = found.reason
         rules.update(hit.rule for hit in found.hits)
-        if found.verdict == DLP_BLOCKED and attempts < REDACTION_ATTEMPTS and found.hits:
+        if found.verdict == DLP_BLOCKED and attempts < _REDACTION["attempts"] and found.hits:
             changes = [(leaf, text) for leaf in leaves if (text := _redacted(leaf, found.hits)) != leaf.text]
             if not any(_must_stay(leaf.path) for leaf, _ in changes):
                 for leaf, text in changes:
