@@ -81,15 +81,23 @@ fn too_slow() -> Fault {
     Fault::new("a request that takes too long to scan")
 }
 
-/// An image or a model's encrypted thoughts. General rules take it for a secret, and it takes most of a scan's time.
-const BLOB: &str = r"[A-Za-z0-9+/_-]{2000,}={0,2}";
-/// The id of a session, for example.
-const UUID: &str = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b";
-/// What isn't scanned: the same as in today's scan, which goes with LiteLLM. A test compares the two.
+/// Today's scan, which goes with LiteLLM. What isn't scanned stands there alone until then.
+const TODAY: &str = include_str!("../../src/krepis/session_dlp.py");
+
+/// An image or a model's encrypted thoughts, which general rules take for a secret and which take most of a scan's time, and
+/// an id in the form of a UUID, such as a session's.
 static NO_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    let all = Regex::new(&format!("{BLOB}|{UUID}"));
-    all.unwrap_or_else(|_| end("what isn't scanned"))
+    let blob = today("_BASE64_BLOB_RE").zip(today("_UUID_RE"));
+    let both = blob.and_then(|(blob, uuid)| Regex::new(&format!("{blob}|{uuid}")).ok());
+    both.unwrap_or_else(|| end("what isn't scanned"))
 });
+
+/// The expression that today's scan compiles under this name.
+fn today(name: &str) -> Option<&'static str> {
+    let (_, from) = TODAY.split_once(&format!("\n{name} = re.compile("))?;
+    let (expression, rest) = from.trim_start().strip_prefix("r\"")?.split_once('"')?;
+    (!expression.is_empty() && rest.trim_start().starts_with(')')).then_some(expression)
+}
 
 /// What is scanned of a request.
 #[derive(Default)]
@@ -290,10 +298,13 @@ pub mod tests {
     }
 
     #[test]
-    fn what_is_left_out_here_and_in_today_s_scan_does_not_drift_apart() {
-        let today = include_str!("../../src/krepis/session_dlp.py");
-        for expression in [BLOB, UUID] {
-            assert!(today.contains(expression), "{expression}");
+    fn only_a_whole_id_or_a_long_run_is_left_out() {
+        let (id, run) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "A".repeat(2000));
+        for left_out in [id, &run] {
+            assert_eq!(NO_SECRET.replace_all(left_out, ""), "");
+        }
+        for scanned in [&format!("{id}0"), &format!("0{id}"), &run[1..], "words"] {
+            assert!(!NO_SECRET.is_match(scanned), "{scanned}");
         }
     }
 }
