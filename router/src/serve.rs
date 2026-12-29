@@ -82,6 +82,7 @@ impl ExternalProcessor for Service {
                     break;
                 };
                 let answer = match message.request {
+                    // A request without a body, such as for the model list, ends here: there is nothing to scan.
                     Some(Asked::RequestHeaders(_)) => Ok(Answer::RequestHeaders(HeadersResponse::default())),
                     Some(Asked::RequestBody(body)) => {
                         let _turn = turns.acquire().await;

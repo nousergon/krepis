@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The text to scan holds the name of its field before each value, which can make it longer than the request.
+/// For each text that is scanned. The one with the names of the fields can be longer than the request.
 const LONGEST: usize = 64 << 20;
 /// For the scans of one request. Hundreds of thousands of passwords in one take longer.
 const LONGEST_TIME: Duration = Duration::from_secs(120);
@@ -38,8 +38,9 @@ impl Scan {
             Ok(texts) => texts,
         };
         let limit = ScanControl::default().with_deadline(Instant::now() + LONGEST_TIME);
-        let mut rules = self.found(&(texts.once + &String::from_iter(texts.names)), &limit)?;
-        if texts.repeats {
+        let mut rules = self.found(&texts.named.text, &limit)?;
+        rules.extend(self.found(&texts.once.text, &limit)?);
+        if texts.all != texts.once.text {
             rules.extend(self.found(&texts.all, &limit)?);
         }
         Ok(rules)
@@ -59,18 +60,43 @@ impl Scan {
     }
 }
 
-/// What a request says, as texts to scan. All values are in one, because a secret can go on from one into the next, such as a
-/// key whose lines are a list.
+/// What a request says, as texts to scan.
 #[derive(Default)]
 struct Texts {
-    /// Each value once, because one that repeats, such as a block's type, can tear a secret apart.
-    once: String,
-    /// Each value as often as it is there, because it can belong to more than one secret, such as the line that a key
+    /// Each value behind the name of its field, which can tell that it is a secret, and the names.
+    named: Lines,
+    /// The same without the names before the texts of a list, because these can be the lines of one text, and a secret can go
+    /// on from one line into the next. Each is there once, because one that repeats, such as an empty line, can tear a
+    /// secret apart.
+    once: Lines,
+    /// Like `once`, but with every repeat, because a line can belong to more than one secret, such as the one that a key
     /// begins with.
     all: String,
+}
+
+/// Different lines, in the order in which they came.
+#[derive(Default)]
+struct Lines {
+    text: String,
     seen: HashSet<String>,
-    repeats: bool,
-    names: BTreeSet<String>,
+}
+
+impl Lines {
+    fn add<E: Error>(&mut self, line: String) -> std::result::Result<(), E> {
+        if !self.seen.contains(&line) {
+            append(&mut self.text, &line)?;
+            self.seen.insert(line);
+        }
+        Ok(())
+    }
+}
+
+fn append<E: Error>(text: &mut String, line: &str) -> std::result::Result<(), E> {
+    if text.len() + line.len() > LONGEST {
+        return Err(E::custom("too long"));
+    }
+    *text += line;
+    Ok(())
 }
 
 impl Texts {
@@ -79,6 +105,7 @@ impl Texts {
         let mut json = serde_json::Deserializer::from_str(body);
         Add {
             name: "",
+            in_list: false,
             to: &mut texts,
         }
         .deserialize(&mut json)?;
@@ -90,6 +117,7 @@ impl Texts {
 /// Reads a value. An element of a list has the name of the list.
 struct Add<'a> {
     name: &'a str,
+    in_list: bool,
     to: &'a mut Texts,
 }
 
@@ -109,24 +137,22 @@ impl<'de> Visitor<'de> for Add<'_> {
     }
 
     fn visit_str<E: Error>(self, text: &str) -> std::result::Result<(), E> {
-        let line = format!("\"{}\" = {text}\n", self.name);
-        if self.to.all.len() + line.len() > LONGEST {
-            return Err(E::custom("too long"));
-        }
-        self.to.all += &line;
-        if self.to.seen.contains(&line) {
-            self.to.repeats = true;
+        let named = format!("\"{}\" = {text}\n", self.name);
+        let line = if self.in_list {
+            format!("{text}\n")
         } else {
-            self.to.once += &line;
-            self.to.seen.insert(line);
-        }
-        Ok(())
+            named.clone()
+        };
+        self.to.named.add(named)?;
+        append(&mut self.to.all, &line)?;
+        self.to.once.add(line)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<(), A::Error> {
         while items
             .next_element_seed(Add {
                 name: self.name,
+                in_list: true,
                 to: self.to,
             })?
             .is_some()
@@ -138,9 +164,10 @@ impl<'de> Visitor<'de> for Add<'_> {
         while let Some(name) = fields.next_key::<String>()? {
             fields.next_value_seed(Add {
                 name: &name,
+                in_list: false,
                 to: self.to,
             })?;
-            self.to.names.insert(name + "\n");
+            self.to.named.add(name + "\n")?;
         }
         Ok(())
     }
@@ -226,6 +253,12 @@ pub mod tests {
         let line = |part: &str| format!("-----{part} RSA PRIVATE KEY-----");
         // Its lines are a list whose first text repeats, and one between its parts repeats more often than the rule allows.
         let pem = [line("BEGIN"), random(1), random(2), line("END")];
+        // The lines of one text, which a rule wants to see without anything between them.
+        let lines = [
+            r#""Name": "/a/b","#,
+            r#""Type": "SecureString","#,
+            concat!(r#""Val"#, r#"ue": "invented-1""#),
+        ];
         let curl = [
             concat!("curl https", "://example.org"),
             " ",
@@ -244,6 +277,8 @@ pub mod tests {
             json!({"password": [concat!("q7Zp2Lx9Vb4N", "$winter42")]}).to_string(),
             json!({"input": [line("BEGIN"), pem]}).to_string(),
             json!({"input": curl}).to_string(),
+            json!({"input": lines}).to_string(),
+            json!({"input": ["IbPassword", concat!("= ", "invented-1")]}).to_string(),
             // The provider can take the first of two fields, or the second.
             format!(r#"{{"input": "{key}", "input": "x"}}"#),
             format!(r#"{{"input": "\ud83d {key}"}}"#),
@@ -267,7 +302,8 @@ pub mod tests {
         for body in [
             r#"{"input": "a\uZZZZb"}"#.into(),
             r#"{"input": "a"} "b""#.into(),
-            json!({"n".repeat(1000): vec!["a"; 100_000]}).to_string(),
+            json!({"n".repeat(1000): (0..70_000).map(|i| i.to_string()).collect::<Vec<_>>()}).to_string(),
+            json!({"n".repeat(1 << 20): (0..63).map(|i| i.to_string()).collect::<Vec<_>>()}).to_string(),
         ] {
             assert!(SCAN.rules(body.as_bytes()).is_err());
         }
