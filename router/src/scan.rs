@@ -178,7 +178,11 @@ struct Look<'a> {
 impl Look<'_> {
     /// What the rules find. A mark is no secret, and must not set off a rule again.
     fn secrets(&self, text: &str) -> Result<Vec<(String, String)>> {
-        self.scan.secrets(&self.marks.replaced(text, |_, _| "<>"))
+        match self.marks.replaced(text, |_, _| "<>") {
+            Cow::Borrowed(text) => self.scan.secrets(text),
+            // One can stand in quotes, for a list or an object.
+            Cow::Owned(text) => self.scan.secrets(&text.replace("\"<>\"", "<>")),
+        }
     }
 }
 
@@ -197,6 +201,12 @@ impl Visit for Look<'_> {
         self.taken.extend(numbers);
         let line = name.map_or_else(|| text.into(), |name| Cow::from(format!("{name} = {text}")));
         for (secret, rule) in self.secrets(&line)? {
+            // The rule's match is all three fields, and only the last is the secret.
+            let secret = if rule == PARAMETER {
+                last_text(text, &secret).into()
+            } else {
+                secret
+            };
             for alone in assigned(&secret).filter(|part| text.contains(part)) {
                 self.found.secrets.insert(alone.into(), rule.clone());
             }
@@ -344,27 +354,46 @@ impl Visit for TakeOut {
     }
 }
 
+/// The last text in this part of the JSON, to its real end: the rule stops at a quote with a backslash before it.
+fn last_text<'a>(json: &'a str, part: &'a str) -> &'a str {
+    let value = part.rsplit('"').nth(1).unwrap_or(part);
+    let Some(at) = json.find(part) else {
+        return value;
+    };
+    let rest = &json[at + part.len() - 1 - value.len()..];
+    let mut escaped = false;
+    let end = rest.find(|c| {
+        let ends = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    });
+    &rest[..end.unwrap_or(rest.len())]
+}
+
 /// Some rules take an assignment for the secret, with the name, and all that follows without a space. Elsewhere each value
 /// can stand alone: what is in quotes, up to where a list or a line of settings goes on, up to the next name, or all of it.
 fn assigned(secret: &str) -> impl Iterator<Item = &str> {
     let ends = |c: char| c.is_whitespace() || "\"',;&".contains(c);
     let mut out = Vec::new();
-    // Where the value of the last name begins, and where the part before this one ended.
-    let (mut value, mut before) = (None, 0);
+    // Where the value of the last name begins, and where the part before this one ended. The first can have its name
+    // before the secret.
+    let (mut value, mut before, mut named) = (0, 0, false);
     let mut at = 0;
+    if !secret.contains(char::is_whitespace) {
+        out.extend(secret.split(ends).next());
+    }
     for part in secret.split(ends) {
         if let Some(sign) = part.find(['=', ':']).map(|sign| at + sign + 1) {
-            out.extend(value.map(|from| &secret[from..before]));
-            out.push(&secret[sign..at + part.len()]);
-            if value.is_none() {
+            out.extend([&secret[value..before], &secret[sign..at + part.len()]]);
+            if !named {
                 out.push(&secret[sign..]);
             }
-            value = Some(sign);
+            (value, named) = (sign, true);
         }
         before = at + part.len();
         at = before + secret[before..].chars().next().map_or(0, char::len_utf8);
     }
-    out.extend(value.map(|from| &secret[from..]));
+    out.push(&secret[value..]);
     for quote in ['"', '\''] {
         let mut parts = secret.split(quote);
         let mut last = parts.next().unwrap_or("");
@@ -445,6 +474,9 @@ mod tests {
             let (out, _) = sent(&json!({"input": format!("x {before}{secret} y")})).unwrap();
             assert!(!out.to_string().contains(&secret), "{out}");
         }
+        let (out, _) =
+            sent(&json!({"input": r#"{"Name": "/a", "Type": "SecureString", "Value": "winter99\"q7Zp2"#})).unwrap();
+        assert!(!out.to_string().contains("q7Zp2"), "{out}");
         let (out, _) =
             sent(&json!({"input": [{"arguments": {"api_key": concat!("q7Zp2Lx9Vb4N", "c8Rt1Ky6Wm3Hd5"), "path": "src/main.py"}}]}))
                 .unwrap();
@@ -656,6 +688,9 @@ mod tests {
             ("IbLoginId=x;IbPassword=\"win;ter42\"", "win;ter42"),
             ("IbLoginId=x;IbPassword=win;ter42;FIXLoginId=y", "win;ter42"),
             ("IbLoginId=x;IbPassword=win=ter42,b", "win=ter42"),
+            ("password=q7Zp2Lx9Vb4N$winter42;mode=debug", "q7Zp2Lx9Vb4N$winter42"),
+            ("password=q7Zp2Lx9;Vb4N$winter42;mode=debug", "q7Zp2Lx9;Vb4N$winter42"),
+            ("password=q7Zp2=Lx9Vb4N$winter42,debug", "q7Zp2=Lx9Vb4N$winter42"),
         ] {
             let (out, _) = sent(&json!({"input": [line, format!("so {value} it is")]})).unwrap();
             assert!(!out["input"][1].as_str().unwrap().contains(value), "{out}");
@@ -696,6 +731,32 @@ mod tests {
         }
         // A number in a list becomes a text, so that a tool's arguments stay JSON.
         assert!(serde_json::from_str::<Value>(out["input"][4].as_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_tools_arguments_stay_json_and_keep_what_is_no_secret() {
+        let answer = |value: &str| json!({"Name": "/a", "Type": "SecureString", "Value": value});
+        let arguments = json!({"got": answer("planted words"), "path": "a.py", "kind": "SecureString"}).to_string();
+        let (out, _) = sent(&json!({"input": [arguments, "a SecureString"]})).unwrap();
+        let now: Value = serde_json::from_str(out["input"][0].as_str().unwrap()).unwrap();
+        assert_eq!((&now["path"], &now["kind"]), (&json!("a.py"), &json!("SecureString")));
+        assert!(!out.to_string().contains("planted") && out["input"][1] == "a SecureString");
+        // A secret that is JSON with the space around it.
+        for secret in ["{\"a\":\"planted\"}\n", "\n[\"planted\"]"] {
+            let (out, _) = sent(&json!({"input": [answer(secret), secret, {"IbPassword": secret}]})).unwrap();
+            assert!(!out.to_string().contains("planted"));
+            for text in [&out["input"][1], &out["input"][2]["IbPassword"]] {
+                assert_eq!(serde_json::from_str::<Value>(text.as_str().unwrap()).unwrap(), WHOLE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_goes_as_a_whole_still_gives_its_secrets_away() {
+        let answer = r#"{"Value": "planted words", "Type": "SecureString", "Name": "/a"}"#;
+        let deep = format!("{} {answer} {}", "\\".repeat(512), json!(answer));
+        let (out, _) = sent(&json!({"input": [deep, "try planted words"]})).unwrap();
+        assert!(!out.to_string().contains("planted"), "{out}");
     }
 
     #[test]

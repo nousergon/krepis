@@ -165,7 +165,7 @@ fn text(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old:
     path.pop();
     let whole = edits.iter().any(|_| visit.whole());
     Ok(if whole {
-        Some(visit.mark(ALL_OF_IT, old.len()))
+        Some(all_of(visit, old)?)
     } else {
         edited(old, edits)
     })
@@ -175,7 +175,8 @@ fn text(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old:
 fn edits(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old: &str) -> Result<Vec<Edit>> {
     let cuts = cuts(visit, path, name, old, 0)?;
     if cuts.iter().any(|(.., rule)| rule == ALL_OF_IT) {
-        return Ok(vec![(0, old.len(), visit.mark(ALL_OF_IT, old.len()))]);
+        inside(visit, path, name, old)?; // a secret in it can stand elsewhere too
+        return Ok(vec![(0, old.len(), all_of(visit, old)?)]);
     }
     let objects = objects(old)?;
     let (unless_inside, cuts): (Vec<_>, _) = cuts.into_iter().partition(|(.., rule)| rule == UNLESS_INSIDE);
@@ -190,6 +191,9 @@ fn edits(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old
         }
     }
     // Without a part of it, a secret that an object is in would not be found any more. So it goes first.
+    if !crossing.is_empty() && is_json(old, &objects) {
+        return Ok(vec![(0, old.len(), all_of(visit, old)?)]);
+    }
     if !crossing.is_empty() {
         return Ok(marked(visit, crossing));
     }
@@ -209,10 +213,29 @@ fn edits(visit: &mut impl Visit, path: &mut Vec<String>, name: Option<&str>, old
         };
         edits.extend(new.map(|new| (start, end, new)));
     }
-    if edits.is_empty() {
-        edits = marked(visit, unless_inside);
+    if edits.is_empty() && !unless_inside.is_empty() {
+        edits.push((0, old.len(), all_of(visit, old)?));
     }
     Ok(edits)
+}
+
+/// What stands for a whole text. In quotes where the text was JSON, so that it still is.
+fn all_of(visit: &mut impl Visit, old: &str) -> Result<String> {
+    let mark = visit.mark(ALL_OF_IT, old.len());
+    if is_json(old, &objects(old)?) {
+        quoted(&mark)
+    } else {
+        Ok(mark)
+    }
+}
+
+/// Whether the text is nothing but objects and lists.
+fn is_json(text: &str, objects: &[(usize, usize)]) -> bool {
+    let mut last = 0;
+    let mut only = objects
+        .iter()
+        .map(|(start, end)| &text[std::mem::replace(&mut last, *end)..*start]);
+    only.all(|between| between.trim().is_empty()) && !objects.is_empty() && text[last..].trim().is_empty()
 }
 
 /// Whether each of the cuts is in one text or number of this object, which begins at `start`.
@@ -261,7 +284,7 @@ fn cuts(
     }
     let mut more = cuts(visit, path, name, &read.text, escaped + 1)?;
     // An object in here can't be written back in its place. What only its field's name tells takes the text as a whole.
-    if more.is_empty() && inside(visit, path, name, &read.text)? {
+    if inside(visit, path, name, &read.text)? && more.is_empty() {
         more.push((0, read.text.len(), UNLESS_INSIDE.into()));
     }
     all.extend(
@@ -285,7 +308,7 @@ fn joined(mut cuts: Vec<Cut>) -> Vec<Cut> {
 }
 
 fn marked(visit: &mut impl Visit, cuts: Vec<Cut>) -> Vec<Edit> {
-    let mark = |(from, to, rule): Cut| (from, to, visit.mark(rule.trim(), to - from));
+    let mark = |(from, to, rule): Cut| (from, to, visit.mark(&rule, to - from));
     cuts.into_iter().map(mark).collect()
 }
 

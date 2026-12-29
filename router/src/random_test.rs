@@ -3,10 +3,10 @@
 use crate::{
     rules,
     scan::{Scan, WHOLE},
-    walk,
+    walk::{self, Fields},
 };
 use kingfisher_rules::RulesDatabase;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 use std::time::{Duration, Instant};
 
 /// Each is given away by the last part of every request, and holds a part that stands nowhere else.
@@ -97,24 +97,21 @@ impl Random {
         }
     }
 
-    /// An object as a text, in which a field can be there twice. Not one with a telling name:
-    /// two of those get two new names, so the shape would differ.
+    /// An object as a text, in which a field can be there twice.
     fn answer(&mut self, depth: usize) -> String {
-        let mut fields = Vec::new();
-        for _ in 0..self.below(6) {
-            let name = self.one_of(&["Name", "Type", "Value", "Value", "IbPassword", "a", "b"]);
+        let field = |random: &mut Self| {
+            let name = random.one_of(&["Name", "Type", "Value", "Value", "IbPassword", "a", "b"]);
             let value = match name {
                 "Name" => "/a".into(),
                 "Type" => "SecureString".into(),
-                _ if self.below(2) == 0 => self.one_of(&SECRETS).0.into(),
-                _ => self.text(depth + 1),
+                _ if random.below(2) == 0 => random.one_of(&SECRETS).0.into(),
+                _ => random.text(depth + 1),
             };
-            let field = format!("{}:{}", json!(name), json!(value));
-            if name != "IbPassword" || !fields.iter().any(|other: &String| other.starts_with("\"Ib")) {
-                fields.push(field);
-            }
-        }
-        format!("{{{}}}", fields.join(","))
+            format!("{}:{}", json!(name), json!(value))
+        };
+        let fields: Vec<_> = (0..self.below(6)).map(|_| field(self)).collect();
+        let space = self.one_of(&["", "", "\n"]);
+        format!("{space}{{{}}}{space}", fields.join(","))
     }
 
     fn value(&mut self, depth: usize) -> Value {
@@ -138,20 +135,29 @@ impl Random {
     }
 }
 
-/// The same fields are there, and a text that was JSON still is, unless one mark took its place.
-fn same_shape(old: &Value, new: &Value) -> bool {
-    let all = |old: &[&Value], new: &[&Value]| {
-        old.len() == new.len() && old.iter().zip(new).all(|(old, new)| same_shape(old, new))
+/// The same fields are there, also one that is there twice, and a text that was JSON still is. A mark in quotes can
+/// stand for an object or a list.
+fn same_shape(old: &str, new: &str) -> bool {
+    let same = |old: Vec<&RawValue>, new: Vec<&RawValue>| {
+        old.len() == new.len() && old.iter().zip(new).all(|(old, new)| same_shape(old.get(), new.get()))
     };
-    match (old, new) {
-        (Value::Array(old), Value::Array(new)) => all(&Vec::from_iter(old), &Vec::from_iter(new)),
-        (Value::Object(old), Value::Object(new)) => all(&Vec::from_iter(old.values()), &Vec::from_iter(new.values())),
-        (Value::Array(_) | Value::Object(_), _) => new == WHOLE,
-        (Value::String(old), Value::String(new))
-            if old.starts_with(['{', '[']) && !new.starts_with("[proxy-redacted:") =>
-        {
-            let [old, new] = [old, new].map(|text| serde_json::from_str::<Value>(text));
-            old.is_err() || new.is_ok_and(|new| same_shape(&old.unwrap_or_default(), &new))
+    let list = |json| serde_json::from_str(json).unwrap();
+    match (&old[..1], &new[..1]) {
+        ("[", "[") => same(list(old), list(new)),
+        ("{", "{") => {
+            let [old, new] = [old, new].map(|json| serde_json::from_str::<Fields>(json).unwrap().0);
+            let [old, new] = [old, new].map(|fields| fields.iter().map(|field| field.value).collect());
+            same(old, new)
+        }
+        ("[" | "{", _) => new.starts_with("\"[proxy-redacted:"),
+        ("\"", _) => {
+            let (old, new) = (walk::read(old), walk::read(new));
+            match serde_json::from_str::<&RawValue>(&old) {
+                Ok(old) if old.get().starts_with(['{', '[']) => {
+                    serde_json::from_str::<&RawValue>(&new).is_ok_and(|new| same_shape(old.get(), new.get()))
+                }
+                _ => true,
+            }
         }
         _ => true,
     }
@@ -176,10 +182,7 @@ fn a_random_request_is_sent_without_any_part_of_its_secrets() {
             .clean(request.to_string().as_bytes())
             .unwrap_or_else(|fault| panic!("{fault}: {request}"));
         let mut sent = String::from_utf8(sent.body).unwrap();
-        assert!(
-            same_shape(&request, &serde_json::from_str(&sent).unwrap()),
-            "{request}\n{sent}"
-        );
+        assert!(same_shape(&request.to_string(), &sent), "{request}\n{sent}");
         loop {
             let mut parts = SECRETS.iter().map(|(_, part)| *part).chain(["planted"]);
             assert_eq!(parts.find(|part| sent.contains(part)), None, "{request}\n{sent}");
