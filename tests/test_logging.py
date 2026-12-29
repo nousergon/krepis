@@ -20,6 +20,7 @@ from krepis.logging import (
     monitor_handler,
     setup_logging,
 )
+from krepis.session_dlp import MADE_UP_SECRET
 
 
 @pytest.fixture(autouse=True)
@@ -562,9 +563,8 @@ def test_redacts_aws_access_key_id():
 
 
 def test_redacts_anthropic_api_key():
-    key = "sk-ant-api03-" + "planted" * 3
-    out = _run_through_filter(f"Anthropic call failed with key {key}")
-    assert key not in out
+    out = _run_through_filter(f"Anthropic call failed with key {MADE_UP_SECRET}")
+    assert MADE_UP_SECRET not in out
     assert "<ANTHROPIC_KEY_REDACTED>" in out
 
 

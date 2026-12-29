@@ -5,7 +5,8 @@ request: the caller sends the JSON body as it is, closes its sending side, and r
 `{"rules": [...]}`, empty for a clean request, or `{"error": "..."}` for one that can't be scanned. Only the first with
 no rule in it says that the request may be sent.
 
-Every minute it looks whether the scan finds a made-up secret, and stops when it doesn't three times in a row. So a scan that
+It answers only after the scan found a made-up secret, looks again every minute, and stops when it doesn't find it three
+times in a row. So a scan that
 fails, or that finds nothing any more, shows as a unit that is down, and the host's alert for that names it.
 
 The request goes on as it came, so nothing is replaced in it, and one that repeats a name in an object is an error:
@@ -77,6 +78,10 @@ def works() -> bool:
         return False
 
 
+def passes() -> bool:
+    return any(works() for _ in range(3))
+
+
 def main(arguments: list[str] | None = None) -> None:
     parser = ArgumentParser(prog="python -m krepis.scan_server", description=__doc__)
     _ = parser.add_argument("port", type=int)
@@ -85,9 +90,11 @@ def main(arguments: list[str] | None = None) -> None:
         server = Server(port)
     except (OSError, OverflowError) as error:
         parser.refuse(f"can't listen on the port: {failure(error)}")
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    while any(works() for _ in range(3)):
-        time.sleep(60)
+    # Whoever asks before the first check has passed waits for it, and gets no answer if it fails.
+    if passes():
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        while passes():
+            time.sleep(60)
     sys.exit(json.dumps({"step": "check", "outcome": "failed", "reason": "a made-up secret is not found"}))
 
 

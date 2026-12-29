@@ -9,7 +9,8 @@ call-sites bypassing the shared client.
 **Coverage:** this module scans request bodies that pass through
 :class:`krepis.llm.LLMClient`, which refuses one that holds a secret, and those that
 pass through the router (``krepis.router_host.request_scan``), which sends it on
-without the secret (:func:`redact_request`). It does NOT cover call-sites that construct
+without the secret (:func:`redact_request`). The next router asks it through
+``krepis.scan_server`` and refuses such a request. It does NOT cover call-sites that construct
 their own provider SDK clients directly — those are caught by CI guard
 tests, not by runtime enforcement. Full network-layer interception (VPC /
 route-table compulsion, the SOTA tier) remains the long-term posture;
@@ -778,10 +779,10 @@ MADE_UP_SECRET = "sk-ant-api03-" + "planted" * 3
 
 
 def finds_made_up_secret(scan: Callable[[Dict[str, object]], DLPVerdict] = redact_request) -> bool:
-    """Whether *scan* takes the made-up secret out of a request, whichever rules find it, and leaves a clean one alone."""
+    """Whether *scan* takes the made-up secret out of a request and names a rule, whichever, and leaves a clean one alone."""
     request: Dict[str, object] = {"messages": [{"role": "user", "content": f"before {MADE_UP_SECRET} after"}]}
     found, clean = scan(request), scan({"input": "nothing to hide"})
-    return found.ok and MADE_UP_SECRET not in json.dumps(request) and clean.ok and not clean.rules
+    return found.ok and bool(found.rules) and MADE_UP_SECRET not in json.dumps(request) and clean.ok and not clean.rules
 
 
 # ── preflight ────────────────────────────────────────────────────────────

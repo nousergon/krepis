@@ -71,9 +71,11 @@ def test_a_scan_that_does_not_run_is_an_error_and_stops_the_service(port: int, m
     assert ask(port, b'{"model": "a new text"}') == broken
     with scan_server.Server(0) as other:
         free = other.server_address[1]
+    served: list[object] = []
+    monkeypatch.setattr(scan_server.Server, "serve_forever", served.append)
     with pytest.raises(SystemExit) as stopped:
         scan_server.main([str(free)])
-    assert "made-up secret" in str(stopped.value.code)
+    assert "made-up secret" in str(stopped.value.code) and not served
 
 
 def test_a_failure_shows_only_its_type(capfd: pytest.CaptureFixture[str]) -> None:
