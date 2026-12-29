@@ -1,6 +1,9 @@
 //! Answers agentgateway, over Envoy's external processing protocol.
 
-use crate::scan::Scan;
+use crate::{
+    fault::{self, Told},
+    scan::Scan,
+};
 use envoy_types::pb::envoy::{
     config::core::v3::{HeaderValue, HeaderValueOption},
     extensions::filters::http::ext_proc::v3::{ProcessingMode, processing_mode::BodySendMode},
@@ -12,25 +15,24 @@ use envoy_types::pb::envoy::{
     r#type::v3::HttpStatus,
 };
 use serde_json::{Value, json};
-use std::{
-    sync::{Arc, LazyLock},
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
 
-/// How a provider says that the account is empty, with a status that reads as a fault of the request or its key. The
-/// probes read the same file.
-static NO_CREDIT: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let phrases = serde_json::from_str(include_str!("../../src/krepis/out_of_credit.json"));
-    phrases.unwrap_or_default() // a test reads it
-});
+/// The probes read the same file.
+const NO_CREDIT: &str = include_str!("../../src/krepis/out_of_credit.json");
 
-pub struct Service(Arc<Scan>);
+pub struct Service {
+    scan: Arc<Scan>,
+    no_credit: Arc<[String]>,
+}
 
 impl Service {
-    pub fn new(scan: Scan) -> Self {
-        Self(Arc::new(scan))
+    pub fn new(scan: Scan) -> fault::Result<Self> {
+        Ok(Self {
+            scan: Arc::new(scan),
+            no_credit: no_credit()?,
+        })
     }
 }
 
@@ -44,7 +46,8 @@ impl ExternalProcessor for Service {
     ) -> Result<Response<Self::ProcessStream>, Status> {
         let mut asked = request.into_inner();
         let (answers, stream) = tokio::sync::mpsc::channel(1);
-        let scan = Arc::clone(&self.0);
+        let scan = Arc::clone(&self.scan);
+        let no_credit = Arc::clone(&self.no_credit);
         tokio::spawn(async move {
             while let Some(Ok(message)) = asked.next().await {
                 let mut look = false;
@@ -65,7 +68,7 @@ impl ExternalProcessor for Service {
                             });
                         Ok(Answer::ResponseHeaders(HeadersResponse::default()))
                     }
-                    Some(Asked::ResponseBody(body)) => Ok(refusal(&body.body)),
+                    Some(Asked::ResponseBody(body)) => Ok(refusal(&no_credit, &body.body)),
                     _ => Err(Status::unimplemented("no trailers")),
                 };
                 let last = answer.is_err();
@@ -126,10 +129,15 @@ fn cleaned(scan: &Scan, body: &[u8]) -> Answer {
     }
 }
 
+/// How a provider says that the account is empty, with a status that reads as a fault of the request or its key.
+fn no_credit() -> fault::Result<Arc<[String]>> {
+    serde_json::from_str(NO_CREDIT).told("the phrases of an empty account")
+}
+
 /// An empty account always answers 402, so that a caller moves on to its next model.
-fn refusal(body: &[u8]) -> Answer {
+fn refusal(no_credit: &[String], body: &[u8]) -> Answer {
     let text = String::from_utf8_lossy(body).to_lowercase();
-    if !NO_CREDIT.iter().any(|phrase| text.contains(phrase.as_str())) {
+    if !no_credit.iter().any(|phrase| text.contains(phrase.as_str())) {
         return Answer::ResponseBody(BodyResponse::default());
     }
     log("no_credit", json!({}));
@@ -158,11 +166,12 @@ mod tests {
 
     #[test]
     fn an_empty_account_answers_402_and_another_refusal_stays() {
+        let phrases = no_credit().unwrap();
         let empty = br#"{"error": {"message": "Your credit balance is too low."}}"#;
-        let Answer::ImmediateResponse(answer) = refusal(empty) else {
+        let Answer::ImmediateResponse(answer) = refusal(&phrases, empty) else {
             panic!("the refusal stays as it was")
         };
         assert_eq!((answer.status.unwrap().code, &answer.body[..]), (402, &empty[..]));
-        assert!(matches!(refusal(b"slow down"), Answer::ResponseBody(_)));
+        assert!(matches!(refusal(&phrases, b"slow down"), Answer::ResponseBody(_)));
     }
 }

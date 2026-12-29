@@ -1,6 +1,6 @@
 //! Takes the secrets out of a request.
 //!
-//! Each round looks at every string and every field's name, and then takes what it found out of the whole request, because
+//! Each round looks at every string, every number and every field's name, and then takes what it found out of the whole request, because
 //! a secret that one place gives away can stand in another without a sign. A request is sent only after a round that found
 //! nothing.
 
@@ -87,6 +87,7 @@ impl Scan {
                     self.look(key, value, keys, found)?;
                 }
             }
+            Value::Number(number) => self.look_at(Some(field), &number.to_string(), found)?,
             _ => {}
         }
         Ok(())
@@ -113,13 +114,10 @@ impl Scan {
         };
         for finding in findings.map_err(|_| Fault::new("the scan failed"))? {
             let (secret, rule) = (finding.secret.clone(), finding.rule_id.clone());
-            if !finding.rule().visible() || rule == GUESS && is_model_name(&secret) {
+            if !finding.rule().visible() || is_ours(&secret) || rule == GUESS && is_model_name(&secret) {
                 continue;
             }
             if !secret.is_empty() && (text.contains(&secret) || field.is_some_and(|field| field.contains(&secret))) {
-                if let Some(value) = assigned(&secret) {
-                    found.secrets.insert(value.into(), rule.clone());
-                }
                 found.secrets.insert(secret, rule);
             } else {
                 found.texts.insert(text.into(), rule);
@@ -159,6 +157,11 @@ impl Found {
                         name.push('+');
                     }
                     fields.insert(name, field);
+                }
+            }
+            Value::Number(number) => {
+                if let Some(clean) = self.without(&number.to_string(), whole) {
+                    *value = Value::String(clean);
                 }
             }
             _ => {}
@@ -202,18 +205,26 @@ impl Found {
     }
 }
 
-/// Some rules take an assignment for the secret, with the name. Elsewhere the value can stand alone.
-fn assigned(secret: &str) -> Option<&str> {
-    let (_, value) = secret.rsplit_once(['=', ':'])?;
-    let value = value.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
-    (value.len() >= 8).then_some(value)
+/// The value of a secret parameter, by the same shape as the rule has: a name that is a path, and at least eight characters.
+fn secret_parameter(fields: &Map<String, Value>) -> Option<&str> {
+    let text = |name| fields.get(name).and_then(Value::as_str);
+    let (name, value) = (text("Name")?, text("Value")?);
+    let path = name.strip_prefix('/').is_some_and(|rest| !rest.is_empty());
+    let secret = path && text("Type")? == "SecureString" && value.chars().count() >= 8 && !is_ours(value);
+    secret.then_some(value)
 }
 
-/// The value of a secret parameter, by the same shape as the rule has: from eight characters on.
-fn secret_parameter(fields: &Map<String, Value>) -> Option<&str> {
-    let value = fields.get("Value")?.as_str()?;
-    let secret = fields.get("Type")? == "SecureString" && value.len() >= 8 && !value.starts_with("[proxy-redacted:");
-    secret.then_some(value)
+/// Whether the whole text is what we put in a secret's place.
+fn is_ours(text: &str) -> bool {
+    let inside = text
+        .strip_prefix("[proxy-redacted:")
+        .and_then(|rest| rest.strip_suffix("chars]"));
+    let rule_and_length = inside.and_then(|inside| inside.rsplit_once(':'));
+    text == WHOLE
+        || rule_and_length.is_some_and(|(rule, length)| {
+            rule.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && length.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 /// Such as claude-sonnet-4-6: a family, then only short words and numbers. The rule can take the field's name as well.
@@ -329,27 +340,63 @@ mod tests {
 
     #[test]
     fn a_secret_that_one_message_gives_away_goes_from_every_other_too() {
-        let request =
-            json!({"input": [{"content": "IbPassword = madeup-pass-9"}, {"content": "try madeup-pass-9 there"}]});
-        let (out, _) = sent(&request).unwrap();
-        assert!(!out.to_string().contains("madeup"), "{out}");
-        assert!(out["input"][1]["content"].as_str().unwrap().ends_with(" there"));
+        let parameter = |value: &str| format!(r#"{{"Name": "/a", "Type": "SecureString", "Value": "{value}"}}"#);
+        for (tells, secret) in [
+            ("IbPassword = madeup-pass-9".to_owned(), "madeup-pass-9"),
+            ("fixloginid=\"trader7\", next".to_owned(), "trader7"),
+            ("FIXPassword = winter:42".to_owned(), "winter:42"),
+            ("FIXPassword = winter42==".to_owned(), "winter42=="),
+            (parameter("winter: 42="), "winter: 42="),
+            (parameter("20280137"), "20280137"),
+            (r#"{"client_secret": "made=up:1"}"#.to_owned(), "made=up:1"),
+            (
+                format!("Cookie: _gitlab_session={}", "0a1b".repeat(8)),
+                "0a1b0a1b0a1b0a1b0a1b0a1b0a1b0a1b",
+            ),
+        ] {
+            let request = json!({"input": [{"content": tells}, {"content": format!("try {secret} there")}]});
+            let (out, _) = sent(&request).unwrap();
+            assert!(!out.to_string().contains(secret), "{out}");
+            assert!(
+                out["input"][1]["content"].as_str().unwrap().ends_with(" there"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_that_is_a_number_goes_too() {
+        let parameter = json!({"Name": "/pin", "Type": "SecureString", "Value": "20280137"});
+        let (out, _) =
+            sent(&json!({"input": [{"arguments": parameter}, {"arguments": {"pin": 20280137, "n": 3}}]})).unwrap();
+        assert!(!out.to_string().contains("20280137"), "{out}");
+        assert_eq!(out["input"][1]["arguments"]["n"], 3);
     }
 
     #[test]
     fn a_secret_parameter_goes_when_only_the_fields_beside_it_tell() {
-        let answer =
-            json!({"Parameter": {"Name": "/a/b", "Type": "SecureString", "Value": "plain words", "Version": 1}});
-        let (out, rules) = sent(&json!({"input": [{"arguments": answer}]})).unwrap();
-        assert!(rules.contains(PARAMETER) && !out.to_string().contains("plain words"));
-        assert_eq!(out["input"][0]["arguments"]["Parameter"]["Name"], "/a/b");
+        for value in ["plain words", "[proxy-redacted:a:8chars] plain words"] {
+            let answer = json!({"Parameter": {"Name": "/a/b", "Type": "SecureString", "Value": value, "Version": 1}});
+            let (out, rules) = sent(&json!({"input": [{"arguments": answer}]})).unwrap();
+            assert!(rules.contains(PARAMETER) && !out.to_string().contains("plain words"));
+            assert_eq!(out["input"][0]["arguments"]["Parameter"]["Name"], "/a/b");
+        }
+        for other in [
+            json!({"Name": "a label", "Type": "SecureString", "Value": "plain words"}),
+            json!({"Name": "/a/b", "Type": "SecureString", "Value": "éééé"}),
+        ] {
+            let request = json!({"input": [{"arguments": other}]});
+            assert_eq!(sent(&request).unwrap(), (request, BTreeSet::new()));
+        }
     }
 
     #[test]
     fn a_text_whose_replacement_sets_off_a_rule_again_is_sent_without_it() {
         let (out, _) =
             sent(&json!({"input": concat!("get http://cafeb4b3:d3adb3", "3f@gems.contribsys.com/ now")})).unwrap();
-        assert_eq!(out, json!({"input": WHOLE}));
+        let text = out["input"].as_str().unwrap();
+        assert!(text.starts_with("get http://[proxy-redacted:") && text.ends_with("@gems.contribsys.com/ now"));
+        assert!(!text.contains("cafeb4b3") && !text.contains("d3adb33f"));
     }
 
     #[test]
@@ -384,5 +431,6 @@ mod tests {
         assert_eq!(without("x abcdefgh y").unwrap(), "x [proxy-redacted:r:8chars] y");
         assert_eq!(without("odd").unwrap(), WHOLE);
         assert_eq!(without("x abc y"), None);
+        assert_eq!(found.without("x abcdef y", true).unwrap(), WHOLE);
     }
 }

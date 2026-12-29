@@ -3,6 +3,7 @@
 use crate::fault::{Fault, Result, Told};
 use kingfisher_rules::{Confidence, Rules};
 use kingfisher_scanner::get_builtin_rules;
+use serde::{Deserialize, de::IgnoredAny};
 use std::io::Write;
 use toml::{Table, Value};
 
@@ -26,61 +27,80 @@ pub fn all() -> Result<Rules> {
     Ok(rules)
 }
 
+/// A file of gitleaks' rules. A field that isn't here is an error: a wrong name must not leave a rule out unseen.
+#[derive(Deserialize)]
+struct File {
+    rules: Vec<Rule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Rule {
+    id: String,
+    regex: Option<String>,
+    path: Option<String>,
+    entropy: Option<f64>,
+    secret_group: Option<u32>,
+    #[serde(default)]
+    keywords: Vec<String>,
+    #[serde(default)]
+    allowlists: Vec<Allowlist>,
+    #[serde(rename = "description")]
+    _description: Option<IgnoredAny>,
+    #[serde(rename = "tags")]
+    _tags: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Allowlist {
+    regex_target: Option<String>,
+    #[serde(default)]
+    regexes: Vec<String>,
+    #[serde(default)]
+    stopwords: Vec<String>,
+    paths: Option<IgnoredAny>,
+    condition: Option<IgnoredAny>,
+    #[serde(rename = "description")]
+    _description: Option<IgnoredAny>,
+}
+
 /// gitleaks' `entropy` and `allowlists` become a filter, which is true for a finding to drop.
 /// An allowlist that depends on a file's path never applies to a request, and is left out.
 fn translated(text: &str) -> Result<String> {
     let mut rules = Vec::new();
-    for rule in text
-        .parse::<Table>()
-        .told("not TOML")?
-        .get("rules")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(regex) = rule.get("regex") else { continue }; // it looks only at a file's name
-        let id = rule.get("id").and_then(Value::as_str).told("a rule has no id")?;
+    for rule in toml::from_str::<File>(text).told("not gitleaks' form")?.rules {
+        let Some(regex) = rule.regex else {
+            rule.path.told("a rule looks at nothing")?;
+            continue; // it looks only at a file's name
+        };
         let mut drop = Vec::new();
-        if let Some(least) = rule.get("entropy") {
-            let least = least
-                .as_float()
-                .or(least.as_integer().map(|n| n as f64))
-                .told("entropy")?;
+        if let Some(least) = rule.entropy {
             drop.push(format!("entropy(finding[\"secret\"]) <= {least:?}"));
         }
-        for list in rule.get("allowlists").and_then(Value::as_array).into_iter().flatten() {
-            if list.get("paths").is_some() {
-                continue;
-            }
-            if list.get("condition").is_some() {
+        for list in rule.allowlists.iter().filter(|list| list.paths.is_none()) {
+            if list.condition.is_some() {
                 return Err(Fault::new("an allowlist with a condition"));
             }
-            let target = list.get("regexTarget").and_then(Value::as_str).unwrap_or("secret");
-            if let (Some(regexes), "secret" | "match") = (quoted(list.get("regexes")), target) {
+            let target = list.regex_target.as_deref().unwrap_or("secret");
+            if let (Some(regexes), "secret" | "match") = (quoted(&list.regexes), target) {
                 drop.push(format!("matchesAny(finding[\"{target}\"], [{regexes}])"));
             }
-            if let Some(words) = quoted(list.get("stopwords")) {
+            if let Some(words) = quoted(&list.stopwords) {
                 drop.push(format!("containsAny(finding[\"secret\"], [{words}])"));
             }
         }
         let mut out = Table::from_iter([
-            ("id".into(), Value::from(id)),
-            ("description".into(), Value::from(id)),
-            ("regex".into(), regex.clone()),
+            ("id".into(), Value::from(rule.id.clone())),
+            ("description".into(), Value::from(rule.id)),
+            ("regex".into(), Value::from(regex)),
         ]);
-        if let Some(group) = rule.get("secretGroup") {
-            out.insert("secretGroup".into(), group.clone());
+        if let Some(group) = rule.secret_group {
+            out.insert("secretGroup".into(), group.into());
         }
-        if let Some(words) = rule.get("keywords").and_then(Value::as_array) {
-            out.insert(
-                "keywords".into(),
-                words
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_lowercase)
-                    .collect::<Vec<_>>()
-                    .into(),
-            );
+        if !rule.keywords.is_empty() {
+            let words: Vec<_> = rule.keywords.iter().map(|word| word.to_lowercase()).collect();
+            out.insert("keywords".into(), words.into());
         }
         if !drop.is_empty() {
             out.insert("filter".into(), Value::from(format!("({})", drop.join(") || ("))));
@@ -92,11 +112,9 @@ fn translated(text: &str) -> Result<String> {
 
 /// The strings of a list as literals of the filter language. One that holds a backtick has no literal; without
 /// it the rule finds more, not less.
-fn quoted(list: Option<&Value>) -> Option<String> {
-    let texts: Vec<_> = list?
-        .as_array()?
+fn quoted(list: &[String]) -> Option<String> {
+    let texts: Vec<_> = list
         .iter()
-        .filter_map(Value::as_str)
         .filter(|t| !t.contains('`'))
         .map(|t| format!("`{t}`"))
         .collect();
@@ -113,13 +131,22 @@ mod tests {
         for text in [GITLEAKS, OURS, EXTRA] {
             for rule in text.parse::<Table>().unwrap()["rules"].as_array().unwrap() {
                 let id = rule["id"].as_str().unwrap();
-                let looks_at_text = rule.get("regex").is_some();
-                assert_eq!(
-                    loaded.rules.contains_key(&format!("custom.{id}")),
-                    looks_at_text,
-                    "{id}"
-                );
+                let there = loaded.rules.contains_key(&format!("custom.{id}"));
+                assert_eq!(there, id != "pkcs12-file", "{id}"); // the only one that looks at a file's name
             }
+        }
+    }
+
+    #[test]
+    fn a_rule_that_is_written_wrong_is_no_rule_left_out() {
+        for wrong in [
+            "",
+            "rules = 1",
+            "[[rules]]\nid = 'a'",
+            "[[rules]]\nid = 'a'\npath = 'b'\nregx = 'c'",
+            "[[rules]]\nid = 'a'\nregex = ['b']",
+        ] {
+            assert!(translated(wrong).is_err(), "{wrong}");
         }
     }
 }

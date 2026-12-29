@@ -1689,6 +1689,7 @@ dependencies = [
  "envoy-types",
  "kingfisher-rules",
  "kingfisher-scanner",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

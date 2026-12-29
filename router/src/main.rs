@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
     let rules = RulesDatabase::from_rule_collection_with_cache(rules::all()?, &RuleCacheConfig::from_dir_or_env(None))
         .map_err(|_| Fault::new("the rules don't compile"))?;
     let count = rules.num_rules();
-    let service = serve::Service::new(scan::Scan::new(rules));
+    let service = serve::Service::new(scan::Scan::new(rules))?;
     serve::log(
         "ready",
         serde_json::json!({"rules": count, "seconds": start.elapsed().as_secs_f64()}),

@@ -8,7 +8,7 @@ The secret scan of our next model router. It runs beside [agentgateway](https://
 | `src/serve.rs` | answers agentgateway over Envoy's external processing protocol. A refusal (4xx) that says the provider account is empty becomes a 402 |
 | `src/fault.rs` | what may be said about a failure: our own words and the kind of error, never its text |
 
-Start it with `krepis-router 127.0.0.1:8982`. In agentgateway's settings, `llm.policies.extProc` names that address, with `failureMode: failClosed`, a buffered request body and `allowModeOverride: true`. It is ready when its address answers and its log says `ready`; without it agentgateway refuses every request. `KF_RULE_CACHE_DIR` keeps the compiled rules, so that a start takes two seconds and not sixteen.
+Start it with `krepis-router 127.0.0.1:8982`. In agentgateway's settings, `llm.policies.extProc` names that address, with `failureMode: failClosed`, a buffered request body and `allowModeOverride: true`. It is ready when its address answers and its log says `ready`; without it agentgateway refuses every request. `KF_RULE_CACHE_DIR` keeps the compiled rules (about 6 MB), so that a start takes two seconds and not sixteen. Each start also needs a writable `TMPDIR`: it writes the translated rules to temporary files, which hold no secret, and deletes them. It writes nothing else.
 
 Before a push: `cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release`
 

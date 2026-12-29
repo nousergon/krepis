@@ -5,3 +5,25 @@ id = "password-assignment"
 regex = '''(?i)[\w.-]{0,40}(?:password|passwd)["']?\s{0,3}(?:=|:)\s{0,3}["']?([A-Za-z0-9%_.+/!@#^*-]{12,120})'''
 entropy = 3.3
 keywords = ["password", "passwd"]
+
+# The other rules for these take the whole assignment. These take the value, which can stand alone elsewhere in the
+# request. From six characters on, because every other use of the same characters goes too.
+[[rules]]
+id = "ibkr-credential-value"
+regex = '''(?i)\b(?:IbLoginId|IbPassword|FIXLoginId|FIXPassword)["']?\s*[=:]\s*["']?([^<\s"']\S{4,}[^\s"',;])'''
+keywords = ["ibloginid", "ibpassword", "fixloginid", "fixpassword"]
+
+[[rules]]
+id = "ssm-secure-string-value"
+regex = '''"Name"\s*:\s*"/[^"]+"\s*,\s*"Type"\s*:\s*"SecureString"\s*,\s*"Value"\s*:\s*"([^"]{8,})"'''
+keywords = ["securestring"]
+
+[[rules]]
+id = "google-credential-value"
+regex = '''"(?:client_secret|refresh_token)"\s*[=:]\s*"?([^<\s"][^\s"]{6,}[^\s",;])'''
+keywords = ["client_secret", "refresh_token"]
+
+[[rules]]
+id = "gitlab-session-value"
+regex = '''_gitlab_session["']?\s*[=:]\s*["']?([0-9a-z]{32})'''
+keywords = ["_gitlab_session"]
