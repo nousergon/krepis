@@ -291,6 +291,9 @@ mod tests {
         ] {
             assert_eq!(status(&app, password(code), None).await, 200, "{code}");
         }
+        // A line that a search over unit files gives.
+        let setting = ["gateway-keys.service", "NoNewPrivileges=yes"].join(":");
+        assert_eq!(status(&app, message(&setting), None).await, 200);
         // An address with a random password, and the sort made up for tests.
         let address = |value: &str| message(&["postgres://user:", value, "@db.local/data"].concat());
         assert_eq!(status(&app, address("x7Kq2mZp9RtV"), None).await, 400);
