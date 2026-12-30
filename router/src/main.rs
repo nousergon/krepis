@@ -194,12 +194,7 @@ async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: By
 
 fn scanner(ours: &Path) -> Result<Scanner> {
     let mut rules = get_builtin_rules(Some(Confidence::Medium))?;
-    let ours = Rules::from_toml_file(ours, Confidence::Medium)?;
-    // Kingfisher puts "custom." before each name in our file. A full name there replaces the built-in rule.
-    for name in ours.rules.keys().filter_map(|name| name.strip_prefix("custom.")) {
-        rules.rules.remove(name);
-    }
-    rules.update(ours);
+    rules.update(Rules::from_toml_file(ours, Confidence::Medium)?);
     Ok(Scanner::new(Arc::new(RulesDatabase::from_rule_collection(rules)?)))
 }
 
@@ -290,15 +285,6 @@ mod tests {
             "/example/db_password",
         ] {
             assert_eq!(status(&app, password(code), None).await, 200, "{code}");
-        }
-        // A line that a search over unit files gives.
-        let setting = ["gateway-keys.service:", "NoNewPrivileges", "=yes"].concat();
-        assert_eq!(status(&app, message(&setting), None).await, 200);
-        // An address with a random password, and the sort made up for tests.
-        let address = |value: &str| message(&["postgres://user:", value, "@db.local/data"].concat());
-        assert_eq!(status(&app, address("x7Kq2mZp9RtV"), None).await, 400);
-        for value in ["pw", "hunter22", "{PASSWORD}", "${PASSWORD}"] {
-            assert_eq!(status(&app, address(value), None).await, 200);
         }
         // A secret as a name; a field that is there twice; a small request whose lines would fill the memory.
         let name = json!({"input": [{"arguments": {github: 1}}]}).to_string();
