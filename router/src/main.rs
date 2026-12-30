@@ -1,5 +1,5 @@
 //! agentgateway asks this program about each request before it leaves: 200 lets it go on, anything else is the caller's
-//! answer. It refuses a request that holds a secret, and new work on a plan that has no room. If it doesn't answer, agentgateway
+//! answer. It refuses a request that holds a secret, and new work on a plan at its limit. If it doesn't answer, agentgateway
 //! refuses the request itself.
 
 mod limit;
@@ -9,7 +9,8 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    middleware::from_fn_with_state,
     response::{IntoResponse, Response},
 };
 use kingfisher_rules::{Confidence, Rules, RulesDatabase};
@@ -20,7 +21,7 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Formatter},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -136,9 +137,9 @@ fn lines<'a>(path: &mut Vec<&'a str>, value: &'a Json, out: &mut String) {
     }
 }
 
-fn found(scanner: &Scanner, request: &Json) -> Result<BTreeSet<String>> {
+fn found(scanner: &Scanner, body: &[u8]) -> Result<BTreeSet<String>> {
     let mut text = String::new();
-    lines(&mut Vec::new(), request, &mut text);
+    lines(&mut Vec::new(), &serde_json::from_slice(body)?, &mut text);
     ensure!(text.len() <= LONGEST_TEXT, "its lines are too long");
     let found = scanner.scan_bytes_with_control(
         text.as_bytes(),
@@ -148,99 +149,49 @@ fn found(scanner: &Scanner, request: &Json) -> Result<BTreeSet<String>> {
     Ok(visible.map(|found| found.rule_id).collect())
 }
 
-struct Judge {
-    scanner: Scanner,
-    /// What krepis.gateway_plans writes. Without it no plan has a limit.
-    plans: Option<PathBuf>,
-}
-
-enum Verdict {
-    Clean,
-    Secret(String),
-    Full(limit::No),
-}
-
-async fn verdict(judge: Arc<Judge>, headers: HeaderMap, body: Bytes) -> Result<Verdict> {
+async fn scan(scanner: Arc<Scanner>, body: Bytes) -> Result<BTreeSet<String>> {
     let turn = SCANS.acquire().await?;
     spawn_blocking(move || {
         let _turn = turn; // until the scan is over, also when nobody waits for it any more
-        let request = serde_json::from_slice(&body)?;
-        // agentgateway sets it for a request on a plan.
-        let plan = headers
-            .get("krepis-plan")
-            .and_then(|plan| plan.to_str().ok())
-            .filter(|plan| !plan.is_empty());
-        if let (Some(plans), Some(plan)) = (&judge.plans, plan)
-            && let Some(no) = limit::refuses(plans, plan, &headers, &request)
-        {
-            return Ok(Verdict::Full(no));
-        }
-        let rules = found(&judge.scanner, &request)?;
-        Ok(if rules.is_empty() {
-            Verdict::Clean
-        } else {
-            Verdict::Secret(Vec::from_iter(rules).join(", "))
-        })
+        found(&scanner, &body)
     })
     .await?
 }
 
-async fn judge(State(judge): State<Arc<Judge>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: Bytes) -> Response {
     if body.is_empty() {
         return StatusCode::OK.into_response(); // such as the question which models there are
     }
     let size = body.len();
+    let (status, kind, why) = match scan(scanner, body).await {
+        Ok(rules) if rules.is_empty() => return StatusCode::OK.into_response(),
+        Ok(rules) => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Vec::from_iter(rules).join(", "),
+        ),
+        // Not why: an error can quote the request.
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "the request can't be scanned".into(),
+        ),
+    };
     // agentgateway sets it, and passes on only the headers that its settings name. Anything but a name isn't written.
     let caller = headers.get("krepis-caller").and_then(|name| name.to_str().ok());
     let caller = caller.filter(|name| name.len() <= 20 && name.bytes().all(|byte| byte.is_ascii_lowercase()));
-    let caller = caller.map(String::from);
-    let mut until = 0;
-    let (status, kind, why) = match verdict(judge, headers, body).await {
-        Ok(Verdict::Clean) => return StatusCode::OK.into_response(),
-        Ok(Verdict::Secret(rules)) => (
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!("secret scan: {rules}"),
-        ),
-        // The words and fields by which Claude Code, Codex and krepis know a plan at its limit.
-        Ok(Verdict::Full(limit::No::Closed(at))) => {
-            until = at;
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                "usage_limit_reached",
-                "Claude AI usage limit reached".into(),
-            )
-        }
-        Ok(Verdict::Full(limit::No::Unknown)) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "api_error",
-            "the use of the plan can't be told".into(),
-        ),
-        // Not why: an error can quote the request.
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "api_error",
-            "secret scan: the request can't be scanned".into(),
-        ),
-    };
     println!(
         "{}",
         json!({"step": "refused", "status": status.as_u16(), "caller": caller, "bytes": size, "why": why})
     );
-    let mut error = json!({"type": kind, "message": why});
-    let mut answer = HeaderMap::new();
+    let answer = json!({"type": "error", "error": {"type": kind, "message": format!("secret scan: {why}")}});
     let retry = if status.is_client_error() { "false" } else { "true" };
-    answer.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    answer.insert("x-should-retry", HeaderValue::from_static(retry));
-    if until > 0 {
-        error["resets_at"] = until.into();
-        answer.insert(
-            "anthropic-ratelimit-unified-status",
-            HeaderValue::from_static("rejected"),
-        );
-        answer.insert("anthropic-ratelimit-unified-reset", until.into());
-    }
-    (status, answer, json!({"type": "error", "error": error}).to_string()).into_response()
+    (
+        status,
+        [(CONTENT_TYPE.as_str(), "application/json"), ("x-should-retry", retry)],
+        answer.to_string(),
+    )
+        .into_response()
 }
 
 fn scanner(ours: &Path) -> Result<Scanner> {
@@ -249,15 +200,12 @@ fn scanner(ours: &Path) -> Result<Scanner> {
     Ok(Scanner::new(Arc::new(RulesDatabase::from_rule_collection(rules)?)))
 }
 
-fn app(scanner: Scanner, plans: Option<PathBuf>) -> Router {
-    Router::new()
-        .fallback(judge)
-        .with_state(Arc::new(Judge { scanner, plans }))
-        .layer(
-            ServiceBuilder::new()
-                .layer(DefaultBodyLimit::max(LARGEST_REQUEST))
-                .layer(RequestDecompressionLayer::new()), // Codex compresses what it sends on a plan
-        )
+fn app(scanner: Scanner) -> Router {
+    Router::new().fallback(judge).with_state(Arc::new(scanner)).layer(
+        ServiceBuilder::new()
+            .layer(DefaultBodyLimit::max(LARGEST_REQUEST))
+            .layer(RequestDecompressionLayer::new()), // Codex compresses what it sends on a plan
+    )
 }
 
 #[tokio::main]
@@ -266,12 +214,17 @@ async fn main() -> Result<()> {
     let ours = std::env::args_os().nth(1).context("name the file with our own rules")?;
     let scanner = scanner(Path::new(&ours))?;
     // In parts, so that the repository's own secret scan sees no key here.
-    let secret = Json::Text(concat!("sk-ant-", "api03-", "plantedplantedplanted").into());
+    let secret = json!({"input": concat!("sk-ant-", "api03-", "plantedplantedplanted")}).to_string();
     ensure!(
-        !found(&scanner, &secret)?.is_empty(),
+        !found(&scanner, secret.as_bytes())?.is_empty(),
         "the scan doesn't find a made-up secret"
     );
-    let app = app(scanner, std::env::args_os().nth(2).map(PathBuf::from));
+    let mut app = app(scanner);
+    // What krepis.gateway_plans writes, and a file for the tasks that were let in. Without them no plan has a limit.
+    if let (Some(plans), Some(kept)) = (std::env::args_os().nth(2), std::env::args_os().nth(3)) {
+        let limits = Arc::new(limit::Limits::new(plans.into(), kept.into()));
+        app = app.layer(from_fn_with_state(limits, limit::check));
+    }
     let socket = ListenFd::from_env()
         .take_unix_listener(0)?
         .context("start it with a systemd socket")?;
@@ -308,10 +261,8 @@ mod tests {
 
     // One test, since reading the rules takes most of a minute.
     #[tokio::test]
-    async fn a_request_with_a_secret_leaves_or_a_clean_one_is_refused_or_a_limit_is_not_understood() {
-        let plans = std::env::temp_dir().join(format!("plan-{}.json", std::process::id()));
-        std::fs::write(&plans, r#"{"claude-plan": {"open": false, "resets_at": 1900000000}}"#).unwrap();
-        let app = app(scanner(Path::new("rules.toml")).unwrap(), Some(plans.clone()));
+    async fn a_request_with_a_secret_leaves_or_a_clean_one_is_refused() {
+        let app = app(scanner(Path::new("rules.toml")).unwrap());
         // Made up, and in parts for the repository's own scan: a rule of Kingfisher's, two of ours and the broad one.
         let github = concat!("ghp", "_wWPw5k4aXcaT4fNP0UcnZwJUVFk6LO0pINUx");
         let telegram = concat!("8123456789", ":AAHk3jLq9vXw2RzTn5YbUc7DfGe1MiOp4Ks");
@@ -369,26 +320,5 @@ mod tests {
         assert_eq!(status(&app, packed, Some("zstd")).await, 400);
         assert_eq!(status(&app, "not JSON", None).await, 503);
         assert_eq!(status(&app, "", None).await, 200);
-        // A plan at its limit. In other words both programs would go on asking, or take it for a fault.
-        let ask = |plan: &str| {
-            Request::post("/")
-                .header("krepis-plan", plan)
-                .body(Body::from(message("hi")))
-                .unwrap()
-        };
-        let answer = app.clone().oneshot(ask("claude-plan")).await.unwrap();
-        let head = |name| answer.headers()[name].to_str().unwrap().to_string();
-        assert_eq!(
-            (answer.status().as_u16(), head("x-should-retry")),
-            (429, "false".into())
-        );
-        assert_eq!(head("anthropic-ratelimit-unified-reset"), "1900000000");
-        let body = axum::body::to_bytes(answer.into_body(), 1000).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["error"]["type"], "usage_limit_reached");
-        assert_eq!(body["error"]["resets_at"], 1_900_000_000);
-        // Paid by key.
-        assert_eq!(app.oneshot(ask("")).await.unwrap().status(), 200);
-        std::fs::remove_file(plans).unwrap();
     }
 }

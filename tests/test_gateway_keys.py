@@ -82,10 +82,10 @@ def test_the_scan_can_not_read_how_a_plan_stands_or_a_plan_without_a_meter_is_qu
 ) -> None:
     monkeypatch.setenv("RUNTIME_DIRECTORY", str(tmp_path))
     monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path / "kept"))
-    monkeypatch.setattr(gateway_keys, "s3", lambda: MagicMock(get_object=MagicMock(side_effect=OSError("no such object"))))
+    monkeypatch.setattr(gateway_keys, "s3", MagicMock(side_effect=OSError("no credentials")))
     settings = tmp_path / "keys.yaml"
     settings.write_text("{region: r, keys: {}, callers: {}, plans: {claude-plan: {record: 's3:" + "//example/a', percent: 98, hours: 153}}}")
     assert gateway_keys.main(str(settings)) == 1
     said = tmp_path / "plans.json"
-    assert (said.read_text(), said.stat().st_mode & 0o777) == ('{"claude-plan": {"open": null}}', 0o644)
+    assert (said.read_text(), said.stat().st_mode & 0o777) == ("{}", 0o644)
     assert '"name": "claude-plan", "outcome": "failed"' in capsys.readouterr().out

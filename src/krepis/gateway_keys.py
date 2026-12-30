@@ -96,8 +96,11 @@ def main(path: str) -> int:
     folder = Path(os.environ["RUNTIME_DIRECTORY"])
     failed = bring(settings, folder)
     if settings.plans:
-        standings, unread = plans(settings.plans, Path(os.environ["STATE_DIRECTORY"]) / "plans.json", s3())
-        put(folder / "plans.json", json.dumps(standings), 0o644)  # the scan reads it, under an account of its own
+        try:
+            standings, unread = plans(settings.plans, Path(os.environ["STATE_DIRECTORY"]) / "plans.json", s3)
+            put(folder / "plans.json", json.dumps(standings), 0o644)  # the scan reads it, under an account of its own
+        except Exception as error:  # noqa: BLE001
+            unread = {"plans": error}
         for name, error in unread.items():
             failed = told(name, error)
     return failed
