@@ -12,7 +12,7 @@ from krepis.router_calls import sync
 from krepis.router_probes import funded_depth, model_probe_host
 
 USAGE = DailySettings(dsn_parameter="example", table="rights_a.usage_day", router_calls_table="rights_a.call",
-                      trace_table="rights_a.trace", timezone="UTC",
+                      timezone="UTC",
                       day_start_hour=0, retention_days=90, categories={"example": "x"},
                       export={"bucket": "example", "key": "table.json"}, console_schema="rights_b")
 PROGRAMS = {

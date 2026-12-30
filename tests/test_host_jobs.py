@@ -50,7 +50,7 @@ def document() -> Doc:
         },
         "llm_usage": {
             "region": "example-region-1",
-            "daily": {"dsn_parameter": "/example/dsn", "table": "x.day", "router_calls_table": "x.call", "trace_table": "x.trace",
+            "daily": {"dsn_parameter": "/example/dsn", "table": "x.day", "router_calls_table": "x.call",
                       "timezone": "UTC", "retention_days": 30, "export": {"bucket": "example", "key": "table.json"}},
         },
         "router_calls": {"region": "example-region-1", "source_dsn_parameter": "/example/router", "dsn_parameter": "/example/dsn",

@@ -38,21 +38,20 @@ class DailySettings(StrictModel):
     dsn_parameter: Name
     table: Relation = Field(description="Table this package creates and owns.")
     router_calls_table: Relation = Field(description="Existing table that krepis.router_calls fills.")
-    trace_table: Relation = Field(description="Existing table of llm_trace.v1 rows.")
     console_schema: Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_]*$")] = Field(
         default="console", description="Schema of the view through which a console reads the table, under the table's name.")
     timezone: Name = Field(description="Fixed for the life of the table, like day_start_hour: a changed one is refused. "
                            "Name a new table, and fill it with --since.")
     day_start_hour: Annotated[int, Field(strict=True, ge=0, le=23)] = 0
     retention_days: PositiveInt = Field(
-        description="How long both sources are sure to keep a call, from the settings that purge them. A stored day that "
+        description="How long the router keeps calls before purging them. A stored day that "
         "may have lost a call is never recomputed.")
     recompute_days: Annotated[int, Field(strict=True, ge=2)] = Field(
         default=3, description="Newest closed days, which each run computes again and which can fail its check. The "
         "router writes its rows in batches, so no day is final at the first run after it. An older day is computed again "
-        "only when a source has more calls for it than were stored.")
+        "when the router has more calls for it or a neighbouring day. Older days with trace calls stay as stored.")
     max_gap_hours: Annotated[int, Field(strict=True, ge=1, le=22)] = Field(
-        default=12, description="Longest normal time between two calls of one source. A longer gap leaves every day it "
+        default=12, description="Longest normal time between two calls. A longer gap leaves every day it "
         "touches partial. A shorter outage is not detected. Below 23, so that an empty day is always partial.")
     categories: dict[Name, Name] = Field(
         default_factory=dict, description="Category to a PostgreSQL pattern on the call site; the first match wins. "
@@ -69,7 +68,7 @@ class DailySettings(StrictModel):
 
     @model_validator(mode="after")
     def view_is_not_the_table(self) -> DailySettings:
-        if self.view in (self.table, self.router_calls_table, self.trace_table):
+        if self.view in (self.table, self.router_calls_table):
             raise ValueError("console_schema must not be the schema of the tables")
         return self
 

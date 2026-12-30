@@ -7,8 +7,6 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Protocol, cast
 
-from krepis.llm_config import ROUTER_EDGE_PROVIDER
-
 from .settings import DailySettings
 
 
@@ -39,7 +37,7 @@ class Connection(Protocol):
 def _sql(name: str, settings: DailySettings) -> str:
     text = Path(__file__).with_name(name).read_text(encoding="utf-8")
     return (text.replace("{schema}", settings.table.split(".")[0]).replace("{table}", settings.table)
-            .replace("{trace_table}", settings.trace_table).replace("{router_calls_table}", settings.router_calls_table)
+            .replace("{router_calls_table}", settings.router_calls_table)
             .replace("{view}", settings.view).replace("{console_schema}", settings.console_schema))
 
 
@@ -63,7 +61,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
         now: datetime, since: date | None = None) -> str:
     """Compute the days that `days.sql` picks, and export. The caller holds `lock`.
 
-    Raises Partial, after exporting, while a day that was due is partial, or a source holds fewer calls for it than were
+    Raises Partial, after exporting, while a day that was due is partial, or the router holds fewer calls for it than were
     stored.
     """
     cursor = connection.cursor()
@@ -73,16 +71,16 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
     values = {"now": now, "since": since, "recompute": settings.recompute_days, "gap": settings.max_gap_hours,
               "zone": settings.timezone, "hour": settings.day_start_hour, "retention": settings.retention_days,
-              "export": settings.export_days, "edge": ROUTER_EDGE_PROVIDER, "categories": json.dumps(list(settings.categories.items()))}
+              "export": settings.export_days, "categories": json.dumps(list(settings.categories.items()))}
     cursor.execute(_sql("refusals.sql", settings), values)
     other_hours, too_early = cursor.fetchall()[0]
     if other_hours:
         raise Unmeasured("the table holds days with another start or time zone; nothing was written")
     if too_early:
-        raise Unmeasured("--since is before what the sources must still hold; nothing was written")
+        raise Unmeasured("--since is before router retention; nothing was written")
     cursor.execute(_sql("days.sql", settings), values)
     last, written, kept, kept_older, gaps, older = cast(
-        "tuple[date, list[date], list[date], list[date], dict[str, list[str]], list[date]]", cursor.fetchall()[0])
+        "tuple[date, list[date], list[date], list[date], list[date], list[date]]", cursor.fetchall()[0])
     if since is not None and since > last:
         raise Unmeasured("the requested day has not closed; nothing was measured")
     cursor.execute(f"SELECT to_jsonb(t) FROM {settings.table} t WHERE day > %s::date - %s "
@@ -92,10 +90,10 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     publish(json.dumps({"schema_version": 1, "generated_utc": now.isoformat(), "rows": rows}).encode())
     earlier = f"; partial since earlier: {_span(older)}" if older else ""
     if kept_older:
-        earlier += f"; earlier days kept, a source has fewer calls for them than before: {_span(kept_older)}"
-    problems = [f"usage unknown for {_span(days)}: no complete record from {sources}" for sources, days in gaps.items()]
+        earlier += f"; earlier days kept, the router has fewer calls for them than before: {_span(kept_older)}"
+    problems = [f"usage unknown for {_span(gaps)}: no complete record from the router"] if gaps else []
     if kept:
-        problems.append(f"stored days kept, a source has fewer calls for them than before: {_span(kept)}")
+        problems.append(f"stored days kept, the router has fewer calls for them than before: {_span(kept)}")
     if problems:
         raise Partial("; ".join(problems) + earlier)
     return f"wrote {_span(written)}; {len(rows)} row(s) exported{earlier}"

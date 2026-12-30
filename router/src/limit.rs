@@ -97,7 +97,10 @@ impl Work {
             .into_response();
         if let Some(at) = reset {
             let headers = answer.headers_mut();
-            headers.insert("anthropic-ratelimit-unified-status", HeaderValue::from_static("rejected"));
+            headers.insert(
+                "anthropic-ratelimit-unified-status",
+                HeaderValue::from_static("rejected"),
+            );
             headers.insert("anthropic-ratelimit-unified-reset", at.into());
         }
         answer
