@@ -1,4 +1,5 @@
-"""Brings the model gateway's keys from AWS into files in memory. A timer runs it; agentgateway reads a file again when it changes.
+"""Brings the model gateway's keys from AWS into files in memory, and how each subscription stands. A timer runs it; agentgateway reads
+a file again when it changes.
 
 Each key that fails keeps its old file and stops no other one, and the run ends with 1. For Claude no key is stored: Anthropic trades
 AWS's signed proof of this host's role for a token (OAuth's grant for signed tokens, RFC 7523).
@@ -20,6 +21,7 @@ from pydantic import Field, StringConstraints
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel
 from krepis.edge_keys import key_of
+from krepis.gateway_plans import Plan, plans, s3
 from krepis.router_host.identity import proof
 from krepis.router_host.settings import AWS_PROOF
 from krepis.safe_errors import failure
@@ -38,6 +40,8 @@ class Settings(StrictModel):
         description="File name to the SSM parameter that it gets, or to the sign-in whose token it gets.")
     callers: dict[Annotated[str, StringConstraints(pattern=r"^[A-Z]+$")], str] = Field(
         description="Variable to the SSM parameter of a caller's token. The file `callers.env` gets the hash of its key.")
+    plans: dict[Annotated[str, StringConstraints(pattern=r"^[a-z-]+$")], Plan] = Field(
+        default_factory=dict, description="Each subscription's limit. The file `plans.json` gets how they stand.")
 
 
 def token(sign_in: SignIn) -> str:
@@ -66,12 +70,17 @@ def bring(settings: Settings, folder: Path) -> int:
         try:
             if not (text := read().strip()):
                 raise ValueError("an empty key")
-            with NamedTemporaryFile("w", dir=folder, delete=False) as file:  # only this account can read it
-                _ = file.write(text)
-            _ = Path(file.name).replace(folder / name)
+            put(folder / name, text)
         except Exception as error:  # noqa: BLE001  # its words can hold a key
             failed = told(name, error)
     return failed
+
+
+def put(path: Path, text: str, mode: int = 0o600) -> None:
+    with NamedTemporaryFile("w", dir=path.parent, delete=False) as file:
+        _ = file.write(text)
+    Path(file.name).chmod(mode)
+    _ = Path(file.name).replace(path)
 
 
 def told(name: str, error: Exception) -> int:
@@ -84,7 +93,14 @@ def main(path: str) -> int:
         settings = Settings.model_validate(yaml_document(Path(path).read_text()))
     except Exception as error:  # noqa: BLE001
         return told("settings", error)
-    return bring(settings, Path(os.environ["RUNTIME_DIRECTORY"]))
+    folder = Path(os.environ["RUNTIME_DIRECTORY"])
+    failed = bring(settings, folder)
+    if settings.plans:
+        standings, unread = plans(settings.plans, Path(os.environ["STATE_DIRECTORY"]) / "plans.json", s3())
+        put(folder / "plans.json", json.dumps(standings), 0o644)  # the scan reads it, under an account of its own
+        for name, error in unread.items():
+            failed = told(name, error)
+    return failed
 
 
 if __name__ == "__main__":
