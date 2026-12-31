@@ -120,14 +120,54 @@ def test_a_model_whose_sign_in_broke_turns_health_red_while_the_next_one_answers
     assert record["setup_failing"] is publish_agens_health.failing(record) is bool(reason)
 
 
-def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(tmp_path: Path,
-                                                                        settings: Settings) -> None:
-    outbox = tmp_path / "outbox"
-    health = HealthPublishSettings(check_id="sample_check", label="Sample worker", cadence_minutes=5,
+@pytest.fixture
+def health(tmp_path: Path) -> HealthPublishSettings:
+    return HealthPublishSettings(check_id="sample_check", label="Sample worker", cadence_minutes=5,
                                    stale_after_s=300, record_key="worker/health.json",
-                                   details_key="worker", metrics_outbox=str(outbox),
+                                   details_key="worker", metrics_outbox=str(tmp_path / "outbox"),
                                    run_id_prefix="worker:", run_key="worker-health",
                                    run_name="Worker health", run_source="worker-publisher")
+
+
+@pytest.mark.parametrize(("fields", "missing"), [
+    pytest.param({"slack_scopes_missing": ["chat:write"]}, "chat:write", id="a missing right reads as healthy"),
+    ({"slack_scopes_missing": ["chat:write", "reactions:write"]}, "chat:write, reactions:write"),
+    ({"slack_scopes_missing": []}, ""),
+    pytest.param({"slack_scopes_missing": None}, "", id="an unread grant raises an alert"),
+    pytest.param({}, "", id="an older agent turns red"),
+])
+def test_missing_slack_rights_need_attention_without_paging(
+        tmp_path: Path, settings: Settings, health: HealthPublishSettings, fields: dict[str, object],
+        missing: str) -> None:
+    path = tmp_path / "heartbeat.json"
+    path.write_text(json.dumps({"updated": NOW.timestamp(), "connected": True, "inference_available": True, **fields}))
+    record = publish_agens_health.health_record(path, lambda: NOW, 60, 300, health.details_key, isolation=ISOLATED)
+    s3 = Mock(spec=slot.ObjectStore, wraps=test_agent_slot.ObjectStore())
+    publish_agens_health.publish(record, now=NOW, settings=settings, health=health, s3=s3,
+                                 build=publish_agens_health.load_builder(), write_window=lambda _: None,
+                                 write_health=lambda _: None)
+    published = {call.kwargs["Key"]: json.loads(call.kwargs["Body"]) for call in s3.put_object.call_args_list}
+    latest = published[settings.check_path(health.record_key)]
+    assert latest[health.details_key]["slack_scopes_missing"] == fields.get("slack_scopes_missing")
+    envelope = published[settings.check_path(f"{health.check_id}/latest.json")]
+    assert envelope["status"] == ("attention" if missing else "ok")
+    findings = [{"key": "state", "detail": "degraded" if missing else "healthy"}]
+    if missing:
+        findings.append({"key": "slack_scopes", "detail": f"Slack app lacks: {missing}. "
+                         "Add them under OAuth & Permissions and reinstall the app"})
+    assert envelope["findings"] == findings
+
+
+def test_malformed_slack_scopes_cannot_publish_free_text(tmp_path: Path) -> None:
+    path = tmp_path / "heartbeat.json"
+    path.write_text(json.dumps({"updated": NOW.timestamp(), "slack_scopes_missing": ["chat:write", "private text"]}))
+    with pytest.raises(ValueError, match="^invalid slack_scopes_missing$"):
+        publish_agens_health.health_record(path, lambda: NOW, 60, 300, "worker", isolation=ISOLATED)
+
+
+def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(
+        tmp_path: Path, settings: Settings, health: HealthPublishSettings) -> None:
+    outbox = Path(health.metrics_outbox)
     heartbeat = tmp_path / "heartbeat.json"
     s3 = test_agent_slot.ObjectStore()
     sent: list[dict[str, object]] = []

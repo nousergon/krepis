@@ -111,6 +111,13 @@ def broken_models(heartbeat: dict[str, object]) -> list[str]:
     return [n for n in cast(list[object], names) if isinstance(n, str) and MODEL.fullmatch(n)] if isinstance(names, list) else []
 
 
+SLACK_SCOPE = re.compile(r"[a-z][a-z0-9_]*(?:[.:][a-z0-9_]+)*")
+
+
+def slack_reason(scopes: list[str]) -> str:
+    return f"Slack app lacks: {', '.join(scopes)}. Add them under OAuth & Permissions and reinstall the app"
+
+
 def _stale_detail(age: float | None, started: object, now: float) -> str:
     """Why a beat is stale: a restart that has not beaten yet, or a process up but not beating."""
     if (age is None or isinstance(started, bool) or not isinstance(started, (int, float))
@@ -135,6 +142,10 @@ def health_record(path: Path, clock: Callable[[], datetime], freshness: int, sta
     # Past the limit the agent cannot do its work even while it answers: red, like a down agent.
     tools_failing = tools is not None and tool_failure_limit is not None and tools[0] >= tool_failure_limit
     broken = broken_models(heartbeat)
+    scopes = heartbeat.get("slack_scopes_missing")
+    if scopes is not None and (not isinstance(scopes, list) or not all(
+            isinstance(s, str) and SLACK_SCOPE.fullmatch(s) for s in cast(list[object], scopes))):
+        raise ValueError("invalid slack_scopes_missing")
     updated = heartbeat.get("updated")
     timestamp = now.timestamp()
     # Down: no proof of life for longer than the published record's own stale limit. It pages.
@@ -162,6 +173,8 @@ def health_record(path: Path, clock: Callable[[], datetime], freshness: int, sta
             shown = broken[:5]
             hidden = len(broken) - len(shown)
             reasons.append(f"model setup broken: {', '.join(shown)}" + (f" and {hidden} more" if hidden else ""))
+        if scopes:
+            reasons.append(slack_reason(cast(list[str], scopes)))
         state = "degraded" if reasons else "healthy"
 
     details = {key: heartbeat[key] for key in ("connected", "inference_available")
@@ -179,6 +192,7 @@ def health_record(path: Path, clock: Callable[[], datetime], freshness: int, sta
     if tools is not None:
         details["tool_failures"] = tools[0]
     details["models_setup_failed"] = broken
+    details["slack_scopes_missing"] = scopes
     return {
         "schema_version": 1,
         "observed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -223,9 +237,13 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
     reason = str(record["state_reason"])
     healthy = state == "healthy"
     status = "ok" if healthy else "error" if failing(record) else "attention"
+    findings = [{"key": "state", "detail": state}]
+    details = cast(dict[str, object], record.get(health.details_key, {}))
+    if scopes := details.get("slack_scopes_missing"):
+        findings.append({"key": "slack_scopes", "detail": slack_reason(cast(list[str], scopes))})
     envelope = build(check_id=health.check_id, label=health.label, status=status,
                      summary=f"{health.label} is healthy" if healthy else reason,
-                     cadence_minutes=health.cadence_minutes, findings=[{"key": "state", "detail": state}],
+                     cadence_minutes=health.cadence_minutes, findings=findings,
                      now=now)
     s3.put_object(Bucket=settings.bucket, Key=settings.check_path(health.record_key),
                   Body=(json.dumps(record, sort_keys=True) + "\n").encode(), ContentType="application/json")

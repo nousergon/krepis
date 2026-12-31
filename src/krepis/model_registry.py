@@ -847,7 +847,7 @@ class ModelVersion(Strict):
 
     #: As the rows name it.
     model: Name
-    #: As the public model list names it (:mod:`krepis.router_probes.model_versions`).
+    #: As the public model list names it (:mod:`krepis.model_versions`).
     offered_as: Name
     since: date
     until: Optional[date] = None
