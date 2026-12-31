@@ -2,7 +2,7 @@
 
 ``deploy --render`` takes one configuration file. It holds ``deploy`` (whose owner is
 ``host_deploy``), ``systemd`` (users and schedules) and the sections of the packages it
-schedules: ``llm_usage``, ``router_calls``, ``model_versions``, ``router_probes`` or ``edge_secrets``. The jobs read the same file
+schedules: ``llm_usage``, ``router_calls``, ``model_check``, ``model_versions``, ``router_probes`` or ``edge_secrets``. The jobs read the same file
 from the active release. Each job is one oneshot unit ``krepis-<job>`` with a timer; the
 product's own deploy unit comes with them.
 
@@ -20,6 +20,7 @@ from pydantic import Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from krepis import host_cli
+from krepis import model_check as gateway_check
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.edge_secrets import ROUTER_WAIT
 from krepis.edge_secrets import Config as EdgeSettings
@@ -35,7 +36,7 @@ from krepis.safe_errors import start_logging
 from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
-JobName = Literal["llm-usage-daily", "router-calls", "funded-depth", "model-probe", "model-versions",
+JobName = Literal["llm-usage-daily", "router-calls", "model-check", "funded-depth", "model-probe", "model-versions",
                   "spend-export", "declared-routes", "plan-usage", "edge-secrets"]
 #: systemd.time(7), with no line break and no specifier. systemd refuses to start a timer it cannot parse.
 Calendar = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9*][A-Za-z0-9*:/,.~ _+-]*$")]
@@ -78,6 +79,7 @@ class Deployment(StrictModel):
     llm_usage: UsageSettings | None = None
     model_versions: VersionSettings | None = None
     router_calls: CallsSettings | None = None
+    model_check: gateway_check.Settings | None = None
     router_probes: RouterProbeSettings | None = None
     edge_secrets: EdgeSettings | None = None
 
@@ -91,6 +93,8 @@ class Deployment(StrictModel):
             jobs.add("model-versions")
         if self.router_calls:
             jobs.add("router-calls")
+        if self.model_check:
+            jobs.add(gateway_check.JOB_NAME)
         if probes:
             jobs |= {"funded-depth", "model-probe", "spend-export", "declared-routes"}
             if "plan-usage" in self.systemd.jobs:
@@ -170,6 +174,8 @@ def render(deployment: Deployment, directory: Path) -> None:
                   "SuccessExitStatus=3", limit_s=300)
     if deployment.router_calls:
         units.job("router-calls", "Hourly copy of the router's calls", "krepis.router_calls", limit_s=600)
+    if deployment.model_check:
+        units.job(gateway_check.JOB_NAME, "Hourly check of the gateway's models", gateway_check.__name__, limit_s=1800)
     if deployment.router_probes:
         _probes(units, deployment.router_probes)
     if deployment.edge_secrets:
