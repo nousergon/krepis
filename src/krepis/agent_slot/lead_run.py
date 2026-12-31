@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, BinaryIO, cast
 from krepis.strict_config import json_document
 
 from . import agent_folder, network, swap
-from .job import agens_line, agens_warnings
+from .job import TOKEN, agens_line, agens_warnings
 from .settings import SERVICE_NAME
 
 if TYPE_CHECKING:
@@ -233,6 +233,9 @@ MAX_REASON = 256
 MAX_QUESTION = 300
 #: The lead's own words on what its run changed. The brief asks for 500 characters at most.
 MAX_SAID = 500
+#: Console-only reasons inferred without a failure code from a run.
+UNKNOWN_OUTCOME = "outcome_unknown"
+LOST_UNIT = "run_unit_lost"
 MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * MAX_REASON + 128)
 STEP = re.compile(rf"(start|claimed|done|outcome)-({FIRE.pattern})\.json")
 
@@ -262,6 +265,17 @@ def _planned(track: object, actions: object) -> list[str]:
     return list(dict.fromkeys(items))
 
 
+def run_counts(number: object, limit: object, code: str) -> tuple[int | None, int | None]:
+    """Older records omit counts. Invalid counts cannot establish whether a series has ended."""
+    if number is not None and (type(number) is not int or number <= 0):
+        raise Refused(code)
+    if limit is not None and (type(limit) is not int or limit <= 0):
+        raise Refused(code)
+    if number is not None and limit is not None and number > limit:
+        raise Refused(code)
+    return number, limit
+
+
 def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
     """One row per lead run, from the run folder's own files, in the shape of the issue ledger's rows: waiting (a start
     file not yet claimed), working (claimed, no outcome), review (the run ended well: a pull request opened, or its
@@ -281,12 +295,14 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 limit = MAX_OUTCOME if match.group(1) == "outcome" else LEDGER_FILE
-                body: object = json.loads(_read(fd, name, limit))
+                body = json_document(_read(fd, name, limit).decode())
             except (Refused, OSError, ValueError):
                 body, info = None, None
             if info is None or not isinstance(body, dict):
                 raise Refused("lead_ledger_unreadable", file=name)
             fields = cast(dict[str, object], body)
+            if fields.get("fire", match.group(2)) != match.group(2):
+                raise Refused("lead_ledger_unreadable")
             if match.group(1) == "outcome":
                 if now - info.st_mtime > LEDGER_KEEP_S:
                     expired.add(match.group(2))
@@ -310,9 +326,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                                   "reason": None, "run": None, "runs": None,
                                   "planned": [], "said": None, "needs_person": [], "model": None}
         if first is not None:
-            for key in ("run", "runs"):
-                value = first[1].get(key)
-                row[key] = value if type(value) is int else None
+            row["run"], row["runs"] = run_counts(first[1].get("run"), first[1].get("runs"), "lead_ledger_unreadable")
         claim = steps.get("claimed") or steps.get("done")
         if outcome is not None:
             ended = outcome[0].st_mtime
@@ -321,6 +335,12 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             ended_well = body.get("outcome") in ("opened", "planned", "applied")
             reason = body.get("reason")
             model = body.get("model")
+            if body.get("track", track) != track:
+                raise Refused("lead_ledger_unreadable")
+            if not ended_well and body.get("outcome") != "failed":
+                raise Refused("lead_ledger_unreadable")
+            if reason is not None and (not isinstance(reason, str) or not TOKEN.fullmatch(reason)):
+                raise Refused("lead_ledger_unreadable")
             if model is not None and not isinstance(model, str):
                 raise Refused("lead_ledger_unreadable")
             said = body.get("said")
@@ -329,7 +349,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             row.update(step="review" if ended_well else "stopped", since=_stamp(ended), ended=_stamp(ended),
                        planned=body["planned"], said=said, model=model,
                        pull=url if ended_well and isinstance(url, str) else None,
-                       reason=None if ended_well else (reason if isinstance(reason, str) else "outcome_unknown"))
+                       reason=None if ended_well else (reason if isinstance(reason, str) else UNKNOWN_OUTCOME))
             if type(item) is int and isinstance(row["track"], str):
                 row["item"] = f"{str(row['track']).partition('#')[0]}#{item}"
             needs = body.get("needs_person", [])
@@ -346,7 +366,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                 lost = claimed + UNIT_LIMIT_S
                 if now - lost > LEDGER_KEEP_S:
                     continue
-                row.update(step="stopped", since=_stamp(lost), ended=_stamp(lost), reason="run_unit_lost")
+                row.update(step="stopped", since=_stamp(lost), ended=_stamp(lost), reason=LOST_UNIT)
             else:
                 row.update(step="working", since=_stamp(claimed))
         elif "start" in steps:
