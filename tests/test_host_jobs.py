@@ -124,6 +124,20 @@ def test_a_changed_unit_is_seen_in_review(tmp_path: Path, plan_usage: bool) -> N
     assert render(tmp_path, doc) == expected
 
 
+def test_the_gateway_check_runs_hourly_without_the_old_probes(tmp_path: Path) -> None:
+    doc = only("router_calls")
+    del doc["router_calls"]
+    doc["model_check"] = {"region": "example-region-1", "address": "https://example.net", "key_parameter": "/example/check"}
+    doc["systemd"]["jobs"] = {"model-check": {"user": "probe", "on_calendar": "hourly", "memory": memory(30)}}
+    units = render(tmp_path, doc)
+    assert units.keys() == {"krepis-model-check.service", "krepis-model-check.timer"}
+    assert " -m krepis.model_check --config " in units["krepis-model-check.service"]
+    assert "OnCalendar=hourly" in units["krepis-model-check.timer"]
+    del doc["systemd"]["jobs"]["model-check"]
+    with pytest.raises(SystemExit):
+        render(tmp_path, doc)
+
+
 def test_the_unit_outlives_the_wait_for_the_router(tmp_path: Path) -> None:
     """systemd killing a healthy run that waited for the router to restart."""
     unit = render(tmp_path, document())["krepis-edge-secrets.service"]
