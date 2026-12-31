@@ -238,6 +238,8 @@ MAX_FINDING = 100
 MAX_QUESTION = 300
 #: The lead's own words on what its run changed. The brief asks for 500 characters at most.
 MAX_SAID = 500
+#: Why Agens put a lead run on hold to try again by itself.
+WAITING_REASONS = ("model_limit", "model_credit", "model_down")
 MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * (MAX_REASON + MAX_FOUND * MAX_FINDING) + 128)
 STEP = re.compile(rf"(start|claimed|done|outcome)-({FIRE.pattern})\.json")
 
@@ -306,10 +308,10 @@ def _refused(actions: list[dict[str, object]]) -> list[dict[str, object]]:
 
 def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
     """One row per lead run, from the run folder's own files, in the shape of the issue ledger's rows: waiting (a start
-    file not yet claimed), working (claimed, no outcome), review (the run ended well: a pull request opened, or its
-    plan recorded or applied) or stopped (a host step refused, or a claim older than the run unit's limit, which
-    systemd stops). The run picks its item only at its end, so `item` is null until then. Ended runs stay
-    LEDGER_KEEP_S. Raises Refused when the folder cannot be read."""
+    file not yet claimed, or a run that ended waiting for its model), working (claimed, no outcome), review (the run
+    ended well: a pull request opened, or its plan recorded or applied) or stopped (a host step refused, or a claim
+    older than the run unit's limit, which systemd stops). The run picks its item only at its end, so `item` is null
+    until then. Ended runs stay LEDGER_KEEP_S. Raises Refused when the folder cannot be read."""
     fd = opened(folder)
     if fd is None:
         return []
@@ -364,7 +366,9 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             ended = outcome[0].st_mtime
             body = outcome[1]
             item, url = body.get("item"), body.get("url")
-            ended_well = body.get("outcome") in ("opened", "planned", "applied")
+            result_outcome = body.get("outcome")
+            ended_well = result_outcome in ("opened", "planned", "applied")
+            waiting = result_outcome == "waiting"
             reason = body.get("reason")
             model = body.get("model")
             if model is not None and not isinstance(model, str):
@@ -372,7 +376,10 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             said = body.get("said")
             if said is not None and not isinstance(said, str):
                 raise Refused("lead_ledger_unreadable")
-            row.update(step="review" if ended_well else "stopped", since=_stamp(ended), ended=_stamp(ended),
+            if waiting and (not isinstance(reason, str) or reason not in WAITING_REASONS):
+                raise Refused("lead_ledger_unreadable")
+            row.update(step="review" if ended_well else "waiting" if waiting else "stopped",
+                       since=_stamp(ended), ended=_stamp(ended),
                        planned=body["planned"], refused=body["refused"], said=said, model=model,
                        pull=url if ended_well and isinstance(url, str) else None,
                        reason=None if ended_well else (reason if isinstance(reason, str) else "outcome_unknown"))
@@ -627,11 +634,22 @@ def finish(*, agent: str, fire: str, command: Runner, podman: str, container: st
             _outcome(fd, fire, outcome)
             raise
         if not write:
-            outcome["outcome"] = "planned" if apply == "record" else "applied"
+            if outcome.get("outcome") != "waiting":
+                outcome["outcome"] = "planned" if apply == "record" else "applied"
             _outcome(fd, fire, outcome)
         return done
     finally:
         os.close(fd)
+
+
+def _waiting(stdout: str, fire: str) -> str | None:
+    """The fixed reason a run put itself on hold to try again, or None when its last line does not say so."""
+    line = agens_line(stdout)
+    if line is None or line.get("event") != "lead_run_settled" or line.get("fire") != fire \
+            or line.get("outcome") != "waiting":
+        return None
+    error = line.get("error")
+    return error if isinstance(error, str) and error in WAITING_REASONS else None
 
 
 def _outcome(folder: int, fire: str, outcome: dict[str, object]) -> None:
@@ -676,6 +694,10 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
         # Agens's last line carries its fixed code (a run that stopped without a change is still a failed run).
         raise Refused("lead_failed", exit_code=ran.returncode, agens=agens_line(ran.stdout),
                       agens_warnings=agens_warnings(ran.stdout), **proof)
+    waiting = _waiting(ran.stdout, fire)
+    if waiting is not None:
+        outcome.update(outcome="waiting", reason=waiting)
+        return {"fire": fire, "track": track, "planned": 0, "applied": 0, "refused": 0, "run_id": fire, **proof}
     result = _object(folder, f"{fire}.json", "lead_result_refused")
     repo, item, actions = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
     records, failure, _ = _apply(actions, ask, apply)

@@ -93,6 +93,19 @@ def setup_run(folder, written=None, aws=None):
     return calls, command
 
 
+def without_result(folder, stdout="", code=0):
+    """A claimed start and a command that ends the run without writing its result file."""
+    (folder / f"claimed-{FIRE}.json").write_text(json.dumps({"fire": FIRE, "track": "example/tools#7"}))
+
+    def command(argv, *, timeout):
+        if argv[-2:] == ["-e", lead_run.AWS_PROBE]:
+            return done(argv, json.dumps({"env": [], "files": []}))
+        if "lead" in argv and "run" in argv:
+            return done(argv, stdout, code)
+        raise AssertionError(argv)
+    return command
+
+
 def finish(folder, config, command, asked, ask=None, apply="record"):
     def answer(request):
         asked.append(request)
@@ -679,6 +692,54 @@ def test_a_run_that_stops_without_a_change_keeps_agens_s_code_in_the_failure(fol
     # The host's refusal reaches Agens, so its lead check never counts a run that opened nothing as done.
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
         "fire": FIRE, "outcome": "failed", "reason": "lead_failed"}
+
+
+@pytest.mark.parametrize("reason", ["model_limit", "model_credit", "model_down"])
+def test_a_run_waiting_for_its_model_is_recorded_as_waiting_and_applies_nothing(folder, config, reason):
+    settled = {"event": "lead_run_settled", "fire": FIRE, "outcome": "waiting", "error": reason}
+    asked = []
+    outcome = finish(folder, config, without_result(folder, "noise\n" + json.dumps(settled) + "\n"), asked,
+                     apply="apply")
+    assert asked == [] and not (folder / f"{FIRE}.json").exists()
+    assert (outcome["run_id"], outcome["planned"], outcome["applied"], outcome["refused"]) == (FIRE, 0, 0, 0)
+    assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
+        "fire": FIRE, "outcome": "waiting", "reason": reason}
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert (row["step"], row["reason"]) == ("waiting", reason)
+
+
+def test_a_waiting_run_publishes_an_ok_check(folder, config, monkeypatch):
+    state = str(Path(RUNS_TARGET).parent)
+    mounts = {state: (folder.parent, []), "/etc/agens.json": (config, [])}
+    monkeypatch.setattr(lead, "live_container", lambda *args: ("image", ["node", "cli.js"], mounts))
+    settled = {"event": "lead_run_settled", "fire": FIRE, "outcome": "waiting", "error": "model_limit"}
+    status, line = _run_unit(folder, lambda request: pytest.fail("waiting run applied an action"),
+                             command=without_result(folder, json.dumps(settled) + "\n"))
+    assert status == 0 and line["outcome"] == "ok"
+
+
+@pytest.mark.parametrize("stdout", [
+    pytest.param("", id="no-line"),
+    pytest.param(json.dumps({"event": "lead_run_settled", "fire": "f" * 16, "outcome": "waiting",
+                             "error": "model_limit"}), id="another-run"),
+    pytest.param(json.dumps({"event": "lead_run_settled", "fire": FIRE, "outcome": "failed",
+                             "error": "lead_no_change"}), id="not-waiting"),
+    pytest.param(json.dumps({"event": "lead_run_settled", "fire": FIRE, "outcome": "waiting",
+                             "error": "other"}), id="unknown-reason"),
+    pytest.param(json.dumps({"event": "lead_run_settled", "fire": FIRE, "outcome": "waiting"}),
+                 id="missing-reason"),
+])
+def test_a_run_without_a_result_and_any_other_last_line_is_lead_result_missing(folder, config, stdout):
+    with pytest.raises(lead_run.Refused, match="lead_result_missing"):
+        finish(folder, config, without_result(folder, stdout), [])
+
+
+@pytest.mark.parametrize("reason", [None, "other"])
+def test_a_waiting_outcome_without_a_known_reason_is_unreadable(folder, reason):
+    body = {"fire": FIRE, "outcome": "waiting", **({"reason": reason} if reason is not None else {})}
+    _file(folder, f"outcome-{FIRE}.json", body)
+    with pytest.raises(lead_run.Refused, match="lead_ledger_unreadable"):
+        lead_run.ledger(folder, AGENT, time.time())
 
 
 def test_the_wiki_prompt_scan_rules_and_folders_are_pinned_by_the_host_never_named_in_the_committed_config(tmp_path):
