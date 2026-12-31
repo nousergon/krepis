@@ -58,7 +58,7 @@ def host(settings, deployment):
             if policy:
                 (files / "pinned-policies.md").write_text(policy)
             (files / context.QUESTIONS).write_text(json.dumps(prompts))
-            config = slot.pin_role({"router": {"models": [model, "second"]}}, files)
+            config = slot.pin_role({"router": {"model": model}}, files)
             swap.atomic_json(folder / "config.json", config)
             swap.atomic_json(root / "pointer.json", {"current": release, "current_digest": self.digest, "pending": False})
 
@@ -108,6 +108,25 @@ def test_staged_questions_with_missing_config_fail_instead_of_deferring(host, de
     (swap.release_dir(root, swap.read_pointer(root)["current"]) / "config.json").unlink()
     assert host.run()[0] == 1
     assert not host.calls
+
+
+def test_rolled_back_release_records_only_the_first_router_model(host, deployment):
+    root = Path(deployment.root)
+    folder = swap.release_dir(root, swap.read_pointer(root)["current"])
+    config = slot.pin_role({"router": {"models": ["old", "second"]}}, folder / "role")
+    swap.atomic_json(folder / "config.json", config)
+    assert host.run()[0] == 0
+    assert host.read("rows")["rows"][0]["version"]["model"] == "old"
+
+
+@pytest.mark.parametrize("router", [{}, {"model": ""}, {"models": []}, {"models": [None, "second"]}])
+def test_questions_refuse_a_missing_router_model(host, deployment, router):
+    root = Path(deployment.root)
+    pointer = swap.read_pointer(root)
+    folder = swap.release_dir(root, pointer["current"])
+    swap.atomic_json(folder / "config.json", {"router": router})
+    with pytest.raises(ValueError, match="^missing router model$"):
+        questions.version(root, pointer)
 
 
 def test_unchanged_agent_refreshes_the_check_without_a_second_model_call(host, deployment):

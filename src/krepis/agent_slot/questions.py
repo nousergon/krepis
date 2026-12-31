@@ -90,9 +90,7 @@ def version(root: Path, pointer: dict[str, object]) -> tuple[Version, bytes] | N
         # The timer can be enabled before the first release with questions is promoted.
         return None
     config = context.config_document((release / "config.json").read_bytes())
-    models = context.mapping(config.get("router"), "router").get("models")
-    if not isinstance(models, list) or not models:
-        raise ValueError("missing router models")
+    model = context.router_model(config)
     brief = hashlib.sha256((role / "CONTEXT.md").read_bytes()).hexdigest()
     policy = role / "pinned-policies.md"
     policies = hashlib.sha256(policy.read_bytes()).hexdigest() if policy.is_file() else None
@@ -101,7 +99,7 @@ def version(root: Path, pointer: dict[str, object]) -> tuple[Version, bytes] | N
     current = Version.model_validate({
         "image_digest": swap.digest_of(pointer, "current"), "context_sha256": brief,
         "policy_context_sha256": policies, "questions_sha256": hashlib.sha256(questions).hexdigest(),
-        "model": cast(list[object], models)[0],
+        "model": model,
     })
     return current, questions
 

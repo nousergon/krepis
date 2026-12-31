@@ -495,12 +495,11 @@ def prepare_run_dir(run_dir: Path, *, config: dict[str, object], events: list[di
 
 def plan_sign_in(committed: dict[str, object], state: Path) -> str | None:
     """Give the bench a snapshot it cannot refresh. Only the provider authenticates the JWT."""
-    router = committed.get("router")
-    if not isinstance(router, dict):
+    try:
+        model = ctx.router_model(committed)
+    except ValueError:
         return None
-    models = cast(dict[str, object], router).get("models")
-    if not isinstance(models, list) or not any(isinstance(name, str) and name.endswith(PLAN_MODEL)
-                                               for name in cast(list[object], models)):
+    if not model.endswith(PLAN_MODEL):
         return None
     try:
         live = Path(ctx.text(committed, "state_path", "config")).parent
