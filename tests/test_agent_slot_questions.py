@@ -5,6 +5,7 @@ import json
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -12,13 +13,14 @@ import yaml
 from krepis.agent_slot import context, failure_page, questions, slot, swap
 from krepis.agent_slot.publish_agens_health import load_builder
 from tests import test_agent_slot as sample
+from tests.test_agent_slot_maintenance import stop_post
 
 settings = sample.settings
 deployment = sample.deployment
 candidate = sample.candidate
 AGENT = sample.AGENT
 BASE = f"agent-questions-{AGENT}"
-CONTAINER = "a" * 64
+CONTAINER_ID = "a" * 64
 PROMPT = {"id": "today", "question": "What changed?"}
 ANSWER = {**PROMPT, "reply": "Private reply", "seconds": 1.5, "steps": 2, "error": None}
 
@@ -44,7 +46,8 @@ def host(settings, deployment):
 
         def install(self, digit="b", model="first", role="brief", policy=None, prompts=(PROMPT,)):
             self.digest = "sha256:" + digit * 64
-            release = "rel:" + digit * 64
+            inputs = {"@image": self.digest, "model": model, "role": role, "policy": policy or ""}
+            release = "rel:" + context.inputs_sha256({context.QUESTIONS: json.dumps(prompts).encode()}, inputs)
             folder = swap.release_dir(root, release)
             files = folder / "role"
             files.mkdir(parents=True, exist_ok=True)
@@ -59,7 +62,7 @@ def host(settings, deployment):
         def command(self, argv, *, timeout):
             self.calls.append(argv)
             if argv[1] == "container":
-                return subprocess.CompletedProcess(argv, 0, f'{CONTAINER}\t{self.digest}\t["agens"]')
+                return subprocess.CompletedProcess(argv, 0, f'{CONTAINER_ID}\t{self.digest}\t["agens"]')
             if self.code == -1:
                 raise subprocess.TimeoutExpired(argv, timeout, output="PRIVATE")
             return subprocess.CompletedProcess(argv, self.code, self.output)
@@ -78,7 +81,7 @@ def host(settings, deployment):
 
 def test_unchanged_agent_refreshes_the_check_without_a_second_model_call(host, deployment):
     assert host.run()[0] == 0
-    assert host.calls[-1] == ["podman", "exec", CONTAINER, "agens", "eval", "--config", deployment.config_target,
+    assert host.calls[-1] == ["podman", "exec", CONTAINER_ID, "agens", "eval", "--config", deployment.config_target,
                               "--questions", f"{slot.ROLE_DIR}/{context.QUESTIONS}", "--results", "/dev/stdout",
                               "--replies", "--models", "first"]
     host.calls.clear()
@@ -99,7 +102,7 @@ def test_swap_keeps_old_answers_but_judges_the_new_digest_separately(host):
 
 def test_model_brief_policies_and_questions_invalidate_answers_and_only_ten_runs_stay(host):
     for changes in [{}, {"role": "new"}, {"policy": "rules", "role": "new"},
-                    {"prompts": [{**PROMPT, "extra": True}], "role": "new"}]:
+                    {"prompts": [{**PROMPT, "extra": True}], "role": "new", "policy": "rules"}]:
         host.install(**changes)
         assert host.run()[1]["outcome"] == "evaluated"
     for n in range(11):
@@ -137,11 +140,15 @@ def test_timed_out_or_failed_eval_preserves_answers_and_stops_after_three_tries(
     assert host.run()[0] == 0
 
 
-@pytest.mark.parametrize("output", ["[]", "PRIVATE", json.dumps([ANSWER, ANSWER]), json.dumps([ANSWER])])
-def test_broken_or_partial_output_cannot_replace_the_last_record(host, output):
+@pytest.mark.parametrize(("prompts", "output"), [
+    ([PROMPT], "[]"), ([PROMPT], "PRIVATE"), ([PROMPT], json.dumps([ANSWER, ANSWER])),
+    ([PROMPT], json.dumps({k: v for k, v in ANSWER.items() if k != "reply"})),
+    ([PROMPT, {"id": "other", "question": "More?"}], json.dumps([ANSWER])),
+])
+def test_broken_partial_or_replyless_output_cannot_replace_the_last_record(host, prompts, output):
     assert host.run()[0] == 0
     before = host.read("rows")
-    host.install("d", prompts=[PROMPT, {"id": "other", "question": "More?"}])
+    host.install("d", prompts=prompts)
     host.output = output
     status, event = host.run()
     assert status and "PRIVATE" not in str(event)
@@ -192,10 +199,7 @@ def test_release_enables_hourly_questions_and_pins_the_committed_copy(candidate,
 
 
 def test_an_unreadable_history_is_never_treated_as_a_first_run(host, monkeypatch):
-    def denied(*args, **kwargs):
-        raise PermissionError("PRIVATE")
-
-    monkeypatch.setattr(Store, "get_object", denied)
+    monkeypatch.setattr(Store, "get_object", Mock(side_effect=PermissionError("PRIVATE")))
     status, line = host.run()
     assert status and "PRIVATE" not in str(line) and not host.calls
 
@@ -216,13 +220,12 @@ def test_a_failed_envelope_is_repaired_without_repeating_the_eval(host, monkeypa
     assert not host.calls and host.read("latest")["status"] == "ok"
 
 
-def test_a_killed_eval_replaces_the_old_ok_only_in_the_envelope(settings):
+def test_a_killed_eval_replaces_the_old_ok_without_paging(tmp_path, settings, deployment, monkeypatch):
     store = Store()
-    key = settings.bucket, settings.check_path(f"{BASE}/latest.json")
+    check = questions.check_id("worker")
+    key = settings.bucket, settings.check_path(f"{check}/latest.json")
     store.objects[key] = b'{"status":"ok"}'
-    failure_page.stop_post(settings=settings, check_id=BASE, cadence=questions.CADENCE_MINUTES,
-                           label=questions.label(AGENT), env={"SERVICE_RESULT": "timeout"}, s3=store,
-                           page=lambda *_: pytest.fail("no page registered"), now=datetime.now(timezone.utc))
+    assert stop_post(tmp_path, settings, deployment, monkeypatch, "questions", store, check) == []
     assert json.loads(store.objects[key])["status"] == "error"
     assert list(store.objects) == [key]
 
@@ -240,14 +243,6 @@ def test_a_kill_during_inspect_counts_and_a_second_start_cannot_overlap(host, mo
                 host.run()
     assert host.run()[0] == 1
     assert not host.calls
-
-
-def test_missing_replies_flag_cannot_silently_replace_answers(host):
-    assert host.run()[0] == 0
-    before = host.read("rows")
-    host.install("c")
-    host.output = json.dumps({k: v for k, v in ANSWER.items() if k != "reply"})
-    assert host.run()[0] == 1 and host.read("rows") == before
 
 
 def test_error_text_is_never_saved_or_counted_as_a_successful_answer(host):

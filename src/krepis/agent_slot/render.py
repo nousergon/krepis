@@ -234,7 +234,7 @@ WantedBy=timers.target
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
                              registry=unit.failure_registry, limits=unit.health_memory,
-                             evaluate=f"{questions.check_id(name)}.timer" in release.enable)
+                             evaluate=questions.timer(name) in release.enable)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
 
@@ -299,7 +299,6 @@ StandardError=journal
     units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
              (f"agent-job-{name}@.service", job_service)]
     if evaluate:
-        base = questions.check_id(name)
         service = f"""[Unit]
 Description={questions.label(name)}
 After={agent.unit}
@@ -307,7 +306,6 @@ After={agent.unit}
 [Service]
 Type=oneshot
 ExecStart={python} -m krepis.agent_slot.questions {config} --agent {name}
-Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
 Environment={path}
 ExecStopPost=-{failure_page} questions {config} --agent {name}
 TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
@@ -323,7 +321,7 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 """
-        units += [(f"{base}.service", service), (f"{base}.timer", timer)]
+        units += [(f"{questions.check_id(name)}.service", service), (questions.timer(name), timer)]
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)

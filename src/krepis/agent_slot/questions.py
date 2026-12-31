@@ -33,6 +33,10 @@ def check_id(agent: str) -> str:
     return f"agent-questions-{agent}"
 
 
+def timer(agent: str) -> str:
+    return f"{check_id(agent)}.timer"
+
+
 def label(agent: str) -> str:
     return f"Agent {agent}: live questions"
 
@@ -188,9 +192,9 @@ def evaluate(*, settings: Settings, deployment: LiveSettings, agent: str, comman
     key = settings.check_path(f"{identity}/rows.json")
     rows = history(s3, settings, key)
     unchanged = bool(rows and rows[0].version == current)
+    if swap.read_pointer(root) != pointer:
+        return "busy"
     if unchanged:
-        if swap.read_pointer(root) != pointer:
-            return "busy"
         saved = rows[0].questions
         if len(saved) != len(expected) or {a.id: a.question for a in saved} != expected:
             raise ValueError("incomplete history")

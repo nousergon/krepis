@@ -292,6 +292,7 @@ def live_jobs(doc: dict[str, object]) -> dict[str, LiveJob]:
     return jobs
 
 
+#: The committed live.questions file in the read-only role mount, hashed with the other release inputs.
 QUESTIONS = "questions.json"
 
 

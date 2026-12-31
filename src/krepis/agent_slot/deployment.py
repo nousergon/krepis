@@ -22,7 +22,7 @@ from krepis.unit_memory import Memory
 from .context import (COMMIT, Defaults, Layout, config_document, live_questions, mapping, pin_units, read_manifest, relative,
                       shared_defaults, text, with_defaults)
 from .lead import check_timer as lead_timer
-from .questions import check_id as questions_id
+from .questions import timer as questions_timer
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, deployment_document
@@ -98,7 +98,7 @@ class Deployment(StrictModel):
             if config and defaults is not None:
                 path = agent_path(config, self, self.layout.manifest(name))
                 if live_questions(read_manifest(path.read_bytes(), name, self.layout, defaults)):
-                    derived.append(f"{questions_id(name)}.timer")
+                    derived.append(questions_timer(name))
         named = [unit for unit in deploy.enable if PER_AGENT_UNIT.fullmatch(unit)]
         if named and sorted(named) != sorted(derived):
             raise ValueError(f"{', '.join(named)} in deploy.enable is refused: per-agent timers are derived from live; "

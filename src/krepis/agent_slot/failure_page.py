@@ -152,7 +152,7 @@ def default_page(message: str, check_id: str) -> None:
 
 
 def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, env: Mapping[str, str],
-              s3: slot.ObjectStore, page: Page, now: datetime, is_job: bool = False) -> dict[str, object]:
+              s3: slot.ObjectStore, page: Page | None, now: datetime, is_job: bool = False) -> dict[str, object]:
     """Handle one stopping run; the structured log line it returns is printed by `main`."""
     result = env.get("SERVICE_RESULT", "unknown")
     event: dict[str, object] = {"event": "unit_failure_page", "check_id": check_id, "result": result,
@@ -175,6 +175,8 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
             event["envelope"] = "published"
     except Exception as error:  # noqa: BLE001 - a failed envelope must not stop the page
         event["envelope"] = f"error:{type(error).__name__}"
+    if page is None:
+        return {**event, "outcome": "page_disabled"}
     try:
         message = page_text(env.get("UNIT_FAILURE_ALERT_REGISTRY"), check_id)
     except (OSError, ValueError, ValidationError, yaml.YAMLError) as error:
@@ -199,8 +201,8 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, p
     settings, agents = Settings.load(args.config)
     check_id, cadence, label = identity(settings, agents, args.agent, args.unit, args.job, op=args.op)
     line = stop_post(settings=settings, check_id=check_id, cadence=cadence, label=label, env=os.environ,
-                     s3=s3 or slot.s3_client(settings.region), page=page, now=datetime.now(timezone.utc),
-                     is_job=args.unit == "job")
+                     s3=s3 or slot.s3_client(settings.region), page=None if args.unit == "questions" else page,
+                     now=datetime.now(timezone.utc), is_job=args.unit == "job")
     print(json.dumps(line, sort_keys=True))
     return 0
 
