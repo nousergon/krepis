@@ -241,6 +241,17 @@ def _stamp(seconds: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
 
 
+def _plain_repo(repo: object) -> bool:
+    return isinstance(repo, str) and repo not in (".", "..") and re.fullmatch(r"[A-Za-z0-9_.-]+", repo) is not None
+
+
+def _planned_repo(actions: list[dict[str, object]], item: object) -> str | None:
+    """The last checked action on the issue the lead named."""
+    if type(item) is not int or item <= 0:
+        return None
+    return next((str(action["repo"]) for action in reversed(actions) if action.get("number") == item), None)
+
+
 def _planned(track: object, actions: object) -> list[str]:
     """Bot requests carry the short repository name. All targets share the track's owner."""
     if actions == []:
@@ -256,7 +267,7 @@ def _planned(track: object, actions: object) -> list[str]:
         repo, number = action.get("repo"), action.get("number")
         if action.get("action") == "issue-create" and number is None:
             continue
-        if not isinstance(repo, str) or not repo or type(number) is not int or number <= 0:
+        if not _plain_repo(repo) or type(number) is not int or number <= 0:
             raise Refused("lead_ledger_unreadable")
         items.append(f"{owner}/{repo}#{number}")
     return list(dict.fromkeys(items))
@@ -291,7 +302,10 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                 if now - info.st_mtime > LEDGER_KEEP_S:
                     expired.add(match.group(2))
                     continue
-                fields["planned"] = _planned(fields.get("track"), fields.pop("actions", []))
+                actions = cast(list[dict[str, object]], fields.pop("actions", []))
+                fields["planned"] = _planned(fields.get("track"), actions)
+                if not _plain_repo(fields.get("repo")):
+                    fields["planned_repo"] = _planned_repo(actions, fields.get("item"))
             files.setdefault(match.group(2), {})[match.group(1)] = (info, fields)
     except OSError:
         raise Refused("lead_ledger_unreadable") from None
@@ -330,16 +344,18 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                        planned=body["planned"], said=said, model=model,
                        pull=url if ended_well and isinstance(url, str) else None,
                        reason=None if ended_well else (reason if isinstance(reason, str) else "outcome_unknown"))
-            if type(item) is int and isinstance(row["track"], str):
-                row["item"] = f"{row['track'].partition('#')[0]}#{item}"
+            repo = body.get("repo")
             needs = body.get("needs_person", [])
-            if needs == [] and row["item"] is not None:
-                # A question is on an issue beside its track. Other work is where the plan wrote it.
-                row["item"] = next((name for name in reversed(cast(list[str], body["planned"]))
-                                    if name.endswith(f"#{item}")), row["item"])
+            question_item = None
+            if type(item) is int and item > 0 and isinstance(track, str) and "/" in track:
+                item_repo = repo if _plain_repo(repo) else body["planned_repo"]
+                if item_repo is not None:
+                    row["item"] = f"{track.partition('/')[0]}/{item_repo}#{item}"
+                # Older questions were checked against the track even when the plan targeted another repo.
+                question_item = row["item"] if _plain_repo(repo) else f"{track.partition('#')[0]}#{item}"
             if needs != []:
                 match needs:
-                    case [{"item": str(target), "question": str(question)}] if target == row["item"] and question:
+                    case [{"item": str(target), "question": str(question)}] if target == question_item and question:
                         row["needs_person"] = [{"item": target, "question": question[:MAX_QUESTION]}]
                     case _:
                         raise Refused("lead_ledger_unreadable")
@@ -419,11 +435,17 @@ def checked(result: dict[str, object], *, fire: str, claimed_track: str, tracks:
     full = listed["repo"]
     repo = _repo_name(full, owner)
     extra = listed.get("repos", [])
-    if not isinstance(extra, list) or result.get("repo") not in (None, full, repo):
+    if not isinstance(extra, list):
         raise Refused("lead_repo_refused")
     allowed = {str(full): repo, repo: repo}
     for entry in cast(list[object], extra):
         allowed[str(entry)] = _repo_name(entry, owner)
+    target = result.get("repo")
+    if target not in (None, full, repo):
+        # A result without bot requests can name an issue in another listed repository.
+        if plan:
+            raise Refused("lead_repo_refused")
+        repo = _target(target, allowed | {name: name for name in allowed.values()})
     requests = [_request(raw, repo, allowed, claimed_track) for raw in plan]
     named = _ITEM.search(stopped)
     numbers = [r["number"] for r in requests if type(r.get("number")) is int]
@@ -436,7 +458,7 @@ def _repo_name(full: object, owner: str) -> str:
     if not isinstance(full, str):
         raise Refused("lead_repo_refused")
     repo_owner, _, repo = full.partition("/")
-    if repo_owner != owner or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in (".", ".."):
+    if repo_owner != owner or not _plain_repo(repo):
         raise Refused("lead_repo_refused")
     return repo
 
@@ -625,11 +647,12 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     result = _object(folder, f"{fire}.json", "lead_result_refused")
     repo, item, actions = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
     records, failure, _ = _apply(actions, ask, apply)
-    outcome.update(actions=records, item=item, track=track, said=str(result["stopped"])[:MAX_SAID])
+    decision = re.fullmatch(r"needs_decision #[0-9]+:[ \t]*(\S.*)", str(result["stopped"]).strip())
+    item_repo = repo if decision else _planned_repo(records, item) or repo
+    outcome.update(actions=records, repo=item_repo, item=item, track=track, said=str(result["stopped"])[:MAX_SAID])
     served = result.get("served")
     if isinstance(served, str):
         outcome["model"] = served
-    decision = re.fullmatch(r"needs_decision #[0-9]+:[ \t]*(\S.*)", str(result["stopped"]).strip())
     if decision and item:
         outcome["needs_person"] = [{"item": f"{bot.owner}/{repo}#{item}", "question": decision[1][:MAX_QUESTION]}]
     refused = [r for r in records if r["outcome"] == "refused"]

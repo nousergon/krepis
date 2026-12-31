@@ -131,7 +131,7 @@ def test_a_run_records_its_plan_as_planned_and_sends_nothing_under_record(folder
     assert calls[1][:4] == ["podman", "exec", "agent-gen", "node"] and calls[1][-5:-2] == ["run", "--fire", FIRE]
     assert sorted(path.name for path in folder.iterdir()) == [f"done-{FIRE}.json", f"outcome-{FIRE}.json"]
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
-        "fire": FIRE, "outcome": "planned", "item": 12, "track": "example/tools#7",
+        "fire": FIRE, "outcome": "planned", "repo": "tools", "item": 12, "track": "example/tools#7",
         "actions": [{**action, "outcome": "planned"} for action in sent()],
         "said": "Planned #12."}
 
@@ -162,7 +162,7 @@ def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, conf
     assert (outcome["planned"], outcome["applied"], outcome["refused"]) == (3, 3, 0)
     assert outcome["run_id"] == FIRE
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
-        "fire": FIRE, "outcome": "applied", "item": 12, "track": "example/tools#7",
+        "fire": FIRE, "outcome": "applied", "repo": "tools", "item": 12, "track": "example/tools#7",
         "actions": [{**action, "outcome": "applied"} for action in sent()],
         "said": "Planned #12."}
 
@@ -205,11 +205,41 @@ def test_question_lost_between_run_and_page(folder, config, question):
         {"item": "example/tools#12", "question": question[:lead_run.MAX_QUESTION]}]
 
 
-def test_old_outcome_breaks_the_record(folder):
-    _file(folder, f"outcome-{FIRE}.json", {"fire": FIRE, "track": "example/tools#7", "outcome": "opened", "item": 12})
+def test_unplanned_issue_keeps_its_listed_repository_through_the_run(folder, config):
+    _track_repos(config, ["example/app"])
+    _, command = setup_run(folder, result(repo="app", actions=[]))
+    finish(folder, config, command, [])
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["repo"] == "app"
     [row] = lead_run.ledger(folder, AGENT, time.time())
-    assert (row["item"], row["run"], row["runs"]) == ("example/tools#12", None, None)
-    assert (row["planned"], row["said"], row["needs_person"], row["model"]) == ([], None, [], None)
+    assert row["item"] == "example/app#12"
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"repo": "ops"}, "org/ops#1754"),
+    ({"repo": "ops", "actions": [{"repo": "tracker", "number": 1754}]}, "org/ops#1754"),
+    ({}, None),
+    ({"repo": "org/ops"}, None),
+    ({"repo": ".."}, None),
+    ({"actions": [{"repo": "ops", "number": 12}]}, None),
+    ({"actions": [{"repo": "ops", "number": 1754}]}, "org/ops#1754"),
+    ({"repo": "bad/name", "actions": [{"repo": "ops", "number": 1754}]}, "org/ops#1754"),
+])
+def test_ledger_never_guesses_the_track_repository_for_an_issue(folder, fields, expected):
+    _file(folder, f"outcome-{FIRE}.json", {"fire": FIRE, "track": "org/tracker#9", "outcome": "opened",
+                                         "item": 1754, **fields})
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert (row["item"], row["run"], row["runs"]) == (expected, None, None)
+    assert (row["said"], row["needs_person"], row["model"]) == (None, [], None)
+
+
+@pytest.mark.parametrize(("actions", "expected"), [([], None), ([{"repo": "app", "number": 12}], "example/app#12")])
+def test_old_question_survives_without_guessing_the_run_item(folder, actions, expected):
+    needs = [{"item": "example/tools#12", "question": "Retry?"}]
+    _file(folder, f"outcome-{FIRE}.json", {"fire": FIRE, "track": "example/tools#7", "outcome": "planned",
+                                         "item": 12, "needs_person": needs, "actions": actions})
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert row["item"] == expected and row["needs_person"] == needs
 
 
 @pytest.mark.parametrize("fields", [
@@ -254,6 +284,7 @@ def test_each_action_and_blocker_reaches_its_listed_repository(folder, config):
         {**sent()[2], "repo": "app"},
     ]
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["repo"] == "app"
     assert outcome["actions"] == [{**action, "outcome": "applied"} for action in asked]
     [row] = lead_run.ledger(folder, AGENT, time.time())
     assert row["item"] == "example/app#12"  # the last planned issue with the number that the lead names
@@ -1023,7 +1054,7 @@ def test_the_leads_record_shows_each_run_s_step_from_the_host_s_own_files(tmp_pa
     _file(runs, "start-" + "a" * 16 + ".json", {"fire": "a" * 16, "track": track, "run": 2, "runs": 3})
     _file(runs, "claimed-" + "b" * 16 + ".json", {"fire": "b" * 16, "track": track})
     _file(runs, "done-" + "c" * 16 + ".json", {"fire": "c" * 16, "track": track})
-    _file(runs, "outcome-" + "c" * 16 + ".json", {"fire": "c" * 16, "outcome": "opened", "item": 12,
+    _file(runs, "outcome-" + "c" * 16 + ".json", {"fire": "c" * 16, "outcome": "opened", "repo": "widgets", "item": 12,
                                                     "url": "https://example.com/pull/5", "track": track})
     _file(runs, "claimed-" + "d" * 16 + ".json", {"fire": "d" * 16, "track": track})
     _file(runs, "outcome-" + "d" * 16 + ".json", {"fire": "d" * 16, "outcome": "failed", "reason": "lead_result_refused"})
