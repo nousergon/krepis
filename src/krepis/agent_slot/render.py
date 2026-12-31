@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import job, lead, lead_run, network, questions, wiki
+from . import job, lead, lead_run, network, questions, slot, wiki
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -234,7 +234,8 @@ WantedBy=timers.target
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
                              registry=unit.failure_registry, limits=unit.health_memory,
-                             evaluate=questions.timer(name) in release.enable)
+                             evaluate=questions.timer(name) in release.enable,
+                             watch_reports=f"{wiki.unit(name)}.path" in release.enable)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
 
@@ -244,7 +245,8 @@ WantedBy=timers.target
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
-                failure_page: str, registry: str, limits: Memory, evaluate: bool) -> list[tuple[str, str]]:
+                failure_page: str, registry: str, limits: Memory, evaluate: bool,
+                watch_reports: bool) -> list[tuple[str, str]]:
     """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
     and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
     health = agent.health_publish
@@ -330,6 +332,7 @@ WantedBy=timers.target
                                     failure_page=failure_page, registry=registry, limits=limits)
     if agent.wiki is not None:
         units += wiki_units(agent.wiki.minute, agent=name, python=python, config=config, path=path,
+                            outbox=PurePosixPath(agent.state).parent / slot.REPORTS_OUTBOX if watch_reports else None,
                             failure_page=failure_page, registry=registry, limits=limits)
     if agent.inputs is not None:
         units += input_units(agent.inputs, agent=name, python=python, config=config, failure_page=failure_page,
@@ -411,7 +414,7 @@ WantedBy=timers.target
 
 
 def wiki_units(minute: int, *, agent: str, python: str, config: str, path: str, failure_page: str,
-               registry: str, limits: Memory) -> list[tuple[str, str]]:
+               registry: str, limits: Memory, outbox: PurePosixPath | None = None) -> list[tuple[str, str]]:
     """`agent-wiki-<agent>.service` every hour (`krepis.agent_slot.wiki`): reports and its page hourly, consolidation in `wiki.hour_utc`,
     in containers of its own, the deploy key only in the git steps. Its stop hook removes every step's container and credential ramfs after a killed run."""
     base = wiki.unit(agent)
@@ -446,7 +449,23 @@ Unit={base}.service
 [Install]
 WantedBy=timers.target
 """
-    return [(f"{base}.service", service), (f"{base}.timer", timer)]
+    units = [(f"{base}.service", service), (f"{base}.timer", timer)]
+    if outbox is not None:
+        # A failed push leaves a match. Bound immediate retries and keep the hourly timer.
+        watch = f"""[Unit]
+Description=Publish agent {agent}'s saved reports
+
+[Path]
+PathExistsGlob={outbox}/*.md
+Unit={base}.service
+TriggerLimitIntervalSec=10min
+TriggerLimitBurst=3
+
+[Install]
+WantedBy=paths.target
+"""
+        units.append((f"{base}.path", watch))
+    return units
 
 
 #: The daily backup's fixed off-peak start, after the overnight batch and before the US day.

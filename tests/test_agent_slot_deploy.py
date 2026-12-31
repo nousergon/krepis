@@ -123,6 +123,75 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
     }
 
 
+@pytest.fixture
+def wiki_config(tmp_path: Path, settings: Settings, deployment: LiveSettings) -> Path:
+    from tests.test_agent_slot_wiki import WIKI
+
+    config = test_agent_slot._agens_folder(tmp_path / "release.new", settings, deployment, shared=True)
+    config = config.parent.rename(config.parent.with_name("config")) / config.name
+    document = yaml.safe_load(config.read_text())
+    document["slot"]["state_root"] = "/var/lib/example-slot"
+    document["live"]["assistant"].update(root="/var/lib/swap/assistant", state="/var/lib/example/state.db",
+                                         health_path="/var/lib/example/health.json", wiki=WIKI.model_dump())
+    config.write_text(yaml.safe_dump(document))
+    return config
+
+
+def test_report_waits_for_the_hour(wiki_config: Path) -> None:
+    from nousergon_lib import host_deploy, host_release
+
+    output = wiki_config.parent.parent / "systemd"
+    assert main(["deploy", "--render", str(output), "--config", str(wiki_config)]) == 0
+    deploy = host_deploy.load(wiki_config)
+    assert {"agent-wiki-assistant.path", "agent-wiki-assistant.timer"} <= set(deploy.enable)
+    host_release.Units(deploy.workers, deploy.enable).check(output)
+    assert Deployment.load(wiki_config).deploy.enable == tuple(deploy.enable)
+    watch = output / "agent-wiki-assistant.path"
+    assert {"PathExistsGlob=/var/lib/example/reports-outbox/*.md", "Unit=agent-wiki-assistant.service",
+            "WantedBy=paths.target"} <= set(watch.read_text().splitlines())
+
+
+def test_unpublishable_report_restarts_forever(wiki_config: Path, tmp_path: Path) -> None:
+    render(Deployment.load(wiki_config), tmp_path / "units")
+    watch = tmp_path / "units/agent-wiki-assistant.path"
+    assert {"TriggerLimitIntervalSec=10min", "TriggerLimitBurst=3"} <= set(watch.read_text().splitlines())
+
+
+@pytest.mark.skipif(not shutil.which("systemd-analyze"), reason="needs systemd")
+def test_systemd_accepts_the_wiki_path_unit(wiki_config: Path, tmp_path: Path) -> None:
+    render(Deployment.load(wiki_config), tmp_path / "units")
+    watch = tmp_path / "units/agent-wiki-assistant.path"
+    done = subprocess.run(["systemd-analyze", "verify", str(watch)], capture_output=True, text=True, check=False)
+    if "Failed to setup working directory: Permission denied" in done.stderr:
+        pytest.skip("systemd-analyze cannot create its working directory")
+    assert done.returncode == 0 and watch.name not in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("disabled", [{}, {"reports": None}],
+                         ids=["path_unit_without_an_outbox", "reports_switched_off_with_null"])
+def test_disabled_reports_keep_only_the_timer(wiki_config: Path, tmp_path: Path, disabled: dict[str, object]) -> None:
+    path = wiki_config.parent / "assistant/agens-config.json"
+    own = json.loads(path.read_text())
+    reports = own.pop("reports")
+    shared = {"reports": reports} if disabled else {}
+    (wiki_config.parent / "agens-defaults.json").write_text(json.dumps(shared))
+    path.write_text(json.dumps({**own, **disabled}))
+    for command in (["config", "check"], ["check-agents"], ["deploy", "--render", str(tmp_path / "units")]):
+        assert main([*command, "--config", str(wiki_config)]) == 0
+    assert "agent-wiki-assistant.path" not in Deployment.load(wiki_config).deploy.enable
+    assert not (tmp_path / "units/agent-wiki-assistant.path").exists()
+    assert (tmp_path / "units/agent-wiki-assistant.timer").exists()
+    (tmp_path / "CONTEXT.md").write_text("context")
+    merged = context.with_defaults(shared, disabled, "assistant")
+    assert slot.pin_role(merged, tmp_path).get("reports") is None
+
+
+def test_non_mapping_reports_cannot_silently_disable_the_watcher(wiki_config: Path) -> None:
+    (wiki_config.parent / "assistant/agens-config.json").write_text('{"reports": false}')
+    with pytest.raises(ValueError, match="config reports"):
+        Deployment.load(wiki_config)
+
+
 def test_every_agent_slot_service_declares_memory_high_and_max(
     tmp_path: Path, settings: Settings, deployment: LiveSettings,
 ) -> None:

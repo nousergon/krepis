@@ -23,6 +23,7 @@ from .context import (COMMIT, Defaults, Layout, config_document, live_questions,
                       shared_defaults, text, with_defaults)
 from .lead import check_timer as lead_timer
 from .questions import timer as questions_timer
+from .slot import report_settings
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, deployment_document
@@ -82,7 +83,7 @@ class Deployment(StrictModel):
 
     @model_validator(mode="after")
     def enable_agent_timers(self, info: ValidationInfo) -> Deployment:
-        """`enable` as written names only host-wide units, and each live agent's timers are added from `live`. The
+        """`enable` as written names only host-wide units, and each live agent's triggers are derived. The
         release's own copy (`write_staged_enable`) names exactly that full list, so it loads again unchanged."""
         derived: list[str] = []
         deploy = self.deploy
@@ -97,7 +98,12 @@ class Deployment(StrictModel):
             # Older layouts keep the agents outside the host product, without release manifests.
             if config and defaults is not None:
                 path = agent_path(config, self, self.layout.manifest(name))
-                if live_questions(read_manifest(path.read_bytes(), name, self.layout, defaults)):
+                manifest = read_manifest(path.read_bytes(), name, self.layout, defaults)
+                if agent.wiki is not None:
+                    own = agent_config(config, self, name, manifest, defaults)
+                    if report_settings(own) is not None:
+                        derived.append(f"{wiki_unit(name)}.path")
+                if live_questions(manifest):
                     derived.append(questions_timer(name))
         named = [unit for unit in deploy.enable if PER_AGENT_UNIT.fullmatch(unit)]
         if named and sorted(named) != sorted(derived):
@@ -154,6 +160,13 @@ def agent_path(config: Path, deployment: Deployment, path: str) -> Path:
     return config.parent / PurePosixPath(relative(path)).relative_to(folder)
 
 
+def agent_config(config: Path, deployment: Deployment, name: str, manifest: dict[str, object],
+                 defaults: Defaults | None) -> dict[str, object]:
+    path = text(mapping(manifest.get("slot"), "slot"), "config", "slot")
+    own = config_document(agent_path(config, deployment, path).read_bytes())
+    return with_defaults(defaults.config, own, name) if defaults is not None else own
+
+
 def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
     """Where an agent's own config, beside `config` in the same release, names a state or heartbeat file other than
     the one its `live` block backs up and watches. Two homes for one path drift apart silently: a backup or a
@@ -170,10 +183,7 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
         try:
             manifest = read_manifest(agent_path(config, deployment, deployment.layout.manifest(name)).read_bytes(), name,
                                      deployment.layout, defaults)
-            own = config_document(agent_path(
-                config, deployment, text(mapping(manifest.get("slot"), "slot"), "config", "slot")).read_bytes())
-            if defaults is not None:
-                own = with_defaults(defaults.config, own, name)
+            own = agent_config(config, deployment, name, manifest, defaults)
         except (OSError, ValueError, yaml.YAMLError) as error:
             refusals.append(f"{name}: its agent config could not be read ({type(error).__name__})")
             continue
