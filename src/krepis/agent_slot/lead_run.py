@@ -331,8 +331,12 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                        pull=url if ended_well and isinstance(url, str) else None,
                        reason=None if ended_well else (reason if isinstance(reason, str) else "outcome_unknown"))
             if type(item) is int and isinstance(row["track"], str):
-                row["item"] = f"{str(row['track']).partition('#')[0]}#{item}"
+                row["item"] = f"{row['track'].partition('#')[0]}#{item}"
             needs = body.get("needs_person", [])
+            if needs == [] and row["item"] is not None:
+                # A question is on an issue beside its track. Other work is where the plan wrote it.
+                row["item"] = next((name for name in reversed(cast(list[str], body["planned"]))
+                                    if name.endswith(f"#{item}")), row["item"])
             if needs != []:
                 match needs:
                     case [{"item": str(target), "question": str(question)}] if target == row["item"] and question:
@@ -486,6 +490,8 @@ def _request(raw: object, default: str, allowed: dict[str, str], track: str | No
             if not isinstance(milestone, str) or (command == "issue-create" and not milestone.strip()):
                 raise Refused("lead_result_refused")
         request.update({key: action[key] for key in ("parent", "milestone") if key in action})
+        if track is not None and command == "issue-create":
+            request["parent"] = track  # a planned issue belongs to its track, whether the lead says so or not
     if command in ("issue-edit", "issue-comment", "issue-blocked-by"):
         number = action.get("number")
         if type(number) is not int or number <= 0:
