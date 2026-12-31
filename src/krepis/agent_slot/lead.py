@@ -18,15 +18,14 @@ import re
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
-from krepis.strict_config import json_document
 
-from . import lead_run, network, secret_files
+from . import lead_run, network, secret_files, swap
 from .job import agens_line, agens_warnings
 
 if TYPE_CHECKING:
@@ -160,6 +159,10 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     else:
         live = live_container(settings, deployment, command)
         if live is None:
+            if op == "check":
+                with swap.in_progress(Path(deployment.root)) as swapping:
+                    if swapping:
+                        return 0, {**event, "outcome": "skipped", "reason": "swap_in_progress"}
             return failed("container_not_running")
         image, command_line, mounts_seen = live
         sources = {destination: source for destination, (source, _) in mounts_seen.items()}
@@ -228,7 +231,6 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     if result is None:
         return failed("lead_timeout")
     fields: dict[str, object] = {}
-    rows = fires = None
     started: list[str] = []
     if args[0] == "check":
         # Agens writes a start file before any read that can fail, so starts are dispatched whatever the check's own
@@ -236,12 +238,9 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         started, unstarted = lead_run.dispatch(runs, agent, command, swap_root=Path(deployment.root),
                                                units=leads.units)
         fields = {"runs_started": started}
-        if result.returncode == 0 and not unstarted:
-            rows = track_rows(result.stdout)
-            fires = _fires(state_root / FIRES)
         # The leads record is written whatever the check's exit, so a failed check still shows where each run stands.
         try:
-            published_runs(s3, settings, agent, leads.check_minutes, runs, now, rows if fires is not None else None)
+            published_runs(s3, settings, agent, leads.check_minutes, runs, now)
         except lead_run.Refused as refused:
             return failed(refused.code, **refused.detail, runs_started=started)
         except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
@@ -249,21 +248,23 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         if unstarted:
             # The check's own exit and Agens's lines stay on the line: a failed dispatch never hides why the check failed.
             return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200], runs_started=started,
-                          exit_code=result.returncode, agens=_failure_line(result.stdout),
+                          exit_code=result.returncode, agens=agens_line(result.stdout),
                           agens_warnings=agens_warnings(result.stdout))
     if result.returncode != 0:
-        return failed("lead_failed", exit_code=result.returncode, agens=_failure_line(result.stdout),
+        return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout), **fields)
     if args[0] == "check":
+        rows = track_rows(result.stdout)
         if rows is None:
             return failed("lead_tracks_unread", runs_started=started)
+        fires = _fires(state_root / FIRES)
         if fires is None:
             return failed("lead_fire_ledger_unread", runs_started=started)
         idle, skipped = _select_idle(rows, fires)
         wake = set(idle)
         try:
             _write_times(state_root / IDLE_ITEMS, {
-                track: newest for track, _, _, newest, _, _ in rows if track in wake
+                track: newest for track, _, _, newest, _ in rows if track in wake
             })
         except OSError as error:
             return failed("lead_idle_items_write_failed", error_type=type(error).__name__, runs_started=started)
@@ -293,9 +294,8 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, fields, findings)
 
 
-#: Track, live, open item count, newest item time as sent and parsed, and the original lead_tracks entry.
-TrackRow = tuple[str, bool, int, str | None, datetime | None, dict[str, object]]
-ISSUE_REF = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*")
+#: One row of Agens's lead_tracks line: track, live, open item count, newest item time as sent, and parsed time.
+TrackRow = tuple[str, bool, int, str | None, datetime | None]
 
 
 def _parse_time(value: object) -> tuple[bool, datetime | None]:
@@ -330,26 +330,13 @@ def _time_value(value: object) -> tuple[bool, str | None]:
     return (True, value) if ok else (False, None)
 
 
-def _failure_line(stdout: str) -> dict[str, object] | None:
-    """Keep unvalidated track details out of the journal on a failed check."""
-    line = agens_line(stdout)
-    return {"event": "lead_tracks"} if line is not None and line.get("event") == "lead_tracks" else line
-
-
 def track_rows(stdout: str) -> list[TrackRow] | None:
     """The check's lead_tracks rows, or None when the line or any row's count or time is unreadable."""
-    try:
-        line = json_document(stdout.strip().splitlines()[-1])
-    except (IndexError, ValueError, RecursionError):
-        return None
-    if not isinstance(line, dict):
-        return None
-    summary = cast(dict[str, object], line)
-    rows = summary.get("tracks") if summary.get("event") == "lead_tracks" else None
+    line = agens_line(stdout)
+    rows = line.get("tracks") if line is not None and line.get("event") == "lead_tracks" else None
     if not isinstance(rows, list):
         return None
     parsed: list[TrackRow] = []
-    seen: set[str] = set()
     for row in cast(list[object], rows):
         if not isinstance(row, dict):
             return None
@@ -357,14 +344,13 @@ def track_rows(stdout: str) -> list[TrackRow] | None:
         track, live, items = entry.get("track"), entry.get("live"), entry.get("open_items")
         if not isinstance(track, str) or type(live) is not bool or type(items) is not int or items < 0:
             return None
-        if not ISSUE_REF.fullmatch(track) or track in seen or "newest_item_at" not in entry:
+        if "newest_item_at" not in entry:
             return None
-        seen.add(track)
         newest = entry["newest_item_at"]
         ok, when = _parse_time(newest)
         if not ok:
             return None
-        parsed.append((track, live, items, newest if isinstance(newest, str) else None, when, entry))
+        parsed.append((track, live, items, newest if isinstance(newest, str) else None, when))
     return parsed
 
 
@@ -450,7 +436,7 @@ def _select_idle(rows: list[TrackRow], fires: dict[str, FireEntry]) -> tuple[lis
     """The tracks to wake and how many idle tracks were skipped because no open item changed since their last fire."""
     idle: list[str] = []
     skipped = 0
-    for track, live, items, _, when, _ in rows:
+    for track, live, items, _, when in rows:
         if not items or live:
             continue
         if track not in fires:
@@ -487,109 +473,19 @@ def idle_tracks(stdout: str, fires: object = None, **aliases: object) -> list[st
     return _select_idle(rows, recorded)[0]
 
 
-def _track_time(value: object) -> datetime | None:
-    ok, parsed = _parse_time(value)
-    if not ok:
-        raise lead_run.Refused("lead_tracks_unread")
-    return parsed
-
-
-def _stuck(stuck: object, track: str, fire: str, ended: str, now: datetime) -> list[dict[str, object]]:
-    """The items given to this run as stuck, checked against their current update times."""
-    if not isinstance(stuck, list):
-        raise lead_run.Refused("lead_tracks_unread")
-    end = datetime.fromisoformat(ended)
-    result: list[dict[str, object]] = []
-    seen: set[str] = set()
-    for raw in cast(list[object], stuck):
-        if not isinstance(raw, dict):
-            raise lead_run.Refused("lead_tracks_unread")
-        target = cast(dict[str, object], raw)
-        item, updated = target.get("item"), _track_time(target.get("updated_at"))
-        if item is None or updated is None:
-            continue
-        if not isinstance(item, str) or not ISSUE_REF.fullmatch(item):
-            raise lead_run.Refused("lead_tracks_unread")
-        if item in seen:
-            raise lead_run.Refused("lead_tracks_unread")
-        seen.add(item)
-        if updated <= end and now - end >= timedelta(hours=8):
-            result.append({"kind": "stuck", "item": f"{track} {item} {fire}", "since": ended})
-    return result
-
-
-def _attention(rows: list[dict[str, object]], tracks: list[TrackRow], now: datetime) -> list[dict[str, object]]:
-    """Join lead_tracks to the console's run snapshot by fire. Only an explicit null series means no series."""
-    runs = {row["fire"]: row for row in rows}
-    result: list[dict[str, object]] = []
-    for track, live, items, _, _, entry in tracks:
-        if live:
-            continue
-        series = entry.get("series", entry)
-        if series is None:
-            since = _track_time(entry.get("no_series_since"))
-            if items and since and now - since >= timedelta(days=1):
-                result.append({"kind": "none", "item": track, "since": entry["no_series_since"]})
-            continue
-        if not isinstance(series, dict):
-            raise lead_run.Refused("lead_tracks_unread")
-        details = cast(dict[str, object], series)
-        for field, expected in (("state", str), ("waiting", bool), ("wait_reason", str)):
-            if details.get(field) is not None and not isinstance(details[field], expected):
-                raise lead_run.Refused("lead_tracks_unread")
-        if details.get("state") in ("running", "waiting") or details.get("waiting") or details.get("wait_reason"):
-            continue
-        fire = details.get("last_fire", details.get("fire"))
-        if fire is None:
-            continue
-        if not isinstance(fire, str) or not lead_run.FIRE.fullmatch(fire):
-            raise lead_run.Refused("lead_tracks_unread")
-        run = runs.get(fire)
-        if run is None or run["track"] is None:
-            continue
-        if run["track"] != track:
-            raise lead_run.Refused("lead_tracks_unread")
-        if run["ended"] is None:
-            continue
-        ended = str(run["ended"])
-        key = f"{track} {fire}"
-        reason = run["reason"]
-        if run["step"] == "stopped":
-            if isinstance(reason, str) and reason not in (lead_run.UNKNOWN_OUTCOME, lead_run.LOST_UNIT):
-                result.append({"kind": "failed", "item": key, "since": ended, "what": reason})
-        elif items:
-            expires = _track_time(details.get("expires_at"))
-            number, limit = lead_run.run_counts(details.get("run", run["run"]), details.get("runs", run["runs"]),
-                                                "lead_tracks_unread")
-            if number is not None and number == limit:
-                result.append({"kind": "ended", "item": key, "since": ended})
-            elif expires and now >= expires:
-                result.append({"kind": "ended", "item": key, "since": details["expires_at"]})
-        for need in cast(list[dict[str, str]], run["needs_person"]):
-            result.append({"kind": "asks", "item": f"{track} {need['item']} {fire}",
-                           "since": ended, "what": need["question"]})
-        if items:
-            result.extend(_stuck(details.get("stuck", []), track, fire, ended, now))
-    return result
-
-
 def ledger_id(agent: str) -> str:
     return f"{agent}-leads"
 
 
 def published_runs(s3: slot.ObjectStore, settings: Settings, agent: str, minutes: int, runs: Path,
-                   now: datetime, tracks: list[TrackRow] | None) -> None:
-    """Publish the console ledger even on a failed check. Only a complete check can clear the job's rows."""
-    def publish(name: str, entries: list[dict[str, object]]) -> None:
-        document = {"schema_version": 1, "agent": agent, "generated_utc": _time_text(now),
-                    "cadence_minutes": minutes, "rows": entries}
-        s3.put_object(Bucket=settings.bucket, Key=settings.check_path(f"{ledger_id(agent)}/{name}.json"),
-                      Body=json.dumps(document, sort_keys=True).encode(), ContentType="application/json")
-
+                   now: datetime) -> None:
+    """Write `<agent>-leads/latest.json`: one row per lead run (lead_run.ledger), for the console's work-in-flight
+    page beside the issue ledger's rows. Current state only; the run folder is its one home."""
     rows = lead_run.ledger(runs, agent, now.timestamp())
-    publish("latest", rows)
-    if tracks is not None:
-        publish("rows", _attention(rows, tracks, now))
+    document = {"schema_version": 1, "agent": agent, "generated_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "cadence_minutes": minutes, "rows": rows}
+    s3.put_object(Bucket=settings.bucket, Key=settings.check_path(f"{ledger_id(agent)}/latest.json"),
+                  Body=json.dumps(document, sort_keys=True).encode(), ContentType="application/json")
 
 
 def _no_bot(_: dict[str, object]) -> dict[str, object]:

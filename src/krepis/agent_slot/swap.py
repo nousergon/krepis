@@ -87,6 +87,21 @@ def leads_lock(root: Path, *, shared: bool) -> Generator[bool, None, None]:
         os.close(fd)
 
 
+@contextmanager
+def in_progress(root: Path) -> Generator[bool | None, None, None]:
+    """Hold the shared lock through dispatch. An unreadable pointer leaves the swap state unknown."""
+    with leads_lock(root, shared=True) as held:
+        if not held:
+            yield True
+            return
+        # A swap killed during its health watch stays pending until recovery restarts the container.
+        try:
+            pending = read_pointer(root)["pending"] is True
+        except Refused:
+            pending = None
+        yield pending
+
+
 def lead_wait(root: Path, runtime: Runtime, key: str, now: float, limit_s: float) -> dict[str, object] | None:
     """A `deferred` result while lead runs execute in the live container and this release has waited less than
     `limit_s`, else None. The wait is counted per release from its first deferral, in DEFERRED, so back-to-back runs

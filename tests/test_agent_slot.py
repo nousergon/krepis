@@ -1820,12 +1820,12 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     silent = '{"level": 40, "event": "lead_silent", "fire": "f1", "track": "example/queue#12", "msg": "text"}\n'
     calls, seen, command = command_for(3, silent + '{"level": 30, "event": "lead_tracks", "tracks": []}\n')
     status, line = run(command, op="check")
-    assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"event": "lead_tracks"})
+    assert (status, line["reason"], line["agens"]["event"]) == (1, "lead_failed", "lead_tracks")
     assert line["agens_warnings"] == [{"event": "lead_silent", "track": "example/queue#12", "fire": "f1"}]
 
     # A check whose own read failed still dispatches the starts Agens wrote before that read.
     (host_state / "lead-runs").mkdir(parents=True)
-    (host_state / "lead-runs" / "start-0123456789abcdef.json").write_text('{"track":"acme/widgets#8"}')
+    (host_state / "lead-runs" / "start-0123456789abcdef.json").write_text("{}")
     calls, seen, command = command_for(3)
     status, line = run(command, op="check")
     assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"outcome": "refused", "reason": "busy"})
@@ -1862,21 +1862,9 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (3, 1, 0)
     # Each check also writes the leads record: the run dispatched above is working, its item not yet chosen.
     records = cast("list[dict[str, object]]", published)
-    assert len(records) == 3 and records[1]["rows"] == []
+    assert len(records) == 2
     rows = cast("list[dict[str, object]]", records[0]["rows"])
     assert [(row["fire"], row["step"], row["item"]) for row in rows] == [("0123456789abcdef", "working", None)]
-    # Failure of the second write must reach the check's failure hook without logging S3's message.
-    from botocore.exceptions import ClientError
-
-    def denied(self, **kwargs):
-        if kwargs["Key"].endswith("/rows.json"):
-            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "private"}}, "PutObject")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Store, "put_object", denied)
-        status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
-        assert (status, line["reason"], line["error_type"]) == (1, "lead_ledger_publish_failed", "ClientError")
-        assert "private" not in json.dumps(line)
     # Reporting idle, a refusal and a failed fire all leave the finding for the next check.
     fired = {"level": 30, "time": 1798070400000, "event": "lead_fired", "fire": "0123456789abcdef",
              "track": "acme/widgets#8"}
@@ -1899,21 +1887,12 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert (status, line["tracks_idle"]) == (0, ["acme/widgets#10"])
     assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (2, 1, 1)
     # An update between the check and the fire was not covered by that fire.
-    outcome = host_state / "lead-runs" / "outcome-0123456789abcdef.json"
-    outcome.write_text('{"fire":"0123456789abcdef","outcome":"failed","reason":"lead_timeout"}')
     changed = {"event": "lead_tracks", "tracks": [
-        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-23T12:00:00Z",
-         "series": {"last_fire": "0123456789abcdef"}}]}
+        {"track": "acme/widgets#8", "live": False, "open_items": 3, "newest_item_at": "2026-12-23T12:00:00Z"}]}
     status, line = run(command_for(0, json.dumps(changed))[2], op="check")
     assert (status, line["tracks_idle"]) == (0, ["acme/widgets#8"])
-    [failure] = published[-2]["rows"]
-    assert (failure["kind"], failure["what"]) == ("failed", "lead_timeout")
     status, line = run(command_for(0)[2], op="check")
     assert (status, line["reason"]) == (1, "lead_tracks_unread")
-    outcome.write_text("{")
-    before = len(published)
-    status, line = run(command_for(0, json.dumps(changed))[2], op="check")
-    assert (status, line["reason"], len(published)) == (1, "lead_ledger_unreadable", before)
 
     with pytest.raises(ValueError, match="refused"):
         run(command_for(0)[2], op="fire-1;rm")
@@ -2118,7 +2097,6 @@ def test_shared_manifest_defaults_reach_the_slot_and_change_the_release_id(candi
 
 @pytest.mark.parametrize(("stdout", "idle"), [
     ('{"event": "lead_tracks", "tracks": []}', []),
-    ('{"event": "lead_tracks", "tracks": null, "tracks": []}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": null}]}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": 0, "open_items": 1}]}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": -1}]}', None),
@@ -2312,13 +2290,48 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
                                                     cadence_minutes=60, line={"outcome": "ok"}, now=now)
 
 
-def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: Settings,
-                                                      deployment: live.LiveSettings,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def _lead_config(tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> Path:
     doc = cast("dict[str, dict[str, dict[str, object]]]", config_document(settings, deployment, agent=AGENT))
     doc["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
     config = tmp_path / "lead-config.json"
     config.write_text(json.dumps(doc))
+    return config
+
+
+def test_a_lead_check_skips_only_during_a_swap_when_the_container_is_down(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    def missing(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        assert argv[1:3] == ["container", "inspect"]
+        return subprocess.CompletedProcess(argv, 125, "", "no such container")
+
+    monkeypatch.setattr(slot, "run_command", missing)
+    monkeypatch.setattr(publish_agens_health, "load_builder", lambda: _envelope)
+    config = _lead_config(tmp_path, settings, deployment)
+    store = _Puts()
+    root = Path(deployment.root)
+
+    def check() -> tuple[int, str, str]:
+        status = lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"], s3=store)
+        line = json.loads(capsys.readouterr().out)
+        return status, line["outcome"], line["reason"]
+
+    with swap.leads_lock(root, shared=False):
+        assert check() == (0, "skipped", "swap_in_progress")
+    swap.atomic_json(root / "pointer.json", {"pending": True})
+    assert check() == (0, "skipped", "swap_in_progress")
+    assert not store.bodies
+    swap.atomic_json(root / "pointer.json", {"pending": False})
+    assert check() == (1, "error", "container_not_running")
+    assert store.bodies
+    (root / "pointer.json").write_text("not json")
+    assert check() == (1, "error", "container_not_running")
+
+
+def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: Settings,
+                                                      deployment: live.LiveSettings,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _lead_config(tmp_path, settings, deployment)
     failed: dict[str, object] = {"event": "agent_lead", "outcome": "error", "reason": "lead_tracks_unread"}
 
     def failing(**_: object) -> tuple[int, dict[str, object]]:

@@ -1,15 +1,14 @@
 name: Router
 
-# The test of the program in router/, on each change to it and on each commit that is about to reach main. publish.yml builds it
-# again on the release's tag.
+# The test of the program in router/. It runs on every change, since a required check that doesn't start holds a change up for
+# good, and does its work only when router/ changed. publish.yml builds the program again on the release's tag.
 
 permissions:
   contents: read
 
 on:
   pull_request:
-    paths: [router/**, .github/workflows/router.yml]
-  merge_group:  # takes no paths
+  merge_group:
 
 jobs:
   test:
