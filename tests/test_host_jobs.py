@@ -136,16 +136,50 @@ def test_a_changed_unit_is_seen_in_review(tmp_path: Path, plan_usage: bool) -> N
     assert render(tmp_path, doc) == expected
 
 
-def test_the_gateway_check_runs_hourly_without_the_old_probes(tmp_path: Path) -> None:
+def gateway_check() -> Doc:
     doc = only("router_calls")
     del doc["router_calls"]
     doc["model_check"] = {"region": "example-region-1", "address": GATEWAY, "key_parameter": "/example/check"}
     doc["systemd"]["jobs"] = {"model-check": {"user": "probe", "on_calendar": "hourly", "memory": memory(30)}}
+    return doc
+
+
+def test_the_gateway_check_runs_hourly_without_the_old_probes(tmp_path: Path) -> None:
+    doc = gateway_check()
     units = render(tmp_path, doc)
     assert units.keys() == {"krepis-model-check.service", "krepis-model-check.timer"}
     assert " -m krepis.model_check --config " in units["krepis-model-check.service"]
     assert "OnCalendar=hourly" in units["krepis-model-check.timer"]
     del doc["systemd"]["jobs"]["model-check"]
+    with pytest.raises(SystemExit):
+        render(tmp_path, doc)
+
+
+def gateway_with_export() -> Doc:
+    doc = gateway_check()
+    probes = only("router_probes")
+    doc["router_probes"] = probes["router_probes"]
+    doc["systemd"]["jobs"]["spend-export"] = probes["systemd"]["jobs"]["spend-export"]
+    return doc
+
+
+def test_the_spend_export_outlives_the_old_probes(tmp_path: Path) -> None:
+    units = render(tmp_path, gateway_with_export())
+    assert units.keys() == {f"krepis-{job}.{kind}" for job in ("model-check", "spend-export")
+                            for kind in ("service", "timer")}
+
+
+@pytest.mark.parametrize("job", sorted(JOBS["router_probes"] - {"spend-export"}))
+def test_both_kinds_of_check_would_ask_the_same_models(tmp_path: Path, job: str) -> None:
+    doc = gateway_with_export()
+    doc["systemd"]["jobs"][job] = document()["systemd"]["jobs"][job]
+    with pytest.raises(SystemExit):
+        render(tmp_path, doc)
+
+
+def test_the_gateway_check_refuses_old_probe_lanes(tmp_path: Path) -> None:
+    doc = gateway_with_export()
+    doc["systemd"]["lanes"] = document()["systemd"]["lanes"]
     with pytest.raises(SystemExit):
         render(tmp_path, doc)
 
@@ -190,6 +224,7 @@ INJECTED = "x\nExecStartPre=+/bin/LEAKED"
     (changed("infinity", "systemd", "jobs", "edge-secrets", "memory", "max"), "memory.max"),
     (changed({"high": "2G", "max": "2047M"}, "systemd", "jobs", "edge-secrets", "memory"), "high_above_max"),
     (changed(None, "systemd", "jobs", "spend-export"), "jobs_differ_from_sections"),
+    (changed(None, "systemd", "jobs", "declared-routes"), "jobs_differ_from_sections"),
     (changed(None, "edge_secrets"), "jobs_differ_from_sections"),
     (changed(None, "systemd", "lanes", "native-one"), "lanes_differ_from_probes"),
     (changed(None, "deploy", "deploy_unit"), "deploy.deploy_unit"),
@@ -243,11 +278,14 @@ def test_plan_usage_without_probe_settings_is_refused(tmp_path: Path, capsys: py
     assert refused.value.code == 2 and "jobs_differ_from_sections" in capsys.readouterr().err
 
 
-def test_a_registry_given_to_a_folder_without_probes_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("doc", [only("llm_usage"), gateway_with_export()])
+def test_a_registry_given_to_a_folder_without_probes_is_refused(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], doc: Doc) -> None:
     """A check that passes because it compared nothing."""
-    config, registry = write(tmp_path, only("llm_usage")), lane_registry(tmp_path / "models.yaml")
+    config, registry = write(tmp_path, doc), lane_registry(tmp_path / "models.yaml")
     with pytest.raises(SystemExit):
         main(["config", "check", "--config", str(config), "--registry", str(registry)])
+    assert "no lanes to compare" in capsys.readouterr().err
 
 
 def test_a_job_scheduled_twice_is_refused(tmp_path: Path) -> None:
