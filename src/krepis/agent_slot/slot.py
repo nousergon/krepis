@@ -225,14 +225,20 @@ def pin_wiki(config: dict[str, object], files: tuple[tuple[str, str], str] | Non
 REPORTS_OUTBOX = "reports-outbox"
 
 
+def report_settings(config: dict[str, object]) -> dict[str, object] | None:
+    """An explicit null switches off shared report settings."""
+    reports = config.get("reports")
+    return None if reports is None else ctx.mapping(reports, "config reports")
+
+
 def pin_reports(config: dict[str, object], rules: tuple[str, str] | None) -> dict[str, object]:
     """Reports (`reports`) get the staged rules by path and hash and their outbox under the state directory, which the
     wiki job mounts: the committed config names none of them. It keeps the link base and word limit."""
-    if "reports" not in config:
+    reports = report_settings(config)
+    if reports is None:
         if rules is not None:
             raise ValueError("agent.yaml live.reports needs config reports")
         return config
-    reports = ctx.mapping(config["reports"], "config reports")
     if rules is None or {"rules_path", "rules_sha256", "outbox_path"} & set(reports):
         raise ValueError("config reports takes its rules from agent.yaml live.reports, and its outbox from state_path")
     state = Path(str(config["state_path"])).parent
