@@ -451,9 +451,11 @@ def test_a_bot_call_that_raises_is_a_fixed_reason_and_applies_nothing(folder, co
     pytest.param({}, id="empty"),
     pytest.param({"outcome": "failed"}, id="failed"),
     pytest.param({"outcome": "failed", "reason": "github_http_500"}, id="server-error"),
-    pytest.param({"outcome": "failed", "reason": "github_http_422", "failed_step": "parent"}, id="half-written-issue"),
+    pytest.param({"outcome": "failed", "reason": "github_http_403_extra"}, id="bad-reason"),
+    pytest.param({"outcome": "failed", "reason": "github_http_403", "failed_step": "parent"}, id="half-written-issue"),
 ])
-def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder, config, reply):
+def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder, config, reply, monkeypatch):
+    monkeypatch.setattr(lead_run.time, "sleep", lambda delay: pytest.fail("retried an uncertain write"))
     asked = []
 
     def broken(request):
@@ -480,6 +482,7 @@ def test_an_unanswered_call_preserves_earlier_changes_and_stops_the_plan(folder,
 
 @pytest.mark.parametrize(("reply", "reason"), [
     ("refused", "denied"),
+    ("failed", "github_http_400"),
     ("failed", "github_http_404"),
     ("failed", "github_http_410"),
     ("failed", "github_http_422"),
@@ -508,6 +511,47 @@ def test_one_refused_wait_keeps_the_run_applied_and_check_ok(folder, config, mon
     assert outcome["actions"] == [{**comment_request, "outcome": "applied"},
                                   {**wait_request, "outcome": "refused", "bot_reason": reason},
                                   {**edit_request, "outcome": "applied"}]
+
+
+@pytest.mark.parametrize("failures", [1, 3])
+def test_a_busy_github_does_not_stop_the_plan(folder, config, monkeypatch, failures):
+    asked, waits = [], []
+    monkeypatch.setattr(lead_run.time, "sleep", waits.append)
+
+    def answer(request):
+        asked.append(request)
+        if len(asked) <= failures:
+            return {"outcome": "failed", "reason": "github_http_403"}
+        return {"outcome": "ok"}
+
+    finish(folder, config, setup_run(folder)[1], asked, ask=answer, apply="apply")
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    assert outcome["outcome"] == "applied"
+    first, *rest = outcome["actions"]
+    if failures == 1:
+        assert waits == [60]
+        assert first == {**sent()[0], "outcome": "applied", "tries": 2}
+    else:
+        assert waits == [60, 120]
+        assert first == {**sent()[0], "outcome": "refused", "bot_reason": "github_http_403", "tries": 3}
+    assert asked == [sent()[0]] * len(waits) + sent()
+    assert rest == [{**action, "outcome": "applied"} for action in sent()[1:]]
+
+
+def test_a_timeout_on_retry_does_not_reuse_the_first_refusal():
+    asked, waits = [], []
+
+    def answer(request):
+        asked.append(request)
+        if len(asked) == 1:
+            return {"outcome": "failed", "reason": "github_http_403"}
+        raise TimeoutError("read timed out")
+
+    records, failure, reply = lead_run._apply(sent(), answer, "apply", sleep=waits.append)
+    assert waits == [60] and asked == [sent()[0]] * 2
+    assert records[0] == {**sent()[0], "outcome": "unanswered", "tries": 2}
+    assert failure.code == "bot_issue_comment_unanswered" and failure.detail == {"error": "TimeoutError"}
+    assert reply == {}
 
 
 def test_a_refusal_keeps_the_requested_reason_and_reports_only_the_bot_s_reason(folder, config):
@@ -562,7 +606,8 @@ def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config):
 
 
 def test_a_run_unit_outlasts_its_setup_run_and_every_bot_call():
-    assert lead_run.UNIT_LIMIT_S >= lead_run.SETUP_S + lead_run.RUN_LIMIT_S + lead_run.MAX_ACTIONS * lead_run.BOT_CALL_S
+    per_action = lead_run.BOT_CALL_S + 180
+    assert lead_run.UNIT_LIMIT_S >= lead_run.SETUP_S + lead_run.RUN_LIMIT_S + lead_run.MAX_ACTIONS * per_action
 
 
 def test_a_start_whose_claim_cannot_be_taken_fails_the_check(folder: Path) -> None:
@@ -937,6 +982,16 @@ def test_write_applied(folder, action):
     assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
         "proposal": PROPOSAL, "outcome": "done", "url": f"{GITHUB}/{repo}/issues/32"}
     assert lead_run.ledger(folder, AGENT, time.time()) == []
+
+
+def test_an_approved_write_retries_a_rate_limit(folder, monkeypatch):
+    _file(folder, f"claimed-{PROPOSAL}.json", _write_plan())
+    waits = []
+    monkeypatch.setattr(lead_run.time, "sleep", waits.append)
+    replies = iter([{"outcome": "failed", "reason": "github_http_429"}, {"outcome": "ok", "number": 32}])
+    status, line = _run_unit(folder, lambda request: next(replies))
+    assert waits == [60]
+    assert status == 0 and line["write_outcome"] == "done"
 
 
 def test_write_loses_its_milestone(folder):

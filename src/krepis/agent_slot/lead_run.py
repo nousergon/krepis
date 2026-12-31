@@ -6,7 +6,7 @@ in the agent's state folder under RUNS; after each successful `lead check`, `dis
 (an atomic rename) and starts `agent-lead-<agent>@run-<fire>`. That unit (`finish`) proves the live container
 isolated first, then runs `agens lead run` in it and takes back the run's `<fire>.json` result and its plan of issue
 changes. It checks the plan against the agent's own listed tracks, so a run can name only the track's allowed
-repositories and known actions, then records each action or sends it through the operator's bot as one request, in order.
+repositories and known actions, then records each action or sends it through the operator's bot in order.
 An approved `write-<proposal>.json` is claimed by the same dispatcher, but already contains its one-action plan.
 An approved `unit-<proposal>.json` starts a listed host service directly."""
 from __future__ import annotations
@@ -62,8 +62,10 @@ SETUP_S = 60 + network.PROBE_BUDGET_S - network.EXEC_TIMEOUT_S + 2 * EXEC_TIMEOU
 #: One bot call: the bot client's answer timeout, plus its two STS calls, each under boto's default 60 s
 #: connect and read timeouts and its legacy retry mode's five attempts.
 BOT_CALL_S = 330 + 2 * 5 * (60 + 60)
-#: The longest a run unit can take, so its unit timeout never stops it between two action calls.
-UNIT_LIMIT_S = SETUP_S + RUN_LIMIT_S + MAX_ACTIONS * BOT_CALL_S
+#: GitHub can refuse a burst of writes with 403 or 429. Wait before asking again.
+RETRY_WAITS_S = (60, 120)
+#: Budget one bot call and both retry waits per action in the run unit timeout.
+UNIT_LIMIT_S = SETUP_S + RUN_LIMIT_S + MAX_ACTIONS * (BOT_CALL_S + sum(RETRY_WAITS_S))
 #: Run by `node` in the live container: the AWS variables and files it can see. Each must be absent.
 AWS_PROBE = (
     "const fs=require('fs'),os=require('os');"
@@ -670,7 +672,7 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     return done
 
 
-def _apply(actions: list[dict[str, object]], ask: Ask, apply: str
+def _apply(actions: list[dict[str, object]], ask: Ask, apply: str, *, sleep: Callable[[float], None] | None = None
            ) -> tuple[list[dict[str, object]], Refused | None, dict[str, object]]:
     """Apply the plan in order; return its records, failure, and last reply (for single-action writes)."""
     records = [{**action, "outcome": "planned"} for action in actions]
@@ -679,24 +681,29 @@ def _apply(actions: list[dict[str, object]], ask: Ask, apply: str
     if apply == "apply":
         for action, record in zip(actions, records, strict=True):
             name = str(action["action"]).replace("-", "_")
-            try:
-                reply = cast(object, ask(action))
-                answer = cast(dict[str, object], reply) if isinstance(reply, dict) else {}
-            except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors are all one failure class here
-                # The bot may have acted before the connection broke. Leave the rest of the plan unsent.
-                record["outcome"] = "unanswered"
-                failure = Refused(f"bot_{name}_unanswered", error=type(error).__name__)
-                answer = {}
-                break
-            status, reason = answer.get("outcome"), answer.get("reason")
+            retries = 0
+            while True:
+                try:
+                    reply = cast(object, ask(action))
+                    answer = cast(dict[str, object], reply) if isinstance(reply, dict) else {}
+                except Exception as error:  # noqa: BLE001 - STS, Lambda and transport errors all leave the write unknown
+                    # The bot may have acted before the connection broke. Leave the rest of the plan unsent.
+                    record["outcome"] = "unanswered"
+                    return records, Refused(f"bot_{name}_unanswered", error=type(error).__name__), {}
+                status, reason = answer.get("outcome"), answer.get("reason")
+                failed = status == "failed" and "failed_step" not in answer
+                if not failed or reason not in ("github_http_403", "github_http_429") or retries == len(RETRY_WAITS_S):
+                    break
+                (sleep or time.sleep)(RETRY_WAITS_S[retries])
+                retries += 1
+                record["tries"] = retries + 1
             if status == "ok":
                 record["outcome"] = "applied"
                 number = answer.get("number")
                 if action["action"] == "issue-create" and type(number) is int and number > 0:
                     record["number"] = number
             elif status == "refused" or (
-                status == "failed" and "failed_step" not in answer
-                and reason in ("github_http_404", "github_http_410", "github_http_422")
+                failed and isinstance(reason, str) and re.fullmatch(r"github_http_4[0-9]{2}", reason)
             ):
                 record["outcome"] = "refused"
                 if isinstance(reason, str):
