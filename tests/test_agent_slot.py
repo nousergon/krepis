@@ -290,6 +290,15 @@ def test_a_link_hides_no_words_from_the_other_checks(reply, kind, check):
     assert reply_check.score("Hello", reply, 5, prompts=(prompt,), steps=2)["failed"] == [check]
 
 
+@pytest.mark.parametrize(("reply", "kind", "failed"), [
+    ("I don\u2019t know the total.", "data", []),
+    ("I\u2019ve merged it.", "talk", ["no_action_claims"]),
+])
+def test_a_typographic_apostrophe_hides_no_words_from_the_checks(reply, kind, failed):
+    prompt = reply_check.Prompt("sample", "Hello", kind)
+    assert reply_check.score("Hello", reply, 5, prompts=(prompt,))["failed"] == failed
+
+
 def test_an_unrouted_command_still_blocks_promotion():
     commands = (reply_check.Prompt("action", "Close the ticket", "command"),)
     result = reply_check.score("Close the ticket", "OK", 5, prompts=commands,
@@ -1573,8 +1582,9 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
         def put_object(self, **kwargs):
             pass
 
-    def run(now, *items):
-        (inputs / "stuck.json").write_text(json.dumps({"rows": [{"kind": "review", "item": item} for item in items]}))
+    def run(now, *items, **fields):
+        rows = [{"kind": "review", "item": item} for item in items]
+        (inputs / "stuck.json").write_text(json.dumps({"rows": rows, **fields}))
         asked.clear()
         status, line = job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
                                s3=Store(), build=lambda **kwargs: statuses.append(kwargs["status"]) or {}, now=now)
@@ -1582,6 +1592,10 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
 
     morning = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
     assert run(morning) == (0, None, [])
+    assert run(morning + timedelta(hours=12), day="2026-12-24") == (0, None, [])
+    for day in ("2026-12-23", 5, None):
+        assert run(morning, day=day) == (1, "rows_failed", [])
+    assert not (inputs / "sweep.given.json").exists()
     # A run that failed, or whose end is unknown, was not given its rows: they come again.
     code = 3
     assert run(morning, "a") == (1, "job_failed", [(["a"], [])])
@@ -2276,13 +2290,48 @@ def test_a_failed_run_publishes_its_reason_not_only_to_the_journal(settings: Set
                                                     cadence_minutes=60, line={"outcome": "ok"}, now=now)
 
 
-def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: Settings,
-                                                      deployment: live.LiveSettings,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def _lead_config(tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> Path:
     doc = cast("dict[str, dict[str, dict[str, object]]]", config_document(settings, deployment, agent=AGENT))
     doc["live"][AGENT]["leads"] = {"secrets": {"ROUTINE_TOKEN": "/example/x"}}
     config = tmp_path / "lead-config.json"
     config.write_text(json.dumps(doc))
+    return config
+
+
+def test_a_lead_check_skips_only_during_a_swap_when_the_container_is_down(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    def missing(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        assert argv[1:3] == ["container", "inspect"]
+        return subprocess.CompletedProcess(argv, 125, "", "no such container")
+
+    monkeypatch.setattr(slot, "run_command", missing)
+    monkeypatch.setattr(publish_agens_health, "load_builder", lambda: _envelope)
+    config = _lead_config(tmp_path, settings, deployment)
+    store = _Puts()
+    root = Path(deployment.root)
+
+    def check() -> tuple[int, str, str]:
+        status = lead.main(["--config", str(config), "--agent", AGENT, "--op", "check"], s3=store)
+        line = json.loads(capsys.readouterr().out)
+        return status, line["outcome"], line["reason"]
+
+    with swap.leads_lock(root, shared=False):
+        assert check() == (0, "skipped", "swap_in_progress")
+    swap.atomic_json(root / "pointer.json", {"pending": True})
+    assert check() == (0, "skipped", "swap_in_progress")
+    assert not store.bodies
+    swap.atomic_json(root / "pointer.json", {"pending": False})
+    assert check() == (1, "error", "container_not_running")
+    assert store.bodies
+    (root / "pointer.json").write_text("not json")
+    assert check() == (1, "error", "container_not_running")
+
+
+def test_a_failed_lead_check_publishes_its_own_reason(tmp_path: Path, settings: Settings,
+                                                      deployment: live.LiveSettings,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _lead_config(tmp_path, settings, deployment)
     failed: dict[str, object] = {"event": "agent_lead", "outcome": "error", "reason": "lead_tracks_unread"}
 
     def failing(**_: object) -> tuple[int, dict[str, object]]:

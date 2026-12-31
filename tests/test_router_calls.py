@@ -12,6 +12,7 @@ from unittest.mock import ANY
 import pytest
 
 from krepis.router_calls import __main__ as cli
+from krepis.router_calls import gateway
 from krepis.router_calls import sync as sync_module
 
 #: Rows the deployed LiteLLM built for real requests; the file says how they were captured.
@@ -413,6 +414,12 @@ def test_a_call_of_the_new_router_is_lost_sent_twice_or_filed_with_a_wrong_price
         ("anthropic", sonnet, "claude-sonnet", "failure", 0, 0, 0, 0, "DownstreamDisconnect", "reviewer", "example#12"),
     ]
     assert ours(router, "ended_at - started_at")[1] == (timedelta(milliseconds=4),)
+
+
+@pytest.mark.parametrize("trace_id", ["0123456789abcdef0123456789abcdef", None])
+def test_a_gateway_call_loses_its_trace_id_or_gets_one_it_never_had(trace_id):
+    line = json.loads(at(GATEWAY[0], **{"trace.id": trace_id}))
+    assert gateway.row("new00", line)["trace_id"] == trace_id
 
 
 def test_half_a_count_is_kept_as_a_whole_one(router, run, journal):

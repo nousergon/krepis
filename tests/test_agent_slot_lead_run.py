@@ -743,9 +743,13 @@ def _run_unit(folder, ask, *, apply="apply", command=None, put_trace=None):
     return status, line
 
 
-def test_write_sent_once(folder, monkeypatch):
-    name = f"write-{PROPOSAL}.json"
-    _file(folder, name, _write_plan())
+SERVICE = "job@daily.service"
+
+
+@pytest.mark.parametrize("kind", ["write", "unit"])
+def test_one_approval_is_dispatched_once(folder, monkeypatch, kind):
+    name = f"{kind}-{PROPOSAL}.json"
+    _file(folder, name, _write_plan() if kind == "write" else {"proposal": PROPOSAL, "unit": SERVICE})
     calls = []
     ready = Barrier(2)
     listdir = os.listdir
@@ -758,16 +762,117 @@ def test_write_sent_once(folder, monkeypatch):
 
     def command(argv, *, timeout):
         calls.append(argv)
-        return done(argv)
+        return done(argv, "ActiveState=inactive\nResult=success\n" if argv[1] == "show" else "")
 
     monkeypatch.setattr(lead_run.os, "listdir", same_snapshot)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        dispatches = [pool.submit(lead_run._dispatch, folder, AGENT, command) for _ in range(2)]
+        dispatches = [pool.submit(lead_run.dispatch, folder, AGENT, command, swap_root=folder.parent / "swap",
+                                  units=[SERVICE]) for _ in range(2)]
         assert sorted(run.result() for run in dispatches) == [([], []), ([PROPOSAL], [])]
     assert (folder / f"claimed-{PROPOSAL}.json").exists()
-    assert not (folder / f"outcome-{PROPOSAL}.json").exists()  # the unit died before settling it
-    assert lead_run._dispatch(folder, AGENT, command) == ([], [])
-    assert calls == [["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-{PROPOSAL}.service"]]
+    assert lead_run._dispatch(folder, AGENT, command, [SERVICE]) == ([], [])
+    outcome = folder / f"outcome-{PROPOSAL}.json"
+    if kind == "write":
+        assert not outcome.exists()  # the unit died before settling it
+        assert calls == [["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-{PROPOSAL}.service"]]
+    else:
+        assert json.loads(outcome.read_text()) == {"proposal": PROPOSAL, "outcome": "done", "state": "finished"}
+        assert calls == [["systemctl", "start", "--no-block", "--", SERVICE],
+                         ["systemctl", "show", "--property=ActiveState,Result,Job", "--", SERVICE]]
+
+
+@pytest.mark.parametrize("target", ["other.service", "--force", "a.service b.service"])
+def test_an_unlisted_unit_never_reaches_systemctl(folder, target, capsys):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": target})
+    started, failed = lead_run._dispatch(folder, AGENT, lambda *a, **kw: pytest.fail("started"), [SERVICE])
+    assert not started and failed == [f"unit_not_allowed: {PROPOSAL}"]
+    assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
+        "proposal": PROPOSAL, "outcome": "failed", "reason": "unit_not_allowed"}
+    assert target not in capsys.readouterr().out
+
+
+def test_a_mismatched_unit_approval_starts_nothing(folder):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": FIRE, "unit": SERVICE})
+    assert lead_run._dispatch(folder, AGENT, lambda *a, **kw: pytest.fail("started"), [SERVICE]) == (
+        [], [f"unit_unread: {PROPOSAL}"])
+
+
+def test_a_lost_unit_outcome_fails_the_check_without_restarting_the_job(folder, monkeypatch):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": SERVICE})
+
+    def out_of_space(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(agent_folder, "write", out_of_space)
+    started, failed = lead_run._dispatch(folder, AGENT, lambda argv, **kw: done(
+        argv, "ActiveState=active\nResult=success"), [SERVICE])
+    assert started == [PROPOSAL] and failed == [f"lead_outcome_write_failed: {PROPOSAL}"]
+    assert lead_run._dispatch(folder, AGENT, lambda *a, **kw: pytest.fail("started again"), [SERVICE]) == ([], [])
+
+
+@pytest.mark.parametrize("shown, reason", [
+    ("ActiveState=inactive\nResult=exit-code", "unit_failed"),
+    ("ActiveState=failed\nResult=signal", "unit_failed"),
+    ("ActiveState=inactive", "unit_unread"),
+    ("ActiveState=inactive\nResult=success\nJob=invalid", "unit_unread"),
+    ("ActiveState=inactive\nResult=exit-code\nResult=success", "unit_unread"),
+    (None, "unit_unread"),
+])
+def test_a_failed_or_unreadable_job_is_never_reported_started(folder, shown, reason, capsys):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": SERVICE})
+
+    def command(argv, *, timeout):
+        if argv[1] == "start":
+            return done(argv)
+        if shown is None:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return done(argv, shown)
+
+    assert lead_run._dispatch(folder, AGENT, command, [SERVICE]) == ([], [f"{reason}: {PROPOSAL}"])
+    outcome = json.loads((folder / f"outcome-{PROPOSAL}.json").read_text())
+    assert outcome == {"proposal": PROPOSAL, "outcome": "failed", "reason": reason}
+    assert json.loads(capsys.readouterr().out) == {
+        "event": "agent_unit_start", "agent": AGENT, "unit": SERVICE, **outcome}
+
+
+@pytest.mark.parametrize("step, reason", [("start", "unit_failed"), ("show", "unit_unread")])
+def test_a_failed_systemctl_command_never_reports_success(folder, step, reason, capsys):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": SERVICE})
+
+    def command(argv, *, timeout):
+        if argv[1] == step:
+            return subprocess.CompletedProcess(argv, 1, "", "private")
+        assert argv[1] == "start"
+        return done(argv)
+
+    assert lead_run._dispatch(folder, AGENT, command, [SERVICE]) == ([], [f"{reason}: {PROPOSAL}"])
+    assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
+        "proposal": PROPOSAL, "outcome": "failed", "reason": reason}
+    assert "private" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("previous, old_result, state, result", [
+    ("inactive", "success", "activating", "success"),
+    ("failed", "exit-code", "active", "success"),
+    ("deactivating", "success", "reloading", "success"),
+    ("inactive", "exit-code", "active", "exit-code"),
+])
+def test_a_queued_start_does_not_report_the_previous_result(folder, monkeypatch, previous, old_result, state, result):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": SERVICE})
+    sleeps = []
+    monkeypatch.setattr(lead_run, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+
+    def command(argv, *, timeout):
+        if argv[1] == "start":
+            return done(argv)
+        if not sleeps:
+            return done(argv, f"ActiveState={previous}\nResult={old_result}\nJob=123")
+        return done(argv, f"ActiveState={state}\nResult={result}")
+
+    assert lead_run._dispatch(folder, AGENT, command, [SERVICE]) == ([PROPOSAL], [])
+    assert sum(sleeps) == (20 if state == "activating" else 1)
+    assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
+        "proposal": PROPOSAL, "outcome": "done", "state": "running"}
 
 
 @pytest.mark.parametrize("action", [

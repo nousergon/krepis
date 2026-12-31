@@ -19,7 +19,7 @@ from pydantic import (
 from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
-from .context import (COMMIT, Defaults, Layout, config_document, mapping, read_manifest, relative,
+from .context import (COMMIT, Defaults, Layout, config_document, mapping, pin_units, read_manifest, relative,
                       shared_defaults, text, with_defaults)
 from .lead import check_timer as lead_timer
 from .wiki import publish_reports, unit as wiki_unit
@@ -185,6 +185,10 @@ def agent_config_refusals(config: Path, deployment: Deployment) -> list[str]:
         except (OSError, ValueError, yaml.YAMLError) as error:
             refusals.append(f"{name}: its agent config could not be read ({type(error).__name__})")
             continue
+        try:
+            _ = pin_units(own, agent.approved_units)
+        except ValueError as error:
+            refusals.append(f"{name}: {error}")
         for key, expected in (("state_path", agent.state), ("health_path", agent.health_path)):
             if own.get(key) != expected:
                 refusals.append(f"{name}: {key} in its agent config differs from live.{name}")

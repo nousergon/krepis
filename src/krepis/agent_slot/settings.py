@@ -1,6 +1,7 @@
 """Typed inputs for rendering and running an agent-slot deployment."""
 from __future__ import annotations
 
+import re
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, cast
 
@@ -10,10 +11,12 @@ from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, PositiveInt,
 from krepis.strict_config import yaml_document
 
 from .agent_folder import INPUT_NAME, JOB_ENDINGS
-from .context import (AGENT, Layout, lead_brief, live_jobs, mapping, policies_paths, report_rules, wiki_files,
-                      with_defaults)
+from .context import (AGENT, DEFAULT_AGAIN, Layout, lead_brief, live_jobs, mapping, policies_paths, report_rules,
+                      wiki_files, with_defaults)
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
+SERVICE_NAME = r"^[A-Za-z0-9@._-]+\.service$"
+ServiceName = Annotated[str, StringConstraints(pattern=SERVICE_NAME)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
 #: A PostgreSQL server on this host that knows the system user (peer authentication), reached through its socket: Prisma
 #: and libpq both take this form. A password can't be written in it, so it is a setting and not a secret.
@@ -108,6 +111,8 @@ class LeadSettings(StrictModel):
     #: Credential file name in the container -> SSM parameter, as `live.secrets`. Each run writes them to its own
     #: ramfs under `secret_files.LEAD_ROOT` and removes them after. Leads that run only on API models need none.
     secrets: dict[str, str] = Field(default_factory=dict[str, str])
+    #: Host services the operator permits Agens to start after approval.
+    units: list[ServiceName] = Field(default_factory=list[str])
     #: How often `lead check` runs, in whole minutes.
     check_minutes: TimerMinutes = 5
     #: The operator's issue bot, which applies an API lead's plan of issue changes (`krepis.agent_slot.lead_run`).
@@ -175,14 +180,25 @@ class PageSource(StrictModel):
     folder: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")]
 
 
+#: A single {newest} names a dated folder or the stem of a dated JSON file.
+NEWEST = "{newest}"
+KEY_PART = r"[A-Za-z0-9_.-]+"
+InputKey = Annotated[str, StringConstraints(
+    pattern=rf"^(?:{KEY_PART}/)*(?:{KEY_PART}|{re.escape(NEWEST)}(?:\.json|(?:/{KEY_PART})+))$")]
+
+
+class InputSource(StrictModel):
+    bucket: S3BucketName
+    key: InputKey
+
+
 class InputSettings(StrictModel):
     """Records the agent judges from, copied by the host into `<state folder>/inputs/` every `every_minutes`
     (`fetch_inputs`): the agent's sandbox has no cloud credentials, and the host's own role reads them."""
 
     bucket: S3BucketName | None = None
-    #: File name in the inputs folder -> S3 key.
-    files: dict[Annotated[str, StringConstraints(pattern=INPUT_NAME)],
-                Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")]] = Field(
+    #: File name in the inputs folder -> key in the shared bucket or a source with its own bucket.
+    files: dict[Annotated[str, StringConstraints(pattern=INPUT_NAME)], InputKey | InputSource] = Field(
         default_factory=dict)
     pages: PageSource | None = None
     check_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+$")]
@@ -193,8 +209,8 @@ class InputSettings(StrictModel):
     def _copies_something(self) -> InputSettings:
         if not self.files and self.pages is None:
             raise ValueError("inputs needs files, pages or both")
-        if self.files and self.bucket is None:
-            raise ValueError("inputs files need a bucket")
+        if self.bucket is None and any(isinstance(source, str) for source in self.files.values()):
+            raise ValueError("plain input keys need a bucket")
         if any(name.endswith(JOB_ENDINGS) for name in self.files):
             raise ValueError("inputs files may not end in .new.json or .given.json: the jobs write those")
         if self.pages is not None and self.pages.folder in self.files:
@@ -328,6 +344,11 @@ class LiveSettings(StrictModel):
     inputs: InputSettings | None = None
     wiki: WikiSettings | None = None
 
+    @property
+    def approved_units(self) -> tuple[str, ...]:
+        """The operator's service list for checking and staging this agent's release."""
+        return tuple(self.leads.units) if self.leads else ()
+
 
 def deployment_document(path: Path) -> dict[str, object]:
     """The deployment file, with `live_defaults` (what every agent's `live` block shares) merged into each block."""
@@ -439,6 +460,7 @@ class AgentLiveJob(StrictModel):
     prompt: str
     calendar: str
     rows: str | None = None
+    again: str = DEFAULT_AGAIN
 
 
 class AgentLiveWiki(StrictModel):

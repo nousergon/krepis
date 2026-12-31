@@ -7,7 +7,8 @@ in the agent's state folder under RUNS; after each successful `lead check`, `dis
 isolated first, then runs `agens lead run` in it and takes back the run's `<fire>.json` result and its plan of issue
 changes. It checks the plan against the agent's own listed tracks, so a run can name only the track's allowed
 repositories and known actions, then records each action or sends it through the operator's bot as one request, in order.
-An approved `write-<proposal>.json` is claimed by the same dispatcher, but already contains its one-action plan."""
+An approved `write-<proposal>.json` is claimed by the same dispatcher, but already contains its one-action plan.
+An approved `unit-<proposal>.json` starts a listed host service directly."""
 from __future__ import annotations
 
 import contextlib
@@ -18,7 +19,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, cast
 
@@ -26,6 +27,7 @@ from krepis.strict_config import json_document
 
 from . import agent_folder, network, swap
 from .job import agens_line, agens_warnings
+from .settings import SERVICE_NAME
 
 if TYPE_CHECKING:
     from .image import Runner
@@ -38,8 +40,10 @@ RUNS = "lead-runs"
 WORK = "lead-work"
 #: A fire id, as Agens writes it.
 FIRE = re.compile(r"[0-9a-f]{16}")
-#: An approved write's proposal id, disjoint from fire ids.
+#: An approval's proposal id, disjoint from fire ids.
 PROPOSAL = re.compile(r"[0-9a-f]{32}")
+#: How long to watch an approved service settle after systemd accepts its start.
+UNIT_WAIT_S = 20
 #: The most issue actions one lead run may plan.
 MAX_ACTIONS = 20
 MAX_RESULT = 128 << 10
@@ -103,25 +107,18 @@ def opened(folder: Path) -> int | None:
         raise Refused("runs_folder_refused") from None
 
 
-def dispatch(folder: Path, agent: str, command: Runner, *, swap_root: Path) -> tuple[list[str], list[str]]:
-    """Claim each start or approved write once and start its run unit: the ids started, and why any was not. Nothing is claimed
+def dispatch(folder: Path, agent: str, command: Runner, *, swap_root: Path,
+             units: Sequence[str] = ()) -> tuple[list[str], list[str]]:
+    """Claim each start or approval once: the ids started, and why any was not. Nothing is claimed
     while a swap of the agent's live container holds `swap.leads_lock` under `swap_root`, or its transaction is pending:
     its start files wait for the next check, so no run starts in a container about to restart."""
-    with swap.leads_lock(swap_root, shared=True) as held:
-        if not held:
+    with swap.in_progress(swap_root) as swapping:
+        if swapping is not False:
             return [], []
-        # A swap killed during its health watch leaves its transaction pending until `recover` rolls it back, which
-        # restarts the container: no run starts before that. An unreadable pointer is the same unknown.
-        try:
-            pending = swap.read_pointer(swap_root).get("pending")
-        except swap.Refused:
-            pending = True
-        if pending:
-            return [], []
-        return _dispatch(folder, agent, command)
+        return _dispatch(folder, agent, command, units)
 
 
-def _dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], list[str]]:
+def _dispatch(folder: Path, agent: str, command: Runner, units: Sequence[str] = ()) -> tuple[list[str], list[str]]:
     started: list[str] = []
     failed: list[str] = []
     try:
@@ -131,7 +128,7 @@ def _dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], lis
     if fd is None:
         return started, failed
     try:
-        names = sorted(name for name in os.listdir(fd) if name.startswith(("start-", "write-"))
+        names = sorted(name for name in os.listdir(fd) if name.startswith(("start-", "write-", "unit-"))
                        and name.endswith(".json"))
         for name in names:
             kind, _, fire = name.removesuffix(".json").partition("-")
@@ -148,7 +145,10 @@ def _dispatch(folder: Path, agent: str, command: Runner) -> tuple[list[str], lis
                 # start on every check without a word: it fails the check instead.
                 failed.append(f"{kind}_claim_failed: {fire}")
                 continue
-            _start(command, agent, fire, started, failed)
+            if kind == "unit":
+                _approved_unit(fd, agent, fire, command, units, started, failed)
+            else:
+                _start(command, agent, fire, started, failed)
     finally:
         os.close(fd)
     return started, failed
@@ -160,6 +160,68 @@ def _start(command: Runner, agent: str, fire: str, started: list[str], failed: l
     except (OSError, subprocess.SubprocessError):
         done = False
     (started if done else failed).append(fire if done else f"run_unit_unstarted: {fire}")
+
+
+def _approved_unit(folder: int, agent: str, proposal: str, command: Runner, units: Sequence[str],
+                   started: list[str], failed: list[str]) -> None:
+    service = None
+    outcome: dict[str, object]
+    try:
+        claim = _object(folder, f"claimed-{proposal}.json", "unit_unread")
+        target = claim.get("unit")
+        if claim.get("proposal") != proposal or not isinstance(target, str):
+            raise Refused("unit_unread")
+        if not re.fullmatch(SERVICE_NAME, target) or target not in units:
+            raise Refused("unit_not_allowed")
+        service = target
+        state = _start_service(command, service)
+        outcome = {"outcome": "done", "state": state}
+        started.append(proposal)
+    except Refused as refused:
+        reason = refused.code if refused.code in ("unit_not_allowed", "unit_failed") else "unit_unread"
+        outcome = {"outcome": "failed", "reason": reason}
+        failed.append(f"{reason}: {proposal}")
+    try:
+        _outcome(folder, proposal, outcome)
+    except OSError:
+        failed.append(f"lead_outcome_write_failed: {proposal}")
+    print(json.dumps({"event": "agent_unit_start", "agent": agent, "proposal": proposal, "unit": service, **outcome}))
+
+
+def _start_service(command: Runner, service: str) -> str:
+    try:
+        if command(["systemctl", "start", "--no-block", "--", service], timeout=UNIT_WAIT_S).returncode:
+            raise Refused("unit_failed")
+        deadline = time.monotonic() + UNIT_WAIT_S
+        remaining = float(UNIT_WAIT_S)
+        while remaining > 0:
+            # A queued start can still show the previous invocation's state and result.
+            shown = command(["systemctl", "show", "--property=ActiveState,Result,Job", "--", service],
+                            timeout=remaining)
+            if shown.returncode:
+                raise Refused("unit_unread")
+            lines = shown.stdout.splitlines()
+            fields = dict(line.split("=", 1) for line in lines)
+            state, result = fields.get("ActiveState"), fields.get("Result")
+            job = fields.get("Job", "0")
+            if len(fields) != len(lines) or not state or not result or not re.fullmatch(r"[0-9]+", job):
+                raise Refused("unit_unread")
+            if state in ("active", "reloading"):
+                return "running"
+            if state in ("inactive", "failed"):
+                if job == "0":
+                    if state == "failed" or result != "success":
+                        raise Refused("unit_failed")
+                    return "finished"
+            elif state not in ("activating", "deactivating"):
+                raise Refused("unit_unread")
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(1, remaining))
+                remaining = deadline - time.monotonic()
+        return "running"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise Refused("unit_unread") from None
 
 
 #: How long an ended run stays in the agent's leads record.

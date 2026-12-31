@@ -27,8 +27,9 @@ class Missing(Store):
         return super().get_object(Bucket=Bucket, Key=Key)
 
 
-def run(settings: Settings, deployment: live.LiveSettings, s3: Store) -> tuple[int, dict[str, object]]:
-    return fetch_inputs.run(settings=settings, agent="assistant", deployment=deployment, inputs=INPUTS, s3=s3,
+def run(settings: Settings, deployment: live.LiveSettings, s3: Store,
+        inputs: InputSettings = INPUTS) -> tuple[int, dict[str, object]]:
+    return fetch_inputs.run(settings=settings, agent="assistant", deployment=deployment, inputs=inputs, s3=s3,
                             build=build, now=NOW)
 
 
@@ -54,6 +55,173 @@ def test_records_are_copied_where_the_sandbox_reads_them_and_a_missing_one_keeps
     assert not [p for p in folder.iterdir() if p.name.startswith(".fetch-")]
     envelope = json.loads(missing.objects[settings.bucket, settings.check_path(f"{INPUTS.check_id}/latest.json")])
     assert envelope["status"] == "error"
+
+
+def test_a_file_with_its_own_bucket_is_not_read_from_the_shared_one(
+        settings: Settings, deployment: live.LiveSettings) -> None:
+    inputs = InputSettings.model_validate({**INPUTS.model_dump(), "files": {
+        "shared.json": "record.json", "other.json": {"bucket": "other-records", "key": "record.json"}}})
+    s3 = Store()
+    s3.objects[inputs.bucket, "record.json"] = b"shared"
+    s3.objects["other-records", "record.json"] = b"other"
+    assert run(settings, deployment, s3, inputs)[0] == 0
+    folder = Path(deployment.state).parent / "inputs"
+    assert (folder / "shared.json").read_bytes() == b"shared"
+    assert (folder / "other.json").read_bytes() == b"other"
+    with pytest.raises(ValueError, match="need a bucket"):
+        InputSettings.model_validate(inputs.model_dump(exclude={"bucket"}))
+
+
+REPORT = InputSettings.model_validate({
+    "check_id": INPUTS.check_id, "label": INPUTS.label,
+    "files": {"summary.json": {"bucket": "other-records", "key": "reports/{newest}/summary.json"}}})
+
+
+class Reports(Store):
+    def __init__(self, days: int = 3) -> None:
+        super().__init__()
+        self.folders = [f"reports/2025-01-{day:02}/" for day in range(1, days + 1)]
+        self.reads: list[str] = []
+
+    def list_objects_v2(self, *, Bucket: str, Prefix: str, Delimiter: str,
+                        ContinuationToken: str | None = None) -> dict[str, object]:
+        assert (Bucket, Prefix, Delimiter) == ("other-records", "reports/", "/")
+        if ContinuationToken is None:
+            return {"CommonPrefixes": [{"Prefix": folder} for folder in self.folders[:2]],
+                    "IsTruncated": True, "NextContinuationToken": "more"}
+        assert ContinuationToken == "more"
+        folders = self.folders[2:] + ["reports/2025-02-30/", "reports/latest/"]
+        return {"CommonPrefixes": [{"Prefix": folder} for folder in folders], "IsTruncated": False}
+
+    def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+        self.reads.append(Key)
+        if self.fail:
+            raise ClientError(self.fail)
+        if (Bucket, Key) not in self.objects:
+            raise ClientError("NoSuchKey")
+        return super().get_object(Bucket=Bucket, Key=Key)
+
+
+def test_newest_report_on_the_second_page_is_copied_and_named(
+        settings: Settings, deployment: live.LiveSettings) -> None:
+    s3 = Reports()
+    for folder in s3.folders:
+        s3.objects["other-records", folder + "summary.json"] = folder.encode()
+    status, line = run(settings, deployment, s3, REPORT)
+    newest = "reports/2025-01-03/summary.json"
+    assert status == 0 and line["copied_keys"] == s3.reads == [newest]
+    assert (Path(deployment.state).parent / "inputs/summary.json").read_bytes() == s3.folders[-1].encode()
+    envelope = json.loads(s3.objects[settings.bucket, settings.check_path(f"{REPORT.check_id}/latest.json")])
+    assert envelope["findings"][0]["key"] == newest
+
+
+def test_newest_daily_file_on_the_second_page_is_copied_and_named(
+        settings: Settings, deployment: live.LiveSettings) -> None:
+    class Books(Reports):
+        def list_objects_v2(self, *, Bucket: str, Prefix: str, Delimiter: str,
+                            ContinuationToken: str | None = None) -> dict[str, object]:
+            assert (Bucket, Prefix, Delimiter) == ("other-records", "books/", "/")
+            if ContinuationToken is None:
+                return {"Contents": [{"Key": listed[0]}], "IsTruncated": True, "NextContinuationToken": "more"}
+            assert ContinuationToken == "more"
+            return {"Contents": [{"Key": key} for key in listed[1:]], "IsTruncated": False}
+
+    inputs = InputSettings(bucket="other-records", check_id=REPORT.check_id, label=REPORT.label,
+                           files={"day.json": "books/{newest}.json"})
+    s3 = Books()
+    newest = "books/2025-01-03.json"
+    listed = ["books/2025-01-02.json", newest, "books/2025-02-30.json", "books/latest.json"]
+    for key in listed:
+        s3.objects[inputs.bucket, key] = key.encode()
+    status, line = run(settings, deployment, s3, inputs)
+    assert status == 0 and line["copied_keys"] == s3.reads == [newest]
+    copy = Path(deployment.state).parent / "inputs/day.json"
+    assert copy.read_bytes() == newest.encode()
+    envelope = json.loads(s3.objects[settings.bucket, settings.check_path(f"{inputs.check_id}/latest.json")])
+    assert envelope["findings"][0]["key"] == newest
+
+    # A file that disappeared after listing must not be replaced by an older day.
+    del s3.objects[inputs.bucket, newest]
+    s3.reads.clear()
+    status, line = run(settings, deployment, s3, inputs)
+    assert status == 1 and s3.reads == [newest]
+    assert line["failed"] == [{"key": "books/{newest}.json", "reason": "read_failed", "error_code": "NoSuchKey"}]
+
+    del listed[:2]
+    status, line = run(settings, deployment, s3, inputs)
+    assert status == 1 and line["failed"] == [{"key": "books/{newest}.json", "reason": "no_dated_record"}]
+    assert copy.read_bytes() == newest.encode()
+
+
+def test_unwritten_report_falls_back_but_five_misses_keep_the_last_copy(
+        settings: Settings, deployment: live.LiveSettings) -> None:
+    s3 = Reports(6)
+    keys = [folder + "summary.json" for folder in reversed(s3.folders)]
+    inputs = InputSettings(bucket="other-records", check_id=REPORT.check_id, label=REPORT.label,
+                           files={"summary.json": "reports/{newest}/summary.json"})
+    s3.objects[inputs.bucket, keys[1]] = b"good"
+    s3.objects[inputs.bucket, keys[-1]] = b"too old"
+    status, line = run(settings, deployment, s3, inputs)
+    assert status == 0 and s3.reads == keys[:2]
+    assert line["copied_keys"] == [keys[1]]
+    envelope = json.loads(s3.objects[settings.bucket, settings.check_path(f"{inputs.check_id}/latest.json")])
+    assert envelope["findings"][0]["key"] == keys[1]
+    s3.reads.clear()
+    del s3.objects[inputs.bucket, keys[1]]
+    status, line = run(settings, deployment, s3, inputs)
+    assert status == 1 and s3.reads == keys[:5]
+    assert line["failed"] == [{"key": "reports/{newest}/summary.json", "reason": "no_dated_record"}]
+    assert (Path(deployment.state).parent / "inputs/summary.json").read_bytes() == b"good"
+
+
+def test_a_short_report_body_keeps_the_last_copy_without_trying_older_dates(
+        settings: Settings, deployment: live.LiveSettings) -> None:
+    class Truncated(Reports):
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]:
+            return {**super().get_object(Bucket=Bucket, Key=Key), "ContentLength": 4}
+
+    s3 = Truncated()
+    newest = "reports/2025-01-03/summary.json"
+    s3.objects["other-records", newest] = b"good"
+    assert run(settings, deployment, s3, REPORT)[0] == 0
+    s3.reads.clear()
+    s3.objects["other-records", newest] = b"pa"
+    status, line = run(settings, deployment, s3, REPORT)
+    assert status == 1 and s3.reads == [newest] and line["copied_keys"] == []
+    assert (Path(deployment.state).parent / "inputs/summary.json").read_bytes() == b"good"
+
+
+def test_an_incomplete_listing_never_copies_from_the_first_page(
+        settings: Settings, deployment: live.LiveSettings) -> None:
+    class Interrupted(Reports):
+        def list_objects_v2(self, **kwargs: str) -> dict[str, object]:
+            if "ContinuationToken" in kwargs:
+                raise ClientError("SlowDown")
+            return super().list_objects_v2(**kwargs)
+
+    s3 = Interrupted()
+    status, line = run(settings, deployment, s3, REPORT)
+    assert status == 1 and not s3.reads
+    assert line["failed"] == [{"key": "reports/{newest}/summary.json", "reason": "read_failed",
+                               "error_code": "SlowDown"}]
+
+
+def test_access_denied_on_newest_report_never_reads_an_older_one(
+        settings: Settings, deployment: live.LiveSettings) -> None:
+    s3 = Reports()
+    s3.fail = "AccessDenied"
+    status, line = run(settings, deployment, s3, REPORT)
+    assert status == 1 and s3.reads == ["reports/2025-01-03/summary.json"]
+    assert line["failed"] == [{"key": "reports/{newest}/summary.json", "reason": "read_failed",
+                               "error_code": "AccessDenied"}]
+
+
+@pytest.mark.parametrize("key", ["{latest}/a", "{newest}/{newest}/a", "x{newest}/a", "a/{newest}", "a}",
+                                 "x{newest}.json", "{newest}.csv", "{newest}/{newest}.json"])
+def test_bad_placeholders_are_never_treated_as_literal_keys(key: str) -> None:
+    for source in (key, {"bucket": "other-records", "key": key}):
+        with pytest.raises(ValueError):
+            InputSettings.model_validate({**INPUTS.model_dump(), "files": {"record.json": source}})
 
 
 def test_input_units_render_only_when_configured(tmp_path: Path, settings: Settings,
@@ -95,7 +263,8 @@ def test_listed_pages_are_copied_as_text_and_a_page_no_longer_listed_is_removed(
         return fetch_inputs.run(settings=settings, agent="assistant", deployment=deployment, inputs=inputs,
                                 s3=store, build=build, now=NOW, fetch=fetch)
 
-    assert once(Store())[0] == 0
+    status, line = once(Store())
+    assert status == 0 and line["copied_keys"] == []
     pages = Path(deployment.state).parent / "inputs" / "console"
     assert sorted(p.name for p in pages.iterdir()) == ["home.txt", "runs.txt"]
     served[index] = b"home\n"

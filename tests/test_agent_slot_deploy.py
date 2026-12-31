@@ -21,7 +21,7 @@ from krepis.agent_slot.__main__ import main
 from krepis.agent_slot.deployment import Deployment
 from krepis.agent_slot.metrics import HEALTH_COLUMNS, write_health_record
 from krepis.agent_slot.render import render
-from krepis.agent_slot.settings import LiveSettings, Runtime, Settings
+from krepis.agent_slot.settings import LeadSettings, LiveSettings, Runtime, Settings
 from tests import test_agent_slot
 
 candidate = test_agent_slot.candidate
@@ -260,6 +260,48 @@ def test_config_check_refuses_an_agent_config_whose_state_or_heartbeat_differs_f
         main(["config", "check", "--config", str(config)])
     assert error.value.code == 2
     assert f"{drift} in its agent config differs from live.{agent}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("unit", ["--force", "a.service b.service", "a.timer", "a.service\n"])
+def test_systemctl_options_and_non_service_names_are_refused(unit: str) -> None:
+    with pytest.raises(ValueError, match="units"):
+        LeadSettings(units=[unit])
+
+
+def test_only_the_operators_units_reach_the_release(
+    tmp_path: Path, candidate: tuple[Path, str], settings: Settings, deployment: LiveSettings,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    agent = test_agent_slot.AGENT
+    repo, sha = candidate
+    document = test_agent_slot.config_document(settings, deployment)
+    units = ["job@daily.service"]
+    document["live"][agent]["leads"] = {"units": units}
+    document["layout"] = {"agents_dir": "host"}
+    document["deploy"]["source"]["config"] = "host/config.yaml"
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(document))
+    folder = tmp_path / agent
+    folder.mkdir()
+    (folder / image.ROLE_BRIEF).write_bytes(test_agent_slot.ROLE)
+    (folder / "agent.yaml").write_text(f"name: {agent}\nslot:\n  config: host/{agent}/agens.json\n")
+    own = {"state_path": deployment.state, "health_path": document["live"][agent]["health_path"],
+           "leads": {"tracks": []}, "approvals": {"units": ["other.service"]}}
+    (folder / "agens.json").write_text(json.dumps(own))
+    with pytest.raises(SystemExit):
+        main(["config", "check", "--config", str(config)])
+    assert "approvals.units" in capsys.readouterr().err
+    (folder / "agens.json").write_text(json.dumps({**own, "approvals": None}))
+    assert main(["config", "check", "--config", str(config)]) == 0
+    release = image.read_release(config, agent)
+    before = context.stage(repo, sha, agent, tmp_path / "before", settings.layout, role=release.role,
+                           digest=release.pin.digest)
+    after = context.stage(repo, sha, agent, tmp_path / "after", settings.layout, role=release.role,
+                          digest=release.pin.digest, units=release.units)
+    assert before != after
+    assert context.pin_units({"approvals": None}, release.units) == {"approvals": {"units": units}}
+    assert json.loads((tmp_path / "after/config.json").read_text())["approvals"]["units"] == units
+    assert context.pin_units({"approvals": {"repos": []}}, ())["approvals"] == {"repos": [], "units": []}
 
 
 @pytest.mark.parametrize(("secrets", "runner"), [({"ROUTINE_TOKEN": "/x"}, "routine"),

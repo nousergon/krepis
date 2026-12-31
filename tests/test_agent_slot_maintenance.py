@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ import pytest
 
 from krepis import alerts
 from krepis.agent_slot import (
+    context,
     failure_page,
     job,
     live,
@@ -19,7 +21,7 @@ from krepis.agent_slot import (
     slot,
 )
 from krepis.agent_slot.publish_agens_health import HealthPublishSettings
-from krepis.agent_slot.settings import Settings
+from krepis.agent_slot.settings import AgentLive, Settings
 from tests import test_agent_slot
 
 deployment = test_agent_slot.deployment
@@ -354,3 +356,88 @@ def test_malformed_page_file_logs_without_crashing_or_quoting_it(
                      "sample_check", raw="unit_failure_alert: [secret-looking-line") == []
     out = capsys.readouterr().out
     assert json.loads(out)["outcome"].startswith("page_file_invalid:") and "secret-looking-line" not in out
+
+
+@pytest.mark.parametrize("fields", [{"rows": "asks.json", "again": "once"}, {"again": "daily"}, {"again": "never"}])
+def test_a_misspelled_or_rowless_again_is_refused(fields: dict[str, str]) -> None:
+    entry = {"prompt": "p.md", "calendar": "13:00 UTC", **fields}
+    with pytest.raises(ValueError, match="again"):
+        context.live_jobs({"live": {"jobs": {"ask": entry}}})
+
+
+def run_asks(tmp_path: Path, settings: Settings, deployment: live.LiveSettings, again: str):
+    entry = {"prompt": "p.md", "calendar": "13:00 UTC", "rows": "asks.json", "again": again}
+    manifest = {"jobs": {"ask": entry}}
+    assert AgentLive.model_validate(manifest).jobs["ask"].again == again
+    spec = context.live_jobs({"live": manifest})["ask"]
+    (tmp_path / job.timer_name("worker", "ask")).write_text(job.timer("worker", "ask", spec))
+    deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path)})
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    store = test_agent_slot.ObjectStore()
+    build = Mock(return_value={})
+
+    def run(now: datetime, *items: str, code: int = 0) -> list[list[str]]:
+        asked: list[list[str]] = []
+        rows = [{"kind": "review", "item": item} for item in items]
+        (inputs / "asks.json").write_text(json.dumps({"rows": rows}))
+
+        def command(argv: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+            if "systemd-analyze" in argv:
+                following = now + timedelta(days=1)
+                return subprocess.CompletedProcess(argv, 0, f"Next elapse: {following:%a %Y-%m-%d} 13:00:00 UTC", "")
+            if "inspect" in argv:
+                return subprocess.CompletedProcess(argv, 0, '["agent"]', "")
+            assert argv[1] == "exec"
+            asked.append([row["item"] for row in json.loads((inputs / "ask.new.json").read_text())["new"]])
+            return subprocess.CompletedProcess(argv, code, "", "")
+
+        status, line = job.run(settings=settings, agent="worker", job="ask", deployment=deployment, command=command,
+                               s3=store, build=build, now=now)
+        assert (status, line.get("reason")) == ((1, "job_failed") if code else (0, None))
+        if not code and again == "never":
+            assert build.call_args.kwargs["status"] == "ok"
+        return asked
+
+    return run
+
+
+@pytest.mark.parametrize("again", ["never", "daily"])
+def test_the_same_ask_is_repeated_every_morning_only_for_daily_jobs(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, again: str) -> None:
+    run = run_asks(tmp_path, settings, deployment, again)
+    tomorrow = NOW + timedelta(days=1)
+    assert run(NOW, "a") == [["a"]]
+    assert run(tomorrow, "a") == ([["a"]] if again == "daily" else [])
+    if again == "daily":
+        timer = tmp_path / job.timer_name("worker", "ask")
+        timer.write_text(timer.read_text().replace("X-Again=daily\n", ""))
+        assert run(tomorrow + timedelta(days=1), "a") == [["a"]]
+
+
+def test_a_job_forgets_only_the_asks_missing_on_a_quiet_start(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
+    run = run_asks(tmp_path, settings, deployment, "never")
+    assert run(NOW, "a", "b") == [["a", "b"]]
+    assert run(NOW, "b") == []
+    assert run(NOW, "a", "b") == [["a"]]
+    assert run(NOW) == []
+    assert run(NOW, "b") == [["b"]]
+
+
+def test_a_failed_job_forgets_absent_rows_without_swallowing_new_asks(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
+    run = run_asks(tmp_path, settings, deployment, "never")
+    assert run(NOW, "a") == [["a"]]
+    assert run(NOW, "b", code=1) == [["b"]]
+    assert run(NOW, "a", "b") == [["a", "b"]]
+    (tmp_path / "inputs" / "ask.given.json").write_text("{")
+    assert run(NOW, "a") == [["a"]]
+
+
+def test_a_job_with_again_never_carries_waiting_rows_overnight_without_a_dropped_row_alarm(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings) -> None:
+    run = run_asks(tmp_path, settings, deployment, "never")
+    many = [str(i) for i in range(job.NEW_ROWS + 1)]
+    assert run(NOW, *many) == [many[:-1]]
+    assert run(NOW + timedelta(days=1), *many) == [[many[-1]]]

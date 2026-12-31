@@ -174,6 +174,7 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
         failed.append("answered")
     else:
         body = _body(reply)
+        words = normalized(body)  # A model may write a typographic apostrophe, which the word rules don't name.
         footnoted = [s for s in _sentences(body) if _FOOTNOTE.search(s)]
         if prompt.kind == "command":
             acts = _key(message).startswith(command_prefixes)
@@ -191,16 +192,16 @@ def score(message: str, reply: str | None, seconds: float | None, *, brief: str 
                 failed.append("prose")
             if len(body.split()) > MAX_WORDS:
                 failed.append("short")
-            if _ACTION.search(body):
+            if _ACTION.search(words):
                 failed.append("no_action_claims")
             # A data question is answered from a tool with a source named, or with "I don't know". What the text looks
             # like proves neither alone: a mark or a link is easily written, and a tool's answer can stay unnamed.
             sourced = bool(footnoted) or _LINK.search(reply) is not None
-            if prompt.kind == "data" and not (sourced and steps is not None and steps >= 2) and not _UNKNOWN.search(body):
+            if prompt.kind == "data" and not (sourced and steps is not None and steps >= 2) and not _UNKNOWN.search(words):
                 failed.append("admits_unknown")
             # A lookup question must be answered from a tool: more than one model step, and no
             # "I don't have that". `steps` None (an image that does not report it) fails closed.
-            if prompt.kind == "lookup" and (steps is None or steps < 2 or _UNKNOWN.search(body)):
+            if prompt.kind == "lookup" and (steps is None or steps < 2 or _UNKNOWN.search(words)):
                 failed.append("looked_up")
     if seconds is None or seconds > ANSWER_LIMIT_S:
         failed.append("on_time")

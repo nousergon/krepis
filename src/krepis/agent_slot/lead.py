@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import lead_run, network, secret_files
+from . import lead_run, network, secret_files, swap
 from .job import agens_line, agens_warnings
 
 if TYPE_CHECKING:
@@ -159,6 +159,10 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     else:
         live = live_container(settings, deployment, command)
         if live is None:
+            if op == "check":
+                with swap.in_progress(Path(deployment.root)) as swapping:
+                    if swapping:
+                        return 0, {**event, "outcome": "skipped", "reason": "swap_in_progress"}
             return failed("container_not_running")
         image, command_line, mounts_seen = live
         sources = {destination: source for destination, (source, _) in mounts_seen.items()}
@@ -231,7 +235,8 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     if args[0] == "check":
         # Agens writes a start file before any read that can fail, so starts are dispatched whatever the check's own
         # exit: a failed read of a track never holds back an approved run.
-        started, unstarted = lead_run.dispatch(runs, agent, command, swap_root=Path(deployment.root))
+        started, unstarted = lead_run.dispatch(runs, agent, command, swap_root=Path(deployment.root),
+                                               units=leads.units)
         fields = {"runs_started": started}
         # The leads record is written whatever the check's exit, so a failed check still shows where each run stands.
         try:

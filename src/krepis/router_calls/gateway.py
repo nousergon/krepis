@@ -56,6 +56,7 @@ def row(cursor: object, line: dict[str, object]) -> dict[str, object] | None:
         "group_asked": asked, "app": app, "fallbacks": 0,
         "spend_usd": float(cast(str, line.get("agw.ai.usage.cost.total", "0"))), "input_tokens": read, "output_tokens": out,
         "total_tokens": read + out, "cached_tokens": cached, "callsite": None if part == "unknown" else part, "run_id": task or None,
+        "trace_id": line.get("trace.id"),
         "failure": " ".join(str(why) for why in (status, line.get("reason")) if why) if failed else None,
     }
 

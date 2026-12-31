@@ -7,9 +7,11 @@ pinned prompt, config and credentials. Agens claims the run id before it posts, 
 on one UTC day never posts twice; release staging refuses a calendar with two starts on one date.
 
 A job with `rows` runs only when there is something new to say, and may start many times a day. `rows` names a JSON
-file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`. Each
-start compares its rows with those the job was already given today, in the calendar's time zone. None new: no model is
-called and nothing is posted. Otherwise the job finds `<job>.new.json` beside it, `{"new": [rows], "known": [rows],
+file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`.
+If present, `day` beside `rows` must be today's date as `YYYY-MM-DD` text in the calendar's time zone or the run fails.
+By default (`again: daily`) a row is new each morning. With `again: never` it is new again only after it disappears.
+With no new rows, no model is called and nothing is posted. Otherwise the job finds
+`<job>.new.json` beside it, `{"new": [rows], "known": [rows],
 "later": count}`, which its prompt tells it to read. A start is given NEW_ROWS at most, in the file's order; the next
 start brings those that wait. Each such start has a run id of its own, and its rows are new again until a run with
 them ended well.
@@ -34,7 +36,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from krepis.safe_arguments import ArgumentParser
 
 from . import agent_folder
-from .context import JOB, LiveJob
+from .context import DEFAULT_AGAIN, JOB, LiveJob, job_again
 
 if TYPE_CHECKING:
     from . import slot
@@ -121,8 +123,8 @@ def timer_name(agent: str, job: str) -> str:
 
 def timer(agent: str, job: str, entry: LiveJob) -> str:
     """Starts `agent-job-<agent>@<job>.service` on the job's calendar. Persistent= runs a start missed while the host
-    was down; the run id keeps that from posting twice. systemd ignores `X-Rows`, which this module reads back."""
-    rows = f"X-Rows={entry.rows}\n" if entry.rows else ""
+    was down; the run id keeps that from posting twice. systemd ignores the X- fields, which this module reads back."""
+    rows = f"X-Rows={entry.rows}\nX-Again={entry.again}\n" if entry.rows else ""
     return f"""[Unit]
 Description={label(agent, job)}
 {rows}
@@ -166,14 +168,15 @@ def calendar_refusal(command: Runner, calendar: str, *, daily: bool) -> str | No
     return None
 
 
-def installed(deployment: LiveSettings, agent: str, job: str) -> tuple[str | None, str | None]:
-    """The `OnCalendar=` and `X-Rows=` of the job's installed timer, which activation wrote from the release."""
+def installed(deployment: LiveSettings, agent: str, job: str) -> tuple[str | None, str | None, str]:
+    """The calendar and row settings of the job's installed timer, which activation wrote from the release."""
     try:
         text = (Path(deployment.job_timer_dir) / timer_name(agent, job)).read_text()
-    except OSError:
-        return None, None
-    values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
-    return values.get("OnCalendar"), values.get("X-Rows")
+        values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+        rows = values.get("X-Rows")
+        return values.get("OnCalendar"), rows, job_again(rows, values.get("X-Again"))
+    except (OSError, ValueError):
+        return None, None, DEFAULT_AGAIN
 
 
 def local_date(calendar: str, now: datetime) -> str:
@@ -199,11 +202,10 @@ def listed(data: bytes, name: str, kind: type) -> tuple[dict[str, object], list[
 
 @dataclass(frozen=True)
 class Rows:
-    """What the file names now, split by what the job was given before on the same day.
+    """What the file names now, split by what the job was given before.
 
-    `<job>.given.json` holds the keys of the rows that runs were given today, and is written once a run ended well. So
-    a row reaches the reader at least once a day. When the end of a run is unknown, a second post is the price of never
-    dropping a row in silence."""
+    `<job>.given.json` gains keys only once a run ended well. When the end of a run is unknown, a second post
+    is the price of never dropping a row in silence."""
 
     deployment: LiveSettings
     job: str
@@ -212,9 +214,9 @@ class Rows:
     known: list[dict[str, object]]
     #: How many more are new, and wait for the next start.
     later: int
-    #: Today's record once this run has ended well.
+    #: The record once this run has ended well.
     record: bytes
-    #: False when today's record could not be read: the container can change it, and it is begun anew.
+    #: False when the record could not be read: the container can change it, and it is begun anew.
     history: bool
 
     @staticmethod
@@ -225,28 +227,41 @@ class Rows:
         return hashlib.sha256(json.dumps([kind, item]).encode()).hexdigest()[:16]
 
     @classmethod
-    def read(cls, deployment: LiveSettings, name: str, job: str, day: str) -> Rows:
+    def read(cls, deployment: LiveSettings, name: str, job: str, day: str, again: str) -> Rows:
         from .fetch_inputs import MAX_BYTES, opened
+
+        def record(keys: list[str]) -> bytes:
+            data = json.dumps({"day": day, "keys": keys}).encode()
+            if len(data) > MAX_BYTES:
+                raise ValueError("more rows than the next start can read")
+            return data
 
         given: list[str] = []
         history = True
         with opened(deployment) as folder:
-            rows = cast(list[dict[str, object]], listed(agent_folder.read(folder, name, MAX_BYTES), "rows", dict)[1])
+            document, entries = listed(agent_folder.read(folder, name, MAX_BYTES), "rows", dict)
+            if document.get("day", day) != day:
+                raise ValueError("rows must be for today")
+            rows = cast(list[dict[str, object]], entries)
             try:
                 last, keys = listed(agent_folder.read(folder, f"{job}.given.json", MAX_BYTES), "keys", str)
-                given = cast(list[str], keys) if last.get("day") == day else []
+                given = cast(list[str], keys) if again == "never" or last.get("day") == day else []
             except FileNotFoundError:
                 pass
             except (OSError, ValueError):
                 history = False
+            # Even a quiet start or a failed run must forget rows that disappeared.
+            if again == "never" and given:
+                present = set(map(cls.key, rows))
+                kept = [key for key in given if key in present]
+                if kept != given:
+                    agent_folder.write(folder, f"{job}.given.json", record(kept))
+                    given = kept
         before = set(given)
         waiting = [row for row in rows if cls.key(row) not in before]
         new = waiting[:NEW_ROWS]
-        record = json.dumps({"day": day, "keys": [*given, *map(cls.key, new)]}).encode()
-        if len(record) > MAX_BYTES:
-            raise ValueError("more rows in one day than the next start can read")
         return cls(deployment, job, day, new, [row for row in rows if cls.key(row) in before],
-                   len(waiting) - len(new), record, history)
+                   len(waiting) - len(new), record([*given, *map(cls.key, new)]), history)
 
     def _write(self, name: str, data: bytes) -> None:
         from .fetch_inputs import opened
@@ -276,7 +291,7 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
         return 1, {**event, "outcome": "error", "reason": reason, **detail}
 
     # The next start bounds this run's freshness; read first, so a job with no timer posts nothing.
-    calendar, name = installed(deployment, agent, job)
+    calendar, name, again = installed(deployment, agent, job)
     upcoming = starts(command, calendar, 1) if calendar is not None else None
     if calendar is None or not upcoming:
         return failed("job_timer_missing")
@@ -298,7 +313,7 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     rows: Rows | None = None
     if name is not None:
         try:
-            rows = Rows.read(deployment, name, job, local_date(calendar, now))
+            rows = Rows.read(deployment, name, job, local_date(calendar, now), again)
         except (OSError, ValueError, KeyError, TypeError) as error:
             return failed("rows_failed", error_type=type(error).__name__)
         run_id = event["run_id"] = f"{job}-{now.strftime('%Y-%m-%d-%H%M%S.%f')}"
@@ -337,8 +352,10 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
             rows.given()
     except OSError as error:
         return failed("rows_not_recorded", error_type=type(error).__name__)
-    # Tomorrow the list starts from its top again, so what is left after the day's last start would never be reached.
-    dropped = rows.later if rows is not None and local_date(calendar, upcoming[0]) != rows.day else 0
+    # A daily list starts from its top tomorrow, so rows left after the last start would never be reached.
+    dropped = 0
+    if rows is not None and again == "daily" and local_date(calendar, upcoming[0]) != rows.day:
+        dropped = rows.later
     return done(f"run {run_id} done" + (f", {len(rows.new)} new, {rows.later} later" if rows is not None else "")
                 + (", and no start is left today: the list is too long" if dropped else ""), dropped=dropped)
 

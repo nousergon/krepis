@@ -560,7 +560,7 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
                     command_replies=tuple(settings.command_replies))
     pin = release.pin
     staged = ctx.stage(repo, sha, agent, work / "ctx", settings.layout, role=release.role, digest=pin.digest,
-                       defaults=defaults)
+                       defaults=defaults, units=release.units)
     signed.pull(run, pin, podman=settings.podman)
     signature = signed.verify(run, pin, cosign=settings.cosign, cache=verified, runner_version=runner_version())
     build_s = round(time.monotonic() - started, 1)
@@ -626,9 +626,13 @@ class ObjectStore(Protocol):
                    IfNoneMatch: str = ...) -> object: ...
 
 
-def s3_client(region: str) -> ObjectStore:  # pragma: no cover - live
+class InputStore(ObjectStore, Protocol):
+    def list_objects_v2(self, **kwargs: str) -> Mapping[str, object]: ...
+
+
+def s3_client(region: str) -> InputStore:  # pragma: no cover - live
     import boto3  # pyright: ignore[reportMissingTypeStubs]
-    return cast(ObjectStore, boto3.client("s3", region_name=region))  # pyright: ignore[reportUnknownMemberType]
+    return cast(InputStore, boto3.client("s3", region_name=region))  # pyright: ignore[reportUnknownMemberType]
 
 
 def check_id(agent: str) -> str:
@@ -725,7 +729,8 @@ def slot_run(*, agent: str, s3: ObjectStore, repo: Path, state_dir: Path, run: R
             with tempfile.TemporaryDirectory(prefix=f"agent-slot-{agent}-", dir=state_dir) as tmp:
                 work = Path(tmp)
                 inputs = ctx.stage(repo, sha, agent, work / "probe", settings.layout, role=release.role,
-                                   digest=release.pin.digest, defaults=defaults)["agent_inputs_sha256"]
+                                   digest=release.pin.digest, defaults=defaults,
+                                   units=release.units)["agent_inputs_sha256"]
                 record["inputs_sha256"] = inputs
                 # A pass stands only while its exact image is still local: the live unit cannot pull.
                 if reusable(last, inputs, now.timestamp(), runner_version=version) and (
