@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import job, lead, lead_run, network, wiki
+from . import job, lead, lead_run, network, questions, wiki
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -233,7 +233,8 @@ WantedBy=timers.target
 
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
-                             registry=unit.failure_registry, limits=unit.health_memory)
+                             registry=unit.failure_registry, limits=unit.health_memory,
+                             evaluate=f"{questions.check_id(name)}.timer" in release.enable)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
 
@@ -243,7 +244,7 @@ WantedBy=timers.target
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
-                failure_page: str, registry: str, limits: Memory) -> list[tuple[str, str]]:
+                failure_page: str, registry: str, limits: Memory, evaluate: bool) -> list[tuple[str, str]]:
     """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
     and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
     health = agent.health_publish
@@ -297,6 +298,32 @@ StandardError=journal
 """
     units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
              (f"agent-job-{name}@.service", job_service)]
+    if evaluate:
+        base = questions.check_id(name)
+        service = f"""[Unit]
+Description={questions.label(name)}
+After={agent.unit}
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.questions {config} --agent {name}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+Environment={path}
+ExecStopPost=-{failure_page} questions {config} --agent {name}
+TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
+{memory(limits)}
+"""
+        timer = f"""[Unit]
+Description={questions.label(name)}
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+        units += [(f"{base}.service", service), (f"{base}.timer", timer)]
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)
