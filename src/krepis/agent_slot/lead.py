@@ -231,6 +231,7 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     if result is None:
         return failed("lead_timeout")
     fields: dict[str, object] = {}
+    needs = None
     started: list[str] = []
     if args[0] == "check":
         # Agens writes a start file before any read that can fail, so starts are dispatched whatever the check's own
@@ -248,15 +249,16 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
         if unstarted:
             # The check's own exit and Agens's lines stay on the line: a failed dispatch never hides why the check failed.
             return failed("run_dispatch_failed", detail="; ".join(unstarted)[:200], runs_started=started,
-                          exit_code=result.returncode, agens=agens_line(result.stdout),
+                          exit_code=result.returncode, agens=_failure_line(result.stdout),
                           agens_warnings=agens_warnings(result.stdout))
     if result.returncode != 0:
-        return failed("lead_failed", exit_code=result.returncode, agens=agens_line(result.stdout),
+        return failed("lead_failed", exit_code=result.returncode, agens=_failure_line(result.stdout),
                       agens_warnings=agens_warnings(result.stdout), **fields)
     if args[0] == "check":
-        rows = track_rows(result.stdout)
-        if rows is None:
+        tracks = track_rows(result.stdout)
+        if tracks is None:
             return failed("lead_tracks_unread", runs_started=started)
+        rows, needs = tracks
         fires = _fires(state_root / FIRES)
         if fires is None:
             return failed("lead_fire_ledger_unread", runs_started=started)
@@ -291,7 +293,23 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
                 return failed("lead_fire_ledger_unread")
         except OSError as error:
             return failed("lead_fire_ledger_write_failed", error_type=type(error).__name__)
-    return _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, fields, findings)
+    status, report = _published(s3, settings, build, agent, op, leads.check_minutes, now, event, failed, fields, findings)
+    if not status and needs is not None:
+        try:
+            _publish_rows(s3, settings, agent, "rows.json", now, needs)
+        except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
+            return failed("lead_rows_publish_failed", error_type=type(error).__name__, **fields)
+    return status, report
+
+
+def _failure_line(stdout: str) -> dict[str, object] | None:
+    """Keep job input out of the journal even when the check or dispatch failed."""
+    line = agens_line(stdout)
+    if line is not None and isinstance(tracks := line.get("tracks"), list):
+        for track in cast(list[object], tracks):
+            if isinstance(track, dict):
+                cast(dict[str, object], track).pop("needs", None)
+    return line
 
 
 #: One row of Agens's lead_tracks line: track, live, open item count, newest item time as sent, and parsed time.
@@ -330,13 +348,15 @@ def _time_value(value: object) -> tuple[bool, str | None]:
     return (True, value) if ok else (False, None)
 
 
-def track_rows(stdout: str) -> list[TrackRow] | None:
-    """The check's lead_tracks rows, or None when the line or any row's count or time is unreadable."""
+def track_rows(stdout: str) -> tuple[list[TrackRow], list[dict[str, object]] | None] | None:
+    """Tracks and their job rows, or None for an unreadable check. Older Agens omits needs on every track."""
     line = agens_line(stdout)
     rows = line.get("tracks") if line is not None and line.get("event") == "lead_tracks" else None
     if not isinstance(rows, list):
         return None
     parsed: list[TrackRow] = []
+    needs: list[dict[str, object]] = []
+    with_needs = 0
     for row in cast(list[object], rows):
         if not isinstance(row, dict):
             return None
@@ -351,7 +371,23 @@ def track_rows(stdout: str) -> list[TrackRow] | None:
         if not ok:
             return None
         parsed.append((track, live, items, newest if isinstance(newest, str) else None, when))
-    return parsed
+        if "needs" in entry:
+            with_needs += 1
+            listed = entry["needs"]
+            if not isinstance(listed, list):
+                return None
+            for value in cast(list[object], listed):
+                if not isinstance(value, dict):
+                    return None
+                need = cast(dict[str, object], value)
+                if (need.keys() != {"kind", "item", "what", "since"}
+                        or not isinstance(need["kind"], str) or not isinstance(need["item"], str)
+                        or not isinstance(need["what"], str | None) or not isinstance(need["since"], str | None)):
+                    return None
+                needs.append(need)
+    if with_needs and with_needs != len(parsed):
+        return None
+    return parsed, needs if with_needs else None
 
 
 #: A track's last fire: newest open item time as reported then (None when unknown), and when it fired.
@@ -464,9 +500,10 @@ def idle_tracks(stdout: str, fires: object = None, **aliases: object) -> list[st
                 break
     if aliases:
         raise TypeError(f"unexpected keyword arguments: {', '.join(sorted(aliases))}")
-    rows = track_rows(stdout)
-    if rows is None:
+    tracks = track_rows(stdout)
+    if tracks is None:
         return None
+    rows, _ = tracks
     recorded = _fires(fires)
     if recorded is None:
         return None
@@ -477,15 +514,20 @@ def ledger_id(agent: str) -> str:
     return f"{agent}-leads"
 
 
+def _publish_rows(s3: slot.ObjectStore, settings: Settings, agent: str, name: str, now: datetime,
+                  rows: list[dict[str, object]], /, **fields: object) -> None:
+    document = {"generated_utc": _time_text(now), "rows": rows, **fields}
+    s3.put_object(Bucket=settings.bucket, Key=settings.check_path(f"{ledger_id(agent)}/{name}"),
+                  Body=json.dumps(document, sort_keys=True).encode(), ContentType="application/json")
+
+
 def published_runs(s3: slot.ObjectStore, settings: Settings, agent: str, minutes: int, runs: Path,
                    now: datetime) -> None:
     """Write `<agent>-leads/latest.json`: one row per lead run (lead_run.ledger), for the console's work-in-flight
     page beside the issue ledger's rows. Current state only; the run folder is its one home."""
     rows = lead_run.ledger(runs, agent, now.timestamp())
-    document = {"schema_version": 1, "agent": agent, "generated_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "cadence_minutes": minutes, "rows": rows}
-    s3.put_object(Bucket=settings.bucket, Key=settings.check_path(f"{ledger_id(agent)}/latest.json"),
-                  Body=json.dumps(document, sort_keys=True).encode(), ContentType="application/json")
+    _publish_rows(s3, settings, agent, "latest.json", now, rows,
+                  schema_version=1, agent=agent, cadence_minutes=minutes)
 
 
 def _no_bot(_: dict[str, object]) -> dict[str, object]:
