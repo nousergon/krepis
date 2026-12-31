@@ -225,7 +225,7 @@ class Card(NamedTuple):
 
 class ServedModels:
     """The one matcher from what a spend row says served a call to a registry row: the
-    LiteLLM string, or that string without its provider prefix when only one has it."""
+    LiteLLM string, or its unique bare name without the provider and optional ``responses/`` prefixes."""
 
     def __init__(self, registry: Registry) -> None:
         prices: dict[str, set[tuple[float, float] | None]] = {}
@@ -252,7 +252,8 @@ class ServedModels:
         self.providers = {model.partition("/")[0] for model in prices}
         self._bare: dict[str, list[Card]] = {}
         for model, card in self._cards.items():
-            self._bare.setdefault(model.partition("/")[2], []).append(card)
+            bare = model.partition("/")[2].removeprefix("responses/")
+            self._bare.setdefault(bare, []).append(card)
 
     def match(self, served: str) -> Card | None:
         bare = self._bare.get(served.lower(), [])

@@ -49,6 +49,20 @@ def _grade(rows: list[dict[str, object]]) -> tuple[Account, se.Record]:
     return account, se.grade_day(account, day)
 
 
+def test_a_responses_model_matches_by_its_bare_name_only_when_unique():
+    alpha = REGISTRY["models"][0]
+    responses = {**alpha, "model": "responses/m-alpha"}
+    models = se.ServedModels(Registry(REG.path, {**REGISTRY, "models": [responses]}))
+    card = models.match("openai/responses/m-alpha")
+    assert card is not None and models.match("m-alpha") == card
+    assert models.match("") is None
+    assert models.match("unknown-model") is None
+
+    models = se.ServedModels(Registry(REG.path, {**REGISTRY, "models": [responses, {**alpha, "id": "other"}]}))
+    assert models.match("m-alpha") is None
+    assert models.match("openai/responses/m-alpha") == card
+
+
 def test_scans_are_owed_from_the_traffic_minimum():
     item = f"scans:{DAY}"
     account, record = _grade([_row()] * se.TRAFFIC_MIN_CALLS)
