@@ -1820,7 +1820,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     silent = '{"level": 40, "event": "lead_silent", "fire": "f1", "track": "example/queue#12", "msg": "text"}\n'
     calls, seen, command = command_for(3, silent + '{"level": 30, "event": "lead_tracks", "tracks": []}\n')
     status, line = run(command, op="check")
-    assert (status, line["reason"], line["agens"]["event"]) == (1, "lead_failed", "lead_tracks")
+    assert (status, line["reason"], line["agens"]) == (1, "lead_failed", {"event": "lead_tracks"})
     assert line["agens_warnings"] == [{"event": "lead_silent", "track": "example/queue#12", "fire": "f1"}]
 
     # A check whose own read failed still dispatches the starts Agens wrote before that read.
@@ -1862,9 +1862,21 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (3, 1, 0)
     # Each check also writes the leads record: the run dispatched above is working, its item not yet chosen.
     records = cast("list[dict[str, object]]", published)
-    assert len(records) == 2
+    assert len(records) == 3 and records[1]["rows"] == []
     rows = cast("list[dict[str, object]]", records[0]["rows"])
     assert [(row["fire"], row["step"], row["item"]) for row in rows] == [("0123456789abcdef", "working", None)]
+    # Failure of the second write must reach the check's failure hook without logging S3's message.
+    from botocore.exceptions import ClientError
+
+    def denied(self, **kwargs):
+        if kwargs["Key"].endswith("/rows.json"):
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "private"}}, "PutObject")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "put_object", denied)
+        status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
+        assert (status, line["reason"], line["error_type"]) == (1, "lead_ledger_publish_failed", "ClientError")
+        assert "private" not in json.dumps(line)
     # Reporting idle, a refusal and a failed fire all leave the finding for the next check.
     fired = {"level": 30, "time": 1798070400000, "event": "lead_fired", "fire": "0123456789abcdef",
              "track": "acme/widgets#8"}
@@ -2097,6 +2109,7 @@ def test_shared_manifest_defaults_reach_the_slot_and_change_the_release_id(candi
 
 @pytest.mark.parametrize(("stdout", "idle"), [
     ('{"event": "lead_tracks", "tracks": []}', []),
+    ('{"event": "lead_tracks", "tracks": null, "tracks": []}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": null}]}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": 0, "open_items": 1}]}', None),
     ('{"event": "lead_tracks", "tracks": [{"track": "a/b#1", "live": false, "open_items": -1}]}', None),

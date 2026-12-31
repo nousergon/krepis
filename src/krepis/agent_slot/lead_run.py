@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, BinaryIO, cast
 from krepis.strict_config import json_document
 
 from . import agent_folder, network, swap
-from .job import agens_line, agens_warnings
+from .job import TOKEN, agens_line, agens_warnings
 
 if TYPE_CHECKING:
     from .image import Runner
@@ -169,6 +169,9 @@ LEDGER_FILE = 4 << 10
 #: Outcomes also hold the plan. Allow for JSON escaping of UTF-8, action statuses and bounded bot reasons.
 MAX_REASON = 256
 MAX_QUESTION = 300
+#: Console-only reasons inferred without a failure code from a run.
+UNKNOWN_OUTCOME = "outcome_unknown"
+LOST_UNIT = "run_unit_lost"
 MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * MAX_REASON + 128)
 STEP = re.compile(rf"(start|claimed|done|outcome)-({FIRE.pattern})\.json")
 
@@ -217,12 +220,14 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 limit = MAX_OUTCOME if match.group(1) == "outcome" else LEDGER_FILE
-                body: object = json.loads(_read(fd, name, limit))
+                body = json_document(_read(fd, name, limit).decode())
             except (Refused, OSError, ValueError):
                 body, info = None, None
             if info is None or not isinstance(body, dict):
                 raise Refused("lead_ledger_unreadable", file=name)
             fields = cast(dict[str, object], body)
+            if fields.get("fire", match.group(2)) != match.group(2):
+                raise Refused("lead_ledger_unreadable")
             if match.group(1) == "outcome":
                 if now - info.st_mtime > LEDGER_KEEP_S:
                     expired.add(match.group(2))
@@ -257,12 +262,18 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             ended_well = body.get("outcome") in ("opened", "planned", "applied")
             reason = body.get("reason")
             model = body.get("model")
+            if body.get("track", track) != track:
+                raise Refused("lead_ledger_unreadable")
+            if not ended_well and body.get("outcome") != "failed":
+                raise Refused("lead_ledger_unreadable")
+            if reason is not None and (not isinstance(reason, str) or not TOKEN.fullmatch(reason)):
+                raise Refused("lead_ledger_unreadable")
             if model is not None and not isinstance(model, str):
                 raise Refused("lead_ledger_unreadable")
             row.update(step="review" if ended_well else "stopped", since=_stamp(ended), ended=_stamp(ended),
                        planned=body["planned"], model=model,
                        pull=url if ended_well and isinstance(url, str) else None,
-                       reason=None if ended_well else (reason if isinstance(reason, str) else "outcome_unknown"))
+                       reason=None if ended_well else (reason if isinstance(reason, str) else UNKNOWN_OUTCOME))
             if type(item) is int and isinstance(row["track"], str):
                 row["item"] = f"{str(row['track']).partition('#')[0]}#{item}"
             needs = body.get("needs_person", [])
@@ -279,7 +290,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                 lost = claimed + UNIT_LIMIT_S
                 if now - lost > LEDGER_KEEP_S:
                     continue
-                row.update(step="stopped", since=_stamp(lost), ended=_stamp(lost), reason="run_unit_lost")
+                row.update(step="stopped", since=_stamp(lost), ended=_stamp(lost), reason=LOST_UNIT)
             else:
                 row.update(step="working", since=_stamp(claimed))
         elif "start" in steps:
