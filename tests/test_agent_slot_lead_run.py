@@ -18,7 +18,7 @@ import pytest
 from botocore.exceptions import ClientError
 from nousergon_lib.agent_pr import GITHUB
 
-from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap
+from krepis.agent_slot import agent_folder, failure_page, job, lead, lead_run, network, swap
 from krepis.agent_slot.settings import AgensLeadTrack, LeadBot, LeadSettings, S3Prefix
 
 AGENT = "gen"
@@ -501,7 +501,7 @@ def test_a_refusal_keeps_the_requested_reason_and_reports_only_the_bot_s_reason(
                                    "outcome": "refused"}]
 
 
-def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config):
+def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config, lead_rows):
     asked = []
 
     def answer(request):
@@ -523,6 +523,9 @@ def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config):
     assert row["planned"] == ["example/tools#12"] and row["model"] == written["served"]
     assert row["needs_person"] == [{"item": "example/tools#12", "question": "Retry?"}]
     assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_issue_comment_refused", "example/tools#12")
+    check, _ = lead_rows
+    assert [(entry["kind"], entry["what"]) for entry in check(outcome=None, now=datetime.now(timezone.utc))] == [
+        ("failed", "bot_issue_comment_refused"), ("asks", "Retry?")]
 
 
 def test_a_run_unit_outlasts_its_setup_run_and_every_bot_call():
@@ -1088,3 +1091,117 @@ def test_a_busy_server_does_not_refuse_a_run_whose_isolation_probes_take_longer_
     assert bounds == [lead_run.EXEC_TIMEOUT_S] * 2 and lead_run.EXEC_TIMEOUT_S > network.EXEC_TIMEOUT_S
     assert lead_run.SETUP_S >= 60 + network.NFT_TIMEOUT_S + network.IP_TIMEOUT_S + network.INSPECT_TIMEOUT_S \
         + 2 * lead_run.EXEC_TIMEOUT_S
+
+
+@pytest.fixture
+def lead_rows(folder):
+    objects = {}
+
+    def put_object(**fields):
+        objects[fields["Key"]] = json.loads(fields["Body"])
+
+    def check(*, fire=FIRE, outcome="planned", run=1, runs=2, needs=None, hour=8, now=None, **track):
+        name = "example/tools#7"
+        end = datetime(2026, 12, 30, tzinfo=timezone.utc)
+        if outcome:
+            _file(folder, f"done-{fire}.json", {"fire": fire, "track": name, "run": run, "runs": runs})
+            _file(folder, f"outcome-{fire}.json", {
+                "fire": fire, "track": name, "outcome": outcome, "item": 12, "needs_person": needs or [],
+                "reason": "lead_timeout" if outcome == "failed" else None}, mtime=end.timestamp())
+        entry = {"track": name, "live": False, "open_items": 1, "newest_item_at": None,
+                 "series": {"last_fire": fire}, **track}
+        tracks = lead.track_rows(json.dumps({"event": "lead_tracks", "tracks": [entry]}))
+        assert tracks is not None
+        lead.published_runs(SimpleNamespace(put_object=put_object), SimpleNamespace(bucket="test", check_path=str),
+                            AGENT, 5, folder, now or end.replace(hour=hour), tracks)
+        return objects["gen-leads/rows.json"]["rows"]
+
+    return check, objects
+
+
+def test_a_second_failure_is_new_to_the_job_but_a_repeated_check_is_not(lead_rows):
+    check, _ = lead_rows
+    [first] = check(outcome="failed")
+    assert first == {"kind": "failed", "item": f"example/tools#7 {FIRE}", "what": "lead_timeout",
+                     "since": "2026-12-30T00:00:00Z"}
+    assert check(outcome=None) == [first]
+    [second] = check(outcome="failed", fire="a" * 16)
+    assert job.Rows.key(first) != job.Rows.key(second)
+    assert check(fire="b" * 16) == []
+
+
+def test_a_running_or_waiting_series_does_not_repeat_an_old_failure(lead_rows):
+    check, _ = lead_rows
+    assert check(outcome="failed", live=True) == []
+    assert check(outcome=None, series={"last_fire": FIRE, "state": "waiting"}) == []
+    assert check(outcome=None, series={}) == []
+    assert check(outcome=None, series={"last_fire": "f" * 16}) == []
+
+
+def test_only_an_exhausted_or_expired_series_with_open_work_needs_a_lead(lead_rows):
+    check, _ = lead_rows
+    assert check(run=2, open_items=0) == []
+    [last] = check(run=2)
+    assert last == {"kind": "ended", "item": f"example/tools#7 {FIRE}", "since": "2026-12-30T00:00:00Z"}
+    expires = "2026-12-30T07:00:00Z"
+    assert check(series={"last_fire": FIRE, "expires_at": expires}) == [{**last, "since": expires}]
+
+
+def test_a_question_and_only_items_still_stuck_after_eight_hours_reach_the_job(lead_rows):
+    check, _ = lead_rows
+    item = "example/tools#12"
+    stuck = [{"item": item, "updated_at": "2026-12-29T22:00:00Z"},
+             {"item": "example/tools#13", "updated_at": "2026-12-30T01:00:00Z"},
+             {"item": "example/tools#14"}]
+    assert check(hour=7, series={"last_fire": FIRE, "stuck": stuck}) == []
+    rows = check(needs=[{"item": item, "question": "Retry?"}], series={"last_fire": FIRE, "stuck": stuck})
+    common = {"item": f"example/tools#7 {item} {FIRE}", "since": "2026-12-30T00:00:00Z"}
+    assert rows == [{**common, "kind": "asks", "what": "Retry?"}, {**common, "kind": "stuck"}]
+
+
+def test_no_series_needs_a_full_day_of_evidence(lead_rows):
+    check, _ = lead_rows
+    assert check(series=None) == []
+    assert check(series=None, no_series_since="2026-12-29T08:00:01Z") == []
+    since = "2026-12-29T08:00:00Z"
+    assert check(series=None, no_series_since=since, open_items=0) == []
+    assert check(series=None, no_series_since=since) == [{"kind": "none", "item": "example/tools#7", "since": since}]
+
+
+@pytest.mark.parametrize("bad", ["not json", "{}", '{"outcome":"failed","reason":"private text"}'])
+def test_an_unreadable_run_never_clears_the_last_job_rows(lead_rows, folder, bad):
+    check, objects = lead_rows
+    previous = check(outcome="failed")
+    (folder / f"outcome-{FIRE}.json").write_text(bad)
+    with pytest.raises(lead_run.Refused, match="lead_ledger_unreadable"):
+        check(outcome=None)
+    assert objects["gen-leads/rows.json"]["rows"] == previous
+
+
+def test_a_fire_for_another_track_cannot_clear_job_rows(lead_rows):
+    check, objects = lead_rows
+    previous = check(outcome="failed")
+    with pytest.raises(lead_run.Refused, match="lead_tracks_unread"):
+        check(outcome=None, track="example/tools#8")
+    assert objects["gen-leads/rows.json"]["rows"] == previous
+
+
+@pytest.mark.parametrize("run", [True, "2", 0, 3])
+def test_invalid_run_counts_cannot_clear_job_rows(lead_rows, run):
+    check, objects = lead_rows
+    previous = check(outcome="failed")
+    with pytest.raises(lead_run.Refused, match="lead_ledger_unreadable"):
+        check(run=run, runs=2)
+    assert objects["gen-leads/rows.json"]["rows"] == previous
+
+
+@pytest.mark.parametrize("details", [
+    {"waiting": "false"}, {"runs": True}, {"expires_at": "not a date"},
+    {"stuck": [{"item": "example/tools#12", "updated_at": "2026-12-29T22:00:00Z"}] * 2},
+])
+def test_malformed_series_cannot_clear_or_duplicate_job_rows(lead_rows, details):
+    check, objects = lead_rows
+    previous = check(outcome="failed")
+    with pytest.raises(lead_run.Refused, match="lead_tracks_unread"):
+        check(series={"last_fire": FIRE, **details})
+    assert objects["gen-leads/rows.json"]["rows"] == previous
