@@ -230,12 +230,15 @@ def _start_service(command: Runner, service: str) -> str:
 LEDGER_KEEP_S = 7 * 24 * 3600
 #: Start, claimed and done files are one short JSON line.
 LEDGER_FILE = 4 << 10
-#: Outcomes also hold the plan. Allow for JSON escaping of UTF-8, action statuses and bounded bot reasons.
+#: Outcomes also hold the plan. Allow for JSON escaping of UTF-8, action statuses and bounded bot reasons and findings.
 MAX_REASON = 256
+MAX_TITLE = 256
+MAX_FOUND = 10
+MAX_FINDING = 100
 MAX_QUESTION = 300
 #: The lead's own words on what its run changed. The brief asks for 500 characters at most.
 MAX_SAID = 500
-MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * MAX_REASON + 128)
+MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * (MAX_REASON + MAX_FOUND * MAX_FINDING) + 128)
 STEP = re.compile(rf"(start|claimed|done|outcome)-({FIRE.pattern})\.json")
 
 
@@ -275,6 +278,32 @@ def _planned(track: object, actions: object) -> list[str]:
     return list(dict.fromkeys(items))
 
 
+def _found(value: object) -> list[str] | None:
+    if not isinstance(value, list) or not all(isinstance(line, str) for line in cast(list[object], value)):
+        return None
+    return [line[:MAX_FINDING] for line in cast(list[str], value)[:MAX_FOUND]]
+
+
+def _refused(actions: list[dict[str, object]]) -> list[dict[str, object]]:
+    refused: list[dict[str, object]] = []
+    for action in actions:
+        if action.get("outcome") != "refused":
+            continue
+        name, repo = action.get("action"), action.get("repo")
+        if not isinstance(name, str) or name not in FIELDS or not _plain_repo(repo):
+            raise Refused("lead_ledger_unreadable")
+        if name == "issue-create" and action.get("number") is not None:
+            raise Refused("lead_ledger_unreadable")
+        title, reason = action.get("title"), action.get("bot_reason")
+        refused.append({"action": name, "repo": repo, "number": action.get("number"),
+                        "title": title[:MAX_TITLE] if isinstance(title, str) else None,
+                        "reason": reason[:MAX_REASON] if isinstance(reason, str) else None,
+                        "found": _found(action.get("bot_found")) or []})
+        if len(refused) == MAX_ACTIONS:
+            break
+    return refused
+
+
 def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
     """One row per lead run, from the run folder's own files, in the shape of the issue ledger's rows: waiting (a start
     file not yet claimed), working (claimed, no outcome), review (the run ended well: a pull request opened, or its
@@ -306,6 +335,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                     continue
                 actions = cast(list[dict[str, object]], fields.pop("actions", []))
                 fields["planned"] = _planned(fields.get("track"), actions)
+                fields["refused"] = _refused(actions)
                 if not _plain_repo(fields.get("repo")):
                     fields["planned_repo"] = _planned_repo(actions, fields.get("item"))
             files.setdefault(match.group(2), {})[match.group(1)] = (info, fields)
@@ -324,7 +354,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                                   "track": track if isinstance(track, str) else None, "who": agent,
                                   "taken": _stamp(taken) if taken is not None else None, "ended": None, "pull": None,
                                   "reason": None, "run": None, "runs": None,
-                                  "planned": [], "said": None, "needs_person": [], "model": None}
+                                  "planned": [], "refused": [], "said": None, "needs_person": [], "model": None}
         if first is not None:
             for key in ("run", "runs"):
                 value = first[1].get(key)
@@ -343,7 +373,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             if said is not None and not isinstance(said, str):
                 raise Refused("lead_ledger_unreadable")
             row.update(step="review" if ended_well else "stopped", since=_stamp(ended), ended=_stamp(ended),
-                       planned=body["planned"], said=said, model=model,
+                       planned=body["planned"], refused=body["refused"], said=said, model=model,
                        pull=url if ended_well and isinstance(url, str) else None,
                        reason=None if ended_well else (reason if isinstance(reason, str) else "outcome_unknown"))
             repo = body.get("repo")
@@ -708,6 +738,9 @@ def _apply(actions: list[dict[str, object]], ask: Ask, apply: str, *, sleep: Cal
                 record["outcome"] = "refused"
                 if isinstance(reason, str):
                     record["bot_reason"] = reason[:MAX_REASON]
+                found = _found(answer.get("found"))
+                if found is not None:
+                    record["bot_found"] = found
                 if failure is None:
                     failure = Refused(f"bot_{name}_refused")
             else:
