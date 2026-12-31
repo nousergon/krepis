@@ -2,7 +2,7 @@
 
 ``deploy --render`` takes one configuration file. It holds ``deploy`` (whose owner is
 ``host_deploy``), ``systemd`` (users and schedules) and the sections of the packages it
-schedules: ``llm_usage``, ``router_calls``, ``router_probes`` or ``edge_secrets``. The jobs read the same file
+schedules: ``llm_usage``, ``router_calls``, ``model_versions``, ``router_probes`` or ``edge_secrets``. The jobs read the same file
 from the active release. Each job is one oneshot unit ``krepis-<job>`` with a timer; the
 product's own deploy unit comes with them.
 
@@ -25,6 +25,7 @@ from krepis.edge_secrets import ROUTER_WAIT
 from krepis.edge_secrets import Config as EdgeSettings
 from krepis.host_units import CONFINED, METADATA_SERVICE, Account, Deploy, Units
 from krepis.llm_usage.settings import Settings as UsageSettings
+from krepis.model_versions import Settings as VersionSettings
 from krepis.router_calls import Settings as CallsSettings
 from krepis.router_host.render import PROXY_UNIT
 from krepis.router_probes._common import cause, load_registry
@@ -34,7 +35,8 @@ from krepis.safe_errors import start_logging
 from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
-JobName = Literal["llm-usage-daily", "router-calls", "funded-depth", "model-probe", "spend-export", "declared-routes", "plan-usage", "edge-secrets"]
+JobName = Literal["llm-usage-daily", "router-calls", "funded-depth", "model-probe", "model-versions",
+                  "spend-export", "declared-routes", "plan-usage", "edge-secrets"]
 #: systemd.time(7), with no line break and no specifier. systemd refuses to start a timer it cannot parse.
 Calendar = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9*][A-Za-z0-9*:/,.~ _+-]*$")]
 #: A directory that systemd can create for a unit.
@@ -74,6 +76,7 @@ class Deployment(StrictModel):
     deploy: Deploy
     systemd: Systemd
     llm_usage: UsageSettings | None = None
+    model_versions: VersionSettings | None = None
     router_calls: CallsSettings | None = None
     router_probes: RouterProbeSettings | None = None
     edge_secrets: EdgeSettings | None = None
@@ -84,6 +87,8 @@ class Deployment(StrictModel):
         jobs: set[str] = set()
         if self.llm_usage:
             jobs.add("llm-usage-daily")
+        if self.model_versions:
+            jobs.add("model-versions")
         if self.router_calls:
             jobs.add("router-calls")
         if probes:
@@ -160,6 +165,9 @@ def render(deployment: Deployment, directory: Path) -> None:
     units = _Units(deployment)
     if deployment.llm_usage:
         units.job("llm-usage-daily", "Daily LLM usage table", "krepis.llm_usage daily", limit_s=600)
+    if deployment.model_versions:
+        units.job("model-versions", "Daily check for newer model versions", "krepis.model_versions",
+                  "SuccessExitStatus=3", limit_s=300)
     if deployment.router_calls:
         units.job("router-calls", "Hourly copy of the router's calls", "krepis.router_calls", limit_s=600)
     if deployment.router_probes:
