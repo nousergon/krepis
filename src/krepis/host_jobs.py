@@ -20,12 +20,12 @@ from pydantic import Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from krepis import host_cli
+from krepis import model_check as gateway_check
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.edge_secrets import ROUTER_WAIT
 from krepis.edge_secrets import Config as EdgeSettings
 from krepis.host_units import CONFINED, METADATA_SERVICE, Account, Deploy, Units
 from krepis.llm_usage.settings import Settings as UsageSettings
-from krepis.model_check import Settings as ModelSettings
 from krepis.router_calls import Settings as CallsSettings
 from krepis.router_host.render import PROXY_UNIT
 from krepis.router_probes._common import cause, load_registry
@@ -76,7 +76,7 @@ class Deployment(StrictModel):
     systemd: Systemd
     llm_usage: UsageSettings | None = None
     router_calls: CallsSettings | None = None
-    model_check: ModelSettings | None = None
+    model_check: gateway_check.Settings | None = None
     router_probes: RouterProbeSettings | None = None
     edge_secrets: EdgeSettings | None = None
 
@@ -89,7 +89,7 @@ class Deployment(StrictModel):
         if self.router_calls:
             jobs.add("router-calls")
         if self.model_check:
-            jobs.add("model-check")
+            jobs.add(gateway_check.JOB_NAME)
         if probes:
             jobs |= {"funded-depth", "model-probe", "spend-export", "declared-routes"}
             if "plan-usage" in self.systemd.jobs:
@@ -167,7 +167,7 @@ def render(deployment: Deployment, directory: Path) -> None:
     if deployment.router_calls:
         units.job("router-calls", "Hourly copy of the router's calls", "krepis.router_calls", limit_s=600)
     if deployment.model_check:
-        units.job("model-check", "Hourly check of the gateway's models", "krepis.model_check", limit_s=1800)
+        units.job(gateway_check.JOB_NAME, "Hourly check of the gateway's models", gateway_check.__name__, limit_s=1800)
     if deployment.router_probes:
         _probes(units, deployment.router_probes)
     if deployment.edge_secrets:

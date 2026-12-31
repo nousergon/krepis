@@ -128,6 +128,14 @@ def test_a_broken_success_response_is_not_an_answer(check, body):
     wait.assert_called_once_with(60)
 
 
+def test_reasoning_alone_is_not_an_answer(check):
+    run, replies, _, wait = check
+    reasoning = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Thinking"}]}
+    replies["two"] = [(200, {"status": "completed", "output": [reasoning]})] * 2
+    assert "two HTTP 200" in run(fails=True)
+    wait.assert_called_once_with(60)
+
+
 @pytest.mark.parametrize("status", ["incomplete", "failed"])
 def test_partial_text_from_an_unfinished_response_is_not_an_answer(check, status):
     run, replies, _, wait = check

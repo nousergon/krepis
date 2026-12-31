@@ -8,7 +8,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 from time import sleep
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 import requests
 from pydantic import BaseModel, Field
@@ -24,6 +24,7 @@ from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, start_logging
 from krepis.strict_config import json_document
 
+JOB_NAME: Final = "model-check"
 logger = logging.getLogger("krepis.model_check")
 
 
@@ -75,6 +76,7 @@ class Chat(BaseModel):
 
 
 class Output(BaseModel):
+    type: str
     content: list[dict[str, object]] = Field(default_factory=list)
 
 
@@ -89,7 +91,8 @@ def answered(content: bytes, responses: bool) -> bool:
         document = json_document(content.decode())
         if responses:
             return any(isinstance(text := part.get("text"), str) and text.strip()
-                       for item in Response.model_validate(document).output for part in item.content)
+                       for item in Response.model_validate(document).output if item.type == "message"
+                       for part in item.content if part.get("type") == "output_text")
         return any(choice.message.content.strip() for choice in Chat.model_validate(document).choices)
     except ValueError:
         return False
@@ -119,7 +122,7 @@ def run(settings: Settings) -> tuple[str | None, str]:
         raise ValueError("empty caller key")
     with requests.Session() as session:
         session.trust_env = False
-        session.headers.update({"Authorization": f"Bearer {key}", "krepis-call-site": "model-check"})
+        session.headers.update({"Authorization": f"Bearer {key}", "krepis-call-site": JOB_NAME})
         targets = models(session, settings.address, key)
         results = {model.id: ask(session, settings.address, model) for model in targets}
         again = [model for model in targets if results[model.id].error]

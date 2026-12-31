@@ -15,6 +15,7 @@ from krepis.edge_secrets import ROUTER_WAIT
 from krepis.host_jobs import main
 
 UNITS = Path(__file__).with_name("fixtures") / "host_jobs_units"
+GATEWAY = "https://example.net:8443"
 Doc = dict[str, Any]
 JOBS = {
     "llm_usage": {"llm-usage-daily"},
@@ -57,7 +58,7 @@ def document() -> Doc:
                          "table": "x.call"},
         "router_probes": {
             "region": "us-east-1", "exec_context": "ec2", "registry_path": "/srv/example/current/config/models.yaml",
-            "router_url": "https://example.net:8443", "router_credential_secret": "PROBE",
+            "router_url": GATEWAY, "router_credential_secret": "PROBE",
             "metrics_dsn_parameter": "/example/dsn", "results_bucket": "example", "funded_depth_prefix": "depth",
             "spend_export_prefix": "spend", "router_calls_table": "x.call", "state_dir": "/var/lib/router-probes", "request_timeout_s": 60,
             "cli_lanes": {"cli-one": ["--json"]},
@@ -127,7 +128,7 @@ def test_a_changed_unit_is_seen_in_review(tmp_path: Path, plan_usage: bool) -> N
 def test_the_gateway_check_runs_hourly_without_the_old_probes(tmp_path: Path) -> None:
     doc = only("router_calls")
     del doc["router_calls"]
-    doc["model_check"] = {"region": "example-region-1", "address": "https://example.net", "key_parameter": "/example/check"}
+    doc["model_check"] = {"region": "example-region-1", "address": GATEWAY, "key_parameter": "/example/check"}
     doc["systemd"]["jobs"] = {"model-check": {"user": "probe", "on_calendar": "hourly", "memory": memory(30)}}
     units = render(tmp_path, doc)
     assert units.keys() == {"krepis-model-check.service", "krepis-model-check.timer"}
