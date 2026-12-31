@@ -93,20 +93,6 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
     staged = tmp_path / "release.new"
     config = staged / "config/agent.yaml"
     config.parent.mkdir(parents=True)
-    document["layout"] = {"agents_dir": "host", "manifest_defaults": {"slot": {"config": "host/{agent}/agens.json"}}}
-    document["deploy"]["source"]["config"] = "host/agent.yaml"
-    # Without the release files, an unreadable outbox setting would silently drop the watch.
-    with pytest.raises(ValueError, match="Agens settings"):
-        Deployment.model_validate(document)
-    (config.parent / "agens-defaults.json").write_text(json.dumps({"reports": {"max_words": 500}}))
-    for name, block in document["live"].items():
-        folder = config.parent / name
-        folder.mkdir()
-        (folder / "agent.yaml").write_text(f"name: {name}\n")
-        own = {"state_path": block["state"]}
-        if name == "second":
-            own["reports"] = None
-        (folder / "agens.json").write_text(json.dumps(own))
     config.write_text(yaml.safe_dump(document))
     output = staged / "systemd"
     assert main(["deploy", "--render", str(output), "--config", str(config)]) == 0
@@ -115,13 +101,10 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
         "assistant-deploy.timer",
         "agent-slot@assistant.timer", "agent-swap@assistant.timer", "agent-wiki-assistant.timer",
         "assistant-state-backup.timer", "assistant-inputs.timer", "assistant-health.timer",
-        "agent-lead-assistant-check.timer", "agent-wiki-assistant.path",
+        "agent-lead-assistant-check.timer",
         "agent-slot@second.timer", "agent-swap@second.timer", "agent-wiki-second.timer",
         "second-state-backup.timer", "second-inputs.timer", "second-health.timer",
     ])
-    watch = (output / "agent-wiki-assistant.path").read_text().splitlines()
-    assert f"PathExistsGlob=/var/lib/assistant/{slot.REPORTS_OUTBOX}/*.md" in watch
-    assert not (output / "agent-wiki-second.path").exists()
     host_release.Units(deploy.workers, deploy.enable).check(output)
     # Every later program of the release loads this rewritten copy; refusing it stops every deploy.
     assert Deployment.load(config).deploy.enable == tuple(deploy.enable)

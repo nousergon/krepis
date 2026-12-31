@@ -132,7 +132,8 @@ def test_a_run_records_its_plan_as_planned_and_sends_nothing_under_record(folder
     assert sorted(path.name for path in folder.iterdir()) == [f"done-{FIRE}.json", f"outcome-{FIRE}.json"]
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
         "fire": FIRE, "outcome": "planned", "item": 12, "track": "example/tools#7",
-        "actions": [{**action, "outcome": "planned"} for action in sent()]}
+        "actions": [{**action, "outcome": "planned"} for action in sent()],
+        "said": "Planned #12."}
 
 
 def test_a_long_comment_is_kept_in_the_run_s_file_and_never_splits_its_journal_line(folder, config):
@@ -162,7 +163,8 @@ def test_a_run_applies_its_plan_as_ordered_bot_requests_under_apply(folder, conf
     assert outcome["run_id"] == FIRE
     assert json.loads((folder / f"outcome-{FIRE}.json").read_text()) == {
         "fire": FIRE, "outcome": "applied", "item": 12, "track": "example/tools#7",
-        "actions": [{**action, "outcome": "applied"} for action in sent()]}
+        "actions": [{**action, "outcome": "applied"} for action in sent()],
+        "said": "Planned #12."}
 
 
 def _track_repos(config, repos):
@@ -198,6 +200,7 @@ def test_question_lost_between_run_and_page(folder, config, question):
     [row] = lead_run.ledger(folder, AGENT, time.time())
     assert (row["run"], row["runs"]) == (2, 4)
     assert row["model"] == outcome["model"] == written["served"]
+    assert row["said"] == written["stopped"][:lead_run.MAX_SAID]  # the agent tells how a track is from the lead's words
     assert row["needs_person"] == outcome["needs_person"] == [
         {"item": "example/tools#12", "question": question[:lead_run.MAX_QUESTION]}]
 
@@ -206,7 +209,7 @@ def test_old_outcome_breaks_the_record(folder):
     _file(folder, f"outcome-{FIRE}.json", {"fire": FIRE, "track": "example/tools#7", "outcome": "opened", "item": 12})
     [row] = lead_run.ledger(folder, AGENT, time.time())
     assert (row["item"], row["run"], row["runs"]) == ("example/tools#12", None, None)
-    assert (row["planned"], row["needs_person"], row["model"]) == ([], [], None)
+    assert (row["planned"], row["said"], row["needs_person"], row["model"]) == ([], None, [], None)
 
 
 @pytest.mark.parametrize("fields", [

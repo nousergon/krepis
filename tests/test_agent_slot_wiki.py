@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 from datetime import datetime, timezone
 
@@ -336,43 +335,10 @@ def test_an_unreadable_snapshot_fails_the_run_and_never_hides_an_earlier_failure
     assert (line["reason"], line["snapshot"]["outcome"]) == ("wiki_consolidate_failed", "wiki_snapshot_failed")
 
 
-def wiki_units(outbox=None):
-    return dict(render.wiki_units(53, agent=AGENT, python="/usr/bin/python3", config="--config /etc/x.yaml",
-                                  path="PATH=/usr/bin", failure_page="/usr/bin/page", registry="/etc/r",
-                                  limits=Memory(high="96M", max="128M"), outbox=outbox))
-
-
-def test_report_waits_for_the_hour(tmp_path):
-    watch = wiki_units(tmp_path)[f"agent-wiki-{AGENT}.path"].splitlines()
-    assert f"PathExistsGlob={tmp_path}/*.md" in watch
-    assert f"Unit=agent-wiki-{AGENT}.service" in watch
-    assert "WantedBy=paths.target" in watch
-
-
-def test_path_unit_without_an_outbox():
-    assert f"agent-wiki-{AGENT}.path" not in wiki_units()
-
-
-def test_unpublishable_report_restarts_forever(tmp_path):
-    watch = wiki_units(tmp_path)[f"agent-wiki-{AGENT}.path"].splitlines()
-    assert "TriggerLimitIntervalSec=10min" in watch
-    assert "TriggerLimitBurst=3" in watch
-
-
-@pytest.mark.skipif(not shutil.which("systemd-analyze"), reason="needs systemd")
-def test_systemd_accepts_the_report_watch_and_hourly_retry(tmp_path):
-    for name, body in wiki_units(tmp_path).items():
-        (tmp_path / name).write_text(body)
-    base = tmp_path / f"agent-wiki-{AGENT}"
-    done = subprocess.run(["systemd-analyze", "verify", base.with_suffix(".path"), base.with_suffix(".timer")],
-                          capture_output=True, text=True, check=False)
-    if done.stderr.strip() == "Failed to setup working directory: Permission denied":
-        pytest.skip("systemd-analyze needs a writable /tmp")
-    assert done.returncode == 0 and "agent-wiki-" not in done.stderr, done.stderr
-
-
 def test_the_night_s_unit_runs_on_its_timer_and_cleans_up_after_a_killed_run():
-    units = wiki_units()
+    units = dict(render.wiki_units(53, agent=AGENT, python="/usr/bin/python3", config="--config /etc/x.yaml",
+                                   path="PATH=/usr/bin", failure_page="/usr/bin/page", registry="/etc/r",
+                                   limits=Memory(high="96M", max="128M")))
     service, timer = units[f"agent-wiki-{AGENT}.service"], units[f"agent-wiki-{AGENT}.timer"]
     assert f"-m krepis.agent_slot.wiki --config /etc/x.yaml --agent {AGENT} --cleanup" in service
     assert f"/usr/bin/page wiki --config /etc/x.yaml --agent {AGENT}" in service
