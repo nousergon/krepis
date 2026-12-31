@@ -103,7 +103,8 @@ BindsTo={network.GUARD_UNIT}
 
 [Service]
 Type=oneshot
-ExecStart={slot} run --agent %i {config}
+# One agent after the other: two at once met the model provider's limit for a minute. --no-fork leaves this unit one process.
+ExecStart=/usr/bin/flock --no-fork {deployment.slot.state_root}/bench.lock {slot} run --agent %i {config}
 Environment={home}
 Environment=UNIT_FAILURE_ALERT_REGISTRY={unit.failure_registry}
 Environment={path}
