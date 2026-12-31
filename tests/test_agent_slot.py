@@ -186,15 +186,21 @@ def test_slot_verifies_once_grades_both_surfaces_and_republishes_cached_verdict(
     ("wrong-auth-mode", "unreadable"),
     ("symlink", "unreadable"),
     ("no-plan-model", None),
+    ("legacy-plan-first", "copied"),
+    ("legacy-plan-second", None),
+    ("missing-model", None),
 ])
 def test_slot_never_requires_or_exposes_live_sign_in(case, outcome, candidate, tmp_path, settings, monkeypatch, capsys):
     repo, _ = candidate
     live = tmp_path / "live" / "codex" / "auth.json"
     live.parent.mkdir(parents=True)
-    models = ["example-plan-backup"]
-    if case != "no-plan-model":
-        models.append("example-plan")
-    config = {"state_path": str(live.parent.parent / "state.db"), "router": {"models": models}}
+    router = {
+        "no-plan-model": {"model": "example-plan-backup"},
+        "legacy-plan-first": {"models": ["example-plan", "other"]},
+        "legacy-plan-second": {"models": ["other", "example-plan"]},
+        "missing-model": {},
+    }.get(case, {"model": "example-plan"})
+    config = {"state_path": str(live.parent.parent / "state.db"), "router": router}
     monkeypatch.setattr(context, "config_document", lambda body: config)
     now = datetime.now(timezone.utc)
     minutes = {"expired": -1, "expires-in-30-minutes": 30}.get(case, 60)

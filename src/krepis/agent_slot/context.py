@@ -149,6 +149,19 @@ def config_document(body: bytes) -> dict[str, object]:
     return _document(body, "agent config", json_format=True)
 
 
+def router_model(config: dict[str, object]) -> str:
+    """Releases before Agens v0.12.63 kept the agent's model first in router.models."""
+    router = mapping(config.get("router", {}), "router")
+    model = router.get("model")
+    if "model" not in router:
+        models = router.get("models")
+        if isinstance(models, list) and models:
+            model = cast(list[object], models)[0]
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("missing router model")
+    return model
+
+
 def _document(body: bytes, where: str, *, json_format: bool = False) -> dict[str, object]:
     try:
         return mapping((json_document if json_format else yaml_document)(body.decode()), where)
