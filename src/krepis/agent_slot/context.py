@@ -292,6 +292,15 @@ def live_jobs(doc: dict[str, object]) -> dict[str, LiveJob]:
     return jobs
 
 
+#: The committed live.questions file in the read-only role mount, hashed with the other release inputs.
+QUESTIONS = "questions.json"
+
+
+def live_questions(doc: dict[str, object]) -> str | None:
+    live = mapping(doc.get("live") or {}, "live")
+    return relative(text(live, "questions", "live")) if "questions" in live else None
+
+
 #: The staged name of the API track leads' brief (agent.yaml `live.lead_brief`).
 LEAD_BRIEF = "lead-brief.md"
 
@@ -369,6 +378,8 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
         own["role/pinned-policies.md"] = b"\n".join(show(repo, commit, path) for path in policies)
     for name, job in live_jobs(doc).items():
         own[f"role/jobs/{name}.md"] = show(repo, commit, job.prompt)
+    if questions := live_questions(doc):
+        own[f"role/{QUESTIONS}"] = show(repo, commit, questions)
     brief = lead_brief(doc)
     if brief:
         own[f"role/{LEAD_BRIEF}"] = show(repo, commit, brief)
