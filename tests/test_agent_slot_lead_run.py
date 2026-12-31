@@ -240,7 +240,7 @@ def test_each_action_and_blocker_reaches_its_listed_repository(folder, config):
     fields = {"parent": "example/tools#7", "milestone": "First release"}
     edit = {**fields, "state": "closed", "reason": "not_planned"}
     actions = [
-        {"kind": "create_issue", "repo": "example/app", "title": "Ship", "body": "Ready", **fields},
+        {"kind": "create_issue", "repo": "example/app", "title": "Ship", "body": "Ready", "milestone": "First release"},
         {**plan()[1], **edit},
         {**plan()[2], "by_repo": "example/app"},
         {**plan()[2], "repo": "example/app", "by_repo": "example/app"},
@@ -255,6 +255,8 @@ def test_each_action_and_blocker_reaches_its_listed_repository(folder, config):
     ]
     outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
     assert outcome["actions"] == [{**action, "outcome": "applied"} for action in asked]
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert row["item"] == "example/app#12"  # the last planned issue with the number that the lead names
 
 
 @pytest.mark.parametrize(("repos", "action", "code"), [

@@ -2,7 +2,7 @@
 
 ``deploy --render`` takes one configuration file. It holds ``deploy`` (whose owner is
 ``host_deploy``), ``systemd`` (users and schedules) and the sections of the packages it
-schedules: ``llm_usage``, ``router_calls``, ``router_probes`` or ``edge_secrets``. The jobs read the same file
+schedules: ``llm_usage``, ``router_calls``, ``model_check``, ``model_versions``, ``router_probes`` or ``edge_secrets``. The jobs read the same file
 from the active release. Each job is one oneshot unit ``krepis-<job>`` with a timer; the
 product's own deploy unit comes with them.
 
@@ -20,11 +20,13 @@ from pydantic import Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
 from krepis import host_cli
+from krepis import model_check as gateway_check
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.edge_secrets import ROUTER_WAIT
 from krepis.edge_secrets import Config as EdgeSettings
 from krepis.host_units import CONFINED, METADATA_SERVICE, Account, Deploy, Units
 from krepis.llm_usage.settings import Settings as UsageSettings
+from krepis.model_versions import Settings as VersionSettings
 from krepis.router_calls import Settings as CallsSettings
 from krepis.router_host.render import PROXY_UNIT
 from krepis.router_probes._common import cause, load_registry
@@ -34,7 +36,8 @@ from krepis.safe_errors import start_logging
 from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
-JobName = Literal["llm-usage-daily", "router-calls", "funded-depth", "model-probe", "spend-export", "declared-routes", "plan-usage", "edge-secrets"]
+JobName = Literal["llm-usage-daily", "router-calls", "model-check", "funded-depth", "model-probe", "model-versions",
+                  "spend-export", "declared-routes", "plan-usage", "edge-secrets"]
 #: systemd.time(7), with no line break and no specifier. systemd refuses to start a timer it cannot parse.
 Calendar = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9*][A-Za-z0-9*:/,.~ _+-]*$")]
 #: A directory that systemd can create for a unit.
@@ -74,23 +77,33 @@ class Deployment(StrictModel):
     deploy: Deploy
     systemd: Systemd
     llm_usage: UsageSettings | None = None
+    model_versions: VersionSettings | None = None
     router_calls: CallsSettings | None = None
+    model_check: gateway_check.Settings | None = None
     router_probes: RouterProbeSettings | None = None
     edge_secrets: EdgeSettings | None = None
 
     @model_validator(mode="after")
     def _every_job_has_its_unit(self) -> Deployment:
         probes = self.router_probes
+        lanes: set[str] = set()
         jobs: set[str] = set()
         if self.llm_usage:
             jobs.add("llm-usage-daily")
+        if self.model_versions:
+            jobs.add("model-versions")
         if self.router_calls:
             jobs.add("router-calls")
+        if self.model_check:
+            jobs.add(gateway_check.JOB_NAME)
         if probes:
-            jobs |= {"funded-depth", "model-probe", "spend-export", "declared-routes"}
-            if "plan-usage" in self.systemd.jobs:
-                jobs.add("plan-usage")
+            jobs.add("spend-export")
             _ = state_directory(probes.state_dir)
+            if not self.model_check:
+                lanes.update(probes.lanes)
+                jobs |= {"funded-depth", "model-probe", "declared-routes"}
+                if "plan-usage" in self.systemd.jobs:
+                    jobs.add("plan-usage")
         if self.edge_secrets:
             jobs.add("edge-secrets")
             # Exactly this command: with an option such as --no-block it succeeds before the unit has run.
@@ -98,7 +111,7 @@ class Deployment(StrictModel):
                 raise PydanticCustomError("edge_not_started_at_deploy", "deploy.health.commands must start the edge unit")
         if not jobs or self.systemd.jobs.keys() != jobs:
             raise PydanticCustomError("jobs_differ_from_sections", "systemd.jobs must name exactly the configured jobs")
-        if self.systemd.lanes.keys() != set(probes.lanes if probes else ()):
+        if self.systemd.lanes.keys() != lanes:
             raise PydanticCustomError("lanes_differ_from_probes", "systemd.lanes must name exactly the probes' lanes")
         return self
 
@@ -123,12 +136,17 @@ class _Units(Units):
 
 def _probes(units: _Units, probes: RouterProbeSettings) -> None:
     host, found = "krepis.router_probes.model_probe_host", "SuccessExitStatus=3"  # 3: delivered, with something to tell
-    state, job = state_directory(probes.state_dir), units.systemd.jobs["model-probe"]
+    state = state_directory(probes.state_dir)
 
     def owns(folder: str) -> tuple[str, ...]:
         # A later step reads what this one writes, under another user.
         return found, f"StateDirectory={state}/{folder}", "StateDirectoryMode=0755"
 
+    units.job("spend-export", "Router spend export", "krepis.router_probes.spend_export", *owns("spend"), limit_s=600)
+    if gateway_check.JOB_NAME in units.systemd.jobs:
+        return
+
+    job = units.systemd.jobs["model-probe"]
     prepare = "krepis-model-probe-prepare"
     units.service(prepare, "Router model probe: open a cycle", f"{host} prepare", *owns("requests"),
                   user=job.user, memory=job.memory, limit_s=300, after=(PROXY_UNIT,))
@@ -148,7 +166,6 @@ def _probes(units: _Units, probes: RouterProbeSettings) -> None:
               *owns("requests"), limit_s=1800, after=(PROXY_UNIT, *steps), wants=tuple(steps))
     units.job("funded-depth", "Router funded depth: which models can serve", "krepis.router_probes.funded_depth",
               found, limit_s=1800, after=(PROXY_UNIT,))
-    units.job("spend-export", "Router spend export", "krepis.router_probes.spend_export", *owns("spend"), limit_s=600)
     units.job("declared-routes", "Router declared routes: capabilities and fallbacks", "krepis.router_probes.declared_routes",
               found, limit_s=3600, after=(PROXY_UNIT,))
     if "plan-usage" in units.systemd.jobs:
@@ -160,8 +177,13 @@ def render(deployment: Deployment, directory: Path) -> None:
     units = _Units(deployment)
     if deployment.llm_usage:
         units.job("llm-usage-daily", "Daily LLM usage table", "krepis.llm_usage daily", limit_s=600)
+    if deployment.model_versions:
+        units.job("model-versions", "Daily check for newer model versions", "krepis.model_versions",
+                  "SuccessExitStatus=3", limit_s=300)
     if deployment.router_calls:
         units.job("router-calls", "Hourly copy of the router's calls", "krepis.router_calls", limit_s=600)
+    if deployment.model_check:
+        units.job(gateway_check.JOB_NAME, "Hourly check of the gateway's models", gateway_check.__name__, limit_s=1800)
     if deployment.router_probes:
         _probes(units, deployment.router_probes)
     if deployment.edge_secrets:
@@ -179,8 +201,8 @@ def main(argv: list[str] | None = None) -> int:
     registry = cast("Path | None", getattr(args, "registry", None))
     if deployment and registry:
         probes = deployment.router_probes
-        if probes is None:
-            parser.refuse("--registry checks the router_probes section, which this config does not have")
+        if probes is None or deployment.model_check:
+            parser.refuse("--registry was given but this config has no lanes to compare")
         try:
             difference = lane_difference(probes, load_registry(probes.model_copy(update={"registry_path": registry})))
         except Exception as error:  # noqa: BLE001 - a traceback would print the registry's own text

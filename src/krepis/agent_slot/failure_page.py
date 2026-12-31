@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document, yaml_document
 
-from . import backup_state, job, lead, slot, wiki
+from . import backup_state, job, lead, questions, slot, wiki
 from .publish_agens_health import BuildEnvelope, publish_failure
 from .settings import LeadSettings, LiveSettings, Settings, StrictModel
 
@@ -51,6 +51,8 @@ class Registration(BaseModel):
 def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str, unit: str,
              job_name: str | None = None, *, op: str = "check") -> tuple[str, int, str]:
     """The check id, cadence and label the unit's own run publishes under."""
+    if unit == "questions":
+        return questions.check_id(agent), questions.CADENCE_MINUTES, questions.label(agent)
     if unit == "slot":
         return slot.check_id(agent), settings.slot_cadence, slot.label(agent)
     if unit == "job":
@@ -150,7 +152,7 @@ def default_page(message: str, check_id: str) -> None:
 
 
 def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, env: Mapping[str, str],
-              s3: slot.ObjectStore, page: Page, now: datetime, is_job: bool = False) -> dict[str, object]:
+              s3: slot.ObjectStore, page: Page | None, now: datetime, is_job: bool = False) -> dict[str, object]:
     """Handle one stopping run; the structured log line it returns is printed by `main`."""
     result = env.get("SERVICE_RESULT", "unknown")
     event: dict[str, object] = {"event": "unit_failure_page", "check_id": check_id, "result": result,
@@ -173,6 +175,8 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
             event["envelope"] = "published"
     except Exception as error:  # noqa: BLE001 - a failed envelope must not stop the page
         event["envelope"] = f"error:{type(error).__name__}"
+    if page is None:
+        return {**event, "outcome": "page_disabled"}
     try:
         message = page_text(env.get("UNIT_FAILURE_ALERT_REGISTRY"), check_id)
     except (OSError, ValueError, ValidationError, yaml.YAMLError) as error:
@@ -188,7 +192,7 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, page: Page = default_page) -> int:
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job", "lead", "inputs", "wiki"))
+    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job", "questions", "lead", "inputs", "wiki"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--job")
@@ -197,8 +201,8 @@ def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, p
     settings, agents = Settings.load(args.config)
     check_id, cadence, label = identity(settings, agents, args.agent, args.unit, args.job, op=args.op)
     line = stop_post(settings=settings, check_id=check_id, cadence=cadence, label=label, env=os.environ,
-                     s3=s3 or slot.s3_client(settings.region), page=page, now=datetime.now(timezone.utc),
-                     is_job=args.unit == "job")
+                     s3=s3 or slot.s3_client(settings.region), page=None if args.unit == "questions" else page,
+                     now=datetime.now(timezone.utc), is_job=args.unit == "job")
     print(json.dumps(line, sort_keys=True))
     return 0
 

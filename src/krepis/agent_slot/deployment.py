@@ -13,16 +13,16 @@ from pydantic import (
     Field,
     PositiveInt,
     ValidationInfo,
-    field_validator,
     model_validator,
 )
 
 from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
-from .context import (COMMIT, Defaults, Layout, config_document, mapping, pin_units, read_manifest, relative,
+from .context import (COMMIT, Defaults, Layout, config_document, live_questions, mapping, pin_units, read_manifest, relative,
                       shared_defaults, text, with_defaults)
 from .lead import check_timer as lead_timer
+from .questions import timer as questions_timer
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
 from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, deployment_document
@@ -30,7 +30,7 @@ from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPat
 UNIT_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 #: A unit the render derives for one live agent: `enable` names only host-wide units.
 PER_AGENT_UNIT = re.compile(
-    r"^(?:agent-(?:slot|swap)@[^@.]+|agent-job-.+@[^@.]+|agent-wiki-.+|agent-lead-.+-check|"
+    r"^(?:agent-(?:slot|swap)@[^@.]+|agent-job-.+@[^@.]+|agent-(?:wiki|questions)-.+|agent-lead-.+-check|"
     r".+-(?:health|state-backup|inputs))\.(?:timer|service|path|socket)$")
 
 
@@ -80,24 +80,31 @@ class Deployment(StrictModel):
             raise ValueError(f"no live agent path may overlap the lead credential root {LEAD_ROOT}")
         return self
 
-    @field_validator("deploy")
-    @classmethod
-    def enable_agent_timers(cls, deploy: Deploy, info: ValidationInfo) -> Deploy:
+    @model_validator(mode="after")
+    def enable_agent_timers(self, info: ValidationInfo) -> Deployment:
         """`enable` as written names only host-wide units, and each live agent's timers are added from `live`. The
         release's own copy (`write_staged_enable`) names exactly that full list, so it loads again unchanged."""
         derived: list[str] = []
-        for name, agent in sorted(cast(dict[str, LiveSettings], info.data.get("live", {})).items()):
+        deploy = self.deploy
+        config = info.context if isinstance(info.context, Path) else None
+        defaults = release_defaults(config, self) if config else None
+        for name, agent in sorted(self.live.items()):
             derived += [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
             derived += [timer for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),
                                                       (agent.state_backup, f"{name}-state-backup.timer"),
                                                       (agent.inputs, f"{name}-inputs.timer"),
                                                       (agent.leads, lead_timer(name))) if settings is not None]
+            # Older layouts keep the agents outside the host product, without release manifests.
+            if config and defaults is not None:
+                path = agent_path(config, self, self.layout.manifest(name))
+                if live_questions(read_manifest(path.read_bytes(), name, self.layout, defaults)):
+                    derived.append(questions_timer(name))
         named = [unit for unit in deploy.enable if PER_AGENT_UNIT.fullmatch(unit)]
         if named and sorted(named) != sorted(derived):
             raise ValueError(f"{', '.join(named)} in deploy.enable is refused: per-agent timers are derived from live; "
                              "enable names only host-wide units")
         host_wide = [unit for unit in deploy.enable if unit not in derived]
-        return deploy.model_copy(update={"enable": (*host_wide, *derived)})
+        return self.model_copy(update={"deploy": deploy.model_copy(update={"enable": (*host_wide, *derived)})})
 
     def write_staged_enable(self, path: Path) -> None:
         document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")
@@ -109,7 +116,7 @@ class Deployment(StrictModel):
 
     @classmethod
     def load(cls, path: Path) -> Deployment:
-        return cls.model_validate(deployment_document(path))
+        return cls.model_validate(deployment_document(path), context=path.resolve())
 
 
 def _normal(path: str) -> PurePosixPath:

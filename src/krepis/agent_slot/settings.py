@@ -11,8 +11,8 @@ from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, PositiveInt,
 from krepis.strict_config import yaml_document
 
 from .agent_folder import INPUT_NAME, JOB_ENDINGS
-from .context import (AGENT, DEFAULT_AGAIN, Layout, lead_brief, live_jobs, mapping, policies_paths, report_rules,
-                      wiki_files, with_defaults)
+from .context import (AGENT, DEFAULT_AGAIN, Layout, lead_brief, live_jobs, live_questions, mapping, policies_paths,
+                      report_rules, wiki_files, with_defaults)
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
 SERVICE_NAME = r"^[A-Za-z0-9@._-]+\.service$"
@@ -473,11 +473,17 @@ class AgentLiveReports(StrictModel):
 
 
 class AgentLive(StrictModel):
+    questions: str | None = None
     lead_brief: str | None = None
     jobs: dict[str, AgentLiveJob] = Field(default_factory=dict)
     reports: AgentLiveReports | None = None
     wiki: AgentLiveWiki | None = None
     secrets: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("questions", mode="before")
+    @classmethod
+    def _questions(cls, value: object) -> object:
+        return live_questions({"live": {"questions": value}})
 
     @field_validator("lead_brief", mode="before")
     @classmethod
