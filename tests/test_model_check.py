@@ -18,7 +18,7 @@ ADDRESS = "https://gateway.example"
 CHAT = {"id": "one", "mode": "chat"}
 RESPONSES = {"id": "two", "mode": "responses"}
 PLANS = [{"id": "three", "mode": "claude-plan"}, {"id": "four", "mode": "chatgpt-plan"}]
-OK = {"choices": [{"message": {"role": "assistant", "content": "OK"}}]}
+OK = {"choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]}
 OUTPUT = {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}]}
 
 
@@ -88,8 +88,9 @@ def test_each_api_gets_one_short_request_and_neither_plan_is_called(check):
     run()
     wait.assert_not_called()
     (chat, first), (responses, second) = calls
-    assert chat == "/v1/chat/completions" and first["model"] == "one" and first["messages"] and first["max_tokens"] == 1
-    assert responses == "/v1/responses" and second["model"] == "two" and second["input"] and second["max_output_tokens"] == 16
+    assert chat == "/v1/chat/completions" and first["model"] == "one" and first["messages"]
+    assert responses == "/v1/responses" and second["model"] == "two" and second["input"]
+    assert "max_tokens" not in first and "max_output_tokens" not in second
 
 
 @pytest.mark.parametrize("status, message", [(402, KEY), (429, "insufficient_quota"), (403, "insufficient balance")])
@@ -136,11 +137,34 @@ def test_reasoning_alone_is_not_an_answer(check):
     wait.assert_called_once_with(60)
 
 
-@pytest.mark.parametrize("status", ["incomplete", "failed"])
+@pytest.mark.parametrize("status", ["incomplete", "failed", None])
 def test_partial_text_from_an_unfinished_response_is_not_an_answer(check, status):
     run, replies, _, wait = check
-    replies["two"] = [(200, OUTPUT | {"status": status})] * 2
+    body = {key: value for key, value in OUTPUT.items() if key != "status"} if status is None else OUTPUT | {"status": status}
+    replies["two"] = [(200, body)] * 2
     assert "two HTTP 200" in run(fails=True)
+    wait.assert_called_once_with(60)
+
+
+def test_a_reasoning_model_that_also_answers_is_not_a_false_alarm(check):
+    run, replies, _, wait = check
+    reasoning = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Thinking"}]}
+    replies["two"] = [(200, OUTPUT | {"output": [reasoning, *OUTPUT["output"]]})]
+    summary = run()
+    assert "without credit" not in summary
+    wait.assert_not_called()
+
+
+@pytest.mark.parametrize("body", [
+    {"choices": [{"message": {"role": "assistant", "content": "OK"}}]},
+    {"choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "length"}]},
+    {"choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "content_filter"}]},
+    {"choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "error"}]},
+])
+def test_truncated_or_failed_chat_answer_is_not_an_answer(check, body):
+    run, replies, _, wait = check
+    replies["one"] = [(200, body)] * 2
+    assert "one HTTP 200" in run(fails=True)
     wait.assert_called_once_with(60)
 
 

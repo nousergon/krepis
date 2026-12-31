@@ -68,6 +68,7 @@ class Message(BaseModel):
 
 class Choice(BaseModel):
     message: Message
+    finish_reason: Literal["stop"]
 
 
 class Chat(BaseModel):
@@ -82,7 +83,7 @@ class Output(BaseModel):
 
 class Response(BaseModel):
     error: None = None
-    status: Literal["completed"] = "completed"
+    status: Literal["completed"]
     output: list[Output]
 
 
@@ -102,8 +103,7 @@ def ask(session: requests.Session, address: str, model: Model) -> Result:
     responses = model.mode == "responses"
     path = "responses" if responses else "chat/completions"
     prompt = "Reply OK"
-    body = {"input": prompt, "max_output_tokens": 16} if responses else {
-        "messages": [{"role": "user", "content": prompt}], "max_tokens": 1}
+    body = {"input": prompt} if responses else {"messages": [{"role": "user", "content": prompt}]}
     try:
         answer = session.post(f"{address}/v1/{path}", json={"model": model.id, **body}, timeout=30, allow_redirects=False)
     except requests.RequestException as exc:
