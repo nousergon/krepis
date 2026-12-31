@@ -97,7 +97,7 @@ class Deployment(StrictModel):
                 if publish_reports(own):
                     _ = AgensReports.model_validate(own["reports"])
                     derived.append(f"{wiki_unit(name)}.path")
-                elif "reports" in own:
+                elif own.get("reports") is not None:
                     raise ValueError("invalid agent reports settings")
             derived += [f"agent-slot@{name}.timer", f"agent-swap@{name}.timer", f"{name}-health.timer"]
             derived += [timer for settings, timer in ((agent.wiki, f"{wiki_unit(name)}.timer"),

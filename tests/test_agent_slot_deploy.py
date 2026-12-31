@@ -98,13 +98,14 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
     # Without the release files, an unreadable outbox setting would silently drop the watch.
     with pytest.raises(ValueError, match="Agens settings"):
         Deployment.model_validate(document)
+    (config.parent / "agens-defaults.json").write_text(json.dumps({"reports": {"max_words": 500}}))
     for name, block in document["live"].items():
         folder = config.parent / name
         folder.mkdir()
         (folder / "agent.yaml").write_text(f"name: {name}\n")
         own = {"state_path": block["state"]}
-        if name == "assistant":
-            own["reports"] = {"max_words": 500}
+        if name == "second":
+            own["reports"] = None
         (folder / "agens.json").write_text(json.dumps(own))
     config.write_text(yaml.safe_dump(document))
     output = staged / "systemd"
