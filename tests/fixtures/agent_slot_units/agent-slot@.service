@@ -7,7 +7,8 @@ BindsTo=agent-netguard.service
 
 [Service]
 Type=oneshot
-ExecStart=/srv/example/current/venv/bin/python -I -m krepis.agent_slot.slot run --agent %i --config /srv/example/current/config/agent.yaml
+# One agent after the other: two at once met the model provider's limit for a minute. --no-fork leaves this unit one process.
+ExecStart=/usr/bin/flock --no-fork /var/lib/example-slot/bench.lock /srv/example/current/venv/bin/python -I -m krepis.agent_slot.slot run --agent %i --config /srv/example/current/config/agent.yaml
 Environment=HOME=/srv/example/home
 Environment=UNIT_FAILURE_ALERT_REGISTRY=/srv/example/registry
 Environment=PATH=/usr/bin:/bin
