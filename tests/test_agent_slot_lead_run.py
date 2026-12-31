@@ -184,6 +184,7 @@ def test_lead_page_shows_no_work(folder, config):
     assert outcome["actions"][0]["number"] == 25
     [row] = lead_run.ledger(folder, AGENT, time.time())
     assert row["planned"] == ["example/app#25", "example/tools#12"]
+    assert row["refused"] == []
     assert row["needs_person"] == []
 
 
@@ -193,6 +194,7 @@ def test_question_lost_between_run_and_page(folder, config, question):
     _, command = setup_run(folder, written)
     _file(folder, f"claimed-{FIRE}.json", {"fire": FIRE, "track": written["track"], "run": 2, "runs": 4})
     [working] = lead_run.ledger(folder, AGENT, time.time())
+    assert working["refused"] == []
     assert working["planned"] == [] and working["needs_person"] == [] and working["model"] is None
     line = finish(folder, config, command, [])
     assert "needs_person" not in line and "model" not in line
@@ -247,6 +249,9 @@ def test_old_question_survives_without_guessing_the_run_item(folder, actions, ex
     {"needs_person": [{"question": "Missing item"}]},
     {"actions": {}},
     {"actions": [sent()[0], {"action": "issue-edit", "repo": "tools"}]},
+    {"actions": [{"action": "issue-create", "repo": {}, "outcome": "refused"}]},
+    {"actions": [{"action": "issue-create", "repo": "tools", "number": 12, "outcome": "refused"}]},
+    {"actions": [{**sent()[0], "action": [], "outcome": "refused"}]},
 ])
 def test_malformed_outcome_details_do_not_reach_the_leads_record(folder, fields):
     _file(folder, f"outcome-{FIRE}.json", {"fire": FIRE, "track": "example/tools#7", "outcome": "planned", **fields})
@@ -552,6 +557,47 @@ def test_a_timeout_on_retry_does_not_reuse_the_first_refusal():
     assert records[0] == {**sent()[0], "outcome": "unanswered", "tries": 2}
     assert failure.code == "bot_issue_comment_unanswered" and failure.detail == {"error": "TimeoutError"}
     assert reply == {}
+
+
+def test_a_refused_issue_stays_visible_when_the_next_write_applies(folder, config):
+    create = {"kind": "create_issue", "title": "Ship" * 65, "body": "Ready"}
+    _, command = setup_run(folder, result(actions=[create, plan()[0]]))
+    found = ["private text on line 2", "x" * 101, *["rule"] * 9]
+    replies = iter([{"outcome": "refused", "reason": "denied", "found": found}, {"outcome": "ok"}])
+    line = finish(folder, config, command, [], ask=lambda request: next(replies), apply="apply")
+    assert (line["refused"], line["applied"]) == (1, 1)
+    outcome = json.loads((folder / f"outcome-{FIRE}.json").read_text())
+    expected = [found[0], "x" * 100, *["rule"] * 8]
+    assert outcome["actions"][0]["bot_found"] == expected
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert row["refused"] == [{"action": "issue-create", "repo": "tools", "number": None,
+                               "title": create["title"][:256], "reason": "denied", "found": expected}]
+
+
+def test_old_refusals_without_findings_still_reach_the_lead(folder):
+    action = {**sent()[0], "outcome": "refused", "bot_reason": "denied"}
+    _file(folder, f"outcome-{FIRE}.json", {"fire": FIRE, "track": "example/tools#7", "outcome": "failed",
+                                           "actions": [action]})
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert row["refused"] == [{"action": "issue-comment", "repo": "tools", "number": 12,
+                               "title": None, "reason": "denied", "found": []}]
+
+
+def test_ledger_limits_refusals_after_skipping_applied_writes(folder):
+    actions = [{**sent()[0], "outcome": "applied"}]
+    actions.extend({**sent()[0], "number": n, "outcome": "refused"} for n in range(1, 22))
+    _file(folder, f"outcome-{FIRE}.json", {"fire": FIRE, "track": "example/tools#7", "outcome": "applied",
+                                           "actions": actions})
+    [row] = lead_run.ledger(folder, AGENT, time.time())
+    assert [entry["number"] for entry in row["refused"]] == list(range(1, 21))
+
+
+@pytest.mark.parametrize("found", ["rule", ["rule", 2]])
+def test_bad_findings_do_not_stop_the_rest_of_the_plan(found):
+    replies = iter([{"outcome": "refused", "reason": "denied", "found": found}, {"outcome": "ok"}])
+    records, _, _ = lead_run._apply(sent()[:2], lambda request: next(replies), "apply")
+    assert records == [{**sent()[0], "outcome": "refused", "bot_reason": "denied"},
+                       {**sent()[1], "outcome": "applied"}]
 
 
 def test_a_refusal_keeps_the_requested_reason_and_reports_only_the_bot_s_reason(folder, config):
