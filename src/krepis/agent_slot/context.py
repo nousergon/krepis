@@ -297,7 +297,7 @@ QUESTIONS = "questions.json"
 
 
 def live_questions(doc: dict[str, object]) -> str | None:
-    live = mapping(doc.get("live", {}), "live")
+    live = mapping(doc.get("live") or {}, "live")
     return relative(text(live, "questions", "live")) if "questions" in live else None
 
 

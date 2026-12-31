@@ -81,14 +81,18 @@ def history(s3: slot.ObjectStore, settings: Settings, key: str) -> list[Record]:
         return History.model_validate(json_document(body.read().decode())).rows
 
 
-def version(root: Path, pointer: dict[str, object]) -> tuple[Version, bytes]:
+def version(root: Path, pointer: dict[str, object]) -> tuple[Version, bytes] | None:
     release = swap.release_dir(root, context.text(pointer, "current", "pointer"))
     role = release / "role"
+    try:
+        questions = (role / context.QUESTIONS).read_bytes()
+    except FileNotFoundError:
+        # The timer can be enabled before the first release with questions is promoted.
+        return None
     config = context.config_document((release / "config.json").read_bytes())
     models = context.mapping(config.get("router"), "router").get("models")
     if not isinstance(models, list) or not models:
         raise ValueError("missing router models")
-    questions = (role / context.QUESTIONS).read_bytes()
     brief = hashlib.sha256((role / "CONTEXT.md").read_bytes()).hexdigest()
     policy = role / "pinned-policies.md"
     policies = hashlib.sha256(policy.read_bytes()).hexdigest() if policy.is_file() else None
@@ -184,9 +188,12 @@ def evaluate(*, settings: Settings, deployment: LiveSettings, agent: str, comman
         except BlockingIOError:
             return "busy"
     pointer = swap.read_pointer(root)
-    if pointer["pending"]:
+    if pointer["pending"] or pointer.get("current") is None:
         return "busy"
-    current, data = version(root, pointer)
+    staged = version(root, pointer)
+    if staged is None:
+        return "busy"
+    current, data = staged
     expected = prompts(data)
     identity = check_id(agent)
     key = settings.check_path(f"{identity}/rows.json")
@@ -240,7 +247,10 @@ def run(*, settings: Settings, deployment: LiveSettings, agent: str, command: Ru
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime) -> tuple[int, dict[str, object]]:
     event = {"event": "agent_questions", "agent": agent}
     try:
-        with (Path(deployment.root) / "questions.lock").open("a") as lock:
+        root = Path(deployment.root)
+        if not root.exists():
+            return 0, {**event, "outcome": "busy"}
+        with (root / "questions.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

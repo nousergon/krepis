@@ -40,6 +40,7 @@ def host(settings, deployment):
     store = Store()
 
     class Host:
+        objects = store.objects
         calls = []
         output = json.dumps([ANSWER])
         code = 0
@@ -77,6 +78,34 @@ def host(settings, deployment):
     host = Host()
     host.install()
     return host
+
+
+def test_questions_wait_for_the_first_live_release_with_staged_questions(host, deployment):
+    root = Path(deployment.root)
+
+    def assert_deferred():
+        status, event = host.run()
+        assert status == 0 and event["outcome"] == "busy"
+        assert not host.calls and not host.objects
+        assert not (root / "questions-attempts.json").exists()
+
+    root.rename(root.with_suffix(".saved"))
+    assert_deferred()
+    root.mkdir()
+    assert_deferred()
+    host.install()
+    pointer = swap.read_pointer(root)
+    (swap.release_dir(root, pointer["current"]) / "role" / context.QUESTIONS).unlink()
+    assert_deferred()
+    host.install("c")
+    assert host.run()[1]["outcome"] == "evaluated"
+
+
+def test_staged_questions_with_missing_config_fail_instead_of_deferring(host, deployment):
+    root = Path(deployment.root)
+    (swap.release_dir(root, swap.read_pointer(root)["current"]) / "config.json").unlink()
+    assert host.run()[0] == 1
+    assert not host.calls
 
 
 def test_unchanged_agent_refreshes_the_check_without_a_second_model_call(host, deployment):
@@ -163,14 +192,16 @@ def test_dispatch_or_swap_defers_questions_without_spending_an_attempt(host, dep
     assert host.run()[0] == 0
 
 
-def test_release_enables_hourly_questions_and_pins_the_committed_copy(candidate, settings, deployment, tmp_path):
+@pytest.mark.parametrize("enabled", [True, False], ids=["committed-questions", "null-live"])
+def test_release_stages_and_enables_questions_only_when_configured(candidate, settings, deployment, tmp_path, enabled):
     from krepis.agent_slot.__main__ import main
     from krepis.agent_slot.deployment import Deployment
 
     repo, _ = candidate
     folder = repo / "images" / AGENT
     manifest = folder / "agent.yaml"
-    manifest.write_text(manifest.read_text() + "live: {questions: images/assistant/questions.json}\n")
+    live = "{questions: images/assistant/questions.json}" if enabled else "null"
+    manifest.write_text(manifest.read_text() + f"live: {live}\n")
     source = folder / "questions.json"
     source.write_text(json.dumps([PROMPT]))
     sample.git(repo, "add", ".")
@@ -178,7 +209,11 @@ def test_release_enables_hourly_questions_and_pins_the_committed_copy(candidate,
     source.write_text("changed")
     context.stage(repo, sample.git(repo, "rev-parse", "HEAD"), AGENT, tmp_path / "stage", settings.layout,
                   role=sample.ROLE, digest=sample.DIGEST)
-    assert json.loads((tmp_path / "stage/role" / context.QUESTIONS).read_text()) == [PROMPT]
+    staged = tmp_path / "stage/role" / context.QUESTIONS
+    if enabled:
+        assert json.loads(staged.read_text()) == [PROMPT]
+    else:
+        assert not staged.exists()
 
     release = tmp_path / "release.new"
     config = release / "config/config.yaml"
@@ -191,7 +226,10 @@ def test_release_enables_hourly_questions_and_pins_the_committed_copy(candidate,
     config.write_text(yaml.safe_dump(document))
     units = release / "systemd"
     assert main(["deploy", "--config", str(config), "--render", str(units)]) == 0
-    assert f"{BASE}.timer" in Deployment.load(config).deploy.enable
+    assert (f"{BASE}.timer" in Deployment.load(config).deploy.enable) is enabled
+    if not enabled:
+        assert not list(units.glob(f"{BASE}.*"))
+        return
     assert "OnCalendar=hourly" in (units / f"{BASE}.timer").read_text()
     service = (units / f"{BASE}.service").read_text()
     assert "-m krepis.agent_slot.questions" in service and "failure_page questions" in service
