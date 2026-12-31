@@ -56,12 +56,13 @@ class ImageRefused(Exception):
 
 @dataclass(frozen=True)
 class Release:
-    """One read of the deployed configuration release: its id, the image pin and the role brief."""
+    """One read of the deployed configuration release: its id, image pin, role brief and allowed services."""
 
     id: str
     pin: ImagePin
     role: bytes
     directory: Path | None = None
+    units: tuple[str, ...] = ()
 
 
 def read_release(config: Path, agent: str) -> Release:
@@ -70,9 +71,11 @@ def read_release(config: Path, agent: str) -> Release:
     or invalid release is `config_release_unreadable` with the exception type only."""
     try:
         path = config.resolve(strict=True)
-        pin = Runtime.read(path).image
-        return Release(id=path.parent.parent.name, pin=pin, role=(path.parent / agent / ROLE_BRIEF).read_bytes(),
-                       directory=path.parent)
+        runtime = Runtime.read(path)
+        live = runtime.live.get(agent)
+        units = live.approved_units if live else ()
+        return Release(id=path.parent.parent.name, pin=runtime.image, role=(path.parent / agent / ROLE_BRIEF).read_bytes(),
+                       directory=path.parent, units=units)
     except (OSError, ValueError, yaml.YAMLError) as error:
         raise ImageRefused(RELEASE_UNREADABLE, type(error).__name__) from None
 

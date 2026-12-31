@@ -15,6 +15,8 @@ from .context import (AGENT, DEFAULT_AGAIN, Layout, lead_brief, live_jobs, mappi
                       wiki_files, with_defaults)
 
 TimerMinutes = Annotated[int, Field(strict=True, ge=1, le=59)]
+SERVICE_NAME = r"^[A-Za-z0-9@._-]+\.service$"
+ServiceName = Annotated[str, StringConstraints(pattern=SERVICE_NAME)]
 UnitPath = Annotated[str, StringConstraints(pattern=r"^/[a-zA-Z0-9_./-]+$")]
 #: A PostgreSQL server on this host that knows the system user (peer authentication), reached through its socket: Prisma
 #: and libpq both take this form. A password can't be written in it, so it is a setting and not a secret.
@@ -109,6 +111,8 @@ class LeadSettings(StrictModel):
     #: Credential file name in the container -> SSM parameter, as `live.secrets`. Each run writes them to its own
     #: ramfs under `secret_files.LEAD_ROOT` and removes them after. Leads that run only on API models need none.
     secrets: dict[str, str] = Field(default_factory=dict[str, str])
+    #: Host services the operator permits Agens to start after approval.
+    units: list[ServiceName] = Field(default_factory=list[str])
     #: How often `lead check` runs, in whole minutes.
     check_minutes: TimerMinutes = 5
     #: The operator's issue bot, which applies an API lead's plan of issue changes (`krepis.agent_slot.lead_run`).
@@ -339,6 +343,11 @@ class LiveSettings(StrictModel):
     leads: LeadSettings | None = None
     inputs: InputSettings | None = None
     wiki: WikiSettings | None = None
+
+    @property
+    def approved_units(self) -> tuple[str, ...]:
+        """The operator's service list for checking and staging this agent's release."""
+        return tuple(self.leads.units) if self.leads else ()
 
 
 def deployment_document(path: Path) -> dict[str, object]:

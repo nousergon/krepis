@@ -18,7 +18,7 @@ import pytest
 from botocore.exceptions import ClientError
 from nousergon_lib.agent_pr import GITHUB
 
-from krepis.agent_slot import agent_folder, failure_page, job, lead, lead_run, network, swap
+from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap
 from krepis.agent_slot.settings import AgensLeadTrack, LeadBot, LeadSettings, S3Prefix
 
 AGENT = "gen"
@@ -501,7 +501,7 @@ def test_a_refusal_keeps_the_requested_reason_and_reports_only_the_bot_s_reason(
                                    "outcome": "refused"}]
 
 
-def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config, lead_rows):
+def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config):
     asked = []
 
     def answer(request):
@@ -523,9 +523,6 @@ def test_all_bot_refusals_fail_the_run_and_stop_its_ledger_row(folder, config, l
     assert row["planned"] == ["example/tools#12"] and row["model"] == written["served"]
     assert row["needs_person"] == [{"item": "example/tools#12", "question": "Retry?"}]
     assert (row["step"], row["reason"], row["item"]) == ("stopped", "bot_issue_comment_refused", "example/tools#12")
-    check, _ = lead_rows
-    assert [(entry["kind"], entry["what"]) for entry in check(outcome=None, now=datetime.now(timezone.utc))] == [
-        ("failed", "bot_issue_comment_refused"), ("asks", "Retry?")]
 
 
 def test_a_run_unit_outlasts_its_setup_run_and_every_bot_call():
@@ -746,9 +743,13 @@ def _run_unit(folder, ask, *, apply="apply", command=None, put_trace=None):
     return status, line
 
 
-def test_write_sent_once(folder, monkeypatch):
-    name = f"write-{PROPOSAL}.json"
-    _file(folder, name, _write_plan())
+SERVICE = "job@daily.service"
+
+
+@pytest.mark.parametrize("kind", ["write", "unit"])
+def test_one_approval_is_dispatched_once(folder, monkeypatch, kind):
+    name = f"{kind}-{PROPOSAL}.json"
+    _file(folder, name, _write_plan() if kind == "write" else {"proposal": PROPOSAL, "unit": SERVICE})
     calls = []
     ready = Barrier(2)
     listdir = os.listdir
@@ -761,16 +762,117 @@ def test_write_sent_once(folder, monkeypatch):
 
     def command(argv, *, timeout):
         calls.append(argv)
-        return done(argv)
+        return done(argv, "ActiveState=inactive\nResult=success\n" if argv[1] == "show" else "")
 
     monkeypatch.setattr(lead_run.os, "listdir", same_snapshot)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        dispatches = [pool.submit(lead_run._dispatch, folder, AGENT, command) for _ in range(2)]
+        dispatches = [pool.submit(lead_run.dispatch, folder, AGENT, command, swap_root=folder.parent / "swap",
+                                  units=[SERVICE]) for _ in range(2)]
         assert sorted(run.result() for run in dispatches) == [([], []), ([PROPOSAL], [])]
     assert (folder / f"claimed-{PROPOSAL}.json").exists()
-    assert not (folder / f"outcome-{PROPOSAL}.json").exists()  # the unit died before settling it
-    assert lead_run._dispatch(folder, AGENT, command) == ([], [])
-    assert calls == [["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-{PROPOSAL}.service"]]
+    assert lead_run._dispatch(folder, AGENT, command, [SERVICE]) == ([], [])
+    outcome = folder / f"outcome-{PROPOSAL}.json"
+    if kind == "write":
+        assert not outcome.exists()  # the unit died before settling it
+        assert calls == [["systemctl", "start", "--no-block", f"agent-lead-{AGENT}@run-{PROPOSAL}.service"]]
+    else:
+        assert json.loads(outcome.read_text()) == {"proposal": PROPOSAL, "outcome": "done", "state": "finished"}
+        assert calls == [["systemctl", "start", "--no-block", "--", SERVICE],
+                         ["systemctl", "show", "--property=ActiveState,Result,Job", "--", SERVICE]]
+
+
+@pytest.mark.parametrize("target", ["other.service", "--force", "a.service b.service"])
+def test_an_unlisted_unit_never_reaches_systemctl(folder, target, capsys):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": target})
+    started, failed = lead_run._dispatch(folder, AGENT, lambda *a, **kw: pytest.fail("started"), [SERVICE])
+    assert not started and failed == [f"unit_not_allowed: {PROPOSAL}"]
+    assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
+        "proposal": PROPOSAL, "outcome": "failed", "reason": "unit_not_allowed"}
+    assert target not in capsys.readouterr().out
+
+
+def test_a_mismatched_unit_approval_starts_nothing(folder):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": FIRE, "unit": SERVICE})
+    assert lead_run._dispatch(folder, AGENT, lambda *a, **kw: pytest.fail("started"), [SERVICE]) == (
+        [], [f"unit_unread: {PROPOSAL}"])
+
+
+def test_a_lost_unit_outcome_fails_the_check_without_restarting_the_job(folder, monkeypatch):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": SERVICE})
+
+    def out_of_space(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(agent_folder, "write", out_of_space)
+    started, failed = lead_run._dispatch(folder, AGENT, lambda argv, **kw: done(
+        argv, "ActiveState=active\nResult=success"), [SERVICE])
+    assert started == [PROPOSAL] and failed == [f"lead_outcome_write_failed: {PROPOSAL}"]
+    assert lead_run._dispatch(folder, AGENT, lambda *a, **kw: pytest.fail("started again"), [SERVICE]) == ([], [])
+
+
+@pytest.mark.parametrize("shown, reason", [
+    ("ActiveState=inactive\nResult=exit-code", "unit_failed"),
+    ("ActiveState=failed\nResult=signal", "unit_failed"),
+    ("ActiveState=inactive", "unit_unread"),
+    ("ActiveState=inactive\nResult=success\nJob=invalid", "unit_unread"),
+    ("ActiveState=inactive\nResult=exit-code\nResult=success", "unit_unread"),
+    (None, "unit_unread"),
+])
+def test_a_failed_or_unreadable_job_is_never_reported_started(folder, shown, reason, capsys):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": SERVICE})
+
+    def command(argv, *, timeout):
+        if argv[1] == "start":
+            return done(argv)
+        if shown is None:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return done(argv, shown)
+
+    assert lead_run._dispatch(folder, AGENT, command, [SERVICE]) == ([], [f"{reason}: {PROPOSAL}"])
+    outcome = json.loads((folder / f"outcome-{PROPOSAL}.json").read_text())
+    assert outcome == {"proposal": PROPOSAL, "outcome": "failed", "reason": reason}
+    assert json.loads(capsys.readouterr().out) == {
+        "event": "agent_unit_start", "agent": AGENT, "unit": SERVICE, **outcome}
+
+
+@pytest.mark.parametrize("step, reason", [("start", "unit_failed"), ("show", "unit_unread")])
+def test_a_failed_systemctl_command_never_reports_success(folder, step, reason, capsys):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": SERVICE})
+
+    def command(argv, *, timeout):
+        if argv[1] == step:
+            return subprocess.CompletedProcess(argv, 1, "", "private")
+        assert argv[1] == "start"
+        return done(argv)
+
+    assert lead_run._dispatch(folder, AGENT, command, [SERVICE]) == ([], [f"{reason}: {PROPOSAL}"])
+    assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
+        "proposal": PROPOSAL, "outcome": "failed", "reason": reason}
+    assert "private" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("previous, old_result, state, result", [
+    ("inactive", "success", "activating", "success"),
+    ("failed", "exit-code", "active", "success"),
+    ("deactivating", "success", "reloading", "success"),
+    ("inactive", "exit-code", "active", "exit-code"),
+])
+def test_a_queued_start_does_not_report_the_previous_result(folder, monkeypatch, previous, old_result, state, result):
+    _file(folder, f"unit-{PROPOSAL}.json", {"proposal": PROPOSAL, "unit": SERVICE})
+    sleeps = []
+    monkeypatch.setattr(lead_run, "time", SimpleNamespace(monotonic=lambda: sum(sleeps), sleep=sleeps.append))
+
+    def command(argv, *, timeout):
+        if argv[1] == "start":
+            return done(argv)
+        if not sleeps:
+            return done(argv, f"ActiveState={previous}\nResult={old_result}\nJob=123")
+        return done(argv, f"ActiveState={state}\nResult={result}")
+
+    assert lead_run._dispatch(folder, AGENT, command, [SERVICE]) == ([PROPOSAL], [])
+    assert sum(sleeps) == (20 if state == "activating" else 1)
+    assert json.loads((folder / f"outcome-{PROPOSAL}.json").read_text()) == {
+        "proposal": PROPOSAL, "outcome": "done", "state": "running"}
 
 
 @pytest.mark.parametrize("action", [
@@ -986,100 +1088,3 @@ def test_a_busy_server_does_not_refuse_a_run_whose_isolation_probes_take_longer_
     assert bounds == [lead_run.EXEC_TIMEOUT_S] * 2 and lead_run.EXEC_TIMEOUT_S > network.EXEC_TIMEOUT_S
     assert lead_run.SETUP_S >= 60 + network.NFT_TIMEOUT_S + network.IP_TIMEOUT_S + network.INSPECT_TIMEOUT_S \
         + 2 * lead_run.EXEC_TIMEOUT_S
-
-
-@pytest.fixture
-def lead_rows(folder):
-    objects = {}
-
-    def put_object(**fields):
-        objects[fields["Key"]] = json.loads(fields["Body"])
-
-    def check(*, fire=FIRE, outcome="planned", run=1, runs=2, needs=None, hour=8, now=None, **track):
-        name = "example/tools#7"
-        end = datetime(2026, 12, 30, tzinfo=timezone.utc)
-        if outcome:
-            _file(folder, f"done-{fire}.json", {"fire": fire, "track": name, "run": run, "runs": runs})
-            _file(folder, f"outcome-{fire}.json", {
-                "fire": fire, "track": name, "outcome": outcome, "item": 12, "needs_person": needs or [],
-                "reason": "lead_timeout" if outcome == "failed" else None}, mtime=end.timestamp())
-        entry = {"track": name, "live": False, "open_items": 1, "newest_item_at": None,
-                 "series": {"last_fire": fire}, **track}
-        tracks = lead.track_rows(json.dumps({"event": "lead_tracks", "tracks": [entry]}))
-        assert tracks is not None
-        lead.published_runs(SimpleNamespace(put_object=put_object), SimpleNamespace(bucket="test", check_path=str),
-                            AGENT, 5, folder, now or end.replace(hour=hour), tracks)
-        return objects["gen-leads/rows.json"]["rows"]
-
-    return check, objects
-
-
-def test_a_second_failure_is_new_to_the_job_but_a_repeated_check_is_not(lead_rows):
-    check, _ = lead_rows
-    [first] = check(outcome="failed")
-    assert first == {"kind": "failed", "item": f"example/tools#7 {FIRE}", "what": "lead_timeout",
-                     "since": "2026-12-30T00:00:00Z"}
-    assert check(outcome=None) == [first]
-    [second] = check(outcome="failed", fire="a" * 16)
-    assert job.Rows.key(first) != job.Rows.key(second)
-    assert check(fire="b" * 16) == []
-
-
-def test_a_running_or_waiting_series_does_not_repeat_an_old_failure(lead_rows):
-    check, _ = lead_rows
-    assert check(outcome="failed", live=True) == []
-    assert check(outcome=None, series={"last_fire": FIRE, "state": "waiting"}) == []
-    assert check(outcome=None, series={}) == []
-    assert check(outcome=None, series={"last_fire": "f" * 16}) == []
-
-
-def test_only_an_exhausted_or_expired_series_with_open_work_needs_a_lead(lead_rows):
-    check, _ = lead_rows
-    assert check(run=2, open_items=0) == []
-    [last] = check(run=2)
-    assert last == {"kind": "ended", "item": f"example/tools#7 {FIRE}", "since": "2026-12-30T00:00:00Z"}
-    expires = "2026-12-30T07:00:00Z"
-    assert check(series={"last_fire": FIRE, "expires_at": expires}) == [{**last, "since": expires}]
-
-
-def test_a_question_and_only_items_still_stuck_after_eight_hours_reach_the_job(lead_rows):
-    check, _ = lead_rows
-    item = "example/tools#12"
-    stuck = [{"item": item, "updated_at": "2026-12-29T22:00:00Z"},
-             {"item": "example/tools#13", "updated_at": "2026-12-30T01:00:00Z"},
-             {"item": "example/tools#14"}]
-    assert check(hour=7, series={"last_fire": FIRE, "stuck": stuck}) == []
-    rows = check(needs=[{"item": item, "question": "Retry?"}], series={"last_fire": FIRE, "stuck": stuck})
-    common = {"item": f"example/tools#7 {item} {FIRE}", "since": "2026-12-30T00:00:00Z"}
-    assert rows == [{**common, "kind": "asks", "what": "Retry?"}, {**common, "kind": "stuck"}]
-
-
-def test_no_series_needs_a_full_day_of_evidence(lead_rows):
-    check, _ = lead_rows
-    assert check(series=None) == []
-    assert check(series=None, no_series_since="2026-12-29T08:00:01Z") == []
-    since = "2026-12-29T08:00:00Z"
-    assert check(series=None, no_series_since=since, open_items=0) == []
-    assert check(series=None, no_series_since=since) == [{"kind": "none", "item": "example/tools#7", "since": since}]
-
-
-@pytest.mark.parametrize("bad", ["not json", "{}", '{"outcome":"failed","reason":"private text"}'])
-def test_an_unreadable_run_never_clears_the_last_job_rows(lead_rows, folder, bad):
-    check, objects = lead_rows
-    previous = check(outcome="failed")
-    (folder / f"outcome-{FIRE}.json").write_text(bad)
-    with pytest.raises(lead_run.Refused, match="lead_ledger_unreadable"):
-        check(outcome=None)
-    assert objects["gen-leads/rows.json"]["rows"] == previous
-
-
-@pytest.mark.parametrize("details", [
-    {"waiting": "false"}, {"runs": True}, {"expires_at": "not a date"},
-    {"stuck": [{"item": "example/tools#12", "updated_at": "2026-12-29T22:00:00Z"}] * 2},
-])
-def test_malformed_series_cannot_clear_or_duplicate_job_rows(lead_rows, details):
-    check, objects = lead_rows
-    previous = check(outcome="failed")
-    with pytest.raises(lead_run.Refused, match="lead_tracks_unread"):
-        check(series={"last_fire": FIRE, **details})
-    assert objects["gen-leads/rows.json"]["rows"] == previous

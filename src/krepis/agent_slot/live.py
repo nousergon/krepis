@@ -245,7 +245,8 @@ class BoxRuntime:
             if old.exists():
                 shutil.rmtree(old)
         inputs = context.stage(self.repo, str(record["ops_sha"]), self.agent, staged, self.settings.layout,
-                               role=release.role, digest=str(record["image_digest"]), defaults=defaults)
+                               role=release.role, digest=str(record["image_digest"]), defaults=defaults,
+                               units=release.units)
         if inputs["agent_inputs_sha256"] != record["inputs_sha256"]:
             raise swap.Refused("slot inputs differ from the candidate source")
         config = context.config_document((staged / "config.json").read_bytes())

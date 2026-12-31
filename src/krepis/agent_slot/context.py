@@ -380,11 +380,26 @@ def contexts(repo: Path, commit: str, agent: str, layout: Layout, *, role: bytes
     return own
 
 
+def pin_units(config: dict[str, object], units: tuple[str, ...]) -> dict[str, object]:
+    """Pin the host's list before hashing so changing only the list also changes the release."""
+    value = config.get("approvals")
+    if value is None and not units:
+        return config
+    approvals = {} if value is None else mapping(value, "approvals")
+    if "units" in approvals:
+        raise ValueError("approvals.units comes only from live leads.units")
+    return {**config, "approvals": {**approvals, "units": list(units)}}
+
+
 def stage(repo: Path, commit: str, agent: str, out: Path, layout: Layout, *, role: bytes,
-          digest: str, defaults: Defaults | None = None) -> dict[str, str]:
+          digest: str, defaults: Defaults | None = None, units: tuple[str, ...] = ()) -> dict[str, str]:
     """Write the inputs under `out` (files 0644, directories 0755, readable by the container's
     mapped user) and return their hash with the image digest: the release id."""
     own = contexts(repo, commit, agent, layout, role=role, defaults=defaults)
+    config = config_document(own["config.json"])
+    pinned = pin_units(config, units)
+    if pinned is not config:
+        own["config.json"] = json.dumps(pinned, sort_keys=True).encode()
     out.mkdir(parents=True, exist_ok=True)
     for relative_name, body in own.items():
         target = out / relative_name
