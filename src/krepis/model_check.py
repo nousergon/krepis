@@ -1,0 +1,157 @@
+"""Hourly synthetic request per model, as in Prometheus' blackbox exporter.
+
+The gateway supplies the targets at run time, and a refusal can mean an empty account.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from time import sleep
+from typing import Final, Literal, cast
+
+import requests
+from pydantic import BaseModel, Field
+
+from krepis import check_record, host_cli
+from krepis.agent_slot.secret_files import ssm_secret
+from krepis.agent_slot.settings import StrictModel
+from krepis.llm_usage.settings import Name
+from krepis.provider_answer import out_of_credit
+from krepis.router_host.settings import PLANS
+from krepis.router_probes.settings import Origin, Parameter
+from krepis.safe_arguments import ArgumentParser
+from krepis.safe_errors import failure, start_logging
+from krepis.strict_config import json_document
+
+JOB_NAME: Final = "model-check"
+logger = logging.getLogger("krepis.model_check")
+
+
+class Settings(StrictModel):
+    region: Name
+    address: Origin
+    key_parameter: Parameter
+
+
+class Model(BaseModel):
+    id: str = Field(pattern=r"^\S+$")
+    mode: str = Field(pattern=r"^\S+$")
+
+
+class Offer(BaseModel):
+    error: None = None
+    data: list[Model]
+
+
+def models(session: requests.Session, address: str, key: str) -> list[Model]:
+    answer = session.get(f"{address}/v1/models", timeout=30, allow_redirects=False)
+    if answer.status_code != 200:
+        answer.raise_for_status()
+        raise ValueError("unexpected model list status")
+    rows = Offer.model_validate(json_document(answer.content.decode())).data
+    targets = [row for row in rows if row.mode not in PLANS]
+    if not targets or len({row.id for row in rows}) != len(rows) or any(key in row.id for row in rows):
+        raise ValueError("no callable models or invalid model ids")
+    return targets
+
+
+@dataclass(frozen=True)
+class Result:
+    error: str | None = None
+    empty: bool = False
+
+
+class Message(BaseModel):
+    content: Name
+
+
+class Choice(BaseModel):
+    message: Message
+    finish_reason: Literal["stop"]
+
+
+class Chat(BaseModel):
+    error: None = None
+    choices: list[Choice] = Field(min_length=1)
+
+
+class Output(BaseModel):
+    type: str
+    content: list[dict[str, object]] = Field(default_factory=list)
+
+
+class Response(BaseModel):
+    error: None = None
+    status: Literal["completed"]
+    output: list[Output]
+
+
+def answered(content: bytes, responses: bool) -> bool:
+    try:
+        document = json_document(content.decode())
+        if responses:
+            return any(isinstance(text := part.get("text"), str) and text.strip()
+                       for item in Response.model_validate(document).output if item.type == "message"
+                       for part in item.content if part.get("type") == "output_text")
+        return any(choice.message.content.strip() for choice in Chat.model_validate(document).choices)
+    except ValueError:
+        return False
+
+
+def ask(session: requests.Session, address: str, model: Model) -> Result:
+    responses = model.mode == "responses"
+    path = "responses" if responses else "chat/completions"
+    prompt = "Reply OK"
+    body = {"input": prompt} if responses else {"messages": [{"role": "user", "content": prompt}]}
+    try:
+        answer = session.post(f"{address}/v1/{path}", json={"model": model.id, **body}, timeout=30, allow_redirects=False)
+    except requests.RequestException as exc:
+        return Result(failure(exc))
+    status = answer.status_code
+    if status == 200:
+        return Result() if answered(answer.content, responses) else Result("HTTP 200 without an answer")
+    if out_of_credit(status, answer.text):
+        return Result(empty=True)
+    return Result(f"HTTP {status}" + (" provider refuses our key" if status in (401, 403) else ""))
+
+
+def run(settings: Settings) -> tuple[str | None, str]:
+    key = ssm_secret(settings.key_parameter, region=settings.region).strip()
+    if not key:
+        raise ValueError("empty caller key")
+    with requests.Session() as session:
+        session.trust_env = False
+        session.headers.update({"Authorization": f"Bearer {key}", "krepis-call-site": JOB_NAME})
+        targets = models(session, settings.address, key)
+        results = {model.id: ask(session, settings.address, model) for model in targets}
+        again = [model for model in targets if results[model.id].error]
+        if again:
+            sleep(60)
+            for model in again:
+                results[model.id] = ask(session, settings.address, model)
+    errors = [f"{name} {result.error}" for name, result in results.items() if result.error]
+    empty = [name for name, result in results.items() if result.empty]
+    summary = f"checked {len(results)} models"
+    if empty:
+        summary += f"; without credit: {', '.join(empty)}"
+    return "; ".join(errors) or None, "; ".join([*errors, summary])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = ArgumentParser(description=__doc__)
+    _ = parser.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        settings = Settings.model_validate(host_cli.section(cast(Path, args.config), "model_check"))
+        error, summary = run(settings)
+    except Exception as exc:  # noqa: BLE001 - report a failed check without the input or provider's text
+        error = summary = f"model check failed: {failure(exc)}"
+    published = check_record.report("model_check", "Hourly model check", error, summary, 60)
+    logger.info("%s (published: %s)", summary, published)
+    return 0 if error is None and published else 2
+
+
+if __name__ == "__main__":
+    start_logging("krepis.model_check")
+    raise SystemExit(main())
