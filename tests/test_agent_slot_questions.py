@@ -23,6 +23,8 @@ BASE = f"agent-questions-{AGENT}"
 CONTAINER_ID = "a" * 64
 PROMPT = {"id": "today", "question": "What changed?"}
 ANSWER = {**PROMPT, "reply": "Private reply", "seconds": 1.5, "steps": 2, "error": None}
+START = '{"level":30,"event":"eval_start","msg":"PRIVATE"}'
+END = '{"level":30,"event":"eval_done"}'
 
 
 class Store(sample.ObjectStore):
@@ -120,6 +122,20 @@ def test_unchanged_agent_refreshes_the_check_without_a_second_model_call(host, d
     assert host.read("rows")["rows"][0]["questions"] == [ANSWER]
 
 
+@pytest.mark.parametrize("format_name", ["array", "document", "jsonl"])
+def test_agens_logs_on_stdout_do_not_discard_eval_replies(host, format_name):
+    other = {"id": "other", "question": "More?"}
+    host.install(prompts=[PROMPT, other])
+    answers = [ANSWER, {**ANSWER, **other}]
+    if format_name == "jsonl":
+        output = '\n{"level":40,"event":"eval_retry"}\n'.join(map(json.dumps, answers))
+    else:
+        output = json.dumps(answers if format_name == "array" else {"results": answers}, indent=2)
+    host.output = f"{START}\n{output}\n{END}\n"
+    assert host.run()[1]["outcome"] == "evaluated"
+    assert host.read("rows")["rows"][0]["questions"] == answers
+
+
 def test_swap_keeps_old_answers_but_judges_the_new_digest_separately(host):
     assert host.run()[0] == 0
     old = host.read("rows")["rows"][0]
@@ -173,6 +189,10 @@ def test_timed_out_or_failed_eval_preserves_answers_and_stops_after_three_tries(
     ([PROMPT], "[]"), ([PROMPT], "PRIVATE"), ([PROMPT], json.dumps([ANSWER, ANSWER])),
     ([PROMPT], json.dumps({k: v for k, v in ANSWER.items() if k != "reply"})),
     ([PROMPT, {"id": "other", "question": "More?"}], json.dumps([ANSWER])),
+    ([PROMPT], f"{START}\n{END}"),
+    ([PROMPT], f"{START}\n{json.dumps(ANSWER)}\n{json.dumps(ANSWER)}\n{END}"),
+    ([PROMPT, {"id": "other", "question": "More?"}], f"{START}\n{json.dumps(ANSWER)}\n{END}"),
+    ([PROMPT], f"{START}\n{json.dumps(ANSWER)}\nPRIVATE\n{END}"),
 ])
 def test_broken_partial_or_replyless_output_cannot_replace_the_last_record(host, prompts, output):
     assert host.run()[0] == 0

@@ -135,11 +135,20 @@ def prompts(data: bytes) -> dict[str, str]:
     return expected
 
 
+def agens_log(line: str) -> bool:
+    """Agens writes one structured log per line alongside the possibly multiline results."""
+    row = job.agens_line(line)
+    if row is None or "id" in row or "results" in row:
+        return False
+    return type(row.get("level")) is int or isinstance(row.get("event"), str)
+
+
 def answers(expected: dict[str, str], stdout: str, model: str) -> list[Answer]:
     from .slot import ROUTER_UNAVAILABLE
 
     result: list[Answer] = []
-    for row in entries(stdout, "results"):
+    data = "\n".join(line for line in stdout.split("\n") if not agens_log(line))
+    for row in entries(data, "results"):
         name = context.text(row, "id", "result")
         question = expected.pop(name)
         if row.get("question", question) != question or row.get("model", model) != model:
