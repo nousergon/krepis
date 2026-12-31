@@ -86,6 +86,7 @@ class Deployment(StrictModel):
     @model_validator(mode="after")
     def _every_job_has_its_unit(self) -> Deployment:
         probes = self.router_probes
+        lanes: set[str] = set()
         jobs: set[str] = set()
         if self.llm_usage:
             jobs.add("llm-usage-daily")
@@ -96,10 +97,13 @@ class Deployment(StrictModel):
         if self.model_check:
             jobs.add(gateway_check.JOB_NAME)
         if probes:
-            jobs |= {"funded-depth", "model-probe", "spend-export", "declared-routes"}
-            if "plan-usage" in self.systemd.jobs:
-                jobs.add("plan-usage")
+            jobs.add("spend-export")
             _ = state_directory(probes.state_dir)
+            if not self.model_check:
+                lanes.update(probes.lanes)
+                jobs |= {"funded-depth", "model-probe", "declared-routes"}
+                if "plan-usage" in self.systemd.jobs:
+                    jobs.add("plan-usage")
         if self.edge_secrets:
             jobs.add("edge-secrets")
             # Exactly this command: with an option such as --no-block it succeeds before the unit has run.
@@ -107,7 +111,7 @@ class Deployment(StrictModel):
                 raise PydanticCustomError("edge_not_started_at_deploy", "deploy.health.commands must start the edge unit")
         if not jobs or self.systemd.jobs.keys() != jobs:
             raise PydanticCustomError("jobs_differ_from_sections", "systemd.jobs must name exactly the configured jobs")
-        if self.systemd.lanes.keys() != set(probes.lanes if probes else ()):
+        if self.systemd.lanes.keys() != lanes:
             raise PydanticCustomError("lanes_differ_from_probes", "systemd.lanes must name exactly the probes' lanes")
         return self
 
@@ -132,12 +136,17 @@ class _Units(Units):
 
 def _probes(units: _Units, probes: RouterProbeSettings) -> None:
     host, found = "krepis.router_probes.model_probe_host", "SuccessExitStatus=3"  # 3: delivered, with something to tell
-    state, job = state_directory(probes.state_dir), units.systemd.jobs["model-probe"]
+    state = state_directory(probes.state_dir)
 
     def owns(folder: str) -> tuple[str, ...]:
         # A later step reads what this one writes, under another user.
         return found, f"StateDirectory={state}/{folder}", "StateDirectoryMode=0755"
 
+    units.job("spend-export", "Router spend export", "krepis.router_probes.spend_export", *owns("spend"), limit_s=600)
+    if gateway_check.JOB_NAME in units.systemd.jobs:
+        return
+
+    job = units.systemd.jobs["model-probe"]
     prepare = "krepis-model-probe-prepare"
     units.service(prepare, "Router model probe: open a cycle", f"{host} prepare", *owns("requests"),
                   user=job.user, memory=job.memory, limit_s=300, after=(PROXY_UNIT,))
@@ -157,7 +166,6 @@ def _probes(units: _Units, probes: RouterProbeSettings) -> None:
               *owns("requests"), limit_s=1800, after=(PROXY_UNIT, *steps), wants=tuple(steps))
     units.job("funded-depth", "Router funded depth: which models can serve", "krepis.router_probes.funded_depth",
               found, limit_s=1800, after=(PROXY_UNIT,))
-    units.job("spend-export", "Router spend export", "krepis.router_probes.spend_export", *owns("spend"), limit_s=600)
     units.job("declared-routes", "Router declared routes: capabilities and fallbacks", "krepis.router_probes.declared_routes",
               found, limit_s=3600, after=(PROXY_UNIT,))
     if "plan-usage" in units.systemd.jobs:
@@ -193,8 +201,8 @@ def main(argv: list[str] | None = None) -> int:
     registry = cast("Path | None", getattr(args, "registry", None))
     if deployment and registry:
         probes = deployment.router_probes
-        if probes is None:
-            parser.refuse("--registry checks the router_probes section, which this config does not have")
+        if probes is None or deployment.model_check:
+            parser.refuse("--registry was given but this config has no lanes to compare")
         try:
             difference = lane_difference(probes, load_registry(probes.model_copy(update={"registry_path": registry})))
         except Exception as error:  # noqa: BLE001 - a traceback would print the registry's own text
