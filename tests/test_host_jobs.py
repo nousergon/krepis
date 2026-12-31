@@ -110,6 +110,17 @@ def render(tmp_path: Path, doc: Doc) -> dict[str, str]:
     return {path.name: path.read_text() for path in units.iterdir()}
 
 
+def test_model_versions_can_run_daily_without_router_probes(tmp_path: Path) -> None:
+    doc = only("router_calls")
+    del doc["router_calls"]
+    doc["model_versions"] = {"gateway": "/etc/example.yaml"}
+    doc["systemd"]["jobs"] = {"model-versions": {"user": "probe", "on_calendar": "daily", "memory": memory(30)}}
+    units = render(tmp_path, doc)
+    assert "OnCalendar=daily" in units["krepis-model-versions.timer"]
+    service = units["krepis-model-versions.service"]
+    assert "-m krepis.model_versions --config" in service and "SuccessExitStatus=3" in service
+
+
 @pytest.mark.parametrize("plan_usage", [True, False], ids=["with-plan-usage", "without-plan-usage"])
 def test_a_changed_unit_is_seen_in_review(tmp_path: Path, plan_usage: bool) -> None:
     """A wrong user, limit, order or missing timer that nobody looked at."""
