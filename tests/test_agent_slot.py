@@ -1734,6 +1734,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     import os
     from datetime import datetime, timezone
 
+    from botocore.exceptions import ClientError
+
     from krepis.agent_slot import failure_page, lead, render, secret_files
     from krepis.agent_slot.deployment import Deployment
     from krepis.agent_slot.settings import LeadSettings
@@ -1756,9 +1758,17 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
                         {"Destination": deployment.config_target, "Source": "/srv/config.json"},
                         {"Destination": secret_files.MOUNT, "Source": "/srv/live-credentials"}])
     published = []
+    job_rows = []
+    refuse_rows = False
 
     class Store:
         def put_object(self, **kwargs):
+            if kwargs["Key"] == settings.check_path(f"{lead.ledger_id(AGENT)}/rows.json"):
+                if refuse_rows:
+                    raise ClientError({"Error": {"Code": "AccessDenied", "Message": "private storage error"}},
+                                      "PutObject")
+                job_rows.append(json.loads(kwargs["Body"]))
+                return
             published.append(json.loads(kwargs["Body"]))
 
     def mount(directory):
@@ -1865,6 +1875,37 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert len(records) == 2
     rows = cast("list[dict[str, object]]", records[0]["rows"])
     assert [(row["fire"], row["step"], row["item"]) for row in rows] == [("0123456789abcdef", "working", None)]
+    assert not job_rows  # Older Agens has no needs field.
+
+    # A lead that stops at night reaches the job on this check, with Agens's own times and reasons.
+    failed = {"kind": "failed", "item": "acme/widgets#7", "what": "private detail", "since": None}
+    ended = {"kind": "ended", "item": "acme/widgets#7", "what": None, "since": "2026-12-01T01:00:00Z"}
+    ask = {"kind": "ask", "item": "acme/widgets#8", "what": None, "since": None}
+    first, second, last = tracks["tracks"]
+    first["needs"], second["needs"], last["needs"] = [failed, ended], [ask], []
+    assert run(command_for(0, json.dumps(tracks))[2], op="check")[0] == 0
+    assert job_rows == [{"generated_utc": "2026-12-24T00:00:00Z", "rows": [failed, ended, ask]}]
+
+    # A failed check or one unreadable track must never replace the last complete list.
+    status, line = run(command_for(3, json.dumps(tracks))[2], op="check")
+    assert status == 1 and "private detail" not in json.dumps(line)
+    for bad in (None, [dict(ask, since=0)]):
+        last["needs"] = bad
+        status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
+        assert (status, line["reason"]) == (1, "lead_tracks_unread")
+    del last["needs"]
+    assert run(command_for(0, json.dumps(tracks))[2], op="check")[1]["reason"] == "lead_tracks_unread"
+    assert len(job_rows) == 1
+    for track in tracks["tracks"]:
+        track["needs"] = []
+    refuse_rows = True
+    status, line = run(command_for(0, json.dumps(tracks))[2], op="check")
+    assert (status, line["reason"], line["error_type"]) == (1, "lead_rows_publish_failed", "ClientError")
+    assert "private storage error" not in json.dumps(line) and len(job_rows) == 1
+    refuse_rows = False
+    assert run(command_for(0, json.dumps(tracks))[2], op="check")[0] == 0
+    assert job_rows[-1]["rows"] == []
+
     # Reporting idle, a refusal and a failed fire all leave the finding for the next check.
     fired = {"level": 30, "time": 1798070400000, "event": "lead_fired", "fire": "0123456789abcdef",
              "track": "acme/widgets#8"}
@@ -2111,6 +2152,19 @@ def test_a_lead_check_without_a_whole_tracks_line_reads_as_unknown_not_idle(stdo
     from krepis.agent_slot import lead
 
     assert lead.idle_tracks(stdout + "\n") == idle
+
+
+@pytest.mark.parametrize("needs", [
+    {}, [None], [{"kind": "ask", "item": "x"}],
+    [{"kind": None, "item": "x", "what": None, "since": None}],
+    [{"kind": "ask", "item": 1, "what": None, "since": None}],
+    [{"kind": "ask", "item": "x", "what": False, "since": None}],
+])
+def test_unreadable_needs_on_a_live_track_cannot_read_as_all_well(needs: object) -> None:
+    from krepis.agent_slot import lead
+
+    track = {"track": "a/b#1", "live": True, "open_items": 0, "newest_item_at": None, "needs": needs}
+    assert lead.idle_tracks(json.dumps({"event": "lead_tracks", "tracks": [track]})) is None
 
 
 def test_idle_tracks_wakes_only_a_track_whose_open_items_changed_since_its_last_fire() -> None:
