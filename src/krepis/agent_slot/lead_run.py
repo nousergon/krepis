@@ -231,6 +231,8 @@ LEDGER_FILE = 4 << 10
 #: Outcomes also hold the plan. Allow for JSON escaping of UTF-8, action statuses and bounded bot reasons.
 MAX_REASON = 256
 MAX_QUESTION = 300
+#: The lead's own words on what its run changed. The brief asks for 500 characters at most.
+MAX_SAID = 500
 MAX_OUTCOME = 4 * MAX_RESULT + MAX_ACTIONS * (12 * MAX_REASON + 128)
 STEP = re.compile(rf"(start|claimed|done|outcome)-({FIRE.pattern})\.json")
 
@@ -306,7 +308,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
                                   "track": track if isinstance(track, str) else None, "who": agent,
                                   "taken": _stamp(taken) if taken is not None else None, "ended": None, "pull": None,
                                   "reason": None, "run": None, "runs": None,
-                                  "planned": [], "needs_person": [], "model": None}
+                                  "planned": [], "said": None, "needs_person": [], "model": None}
         if first is not None:
             for key in ("run", "runs"):
                 value = first[1].get(key)
@@ -321,8 +323,11 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             model = body.get("model")
             if model is not None and not isinstance(model, str):
                 raise Refused("lead_ledger_unreadable")
+            said = body.get("said")
+            if said is not None and not isinstance(said, str):
+                raise Refused("lead_ledger_unreadable")
             row.update(step="review" if ended_well else "stopped", since=_stamp(ended), ended=_stamp(ended),
-                       planned=body["planned"], model=model,
+                       planned=body["planned"], said=said, model=model,
                        pull=url if ended_well and isinstance(url, str) else None,
                        reason=None if ended_well else (reason if isinstance(reason, str) else "outcome_unknown"))
             if type(item) is int and isinstance(row["track"], str):
@@ -614,7 +619,7 @@ def _finish(*, agent: str, fire: str, command: Runner, podman: str, container: s
     result = _object(folder, f"{fire}.json", "lead_result_refused")
     repo, item, actions = checked(result, fire=fire, claimed_track=track, tracks=tracks, owner=bot.owner)
     records, failure, _ = _apply(actions, ask, apply)
-    outcome.update(actions=records, item=item, track=track)
+    outcome.update(actions=records, item=item, track=track, said=str(result["stopped"])[:MAX_SAID])
     served = result.get("served")
     if isinstance(served, str):
         outcome["model"] = served
