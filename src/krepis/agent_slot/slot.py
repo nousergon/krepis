@@ -349,8 +349,8 @@ def _compare(cases: list[dict[str, object]], replies: Sequence[str | None], comp
 EXCERPT_CHARS = 300
 
 
-# Transport failures carry no verdict about the candidate itself.
-ROUTER_UNAVAILABLE = frozenset({"router_request_failed"})
+# A model that couldn't be asked (no way to it, at its limit, out of credit, down) says nothing about the candidate itself.
+ROUTER_UNAVAILABLE = frozenset({"router_request_failed", "model_limit", "model_credit", "model_down"})
 
 
 def style_misses(cases: Sequence[dict[str, object]]) -> int:

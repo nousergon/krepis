@@ -2474,7 +2474,7 @@ def test_one_noisy_miss_of_a_judged_case_does_not_fail_the_bench_but_a_repeated_
     assert mention["retried"] and mention["first_failed"] == ["admits_unknown"] and not mention["flaky"]
     # A rerun the router could not serve leaves the bench unknown, retried later, never a standing fail.
     unreachable = slot.rerun_failed(first, events, lambda name, scripted: [
-        {**row(event, False), "error": "router_request_failed"} for event in scripted])
+        {**row(event, False), "error": "model_limit"} for event in scripted])
     assert slot.verdict_of(unreachable)[0] == "unknown"
     # The router failing one audience's rerun marks that row alone: the other audience keeps its own passing rerun.
     partly = slot.rerun_failed(first, events, lambda name, scripted: [
