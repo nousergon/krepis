@@ -498,28 +498,34 @@ def _track_time(value: object) -> datetime | None:
     return parsed
 
 
-def _stuck(stuck: object, track: str, fire: str, ended: str, now: datetime) -> list[dict[str, object]]:
-    """The items given to this run as stuck, checked against their current update times."""
+def _stuck_items(stuck: object) -> list[tuple[str, datetime]]:
+    """The complete stuck item updates in a series; a missing item or time gives no entry."""
     if not isinstance(stuck, list):
         raise lead_run.Refused("lead_tracks_unread")
-    end = datetime.fromisoformat(ended)
-    result: list[dict[str, object]] = []
+    result: list[tuple[str, datetime]] = []
     seen: set[str] = set()
     for raw in cast(list[object], stuck):
         if not isinstance(raw, dict):
             raise lead_run.Refused("lead_tracks_unread")
         target = cast(dict[str, object], raw)
         item, updated = target.get("item"), _track_time(target.get("updated_at"))
+        if item is not None and (not isinstance(item, str) or not ISSUE_REF.fullmatch(item)):
+            raise lead_run.Refused("lead_tracks_unread")
         if item is None or updated is None:
             continue
-        if not isinstance(item, str) or not ISSUE_REF.fullmatch(item):
-            raise lead_run.Refused("lead_tracks_unread")
         if item in seen:
             raise lead_run.Refused("lead_tracks_unread")
         seen.add(item)
-        if updated <= end and now - end >= timedelta(hours=8):
-            result.append({"kind": "stuck", "item": f"{track} {item} {fire}", "since": ended})
+        result.append((item, updated))
     return result
+
+
+def _stuck(entries: list[tuple[str, datetime]], track: str, fire: str, ended: str,
+           now: datetime) -> list[dict[str, object]]:
+    """The items given to this run as stuck, still unmoved eight hours after its recorded end."""
+    end = datetime.fromisoformat(ended)
+    return [{"kind": "stuck", "item": f"{track} {item} {fire}", "since": ended}
+            for item, updated in entries if updated <= end and now - end >= timedelta(hours=8)]
 
 
 def _attention(rows: list[dict[str, object]], tracks: list[TrackRow], now: datetime) -> list[dict[str, object]]:
@@ -527,12 +533,10 @@ def _attention(rows: list[dict[str, object]], tracks: list[TrackRow], now: datet
     runs = {row["fire"]: row for row in rows}
     result: list[dict[str, object]] = []
     for track, live, items, _, _, entry in tracks:
-        if live:
-            continue
         series = entry.get("series", entry)
         if series is None:
             since = _track_time(entry.get("no_series_since"))
-            if items and since and now - since >= timedelta(days=1):
+            if not live and items and since and now - since >= timedelta(days=1):
                 result.append({"kind": "none", "item": track, "since": entry["no_series_since"]})
             continue
         if not isinstance(series, dict):
@@ -541,13 +545,19 @@ def _attention(rows: list[dict[str, object]], tracks: list[TrackRow], now: datet
         for field, expected in (("state", str), ("waiting", bool), ("wait_reason", str)):
             if details.get(field) is not None and not isinstance(details[field], expected):
                 raise lead_run.Refused("lead_tracks_unread")
-        if details.get("state") in ("running", "waiting") or details.get("waiting") or details.get("wait_reason"):
+        for name in ("last_fire", "fire"):
+            value = details.get(name)
+            if value is not None and (not isinstance(value, str) or not lead_run.FIRE.fullmatch(value)):
+                raise lead_run.Refused("lead_tracks_unread")
+        expires = _track_time(details.get("expires_at"))
+        lead_run.run_counts(details.get("run"), details.get("runs"), "lead_tracks_unread")
+        stuck = _stuck_items(details["stuck"]) if "stuck" in details else []
+        if live or details.get("state") in ("running", "waiting") or details.get("waiting") \
+                or details.get("wait_reason"):
             continue
         fire = details.get("last_fire", details.get("fire"))
-        if fire is None:
+        if not isinstance(fire, str):
             continue
-        if not isinstance(fire, str) or not lead_run.FIRE.fullmatch(fire):
-            raise lead_run.Refused("lead_tracks_unread")
         run = runs.get(fire)
         if run is None or run["track"] is None:
             continue
@@ -558,13 +568,14 @@ def _attention(rows: list[dict[str, object]], tracks: list[TrackRow], now: datet
         ended = str(run["ended"])
         key = f"{track} {fire}"
         reason = run["reason"]
-        if run["step"] == "stopped":
-            if isinstance(reason, str) and reason not in (lead_run.UNKNOWN_OUTCOME, lead_run.LOST_UNIT):
-                result.append({"kind": "failed", "item": key, "since": ended, "what": reason})
-        elif items:
-            expires = _track_time(details.get("expires_at"))
-            number, limit = lead_run.run_counts(details.get("run", run["run"]), details.get("runs", run["runs"]),
-                                                "lead_tracks_unread")
+        if run["step"] == "stopped" and reason == lead_run.LOST_UNIT:
+            continue
+        if run["step"] == "stopped" and isinstance(reason, str) and reason != lead_run.UNKNOWN_OUTCOME:
+            result.append({"kind": "failed", "item": key, "since": ended, "what": reason})
+        if items:
+            number = details["run"] if "run" in details else run["run"]
+            limit = details["runs"] if "runs" in details else run["runs"]
+            number, limit = lead_run.run_counts(number, limit, "lead_tracks_unread")
             if number is not None and number == limit:
                 result.append({"kind": "ended", "item": key, "since": ended})
             elif expires and now >= expires:
@@ -572,8 +583,8 @@ def _attention(rows: list[dict[str, object]], tracks: list[TrackRow], now: datet
         for need in cast(list[dict[str, str]], run["needs_person"]):
             result.append({"kind": "asks", "item": f"{track} {need['item']} {fire}",
                            "since": ended, "what": need["question"]})
-        if items:
-            result.extend(_stuck(details.get("stuck", []), track, fire, ended, now))
+        if items and stuck:
+            result.extend(_stuck(stuck, track, fire, ended, now))
     return result
 
 
@@ -593,7 +604,8 @@ def published_runs(s3: slot.ObjectStore, settings: Settings, agent: str, minutes
     rows = lead_run.ledger(runs, agent, now.timestamp())
     publish("latest", rows)
     if tracks is not None:
-        publish("rows", _attention(rows, tracks, now))
+        current = lead_run.ledger(runs, agent, now.timestamp(), keep=None)
+        publish("rows", _attention(current, tracks, now))
 
 
 def _no_bot(_: dict[str, object]) -> dict[str, object]:

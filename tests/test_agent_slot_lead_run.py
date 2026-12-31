@@ -9,7 +9,7 @@ import os
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -1207,4 +1207,49 @@ def test_malformed_series_cannot_clear_or_duplicate_job_rows(lead_rows, details)
     previous = check(outcome="failed")
     with pytest.raises(lead_run.Refused, match="lead_tracks_unread"):
         check(series={"last_fire": FIRE, **details})
+    assert objects["gen-leads/rows.json"]["rows"] == previous
+
+
+def test_current_series_evidence_survives_the_console_retention_window(lead_rows):
+    check, objects = lead_rows
+    old = datetime(2027, 1, 8, tzinfo=timezone.utc)
+    item = "example/tools#12"
+    stuck = [{"item": item, "updated_at": "2026-12-29T22:00:00Z"}]
+    rows = check(outcome="failed", run=2, needs=[{"item": item, "question": "Retry?"}],
+                 series={"last_fire": FIRE, "stuck": stuck}, now=old)
+    assert {row["kind"] for row in rows} == {"failed", "ended", "asks", "stuck"}
+    assert objects["gen-leads/latest.json"]["rows"] == []
+
+
+def test_a_failed_run_and_an_ended_series_are_both_reported(lead_rows):
+    check, _ = lead_rows
+    [failed, ended] = check(outcome="failed", run=2)
+    assert (failed["kind"], failed["what"]) == ("failed", "lead_timeout")
+    assert (ended["kind"], ended["since"]) == ("ended", "2026-12-30T00:00:00Z")
+    expires = "2026-12-30T07:00:00Z"
+    assert check(outcome="failed", series={"last_fire": FIRE, "expires_at": expires}) == [
+        failed, {**ended, "since": expires}]
+
+
+def test_a_lost_unit_without_an_outcome_never_produces_a_stuck_row(lead_rows, folder):
+    check, _ = lead_rows
+    _file(folder, f"claimed-{FIRE}.json", {"fire": FIRE, "track": "example/tools#7"})
+    item = "example/tools#12"
+    stuck = [{"item": item, "updated_at": "2026-12-30T00:00:00Z"}]
+    later = datetime.now(timezone.utc) + timedelta(seconds=lead_run.UNIT_LIMIT_S + 9 * 3600)
+    assert check(outcome=None, series={"last_fire": FIRE, "stuck": stuck}, now=later) == []
+
+
+@pytest.mark.parametrize(("outcome", "track"), [
+    ("failed", {"series": {"last_fire": FIRE, "runs": True, "expires_at": "not a date"}}),
+    (None, {"live": True, "series": {"last_fire": FIRE, "runs": True}}),
+    (None, {"series": {"last_fire": FIRE, "state": "waiting", "expires_at": "not a date"}}),
+    (None, {"series": {"last_fire": FIRE, "state": "running",
+                       "stuck": [{"item": "example/tools#12", "updated_at": "2026-12-29T22:00:00Z"}] * 2}}),
+])
+def test_malformed_series_fails_before_any_branch_can_clear_job_rows(lead_rows, outcome, track):
+    check, objects = lead_rows
+    previous = check(outcome="failed")
+    with pytest.raises(lead_run.Refused, match="lead_tracks_unread"):
+        check(outcome=outcome, **track)
     assert objects["gen-leads/rows.json"]["rows"] == previous

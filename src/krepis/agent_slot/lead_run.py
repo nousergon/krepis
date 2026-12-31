@@ -276,12 +276,13 @@ def run_counts(number: object, limit: object, code: str) -> tuple[int | None, in
     return number, limit
 
 
-def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
+def ledger(folder: Path, agent: str, now: float, *, keep: float | None = LEDGER_KEEP_S) -> list[dict[str, object]]:
     """One row per lead run, from the run folder's own files, in the shape of the issue ledger's rows: waiting (a start
     file not yet claimed), working (claimed, no outcome), review (the run ended well: a pull request opened, or its
     plan recorded or applied) or stopped (a host step refused, or a claim older than the run unit's limit, which
     systemd stops). The run picks its item only at its end, so `item` is null until then. Ended runs stay
-    LEDGER_KEEP_S. Raises Refused when the folder cannot be read."""
+    LEDGER_KEEP_S, or as long as their files remain when keep is None. Raises Refused when the folder cannot be
+    read."""
     fd = opened(folder)
     if fd is None:
         return []
@@ -304,7 +305,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             if fields.get("fire", match.group(2)) != match.group(2):
                 raise Refused("lead_ledger_unreadable")
             if match.group(1) == "outcome":
-                if now - info.st_mtime > LEDGER_KEEP_S:
+                if keep is not None and now - info.st_mtime > keep:
                     expired.add(match.group(2))
                     continue
                 fields["planned"] = _planned(fields.get("track"), fields.pop("actions", []))
@@ -364,7 +365,7 @@ def ledger(folder: Path, agent: str, now: float) -> list[dict[str, object]]:
             claimed = claim[0].st_ctime
             if now - claimed > UNIT_LIMIT_S:
                 lost = claimed + UNIT_LIMIT_S
-                if now - lost > LEDGER_KEEP_S:
+                if keep is not None and now - lost > keep:
                     continue
                 row.update(step="stopped", since=_stamp(lost), ended=_stamp(lost), reason=LOST_UNIT)
             else:
