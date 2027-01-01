@@ -76,6 +76,51 @@ class TestResolveSnsTopicArn:
 
 
 class TestPublish:
+    @pytest.mark.parametrize("options,legacy,attempted", [
+        ({"destination": "console_only", "console_artifact": "report.json"}, True, False),
+        ({"telegram": False}, None, False),
+        ({}, False, True),
+    ])
+    def test_unsent_publish_has_no_action_evidence(self, fake_boto3, options, legacy, attempted):
+        fake, _, _ = fake_boto3
+        with (
+            patch.dict("sys.modules", {"boto3": fake}),
+            patch.object(alerts.fleet_events, "emit_alert_event", return_value=True) as event,
+            patch.object(alerts_mod_tg, "send_message", return_value=False) as send,
+        ):
+            alerts.publish("boom", severity="info", action="Check disk", **options)
+        assert send.called is attempted
+        event.assert_called_once()
+        assert event.call_args.kwargs["channels"] == {
+            "sns": True, "telegram": legacy, "telegram_delivered": False,
+        }
+
+    def test_stored_publish_success_is_not_a_telegram_delivery(self, fake_boto3):
+        row = alerts.alert_send.SendDecision(rule="row", send="stored")
+        with (
+            patch.dict("sys.modules", {"boto3": fake_boto3[0]}),
+            patch.object(alerts.alert_send, "decide", return_value=row),
+            patch.object(alerts.fleet_events, "emit_alert_event", return_value=True) as event,
+            patch.object(alerts, "_publish_telegram") as send,
+        ):
+            result = alerts.publish("boom", source="probe", sns=False, action="Check disk")
+        assert result.telegram.ok
+        send.assert_not_called()
+        event.assert_called_once()
+        assert event.call_args.kwargs["channels"] == {
+            "sns": None, "telegram": True, "telegram_delivered": False,
+        }
+
+    def test_console_details_omitted_from_telegram_do_not_request_action(self, fake_boto3):
+        with (
+            patch.dict("sys.modules", {"boto3": fake_boto3[0]}),
+            patch.object(alerts.fleet_events, "emit_alert_event", return_value=True) as event,
+            patch.object(alerts_mod_tg, "send_message", return_value=True) as send,
+        ):
+            alerts.publish("boom\n\nYou: Check disk", sns=False, details_url="https://example.org")
+        assert "Check disk" not in send.call_args.args[0]
+        assert event.call_args.kwargs["channels"]["telegram_action_requested"] is False
+
     def test_both_channels_succeed(self, fake_boto3):
         fake, _sts, sns = fake_boto3
         with patch.dict("sys.modules", {"boto3": fake}):
@@ -761,6 +806,10 @@ class TestPublishWithDedup:
             "test-page", "test-muted", "test-muted",
         ]
         assert event.call_count == 3
+        for held in event.call_args_list[1:]:
+            assert held.kwargs["channels"] == {
+                "sns": True, "telegram": False, "telegram_delivered": False,
+            }
 
     @pytest.mark.chat_cooldown
     def test_per_run_keys_still_obey_folded_message_cooldown(

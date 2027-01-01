@@ -223,6 +223,27 @@ _ACTION_RE = re.compile(
     r"(?im)^[ \t]*(?:[-•*_]|[^\w\s<]{1,2})?[ \t]*(?:<b>|<strong>)?[*_]?"
     r"you[*_]?[ \t]*:"
 )
+_NOTHING_ACTION = re.compile(r"^\W*(?:nothing|none|no action)\b", re.IGNORECASE)
+_BODY_ACTION = re.compile(
+    r"(?im)^[ \t]*(?:<b>|<strong>)?[*_]?you[*_]?[ \t]*:(?:</b>|</strong>)?[*_]?[ \t]*(.*)$"
+)
+
+
+def declares_operator_action(message: str, action: str | None) -> bool:
+    """True when the sender says the operator must do something."""
+    declared = (action or "").strip()
+    if declared:
+        return not _NOTHING_ACTION.match(declared)
+    m = _BODY_ACTION.search(message or "")
+    return bool(m and m.group(1).strip() and not _NOTHING_ACTION.match(m.group(1).strip()))
+
+
+def delivery_evidence(delivered: bool, message: str, action: str | None) -> dict[str, bool]:
+    """Only a delivered Telegram message can provide evidence of an operator request."""
+    evidence = {"telegram_delivered": delivered}
+    if delivered:
+        evidence["telegram_action_requested"] = declares_operator_action(message, action)
+    return evidence
 
 
 def _label_line(label: str, detail: str, parse_mode: str | None) -> str:
@@ -977,7 +998,11 @@ def send_message(
                 severity_raw=_emit_severity(severity, disable_notification),
                 source=source,
                 dedup_key=None,
-                channels={"sns": None, "telegram": None},
+                channels={
+                    "sns": None,
+                    "telegram": None,
+                    **delivery_evidence(False, text, action),
+                },
                 disable_notification=disable_notification,
                 send=row.send,
                 send_rule=row.rule,
@@ -1044,7 +1069,11 @@ def send_message(
             severity_raw=_emit_severity(severity, disable_notification),
             source=source,
             dedup_key=None,
-            channels={"sns": None, "telegram": ok},
+            channels={
+                "sns": None,
+                "telegram": ok,
+                **delivery_evidence(ok, full_text, action),
+            },
             disable_notification=disable_notification,
             send=row.send if row else None,
             send_rule=row.rule if row else None,

@@ -101,7 +101,11 @@ class TestEmitAlertEvent:
         assert detail["dedup_key"] == "k1"
         assert detail["channels"] == {"sns": True, "telegram": False}
 
-    def test_detail_validates_against_shipped_schema(self, fake_events_boto3):
+    @pytest.mark.parametrize("evidence", [
+        {},
+        {"telegram_delivered": True, "telegram_action_requested": False},
+    ])
+    def test_detail_validates_against_shipped_schema(self, fake_events_boto3, evidence):
         jsonschema = pytest.importorskip("jsonschema")
         from pathlib import Path
 
@@ -116,9 +120,11 @@ class TestEmitAlertEvent:
                 origin="telegram.send_message",
                 body="digest",
                 disable_notification=True,
-                channels={"sns": None, "telegram": True},
+                channels={"sns": None, "telegram": True, **evidence},
             )
-        jsonschema.validate(_emitted_detail(events_client), schema)
+        detail = _emitted_detail(events_client)
+        assert detail["channels"] == {"sns": None, "telegram": True, **evidence}
+        jsonschema.validate(detail, schema)
 
     def test_registry_unreadable_reaches_the_event_and_validates(
         self, fake_events_boto3
@@ -247,12 +253,26 @@ class TestChokepointIntegration:
         assert detail["severity"] == "critical"
         assert detail["source"] == "probe"
         assert detail["dedup_key"] == "dk"
-        assert detail["channels"] == {"sns": True, "telegram": True}
+        assert detail["channels"] == {
+            "sns": True, "telegram": True,
+            "telegram_delivered": True, "telegram_action_requested": False,
+        }
         # The event carries the RAW message; formatting stays human-side.
         assert detail["body"] == "disk full"
 
-    def test_publish_through_real_send_message_does_not_double_emit(
-        self, fake_events_boto3, monkeypatch
+    @pytest.mark.parametrize("direct", [False, True])
+    @pytest.mark.parametrize("message,action,requested", [
+        ("digest line", None, False),
+        ("digest line", "Check disk", True),
+        ("digest line\nYou: Check disk", "", True),
+        ("digest line\nYou: Check disk", None, True),
+        ("digest line\nYou: Check disk", "  ", True),
+        ("digest line\nYou: nothing.", "", False),
+        ("digest line\nYou:", None, False),
+        ("digest line\nYou: Check disk", "nothing.", False),
+    ])
+    def test_silent_send_records_action_once(
+        self, fake_events_boto3, monkeypatch, direct, message, action, requested
     ):
         """End-to-end through the REAL telegram.send_message (mocked HTTP):
         the suppression contextvar must hold the auto-emit hook quiet."""
@@ -263,10 +283,21 @@ class TestChokepointIntegration:
         resp = MagicMock(status_code=200)
         with patch.dict("sys.modules", {"boto3": fake}), patch(
             "krepis.telegram.requests.post", return_value=resp
-        ):
-            alerts.publish("boom", severity="error", sns=False)
+        ) as post:
+            if direct:
+                assert telegram.send_message(message, action=action, disable_notification=True)
+            else:
+                alerts.publish(message, action=action, severity="error", sns=False, silent=True)
+        post.assert_called_once()
+        assert post.call_args.kwargs["json"]["disable_notification"] is True
         assert events_client.put_events.call_count == 1
-        assert _emitted_detail(events_client)["origin"] == "alerts.publish"
+        detail = _emitted_detail(events_client)
+        assert detail["origin"] == ("telegram.send_message" if direct else "alerts.publish")
+        assert detail["severity"] == ("info" if direct else "error")
+        assert detail["channels"] == {
+            "sns": None, "telegram": True,
+            "telegram_delivered": True, "telegram_action_requested": requested,
+        }
 
     def test_dedup_skip_does_not_emit(self, fake_events_boto3):
         fake, events_client, _ = fake_events_boto3
@@ -276,21 +307,6 @@ class TestChokepointIntegration:
             result = alerts.publish("boom", dedup_key="dk", telegram=False)
         assert result.dedup_skipped
         events_client.put_events.assert_not_called()
-
-    def test_direct_send_message_emits_basic_event(self, fake_events_boto3, monkeypatch):
-        fake, events_client, _ = fake_events_boto3
-        monkeypatch.setenv("ALPHA_ENGINE_SECRETS_SOURCE", "env")
-        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
-        monkeypatch.setenv("TELEGRAM_CHAT_ID", "c")
-        resp = MagicMock(status_code=200)
-        with patch.dict("sys.modules", {"boto3": fake}), patch(
-            "krepis.telegram.requests.post", return_value=resp
-        ):
-            assert telegram.send_message("digest line", disable_notification=True)
-        detail = _emitted_detail(events_client)
-        assert detail["origin"] == "telegram.send_message"
-        assert detail["severity"] == "info"
-        assert detail["channels"] == {"sns": None, "telegram": True}
 
     def test_an_info_send_records_severity_and_its_source(
         self, fake_events_boto3, monkeypatch, caplog
@@ -357,7 +373,9 @@ class TestChokepointIntegration:
             "krepis.telegram.requests.post", return_value=resp
         ):
             assert telegram.send_message("x") is False
-        assert _emitted_detail(events_client)["channels"]["telegram"] is False
+        assert _emitted_detail(events_client)["channels"] == {
+            "sns": None, "telegram": False, "telegram_delivered": False,
+        }
 
     def test_emission_failure_never_breaks_the_alert(self, monkeypatch):
         """PutEvents AND S3 down: publish still delivers and returns normally."""

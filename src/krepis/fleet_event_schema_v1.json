@@ -88,7 +88,7 @@
     "object",
     "null"
    ],
-   "description": "Per-channel delivery outcomes; null values mean the channel was not attempted.",
+   "description": "Channel outcomes. A null sns or telegram means no attempt. Missing delivery or action evidence is unknown.",
    "properties": {
     "sns": {
      "type": [
@@ -101,6 +101,14 @@
       "boolean",
       "null"
      ]
+    },
+    "telegram_delivered": {
+     "type": "boolean",
+     "description": "True only when a Telegram send succeeded."
+    },
+    "telegram_action_requested": {
+     "type": "boolean",
+     "description": "Whether the delivered Telegram message requested operator action, independent of notification settings. Only present for successful sends."
     }
    },
    "additionalProperties": false
