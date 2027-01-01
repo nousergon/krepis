@@ -29,11 +29,10 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Callable
 from typing import Optional
 
 from krepis import s3_surface
-from krepis._process_default import P, ProcessDefault, R
+from krepis._process_default import ProcessDefault
 from krepis._s3_sink import (
     DEFAULT_FLUSH_THRESHOLD,
     MAX_RETAINED_MULTIPLE,
@@ -51,7 +50,6 @@ __all__ = [
     "resolve_run_id",
     "default_sink_from_env",
     "flush_default_sink",
-    "flush_cost_on_exit",
     "reset_default_sink_for_tests",
     "BUCKET_ENV_VAR",
     "PREFIX_ENV_VAR",
@@ -209,21 +207,6 @@ def flush_default_sink() -> int:
     never raises, so it can stand in a ``finally``.
     """
     return _DEFAULT.flush()
-
-
-def flush_cost_on_exit(func: Callable[P, R]) -> Callable[P, R]:
-    """Decorator: flush the process-default cost sink when ``func`` returns or raises.
-
-    The Lambda-handler form of :func:`flush_default_sink`. It wraps the handler because a flush before each
-    ``return`` misses the return path that someone adds next. It never raises.
-
-    Usage::
-
-        @flush_cost_on_exit
-        def handler(event, context):
-            ...
-    """
-    return _DEFAULT.flush_on_exit(func)
 
 
 def reset_default_sink_for_tests() -> None:
