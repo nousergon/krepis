@@ -55,9 +55,6 @@ TRANSPORT_OPENAI = "openai"
 #: the replacement rather than "unknown provider needs a base_url".
 REFUSED_IN_PROCESS_PROVIDER = "litellm"
 
-#: Alias of :data:`REFUSED_IN_PROCESS_PROVIDER`. It names no transport.
-TRANSPORT_LITELLM = REFUSED_IN_PROCESS_PROVIDER
-
 #: Provider name of the router edge, set by
 #: :func:`krepis.router.resolve_group_spec`.
 #:

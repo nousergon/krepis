@@ -2172,7 +2172,7 @@ class TestResolveGroupSpec:
         self, monkeypatch
     ):
         """`resolve_group_structured` reports provider `litellm` for the proxy
-        route, and ModelSpec binds that name to TRANSPORT_LITELLM — the
+        route. That is REFUSED_IN_PROCESS_PROVIDER, which ModelSpec refuses: the
         in-process `get_router()`, which calls each provider DIRECTLY from
         the consumer and resolves OPENROUTER_API_KEY via
         ``krepis.secrets.get_secret`` (SSM-first, env fallback) as it goes.
@@ -3223,8 +3223,8 @@ class TestResolveModelSpec:
     def test_returns_a_router_edge_spec_not_an_in_process_router(
         self, monkeypatch, pinned_registry
     ):
-        """Same trap as the group path: `provider: litellm` binds to
-        TRANSPORT_LITELLM, an in-process Router that calls each provider
+        """Same trap as the group path: `provider: litellm` is
+        REFUSED_IN_PROCESS_PROVIDER, an in-process Router that calls each provider
         DIRECTLY from the consumer, resolving OPENROUTER_API_KEY via
         ``krepis.secrets.get_secret``. Emitting it verbatim would egress
         unscanned."""
