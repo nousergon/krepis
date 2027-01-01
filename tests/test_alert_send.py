@@ -16,6 +16,8 @@ pytestmark = pytest.mark.send_gate
 
 @pytest.fixture
 def index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(alert_send.HAND_OVER_ENV, raising=False)
+
     def _write(kinds: object, schema_version: object = 1) -> None:
         path = tmp_path / "alert_send.json"
         path.write_text(json.dumps({"schema_version": schema_version, "kinds": kinds}), encoding="utf-8")
@@ -58,7 +60,8 @@ def run(monkeypatch: pytest.MonkeyPatch):
     return _run, sends, events
 
 
-def test_a_stored_row_still_pushed_a_timer_failure(index, run):
+def test_a_stored_row_still_pushed_a_timer_failure(index, run, monkeypatch):
+    monkeypatch.setenv(alert_send.HAND_OVER_ENV, "1")
     index({"box_health.timer_failed": {"send": "stored", "component_id": "box-health"}})
     publish, sends, events = run
     r = publish("timer job failing: x.timer", alert_class="box_health.timer_failed")
@@ -96,7 +99,8 @@ def test_a_declared_row_was_logged_as_registry_drift_every_run(
     assert publish("lead check failed again", source="agent-lead-example", severity="error").registry_drift is True
 
 
-def test_a_clear_under_a_row_pushed_a_second_message(index, run):
+def test_a_clear_under_a_row_pushed_a_second_message(index, run, monkeypatch):
+    monkeypatch.setenv(alert_send.HAND_OVER_ENV, "1")
     index({"box_health.service_down": {"send": "page"}})
     publish, sends, _ = run
     r = publish("recovered", alert_class="box_health.service_down", state="cleared", identity_key="k")
@@ -107,7 +111,8 @@ def test_a_clear_under_a_row_pushed_a_second_message(index, run):
     ({}, 1), ({"box-health": {"send": "loud"}}, 1), ({"box-health": {"send": "stored"}}, 2),
     ({"box-health": {"send": ["stored"]}}, 1), ({"box-health": {"send": {"x": 1}}}, 1), ({"box-health": "stored"}, 1),
 ])
-def test_no_row_or_a_bad_index_changed_todays_routing(index, run, kinds, schema):
+def test_no_row_or_a_bad_index_changed_todays_routing(index, run, kinds, schema, monkeypatch):
+    monkeypatch.setenv(alert_send.HAND_OVER_ENV, "1")
     index(kinds, schema)
     publish, sends, events = run
     r = publish("disk 95%")
@@ -141,3 +146,99 @@ def test_a_direct_send_bypassed_a_stored_row(index, monkeypatch):
     index({"freshness-monitor": {"send": "silent"}})
     assert telegram.send_message("stale", source="freshness-monitor", bot_token="t", chat_id="1") is True
     assert posts and posts[-1]["json"]["disable_notification"] is True  # pyright: ignore[reportIndexIssue]
+
+
+def test_a_handed_over_alert_is_sent_twice(index, run, monkeypatch):
+    monkeypatch.setenv(alert_send.HAND_OVER_ENV, "1")
+    index({"box-health": {"send": "page"}})
+    publish, sends, events = run
+    settle = MagicMock()
+    with patch.object(alerts._dedup, "claim_chat_marker", return_value=(True, "claimed", settle)):
+        result = publish("disk full", action="Free space")
+    assert result.telegram.ok and result.telegram.detail == "handed over"
+    assert result.sns.ok and result.event_emitted and not sends
+    settle.assert_called_once_with(True)
+    event, = events
+    assert event["handed_over"] is True and event["disable_notification"] is False
+    assert "disk full" in event["body"] and "Free space" in event["body"]
+    assert event["channels"]["telegram"] is None
+
+
+def test_refused_handover_loses_the_publish_or_its_chat_receipt(index, run, monkeypatch):
+    monkeypatch.setenv(alert_send.HAND_OVER_ENV, "1")
+    index({"box-health": {"send": "page"}})
+    publish, sends, _ = run
+    settle = MagicMock()
+    with (
+        patch.object(alerts._dedup, "claim_chat_marker", return_value=(True, "claimed", settle)),
+        patch.object(alerts.fleet_events, "emit_alert_event", side_effect=[False, True]) as emit,
+    ):
+        result = publish("disk full", action="Free space")
+    attempt, record = emit.call_args_list
+    assert attempt.kwargs["handed_over"] and sends == [(attempt.kwargs["body"], False)]
+    assert not record.kwargs["handed_over"] and record.kwargs["channels"]["telegram"] is True
+    assert result.telegram.ok and result.event_emitted
+    settle.assert_called_once_with(True)
+
+
+@pytest.mark.parametrize("setting, destination", [("1", alerts.DESTINATION_OPERATOR_CHAT), ("1 ", None)])
+def test_explicit_destination_or_invalid_setting_sent_to_sorter(index, run, monkeypatch, setting, destination):
+    monkeypatch.setenv(alert_send.HAND_OVER_ENV, setting)
+    index({"box-health": {"send": "page"}})
+    publish, sends, events = run
+    publish("disk full", destination=destination)
+    assert len(sends) == len(events) == 1
+    assert not events[0].get("handed_over")
+
+
+@pytest.fixture
+def direct_bus(index, monkeypatch):
+    monkeypatch.setenv(alert_send.HAND_OVER_ENV, "1")
+    monkeypatch.setenv("NOUSERGON_ALLOW_TEST_EVENTS", "1")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    index({"box-health": {"send": "silent"}})
+    monkeypatch.setattr(telegram, "get_secret", lambda *a, **k: "configured")
+    client = MagicMock()
+    client.put_events.return_value = {"FailedEntryCount": 0, "Entries": [{"EventId": "accepted"}]}
+    with patch("boto3.client", return_value=client), patch.object(telegram, "_deliver", return_value=True) as deliver:
+        yield client, deliver
+
+
+def test_direct_handover_loses_the_footer_or_sends_twice(direct_bus):
+    client, deliver = direct_bus
+    assert telegram.send_message("x" * 4000, source="box-health", action="Free space")
+    deliver.assert_not_called()
+    client.put_events.assert_called_once()
+    detail = json.loads(client.put_events.call_args.kwargs["Entries"][0]["Detail"])
+    assert detail["handed_over"] is True and detail["disable_notification"] is True
+    assert "Free space" in detail["body"]
+    schema = Path(alerts.fleet_events.__file__).with_name("fleet_event_schema_v1.json")
+    pytest.importorskip("jsonschema").validate(detail, json.loads(schema.read_text()))
+
+
+@pytest.mark.parametrize("failure", [
+    {"FailedEntryCount": 1, "Entries": [{"ErrorCode": "AccessDeniedException"}]},
+    {"FailedEntryCount": 0, "Entries": [{}]},
+    {"FailedEntryCount": 0, "Entries": [{"EventId": "id", "ErrorMessage": "rejected value"}]},
+    {"FailedEntryCount": False, "Entries": [{"EventId": "id"}]},
+    TimeoutError("rejected value"),
+])
+def test_an_alert_is_lost_when_the_bus_refuses_it(direct_bus, failure, caplog):
+    client, deliver = direct_bus
+    client.put_events.side_effect = [failure, TimeoutError()]
+    assert telegram.send_message("disk full", source="box-health")
+    assert "handover failed" in caplog.text and "rejected value" not in caplog.text
+    deliver.assert_called_once()
+    assert deliver.call_args.args[1]["disable_notification"] is True
+    client.put_object.assert_called_once()
+    detail = json.loads(client.put_object.call_args.kwargs["Body"])["detail"]
+    assert "handed_over" not in detail and detail["channels"]["telegram"] is True
+
+
+def test_a_message_for_another_chat_goes_to_the_wrong_one(direct_bus):
+    client, deliver = direct_bus
+    assert telegram.send_message("disk full", source="box-health", chat_id=42)
+    deliver.assert_called_once()
+    assert deliver.call_args.args[1]["chat_id"] == 42
+    client.put_events.assert_called_once()
+    assert "handed_over" not in json.loads(client.put_events.call_args.kwargs["Entries"][0]["Detail"])

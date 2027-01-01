@@ -952,7 +952,7 @@ def send_message(
         already has one it is kept, otherwise this value (or
         :data:`DEFAULT_AUTO_FIX` when ``None``) is appended. The line is kept
         through truncation.
-    :returns: ``True`` if the Telegram API returned HTTP 200, ``False``
+    :returns: ``True`` on storage, handover or Telegram HTTP 200, ``False``
         otherwise (missing secrets, network error, non-200 response). A 400
         caused by unparseable entities (Markdown or HTML) is retried once as
         plain text before ``False`` is returned — see the fallback comment in
@@ -1043,6 +1043,27 @@ def send_message(
         action=action, parse_mode=parse_mode,
     )
 
+    def emit(handed_over: bool = False, *, delivered: bool | None = None) -> bool:
+        return fleet_events.emit_alert_event(
+            handed_over=handed_over,
+            origin="telegram.send_message",
+            body=full_text,
+            severity_raw=_emit_severity(severity, disable_notification),
+            source=source,
+            dedup_key=None,
+            channels={
+                "sns": None,
+                "telegram": delivered,
+                **delivery_evidence(bool(delivered), full_text, action),
+            },
+            disable_notification=disable_notification,
+            send=row.send if row else None,
+            send_rule=row.rule if row else None,
+        )
+
+    if alert_send.try_hand_over(row, chat_id, emit):
+        return True
+
     # Key ORDER is preserved deliberately (chat_id, text, parse_mode,
     # disable_notification) so the default call is byte-identical on the
     # wire, not merely dict-equal; a reordered JSON body is a diff in every
@@ -1063,20 +1084,6 @@ def send_message(
     # richer event. The not-configured early return above deliberately does
     # NOT emit — no Telegram config means a non-production context.
     if not fleet_events.emission_suppressed():
-        fleet_events.emit_alert_event(
-            origin="telegram.send_message",
-            body=full_text,
-            severity_raw=_emit_severity(severity, disable_notification),
-            source=source,
-            dedup_key=None,
-            channels={
-                "sns": None,
-                "telegram": ok,
-                **delivery_evidence(ok, full_text, action),
-            },
-            disable_notification=disable_notification,
-            send=row.send if row else None,
-            send_rule=row.rule if row else None,
-        )
+        emit(delivered=ok)
 
     return ok

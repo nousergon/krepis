@@ -26,7 +26,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Protocol, cast
 
@@ -42,6 +42,7 @@ S3_SURFACE = (
 
 #: The index's address: ``s3://bucket/key``, or a local path (an offline replay, a test).
 INDEX_ENV: Final[str] = "KREPIS_ALERT_SEND_INDEX"
+HAND_OVER_ENV: Final[str] = "KREPIS_ALERT_HAND_OVER"
 SUPPORTED_SCHEMA_VERSION: Final[int] = 1
 CACHE_TTL_SEC: Final[float] = 300.0
 
@@ -68,6 +69,22 @@ class SendDecision:
     send: str | None = None
     kind: str | None = None
     component_id: str | None = None
+
+
+def try_hand_over(
+    row: SendDecision | None, destination: str | int | None, emit: Callable[[bool], bool],
+) -> bool:
+    """Let the sorter send only after the bus acknowledges the default-chat alert.
+
+    If the put raises after the bus took the event, the sender also sends it.
+    That can mean two messages, never a missing one.
+    """
+    if (
+        destination is not None or row is None or row.rule != RULE_ROW
+        or row.send not in (SEND_PAGE, SEND_SILENT) or os.environ.get(HAND_OVER_ENV) != "1"
+    ):
+        return False
+    return emit(True)
 
 
 _cache: dict[str, object] = {"at": None, "kinds": None, "address": None}
