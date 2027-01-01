@@ -2123,6 +2123,26 @@ def test_a_retry_after_a_failed_first_install_is_not_blocked_by_the_database_it_
     assert (root / key.replace(":", "-") / Path(deployment.quadlet_path).name).is_file()
 
 
+@pytest.mark.parametrize("current", [None, "rel:" + "a" * 64])
+def test_a_release_prepared_once_is_not_refused_again_by_the_copy_it_left(
+        candidate, tmp_path, settings, deployment, monkeypatch, current):
+    """A swap that waited, or a return to earlier settings, prepares one release again; its copy is the newer one."""
+    import sqlite3
+    from contextlib import closing
+
+    root, runtime, record, key = _first_install(candidate, tmp_path, settings, deployment, monkeypatch)
+    swap.atomic_json(root / "pointer.json", {"current": current, "previous": None, "pending": False, "rejected": []})
+    with closing(sqlite3.connect(runtime.deployment.state)) as db:
+        db.execute("create table jobs (run text)")
+        db.commit()
+        runtime.prepare(record, RELEASE)
+        db.execute("insert into jobs values ('between')")
+        db.commit()
+    runtime.prepare(record, RELEASE)
+    with closing(sqlite3.connect(root / key.replace(":", "-") / "before.db")) as db:
+        assert db.execute("select run from jobs").fetchall() == [("between",)]
+
+
 def test_one_agents_swap_keeps_every_live_agents_images(tmp_path):
     """Agents share one image repository: a swap of one must not remove another's current or previous image."""
     from krepis.agent_slot import promote
