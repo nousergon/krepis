@@ -231,6 +231,29 @@ def test_dispatch_or_swap_defers_questions_without_spending_an_attempt(host, dep
     assert host.run()[0] == 0
 
 
+@pytest.mark.parametrize("step", ["container", "exec"])
+@pytest.mark.parametrize("code", [-1, 0, 137])
+def test_a_swap_during_the_eval_looks_like_a_failed_agent(host, deployment, step, code):
+    """On 2027-01-01 a swap stopped the container two minutes into the questions, and that fired the alert."""
+    root = Path(deployment.root)
+    command = host.command
+
+    def swapped(argv, *, timeout):
+        if argv[1] == step:
+            swap.atomic_json(root / "pointer.json", {**swap.read_pointer(root), "pending": True})
+            if code == -1:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            command(argv, timeout=timeout)
+            return subprocess.CompletedProcess(argv, code, host.output if step == "exec" else "")
+        return command(argv, timeout=timeout)
+
+    host.command = swapped
+    status, event = host.run()
+    assert (status, event["outcome"]) == (0, "busy")
+    assert not host.objects
+    assert json.loads((root / "questions-attempts.json").read_text()) == {}
+
+
 @pytest.mark.parametrize("enabled", [True, False], ids=["committed-questions", "null-live"])
 def test_release_stages_and_enables_questions_only_when_configured(candidate, settings, deployment, tmp_path, enabled):
     from krepis.agent_slot.__main__ import main

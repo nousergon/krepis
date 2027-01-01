@@ -227,14 +227,18 @@ def evaluate(*, settings: Settings, deployment: LiveSettings, agent: str, comman
             return "busy"
         # Charge before starting Podman so a kill, even during inspect, cannot reset the limit.
         swap.atomic_json(attempts, {**counts, token: count + 1})
-        argv = container_command(settings, deployment, current, command)
-        if swap.read_pointer(root) != pointer:
+        try:
+            argv = container_command(settings, deployment, current, command)
+            result = command(argv, timeout=job.EXEC_TIMEOUT_S)
+            if result.returncode:
+                raise ValueError("eval failed")
+        except Exception:  # noqa: BLE001 - whatever a swap broke is no failure of the agent
+            if swap.read_pointer(root) == pointer:
+                raise
+            result = None
+        # A swap writes its pointer before it stops the container. It took this version's turn, not one of its attempts.
+        if result is None or swap.read_pointer(root) != pointer:
             swap.atomic_json(attempts, counts)
-            return "busy"
-        result = command(argv, timeout=job.EXEC_TIMEOUT_S)
-        if result.returncode:
-            raise ValueError("eval failed")
-        if swap.read_pointer(root) != pointer:
             return "busy"
         record = Record(version=current, ran_at=now, questions=answers(expected, result.stdout, current.model))
         rows = [record, *rows[:KEEP - 1]]
