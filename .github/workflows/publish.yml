@@ -210,6 +210,6 @@ jobs:
   notify-main-failure:
     needs: [build, tag, publish, locks, router, attach-router]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@87af40963e8dd4557347b2c1b67517b9dbb1f39c
     secrets: inherit
 
