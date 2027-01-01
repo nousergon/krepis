@@ -448,6 +448,7 @@ class TestProvenanceChangesNothingElse:
             "origin", "body", "severity_raw", "source", "dedup_key", "channels",
             "state", "identity_key", "delivery_tier", "alert_class",
             "registry_drift", "registry_unreadable", "send", "send_rule",
+            "handed_over", "disable_notification", "parse_mode",
         }
 
     def test_format_message_itself_is_unchanged(self):

@@ -11,12 +11,14 @@
   "severity",
   "body"
  ],
- "if": { "required": ["handed_over"] },
- "else": { "properties": { "body": { "maxLength": 4000 } } },
  "properties": {
   "handed_over": {
    "const": true,
-   "description": "The sorter should send the full body to Telegram."
+   "description": "The sender did not send this alert: the sorter sends the body to Telegram."
+  },
+  "parse_mode": {
+   "enum": ["HTML", "Markdown"],
+   "description": "How Telegram reads the body of a handed-over alert. Missing means plain text."
   },
   "schema_version": {
    "const": 1
@@ -59,7 +61,8 @@
   },
   "body": {
    "type": "string",
-   "description": "Alert text, truncated to 4000 chars except on handover."
+   "maxLength": 4000,
+   "description": "Alert text, truncated to 4000 chars (human channels carry the full text)."
   },
   "dedup_key": {
    "type": [

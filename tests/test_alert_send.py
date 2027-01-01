@@ -206,12 +206,12 @@ def direct_bus(index, monkeypatch):
 
 def test_direct_handover_loses_the_footer_or_sends_twice(direct_bus):
     client, deliver = direct_bus
-    assert telegram.send_message("x" * 4000, source="box-health", action="Free space")
+    assert telegram.send_message("x" * 3000, source="box-health", action="Free space")
     deliver.assert_not_called()
     client.put_events.assert_called_once()
     detail = json.loads(client.put_events.call_args.kwargs["Entries"][0]["Detail"])
     assert detail["handed_over"] is True and detail["disable_notification"] is True
-    assert "Free space" in detail["body"]
+    assert detail["parse_mode"] == telegram.PARSE_MODE and "Free space" in detail["body"]
     schema = Path(alerts.fleet_events.__file__).with_name("fleet_event_schema_v1.json")
     pytest.importorskip("jsonschema").validate(detail, json.loads(schema.read_text()))
 
@@ -241,4 +241,11 @@ def test_a_message_for_another_chat_goes_to_the_wrong_one(direct_bus):
     deliver.assert_called_once()
     assert deliver.call_args.args[1]["chat_id"] == 42
     client.put_events.assert_called_once()
+    assert "handed_over" not in json.loads(client.put_events.call_args.kwargs["Entries"][0]["Detail"])
+
+
+def test_a_text_longer_than_an_event_holds_loses_its_end(direct_bus):
+    client, deliver = direct_bus
+    assert telegram.send_message("x" * 4050, source="box-health")
+    deliver.assert_called_once()
     assert "handed_over" not in json.loads(client.put_events.call_args.kwargs["Entries"][0]["Detail"])

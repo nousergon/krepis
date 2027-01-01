@@ -200,7 +200,7 @@ def _build_detail(
         "source": _resolve_source(source),
         "severity": severity,
         "severity_raw": severity_raw,
-        "body": body,
+        "body": body[:MAX_BODY_CHARS],
         "dedup_key": dedup_key,
         # Condition lifecycle. Optional and additive: origins with no
         # lifecycle concept (direct Telegram sends) carry null, which is
@@ -363,6 +363,7 @@ def emit_alert_event(
     send: Optional[str] = None,
     send_rule: Optional[str] = None,
     handed_over: bool = False,
+    parse_mode: Optional[str] = None,
 ) -> bool:
     """Emit one structured alert event to the overseer intake. Never raises.
 
@@ -371,12 +372,14 @@ def emit_alert_event(
     (``False`` on total failure or guard suppression) so chokepoint callers
     can observe outcomes without branching on them.
 
-    :param handed_over: Ask the sorter to send the full body. Only a bus
+    :param handed_over: Ask the sorter to send the body. Only a bus
         acknowledgement counts. On failure the caller sends locally and
         emits its ordinary event with the usual S3 fallback.
+    :param parse_mode: How Telegram reads the body. Carried only on handover.
     :param origin: Emitting chokepoint (``alerts.publish`` /
         ``telegram.send_message``).
-    :param body: Human-facing alert text, capped at 4000 chars except on handover.
+    :param body: Human-facing alert text (truncated to 4000 chars in the
+        event; the human channel always carries the full text).
     :param severity_raw: The caller's free-form severity string; the event
         carries both this and its :func:`normalize_severity` mapping.
     :param source: Origin identifier; falls back to ``KREPIS_EVENT_SOURCE``,
@@ -403,7 +406,7 @@ def emit_alert_event(
 
     detail = _build_detail(
         origin=origin,
-        body=body if handed_over else body[:MAX_BODY_CHARS],
+        body=body,
         severity_raw=severity_raw,
         source=source,
         dedup_key=dedup_key,
@@ -421,6 +424,8 @@ def emit_alert_event(
 
     if handed_over:
         detail["handed_over"] = True
+        if parse_mode:
+            detail["parse_mode"] = parse_mode
 
     try:
         _put_event(detail)

@@ -720,6 +720,13 @@ def _emit_severity(severity: str | None, disable_notification: bool) -> str:
     return derived
 
 
+def redact_body(text: str, parse_mode: str | None) -> str:
+    """Redact the text. Under HTML the markers `<REDACTED>` are not a Telegram tag: escape them,
+    or the send is refused and falls back to plain text with visible markup."""
+    text = redact_secrets(text)
+    return _REDACTION_MARKER_RE.sub(r"&lt;\1&gt;", text) if parse_mode == PARSE_MODE_HTML else text
+
+
 def _redacted(value: str | None) -> str | None:
     """Redact a footer value on its way out of the process; blank stays blank."""
     return redact_secrets(value) if value else value
@@ -1029,11 +1036,7 @@ def send_message(
     # too: an exception string can name a URL with ?apiKey=, and without this
     # the credential goes to Telegram verbatim.
     # The footer arguments leave the process too, so they get the same rule.
-    # Under HTML the markers `<REDACTED>` are not a Telegram tag: escape them,
-    # or the send is refused and falls back to plain text with visible markup.
-    text = redact_secrets(text)
-    if parse_mode == PARSE_MODE_HTML:
-        text = _REDACTION_MARKER_RE.sub(r"&lt;\1&gt;", text)
+    text = redact_body(text, parse_mode)
     auto_fix = _redacted(auto_fix)
     resolution = _redacted(resolution)
     impact = _redacted(impact)
@@ -1046,6 +1049,7 @@ def send_message(
     def emit(handed_over: bool = False, *, delivered: bool | None = None) -> bool:
         return fleet_events.emit_alert_event(
             handed_over=handed_over,
+            parse_mode=parse_mode,
             origin="telegram.send_message",
             body=full_text,
             severity_raw=_emit_severity(severity, disable_notification),
@@ -1061,7 +1065,7 @@ def send_message(
             send_rule=row.rule if row else None,
         )
 
-    if alert_send.try_hand_over(row, chat_id, emit):
+    if alert_send.try_hand_over(row, chat_id, full_text, emit):
         return True
 
     # Key ORDER is preserved deliberately (chat_id, text, parse_mode,

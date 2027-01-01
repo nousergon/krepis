@@ -2006,11 +2006,14 @@ def publish(
         tier != alert_tiers.TIER_PAGE or (False if row_decides else None)
     )
 
+    chat_body = _telegram.redact_body(telegram_text, parse_mode)
+
     def emit(handed_over: bool = False) -> bool:
         return fleet_events.emit_alert_event(
             origin="alerts.publish",
-            body=redact_secrets(telegram_text) if handed_over else message,
+            body=chat_body if handed_over else message,
             handed_over=handed_over,
+            parse_mode=parse_mode,
             disable_notification=chat_silent if handed_over else None,
             severity_raw=severity,
             source=source,
@@ -2058,7 +2061,7 @@ def publish(
             # one rich event itself below; without the guard every publish
             # would land twice on the Overseer intake bus.
             try:
-                if alert_send.try_hand_over(row, destination, emit):
+                if alert_send.try_hand_over(row, destination, chat_body, emit):
                     result.event_emitted = True
                     result.telegram = ChannelResult(ok=True, detail="handed over")
                 else:

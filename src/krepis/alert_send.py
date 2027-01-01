@@ -30,7 +30,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, Protocol, cast
 
-from krepis import s3_surface
+from krepis import fleet_events, s3_surface
 
 logger = logging.getLogger(__name__)
 
@@ -72,16 +72,18 @@ class SendDecision:
 
 
 def try_hand_over(
-    row: SendDecision | None, destination: str | int | None, emit: Callable[[bool], bool],
+    row: SendDecision | None, destination: str | int | None, body: str, emit: Callable[[bool], bool],
 ) -> bool:
     """Let the sorter send only after the bus acknowledges the default-chat alert.
 
     If the put raises after the bus took the event, the sender also sends it.
-    That can mean two messages, never a missing one.
+    That can mean two messages, never a missing one. An event holds no more
+    than ``MAX_BODY_CHARS``, so the sender keeps a longer text.
     """
     if (
         destination is not None or row is None or row.rule != RULE_ROW
         or row.send not in (SEND_PAGE, SEND_SILENT) or os.environ.get(HAND_OVER_ENV) != "1"
+        or len(body) > fleet_events.MAX_BODY_CHARS
     ):
         return False
     return emit(True)
