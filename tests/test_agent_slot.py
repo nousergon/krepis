@@ -2198,7 +2198,12 @@ def test_a_lead_check_without_a_whole_tracks_line_reads_as_unknown_not_idle(stdo
     """Missing data is unknown: a malformed or absent count never reads as a track with nothing to do."""
     from krepis.agent_slot import lead
 
-    assert lead.idle_tracks(stdout + "\n") == idle
+    tracks = lead.track_rows(stdout + "\n")
+    if idle is None:
+        assert tracks is None
+    else:
+        assert tracks is not None
+        assert lead._select_idle(tracks[0], {})[0] == idle
 
 
 @pytest.mark.parametrize("needs", [
@@ -2211,10 +2216,10 @@ def test_unreadable_needs_on_a_live_track_cannot_read_as_all_well(needs: object)
     from krepis.agent_slot import lead
 
     track = {"track": "a/b#1", "live": True, "open_items": 0, "newest_item_at": None, "needs": needs}
-    assert lead.idle_tracks(json.dumps({"event": "lead_tracks", "tracks": [track]})) is None
+    assert lead.track_rows(json.dumps({"event": "lead_tracks", "tracks": [track]})) is None
 
 
-def test_idle_tracks_wakes_only_a_track_whose_open_items_changed_since_its_last_fire() -> None:
+def test_a_lead_check_wakes_only_a_track_whose_open_items_changed_since_its_last_fire() -> None:
     """The newest open item time as of a track's last fire skips an unchanged track, but never a new track."""
     from krepis.agent_slot import lead
 
@@ -2224,7 +2229,11 @@ def test_idle_tracks_wakes_only_a_track_whose_open_items_changed_since_its_last_
         {"track": "a/b#3", "live": False, "open_items": 1, "newest_item_at": "2026-12-27T09:00:00Z"},
     ]})
     fires = {"a/b#1": "2026-12-27T10:00:00Z", "a/b#2": "2026-12-27T10:00:00Z"}
-    assert lead.idle_tracks(stdout, fires) == ["a/b#2", "a/b#3"]
+    tracks = lead.track_rows(stdout)
+    assert tracks is not None
+    recorded = lead._fires(fires)
+    assert recorded is not None
+    assert lead._select_idle(tracks[0], recorded)[0] == ["a/b#2", "a/b#3"]
 
 
 def test_a_fire_without_newest_item_at_uses_its_own_fired_at() -> None:
@@ -2239,7 +2248,11 @@ def test_a_fire_without_newest_item_at_uses_its_own_fired_at() -> None:
         "a/b#1": {"newest_item_at": None, "fired_at": "2026-12-27T10:00:00Z"},
         "a/b#2": {"newest_item_at": None, "fired_at": "2026-12-27T10:00:00Z"},
     }
-    assert lead.idle_tracks(stdout, fires) == ["a/b#2"]
+    tracks = lead.track_rows(stdout)
+    assert tracks is not None
+    recorded = lead._fires(fires)
+    assert recorded is not None
+    assert lead._select_idle(tracks[0], recorded)[0] == ["a/b#2"]
 
 
 def test_only_a_changed_fired_track_or_a_never_fired_track_is_idle() -> None:
@@ -2255,7 +2268,11 @@ def test_only_a_changed_fired_track_or_a_never_fired_track_is_idle() -> None:
         "a/b#1": {"newest_item_at": "2026-12-27T10:00:00Z", "fired_at": "2026-12-27T10:05:00Z"},
         "a/b#2": {"newest_item_at": "2026-12-27T10:00:00Z", "fired_at": "2026-12-27T10:05:00Z"},
     }
-    assert lead.idle_tracks(stdout, fires) == ["a/b#2", "a/b#3"]
+    tracks = lead.track_rows(stdout)
+    assert tracks is not None
+    recorded = lead._fires(fires)
+    assert recorded is not None
+    assert lead._select_idle(tracks[0], recorded)[0] == ["a/b#2", "a/b#3"]
 
 
 def test_a_swap_deferred_for_a_running_lead_neither_pages_nor_reads_as_trouble(

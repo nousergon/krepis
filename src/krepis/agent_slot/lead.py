@@ -487,29 +487,6 @@ def _select_idle(rows: list[TrackRow], fires: dict[str, FireEntry]) -> tuple[lis
     return idle, skipped
 
 
-def idle_tracks(stdout: str, fires: object = None, **aliases: object) -> list[str] | None:
-    """The tracks with open items and no live lead whose items changed since the track's last fire, or that have
-    never been fired; None when the lead_tracks line, a count or a newest item time is unreadable.
-
-    Agens ends `lead check` with `lead_tracks`: each listed track, whether a fire holds it, its open sub-issues, and
-    the newest open item's `updated_at` (null when there is none)."""
-    if fires is None:
-        for name in ("ledger", "last_fired", "fired", "last_fires", "fire_ledger"):
-            if name in aliases:
-                fires = aliases.pop(name)
-                break
-    if aliases:
-        raise TypeError(f"unexpected keyword arguments: {', '.join(sorted(aliases))}")
-    tracks = track_rows(stdout)
-    if tracks is None:
-        return None
-    rows, _ = tracks
-    recorded = _fires(fires)
-    if recorded is None:
-        return None
-    return _select_idle(rows, recorded)[0]
-
-
 def ledger_id(agent: str) -> str:
     return f"{agent}-leads"
 
