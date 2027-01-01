@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import dataclasses
 import gzip as gzip_module
-import json
 import os
 import signal
 import subprocess
@@ -24,8 +23,6 @@ from krepis.spot_bootstrap import (
     RunLog,
     SpotBootstrapSpec,
     SsmSecret,
-    load_workloads,
-    main,
     render_bootstrap,
 )
 
@@ -594,108 +591,6 @@ def test_a_via_file_secret_is_not_exported_into_the_shell_environment():
     assert "\nexport TELEGRAM_CHAT_ID" in script
 
 
-# ── 9. Many workloads, one procedure ─────────────────────────────────────
-
-
-_TABLE = {
-    "defaults": {
-        "region": "us-east-1",
-        "checkout": "/home/ec2-user/example-repo",
-        "clone": False,
-        "deadman_seconds": 25200,
-        "shutdown_delay_seconds": 60,
-    },
-    "workloads": {
-        "ci-watch": {
-            "unit_prefix": "ci-watch",
-            "max_runtime_seconds": 19200,
-            "run_log": {"local_path": "/var/log/ci-watch.log", "s3_uri": "s3://b/ci.log"},
-            "secrets": [
-                {
-                    "env_var": "GH_TOKEN",
-                    "parameter": "/alpha-engine/saturday_sf_watch/github_pat",
-                    "required": True,
-                    "via_file": True,
-                }
-            ],
-            "privilege_drop": {
-                "user": "ec2-user",
-                "command": ["bash", "scripts/ci_watch_run.sh"],
-                "env": {"HOME": "/home/ec2-user"},
-                "secret_env_vars": ["GH_TOKEN"],
-            },
-        },
-        "config-runner": {
-            "unit_prefix": "config-runner",
-            "max_runtime_seconds": 1800,
-            "shutdown_delay_seconds": 30,
-            "run_log": {"local_path": "/var/log/cr.log", "s3_uri": "s3://b/cr.log"},
-        },
-    },
-}
-
-
-def _table_file(tmp_path, suffix=".json"):
-    path = tmp_path / f"workloads{suffix}"
-    if suffix == ".json":
-        path.write_text(json.dumps(_TABLE))
-    else:
-        import yaml
-
-        path.write_text(yaml.safe_dump(_TABLE))
-    return path
-
-
-@pytest.mark.parametrize("suffix", [".json", ".yaml"])
-def test_a_workload_table_renders_every_row_through_one_procedure(tmp_path, suffix):
-    """The differences between workloads are rows of a table, and a row cannot
-    fork a procedure."""
-    table = load_workloads(_table_file(tmp_path, suffix))
-    assert sorted(table) == ["ci-watch", "config-runner"]
-    for name, spec in table.items():
-        script = render_bootstrap(spec)
-        assert f"{spec.unit_prefix}-record-kill" in script, name
-        assert f"--unit={spec.unit_prefix}-deadman" in script, name
-
-
-def test_defaults_are_merged_under_each_row_and_a_row_may_override_them(tmp_path):
-    """A default that could not be overridden pushes the next difference back
-    into a fork."""
-    table = load_workloads(_table_file(tmp_path))
-    assert table["ci-watch"].deadman_seconds == 25200  # inherited
-    assert table["ci-watch"].shutdown_delay_seconds == 60
-    assert table["config-runner"].shutdown_delay_seconds == 30  # row wins
-
-
-def test_an_unknown_key_is_refused_and_names_itself(tmp_path):
-    """A misspelled parameter that silently does nothing is a declared
-    guarantee that was never armed."""
-    bad = json.loads(json.dumps(_TABLE))
-    bad["workloads"]["ci-watch"]["deadman_second"] = 100
-    path = tmp_path / "bad.json"
-    path.write_text(json.dumps(bad))
-    with pytest.raises(ValueError) as exc:
-        load_workloads(path)
-    assert "ci-watch" in str(exc.value)
-    assert "deadman_second" in str(exc.value)
-
-
-def test_an_invalid_row_names_which_row(tmp_path):
-    bad = json.loads(json.dumps(_TABLE))
-    bad["workloads"]["config-runner"]["deadman_seconds"] = 10
-    path = tmp_path / "bad.json"
-    path.write_text(json.dumps(bad))
-    with pytest.raises(ValueError, match="config-runner"):
-        load_workloads(path)
-
-
-def test_a_table_without_workloads_is_refused(tmp_path):
-    path = tmp_path / "empty.json"
-    path.write_text("{}")
-    with pytest.raises(ValueError, match="workloads"):
-        load_workloads(path)
-
-
 def test_the_renderer_knows_no_workload_names():
     """The procedure lives here; the table lives with the consumer. A playbook
     name in the renderer's CODE is a fork.
@@ -723,32 +618,6 @@ def test_the_renderer_knows_no_workload_names():
     code = ast.unparse(ast.fix_missing_locations(tree))
     for name in ("alert-drain", "sf-watch", "canary-replay", "ci-watch", "config-runner"):
         assert name not in code, f"{name!r} is hard-coded in the renderer"
-
-
-def test_cli_renders_a_named_workload(tmp_path, capsys):
-    rc = main(
-        ["render", "--spec-file", str(_table_file(tmp_path)), "--workload", "config-runner"]
-    )
-    assert rc == 0
-    assert "config-runner-record-kill" in capsys.readouterr().out
-
-
-def test_cli_lists_the_declared_workloads(tmp_path, capsys):
-    assert main(["workloads", str(_table_file(tmp_path))]) == 0
-    assert capsys.readouterr().out.split() == ["ci-watch", "config-runner"]
-
-
-def test_cli_names_the_alternatives_for_an_unknown_workload(tmp_path):
-    """The dispatcher that produced the typo is usually a Lambda whose operator
-    cannot open the file."""
-    with pytest.raises(SystemExit) as exc:
-        main(["render", "--spec-file", str(_table_file(tmp_path)), "--workload", "ci_watch"])
-    assert "ci-watch" in str(exc.value)
-
-
-def test_cli_requires_both_spec_file_and_workload(tmp_path):
-    with pytest.raises(SystemExit, match="used together"):
-        main(["render", "--spec-file", str(_table_file(tmp_path))])
 
 
 # ── Every capability is genuinely NEW ────────────────────────────────────
@@ -826,18 +695,6 @@ class TestPreExecHook:
         hook_at = script.index(_PRE_EXEC_MARKER)
         assert script.index("git clone") < hook_at
         assert script.rindex("aws s3 cp") < hook_at
-
-    def test_it_is_expressible_as_workload_table_data(self, tmp_path):
-        """The escape hatch is a ROW field, not a fork in the renderer."""
-        table = json.loads(json.dumps(_TABLE))
-        table["workloads"]["ci-watch"]["pre_exec_hook"] = _HOOK
-        path = tmp_path / "workloads.json"
-        path.write_text(json.dumps(table))
-        specs = load_workloads(path)
-        assert specs["ci-watch"].pre_exec_hook == _HOOK
-        assert _HOOK in render_bootstrap(specs["ci-watch"])
-        assert _PRE_EXEC_MARKER not in render_bootstrap(specs["config-runner"])
-
 
 def test_a_secret_value_can_never_reach_the_rendered_script():
     """`SsmSecret` carries a parameter PATH and an env-var NAME, never a value.

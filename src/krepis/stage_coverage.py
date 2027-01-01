@@ -48,7 +48,6 @@ from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, Protocol, TypedDict, Union, cast
 
 from krepis import rehearsal as rehearsal_ns
-from krepis import s3_surface
 from krepis.trading_calendar import last_closed_trading_day
 
 if TYPE_CHECKING:
@@ -230,22 +229,6 @@ EXIT_COVERAGE_FAILURE: Final[int] = 3
 
 #: Exit code of the CLI when ``--run-date`` resolves empty.
 EXIT_NO_RUN_DATE: Final[int] = 4
-
-#: Declared S3 surface (``krepis.s3_surface``). Artifact keys come from the
-#: registry, so krepis cannot enumerate them.
-S3_SURFACE = (
-    s3_surface.literal(VERDICT_PREFIX, s3_surface.MODE_READWRITE),
-    s3_surface.literal("_freshness_monitor", s3_surface.MODE_READ),
-    s3_surface.caller_supplied(
-        "declared artifacts are head_object-probed at keys the artifact "
-        "registry names (a key carrying the producer-chosen '*' segment is "
-        "list_objects_v2-probed at its fixed prefix instead); the consumer "
-        "already owns those prefixes because they are the ones its own "
-        "stages write",
-        s3_surface.MODE_READ,
-    ),
-)
-
 
 class StageCoverageContractError(ValueError):
     """A caller passed a missing or blank ``run_date``.

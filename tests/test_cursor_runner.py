@@ -8,7 +8,7 @@ from typing import Protocol
 
 import pytest
 
-from krepis import model_probe, router
+from krepis import cursor_runner, model_probe, router
 
 
 class Install(Protocol):
@@ -31,7 +31,6 @@ def lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lane:
               "prompt": "arg"}
     def resolve(name: str) -> dict[str, object]:
         return dict(answer)
-    monkeypatch.setattr(router, "resolve_target", resolve)
     monkeypatch.setattr(router, "resolve_agent_structured", resolve)
     return install, tmp_path
 
@@ -40,7 +39,7 @@ def test_cursor_subscription_runs_resolved_model_and_records_usage(lane: Lane) -
     install, cwd = lane
     install(json.dumps({"type": "result", "subtype": "success", "result": "391",
                         "usage": {"input_tokens": 13, "output_tokens": 2}}))
-    got = router.run_agent("cursor", "prompt", cwd=cwd)
+    got = cursor_runner.run_resolved(router.resolve_agent_structured("cursor"), "prompt", cwd=cwd)
     assert (got.status, got.text, got.reason) == ("ok", "391", None)
     assert got.usage == {"input_tokens": 13, "output_tokens": 2}
     assert got.usage_unknown is False
@@ -59,7 +58,7 @@ def test_cursor_subscription_failures_are_named_without_output(
 ) -> None:
     install, cwd = lane
     install(output, code)
-    got = router.run_agent("cursor", "prompt", cwd=cwd)
+    got = cursor_runner.run_resolved(router.resolve_agent_structured("cursor"), "prompt", cwd=cwd)
     assert (got.status, got.reason, got.text) == ("fail", reason, "")
     assert output not in str(got)
 
@@ -80,7 +79,7 @@ def test_cursor_probe_grades_runner_and_keeps_usage(lane: Lane, monkeypatch: pyt
 def test_cursor_missing_usage_is_unknown(lane: Lane) -> None:
     install, cwd = lane
     install('{"type":"result","result":"391"}')
-    assert router.run_agent("cursor", "prompt", cwd=cwd).usage_unknown is True
+    assert cursor_runner.run_resolved(router.resolve_agent_structured("cursor"), "prompt", cwd=cwd).usage_unknown is True
 
 
 @pytest.mark.parametrize("key", ["CURSOR_API_KEY", "GROK_BUILD_API_KEY", "CURSOR_AUTH_TOKEN",
@@ -93,7 +92,7 @@ def test_cursor_subscription_excludes_inherited_credential_override(
     binary = cwd / "cursor-agent"
     binary.write_text(binary.read_text().replace("import json,sys", "import json,sys,os\nassert " + repr(key) + " not in os.environ"))
     monkeypatch.setenv(key, "fixture-override")
-    got = router.run_agent("cursor", "prompt", cwd=cwd)
+    got = cursor_runner.run_resolved(router.resolve_agent_structured("cursor"), "prompt", cwd=cwd)
     assert (got.status, got.reason, got.text) == ("ok", None, "391")
     assert "fixture-override" not in str(got)
 

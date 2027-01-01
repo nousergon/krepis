@@ -175,6 +175,12 @@ def test_thinking_declaration_invalid_refuses_a_malformed_block(change):
 
 
 @pytest.fixture
+def pinned_entry(chat_entry, monkeypatch):
+    chat_entry["native_egress"] = False
+    monkeypatch.setattr(router, "_litellm_edge_admission", lambda: (True, "https://router.example:8443", []))
+
+
+@pytest.fixture
 def chat_entry(monkeypatch):
     row = {"id": "chat-fixture", "provider": "gemini", "route": "egress_proxy",
            "status": "active", "reachable_from": ["ec2"], "model": "gemini-fixture",
@@ -188,8 +194,8 @@ def chat_entry(monkeypatch):
     return row
 
 
-def test_resolve_target_carries_the_levels_and_the_chosen_fields(chat_entry):
-    got = router.resolve_target("chat-fixture", exec_context="ec2", wire="openai", thinking="low")
+def test_a_pinned_route_carries_the_levels_and_the_chosen_fields(pinned_entry):
+    got = router.resolve_model_structured("chat-fixture", exec_context="ec2", wire="openai", thinking="low")
     assert got["thinking_levels"]["levels"] == ["minimal", "low", "medium", "high"]
     assert got["thinking"] == {
         "level": "low",
@@ -197,32 +203,24 @@ def test_resolve_target_carries_the_levels_and_the_chosen_fields(chat_entry):
     }
 
 
-def test_resolve_target_without_a_level_sends_medium(chat_entry):
-    assert router.resolve_target("chat-fixture", exec_context="ec2", wire="openai")["thinking"] == {
+def test_a_pinned_route_without_a_level_sends_medium(pinned_entry):
+    assert router.resolve_model_structured("chat-fixture", exec_context="ec2", wire="openai")["thinking"] == {
         "level": "medium",
         "params": {"extra_body": {"google": {"thinking_config": {"thinking_level": "medium"}}}},
     }
 
 
-def test_resolve_target_default_sends_nothing(chat_entry):
-    assert router.resolve_target("chat-fixture", exec_context="ec2", wire="openai", thinking="default")["thinking"] == {
+def test_a_pinned_route_default_sends_nothing(pinned_entry):
+    assert router.resolve_model_structured("chat-fixture", exec_context="ec2", wire="openai", thinking="default")["thinking"] == {
         "level": "medium", "params": {}}
 
 
-def test_resolve_target_refuses_an_undeclared_level(chat_entry):
+def test_a_pinned_route_refuses_an_undeclared_level(pinned_entry):
     with pytest.raises(th.ThinkingLevelError, match="thinking_level_not_declared"):
-        router.resolve_target("chat-fixture", exec_context="ec2", wire="openai", thinking="xhigh")
+        router.resolve_model_structured("chat-fixture", exec_context="ec2", wire="openai", thinking="xhigh")
 
 
-def test_thinking_not_per_model_refuses_a_level_on_a_group(chat_entry, monkeypatch):
-    monkeypatch.setattr(router, "resolve_group_structured", lambda *a, **k: {"wire": "openai"})
-    assert router.resolve_target("low", thinking="default")["thinking"] == {"level": "default", "params": {}}
-    with pytest.raises(th.ThinkingLevelError) as exc:
-        router.resolve_target("low", thinking="low")
-    assert exc.value.reason == "thinking_not_per_model"
-
-
-def test_a_pinned_model_gets_the_level_it_declares_when_no_wire_is_named(chat_entry):
+def test_a_pinned_model_gets_the_level_it_declares_when_no_wire_is_named(pinned_entry):
     """The default wire did not match the row's, so the level was dropped without a word."""
     spec, _ = router.resolve_model_spec("chat-fixture", exec_context="ec2")
     assert (spec.transport, spec.thinking) == ("openai", "medium")

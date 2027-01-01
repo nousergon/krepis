@@ -1,8 +1,6 @@
 """Agent CLI rows resolve by id or group, apart from every API derivation."""
 
 import copy
-import json
-import sys
 
 import pytest
 import yaml
@@ -78,29 +76,6 @@ def test_inactive_or_unknown_agent_refuses(tmp_path, monkeypatch, status):
         router.resolve_agent_structured("api-one")
 
 
-def test_resolve_target_returns_agent_or_api(tmp_path, monkeypatch):
-    _write(tmp_path, monkeypatch, BASE)
-    assert router.resolve_target("agent-b")["kind"] == "agent"
-    monkeypatch.setattr(router, "resolve_model_structured",
-                        lambda name, **_: {"registry_id": name, "route": "litellm_proxy"})
-    monkeypatch.setattr(router, "resolve_group_structured",
-                        lambda name, **_: {"group": name, "route": "litellm_proxy"})
-    assert router.resolve_target("api-one") == {
-        "kind": "api", "registry_id": "api-one", "route": "litellm_proxy"}
-    # A group answer takes only the default thinking level (krepis.thinking).
-    assert router.resolve_target("low") == {"kind": "api", "group": "low", "route": "litellm_proxy",
-                                            "thinking": {"level": "default", "params": {}}}
-
-
-def test_resolve_target_without_agent_section_is_api_only(tmp_path, monkeypatch):
-    doc = copy.deepcopy(BASE)
-    del doc["agent_registry"]
-    _write(tmp_path, monkeypatch, doc)
-    monkeypatch.setattr(router, "resolve_model_structured",
-                        lambda name, **_: {"registry_id": name})
-    assert router.resolve_target("api-one") == {"kind": "api", "registry_id": "api-one"}
-
-
 def test_agents_never_enter_api_derivation(tmp_path, monkeypatch):
     path = _write(tmp_path, monkeypatch, BASE)
     registry = mr.load_registry(path)
@@ -130,14 +105,6 @@ def test_malformed_agent_section_fails_closed(tmp_path, monkeypatch, mutate, mat
         router.resolve_agent_structured("agent-a")
 
 
-def test_cli_resolve_target_prints_agent_json(tmp_path, monkeypatch, capsys):
-    _write(tmp_path, monkeypatch, BASE)
-    monkeypatch.setattr(sys, "argv", ["krepis.router", "resolve-target", "agent-b"])
-    router._cli()
-    got = json.loads(capsys.readouterr().out)
-    assert (got["kind"], got["registry_id"], got["argv"]) == ("agent", "agent-b", ["agent-b", "-p"])
-
-
 def test_agent_answer_fields_are_exactly_the_allowlist(tmp_path, monkeypatch):
     _write(tmp_path, monkeypatch, BASE)
     got = router.resolve_agent_structured("agent-a")
@@ -146,38 +113,13 @@ def test_agent_answer_fields_are_exactly_the_allowlist(tmp_path, monkeypatch):
     assert set(mr.AGENT_ANSWER_FIELDS) == set(mr.AgentEntry.model_fields) - {"id", "kind", "status", "runs_via"}
 
 
-def test_plan_resolves_through_its_target(tmp_path, monkeypatch):
-    _write(tmp_path, monkeypatch, BASE)
-    got = router.resolve_target("plan-agent")
-    assert (got["kind"], got["registry_id"], got["plan"]) == ("agent", "agent-a", "plan-agent")
-    monkeypatch.setattr(router, "resolve_model_structured",
-                        lambda name, **_: {"registry_id": name})
-    assert router.resolve_target("plan-api") == {"kind": "api", "registry_id": "api-one", "plan": "plan-api"}
-    assert router.resolve_target("agent-b")["plan"] == "agent-b"
-
-
-def test_list_plans_is_static(tmp_path, monkeypatch, capsys):
-    _write(tmp_path, monkeypatch, BASE)
-    assert router.list_plans() == {
-        "plan-agent": {"target": "agent-a", "kind": "agent"},
-        "plan-api": {"target": "api-one", "kind": "api"},
-        "agent-b": {"target": "agent-b", "kind": "agent"},
-    }
-    monkeypatch.setattr(sys, "argv", ["krepis.router", "plans"])
-    router._cli()
-    assert json.loads(capsys.readouterr().out)["plan-api"]["kind"] == "api"
-
-
-def test_arg_prompt_channel_resolves_and_cli_reports_it(tmp_path, monkeypatch, capsys):
+def test_arg_prompt_channel_resolves(tmp_path, monkeypatch):
     doc = copy.deepcopy(BASE)
     doc["agent_registry"]["agents"].append(
         {**AGENT_A, "id": "agent-arg", "runs_via": {"argv": ["agent-arg", "-p"], "prompt": "arg"}})
     _write(tmp_path, monkeypatch, doc)
     got = router.resolve_agent_structured("agent-arg")
     assert (got["argv"], got["prompt"]) == (["agent-arg", "-p"], "arg")
-    monkeypatch.setattr(sys, "argv", ["krepis.router", "resolve-target", "agent-arg"])
-    router._cli()
-    assert json.loads(capsys.readouterr().out)["prompt"] == "arg"
 
 
 def test_a_rejected_agent_row_never_quotes_its_value(tmp_path, monkeypatch):

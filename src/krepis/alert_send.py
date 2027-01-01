@@ -30,15 +30,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Protocol, cast
 
-from krepis import s3_surface
 
 logger = logging.getLogger(__name__)
-
-S3_SURFACE = (
-    s3_surface.caller_supplied(
-        "the index address comes from the operator's KREPIS_ALERT_SEND_INDEX; this module names no bucket or key"
-    ),
-)
 
 #: The index's address: ``s3://bucket/key``, or a local path (an offline replay, a test).
 INDEX_ENV: Final[str] = "KREPIS_ALERT_SEND_INDEX"

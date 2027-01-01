@@ -263,8 +263,8 @@ class ResolveContract(BaseModel):
             "The chosen thinking level, {level, params}: merge params into the "
             "request body. With no level requested, the router's default "
             "(medium, or the declared level nearest it); empty params for "
-            "'default', the provider's own. Set by resolve_target "
-            "and resolve_model_structured. Additive field."
+            "'default', the provider's own. Set by "
+            "resolve_model_structured. Additive field."
         ),
     )
     cache_pricing: Optional[ResolveCachePricing] = Field(

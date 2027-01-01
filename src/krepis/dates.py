@@ -6,8 +6,7 @@ There are three dates for one moment. Choose by what the artifact is:
 - ``trading_day``: the newest closed session, for anything computed from market data.
 
 A session of its own belongs to an event such as a fill or an account snapshot
-(:func:`session_date`; one session after ``trading_day`` during a session), and
-:func:`assert_within_session` checks a timestamp against such a key.
+(:func:`session_date`; one session after ``trading_day`` during a session).
 
 For a freshness check, use :func:`is_fresh_in_trading_days`, never a difference in
 calendar days: that fails after weekends and holidays.
@@ -20,7 +19,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 
 from .trading_calendar import (
-    assert_within_session as assert_within_session,
     session_date as session_date,
     count_trading_days,
     is_trading_day,

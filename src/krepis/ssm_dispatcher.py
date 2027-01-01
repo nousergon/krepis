@@ -42,7 +42,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable, Final, List, Mapping, Optional, Protocol, TypedDict, cast
 
-from . import resource_kill, rss_budget, s3_surface
+from . import resource_kill, rss_budget
 
 logger = logging.getLogger(__name__)
 
@@ -133,15 +133,6 @@ SSM_INLINE_OUTPUT_CAP_BYTES: Final[int] = 24 * 1024
 
 # Length of the stdout and stderr tails in the diagnostics JSON.
 DIAGNOSTICS_TAIL_BYTES: Final[int] = 4 * 1024
-
-#: Declared S3 surface (``krepis.s3_surface``). The caller names both namespaces,
-#: so the caller also has to grant access to them.
-S3_SURFACE = (
-    s3_surface.caller_supplied(
-        "--output-key-prefix (read back) and --diagnostics-prefix (written) "
-        "are both supplied by the dispatching caller"
-    ),
-)
 
 # SSM's ``ResponseCode`` is the exit code of the remote script. A script that
 # replaces a killed child's 137 with 1 hides the kill there too, so the tail of
