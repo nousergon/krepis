@@ -9,6 +9,7 @@ import { request as httpsRequest } from 'node:https';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { Transform } from 'node:stream';
 import { json } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -183,6 +184,19 @@ function redact(value) {
     if (secret) value = value.replaceAll(secret, '[redacted]');
   }
   return value;
+}
+
+// readline treats these as line endings, but JSON allows both inside a string.
+const escapeSeparators = (text) => text.replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029');
+
+function acpLines(stream) {
+  const input = stream.setEncoding('utf8').pipe(new Transform({
+    decodeStrings: false,
+    transform(chunk, encoding, done) {
+      done(null, escapeSeparators(chunk));
+    },
+  }));
+  return createInterface({ input, crlfDelay: Infinity });
 }
 
 function send(message) {
@@ -438,7 +452,7 @@ async function connect(router, version) {
         ...plan.environment({ home, version, address: 'http://127.0.0.1:' + server.address().port }),
       },
     });
-    const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const output = acpLines(child.stdout);
     child.stdin.on('error', () => stop());
     child.on('error', () => stop());
     child.on('exit', () => {
@@ -508,7 +522,7 @@ async function connect(router, version) {
     });
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, stop);
     // Not before: a line that comes while nothing reads the lines is lost.
-    input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    input = acpLines(process.stdin);
     for await (const line of input) {
       if (stopping) break;
       let message;
@@ -556,7 +570,7 @@ async function connect(router, version) {
         prompted = true;
       }
       if (method && id !== undefined) pending.set(id, method);
-      child.stdin.write(JSON.stringify(message) + '\n');
+      child.stdin.write(escapeSeparators(JSON.stringify(message)) + '\n');
     }
   } finally {
     stop();
@@ -571,7 +585,7 @@ async function askPlan({ system, prompt }) {
   const stop = () => child.kill(); // The connector reaps the whole adapter group.
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, stop);
   child.stdin.once('error', stop);
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  const lines = acpLines(child.stdout)[Symbol.asyncIterator]();
   let next = 0;
   let text = '';
   let messageId;
@@ -596,7 +610,8 @@ async function askPlan({ system, prompt }) {
         }
       } else if (message.method && message.id !== undefined) {
         throw -32005; // No tools or permission requests.
-      } else if (message.id === id) {
+      } else if (!message.method) {
+        if (message.id !== id) throw -32005; // Only one call is outstanding, even on a parse error with id null.
         if (message.error) throw { code: message.error.code, resetsAt: message.error.data?.resetsAt };
         return message.result;
       }
@@ -696,7 +711,7 @@ try {
     note('failed', { code, meaning: messages[code], resetsAt });
   } else {
     // A client must be able to distinguish a failed setup from a crashed transport.
-    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    for await (const line of acpLines(process.stdin)) {
       try {
         const { id } = JSON.parse(line);
         if (id !== undefined) fail(id, code, resetsAt);

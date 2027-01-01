@@ -492,11 +492,22 @@ const responses = {
   ] }] },
 };
 
-test('ask sends the system prompt through the plan and prints only the answer', async (t) => {
-  const { status, stdout, stderr, requests } = await fixture(t, { question });
+test('ACP setup errors keep the request id across Unicode separators', () => {
+  const input = JSON.stringify({ id: 1, method: 'session/prompt', params: { prompt: [{ type: 'text', text: 'a\u2028b\u2029c' }] } });
+  const { stdout, status } = spawnSync(process.execPath, ['krepis-agent.mjs', model], { input: input + '\n', env: {} });
+  assert.equal(status, 1);
+  assert.equal(JSON.parse(stdout).id, 1);
+});
+
+test('ask keeps Unicode separators in both directions through the plan', async (t) => {
+  const question = { system: 'Answer\u2028in English', prompt: 'Say\u2029hello' };
+  const text = 'Hello\u2028from the\u2029fake router';
+  const tool = () => events.map((event) => event.delta?.type === 'text_delta' ? { ...event, delta: { ...event.delta, text } } : event);
+  const { status, stdout, stderr, requests } = await fixture(t, { question, tool });
   assert.equal(status, 0, stderr);
-  assert.equal(stdout, 'Hello from the fake router');
+  assert.equal(stdout, text);
   assert.ok(requests.some(({ body }) => JSON.stringify(body.system).includes(question.system)));
+  assert.ok(requests.some(({ body }) => JSON.stringify(body.messages).includes(question.prompt)));
 });
 
 for (const plan of [chat, responses]) {
