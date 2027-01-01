@@ -792,3 +792,17 @@ class TestSendMessageRedactsSecrets:
         assert mock_post.call_args.kwargs["json"]["text"].startswith(
             "plain alert, nothing secret"
         )
+
+
+def test_stored_send_is_not_a_telegram_delivery(configured_env, mock_post):
+    row = tg.alert_send.SendDecision(rule="row", send="stored")
+    with (
+        patch.object(tg.alert_send, "decide", return_value=row),
+        patch.object(tg.fleet_events, "emit_alert_event", return_value=True) as event,
+    ):
+        assert tg.send_message("report", source="probe", action="Check disk")
+    mock_post.assert_not_called()
+    event.assert_called_once()
+    assert event.call_args.kwargs["channels"] == {
+        "sns": None, "telegram": None, "telegram_delivered": False,
+    }

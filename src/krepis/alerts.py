@@ -194,6 +194,7 @@ from krepis.telegram import (
     INFORMATIONAL,
     brief_alert,
     brief_headline,
+    declares_operator_action,
     has_auto_fix_line,
     is_informational,
     with_footer,
@@ -498,19 +499,6 @@ NO_ACTION_CHAT_EXEMPT_PREFIXES: Final[tuple[str, ...]] = (
     "crucible", "executor", "trading", "order", "pipeline", "market",
     "data-collection", "flow-doctor:sf-telegram-notifier",
 )
-_NOTHING_ACTION = re.compile(r"^\W*(?:nothing|none|no action)\b", re.IGNORECASE)
-_BODY_ACTION = re.compile(
-    r"(?im)^[ \t]*(?:<b>|<strong>)?[*_]?you[*_]?[ \t]*:(?:</b>|</strong>)?[*_]?[ \t]*(.*)$"
-)
-
-
-def declares_operator_action(message: str, action: str | None) -> bool:
-    """True when the sender says the operator must do something."""
-    declared = (action or "").strip()
-    if declared:
-        return not _NOTHING_ACTION.match(declared)
-    m = _BODY_ACTION.search(message or "")
-    return bool(m and m.group(1).strip() and not _NOTHING_ACTION.match(m.group(1).strip()))
 
 
 def _no_action_held(
@@ -2011,6 +1999,7 @@ def publish(
                         dedup_key=dedup_key, formatted_message=formatted,
                     )
 
+    telegram_delivered = False
     if telegram and tier == alert_tiers.TIER_TRACKED_ONLY:
         # TRACKED-ONLY: zero notification. The SNS leg above and the bus
         # event below carry the record; the detail says which of them did.
@@ -2059,6 +2048,7 @@ def publish(
                             log_thread_id if resolved == DESTINATION_LOG_CHAT else None
                         ),
                     )
+                    telegram_delivered = result.telegram.ok
             finally:
                 if settle_chat is not None:
                     settle_chat(result.telegram.ok)
@@ -2087,6 +2077,7 @@ def publish(
         channels={
             "sns": result.sns.ok if sns else None,
             "telegram": result.telegram.ok if telegram else None,
+            **_telegram.delivery_evidence(telegram_delivered, telegram_text, action),
         },
         state=state,
         identity_key=effective_identity,
