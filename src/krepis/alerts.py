@@ -2007,11 +2007,12 @@ def publish(
     )
 
     def emit(handed_over: bool = False) -> bool:
+        chat_options: fleet_events.ChatOptions = {}
+        if handed_over:
+            chat_options.update(handed_over=True, disable_notification=chat_silent)
         return fleet_events.emit_alert_event(
             origin="alerts.publish",
             body=redact_secrets(telegram_text) if handed_over else message,
-            handed_over=handed_over,
-            disable_notification=chat_silent if handed_over else None,
             severity_raw=severity,
             source=source,
             dedup_key=dedup_key,
@@ -2028,6 +2029,7 @@ def publish(
             registry_unreadable=result.registry_unreadable,
             send=result.send,
             send_rule=result.send_rule,
+            **chat_options,
         )
 
     if telegram and tier == alert_tiers.TIER_TRACKED_ONLY:

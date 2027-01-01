@@ -319,10 +319,7 @@ def _put_event(detail: Dict[str, object]) -> None:
         ):
             raise RuntimeError("PutEvents did not acknowledge handover")
     elif resp.get("FailedEntryCount"):
-        entry = resp["Entries"][0]
-        raise RuntimeError(
-            f"PutEvents rejected: {entry.get('ErrorCode')} {entry.get('ErrorMessage')}"
-        )
+        raise RuntimeError("PutEvents rejected")
 
 
 def _write_fallback(detail: Dict[str, object]) -> None:
@@ -343,6 +340,13 @@ def _write_fallback(detail: Dict[str, object]) -> None:
         ).encode("utf-8"),
         ContentType="application/json",
     )
+
+
+class ChatOptions(TypedDict, total=False):
+    """Optional chat arguments to emit_alert_event."""
+
+    handed_over: bool
+    disable_notification: Optional[bool]
 
 
 def emit_alert_event(
@@ -432,7 +436,7 @@ def emit_alert_event(
         # Swallowed by design: emission is a side-channel and must never
         # block or fail the human alert path. Recording surface: the S3
         # fallback write below (drained by the overseer alongside the queue).
-        logger.warning("fleet_events: PutEvents failed, using S3 fallback: %s", exc)
+        logger.warning("fleet_events._put_event: PutEvents failed, using S3 fallback error=%s", type(exc).__name__)
 
     try:
         _write_fallback(detail)
@@ -457,9 +461,9 @@ def emit_alert_event(
         #    envelope whose absence the console renders MISSED. That is the
         #    detector; this marker is only the evidence it points at.
         logger.error(
-            "fleet_events: emission failed on both transports "
-            "[NOUSERGON_ALERT_EVENT_EMIT_FAILED]: %s",
-            exc,
+            "fleet_events._write_fallback: emission failed on both transports "
+            "[NOUSERGON_ALERT_EVENT_EMIT_FAILED] error=%s",
+            type(exc).__name__,
         )
     return False
 

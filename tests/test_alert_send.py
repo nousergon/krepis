@@ -176,7 +176,8 @@ def test_refused_handover_loses_the_publish_or_its_chat_receipt(index, run, monk
         result = publish("disk full", action="Free space")
     attempt, record = emit.call_args_list
     assert attempt.kwargs["handed_over"] and sends == [(attempt.kwargs["body"], False)]
-    assert not record.kwargs["handed_over"] and record.kwargs["channels"]["telegram"] is True
+    assert "handed_over" not in record.kwargs and "disable_notification" not in record.kwargs
+    assert record.kwargs["channels"]["telegram"] is True
     assert result.telegram.ok and result.event_emitted
     settle.assert_called_once_with(True)
 
@@ -225,7 +226,7 @@ def test_direct_handover_loses_the_footer_or_sends_twice(direct_bus):
 ])
 def test_an_alert_is_lost_when_the_bus_refuses_it(direct_bus, failure, caplog):
     client, deliver = direct_bus
-    client.put_events.side_effect = [failure, TimeoutError()]
+    client.put_events.side_effect = [failure, TimeoutError("rejected value")]
     assert telegram.send_message("disk full", source="box-health")
     assert "handover failed" in caplog.text and "rejected value" not in caplog.text
     deliver.assert_called_once()
@@ -242,3 +243,13 @@ def test_a_message_for_another_chat_goes_to_the_wrong_one(direct_bus):
     assert deliver.call_args.args[1]["chat_id"] == 42
     client.put_events.assert_called_once()
     assert "handed_over" not in json.loads(client.put_events.call_args.kwargs["Entries"][0]["Detail"])
+
+
+def test_failed_delivery_record_leaks_fallback_error(direct_bus, caplog):
+    client, deliver = direct_bus
+    client.put_events.side_effect = TimeoutError("rejected value")
+    client.put_object.side_effect = RuntimeError("private fallback error")
+    assert telegram.send_message("disk full", source="box-health")
+    deliver.assert_called_once()
+    assert "NOUSERGON_ALERT_EVENT_EMIT_FAILED" in caplog.text
+    assert "rejected value" not in caplog.text and "private fallback error" not in caplog.text

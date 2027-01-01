@@ -1044,8 +1044,10 @@ def send_message(
     )
 
     def emit(handed_over: bool = False, *, delivered: bool | None = None) -> bool:
+        chat_options: fleet_events.ChatOptions = {"disable_notification": disable_notification}
+        if handed_over:
+            chat_options["handed_over"] = True
         return fleet_events.emit_alert_event(
-            handed_over=handed_over,
             origin="telegram.send_message",
             body=full_text,
             severity_raw=_emit_severity(severity, disable_notification),
@@ -1056,9 +1058,9 @@ def send_message(
                 "telegram": delivered,
                 **delivery_evidence(bool(delivered), full_text, action),
             },
-            disable_notification=disable_notification,
             send=row.send if row else None,
             send_rule=row.rule if row else None,
+            **chat_options,
         )
 
     if alert_send.try_hand_over(row, chat_id, emit):
