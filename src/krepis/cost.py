@@ -345,6 +345,7 @@ def compute_cost(
     cache_read_tokens: int,
     cache_create_tokens: int,
     card: PriceCard,
+    cached_in_input_tokens: int = 0,
     cache_create_1h_tokens: int = 0,
     tool_requests: dict[str, int] | None = None,
     tool_fees: dict[str, ToolFee] | None = None,
@@ -364,7 +365,7 @@ def compute_cost(
         else card.cache_create_per_1m
     )
     cost = (
-        input_tokens * card.input_per_1m
+        (input_tokens - cached_in_input_tokens) * card.input_per_1m
         + output_tokens * card.output_per_1m
         + cache_read_tokens * card.cache_read_per_1m
         + cache_create_tokens * card.cache_create_per_1m
@@ -442,6 +443,7 @@ def recompute_cost(
         input_tokens=metadata.input_tokens,
         output_tokens=metadata.output_tokens,
         cache_read_tokens=metadata.cache_read_tokens,
+        cached_in_input_tokens=metadata.cached_in_input_tokens,
         cache_create_tokens=metadata.cache_create_tokens,
         cache_create_1h_tokens=metadata.cache_create_1h_tokens,
         card=card,
@@ -547,6 +549,7 @@ def _standard_fields(metadata: ModelMetadata) -> dict[str, object]:
         "input_tokens": metadata.input_tokens,
         "output_tokens": metadata.output_tokens,
         "cache_read_tokens": metadata.cache_read_tokens,
+        "cached_in_input_tokens": metadata.cached_in_input_tokens,
         "cache_create_tokens": metadata.cache_create_tokens,
         "cache_create_1h_tokens": metadata.cache_create_1h_tokens,
         "prompt_cache_miss_tokens": metadata.prompt_cache_miss_tokens,
@@ -709,6 +712,31 @@ def metadata_from_claude_code_result(
     )
 
 
+def openai_cached_tokens(usage: object) -> int:
+    """Read one cache count, bounded by the prompt that already includes it."""
+    def count(obj: object, name: str) -> int:
+        value = usage_field(obj, name)
+        if value is None:
+            return 0
+        if type(value) is int:
+            return value
+        if isinstance(value, str):
+            try:
+                return int(value)
+            except ValueError:
+                pass
+        raise ValueError("Invalid OpenAI prompt token count")
+
+    details = usage_field(usage, "prompt_tokens_details")
+    cached = count(details, "cached_tokens")
+    if cached <= 0:
+        cached = count(usage, "prompt_cache_hit_tokens")
+    prompt = count(usage, "prompt_tokens")
+    if cached < 0 or prompt < 0:
+        raise ValueError("Negative OpenAI prompt token count")
+    return min(cached, prompt)
+
+
 def metadata_from_openai_completion(
     resp: _OpenAICompletionLike,
     *,
@@ -721,7 +749,7 @@ def metadata_from_openai_completion(
     amount billed and becomes ``provider_reported_cost_usd``.
     """
     u = getattr(resp, "usage", None)
-    details = usage_field(u, "prompt_tokens_details")
+    cached = openai_cached_tokens(u)
     completion_details = usage_field(u, "completion_tokens_details")
     reported_cost = getattr(u, "cost", None) if u is not None else None
     return ModelMetadata(
@@ -729,13 +757,8 @@ def metadata_from_openai_completion(
         provider=provider,
         input_tokens=int(getattr(u, "prompt_tokens", 0) or 0) if u else 0,
         output_tokens=int(getattr(u, "completion_tokens", 0) or 0) if u else 0,
-        # A provider reports cache reads as ``prompt_tokens_details.cached_tokens``
-        # or as ``prompt_cache_hit_tokens`` (DeepSeek), never both. Keep this in
-        # step with ``krepis.llm._usage_from_openai``.
-        cache_read_tokens=(
-            usage_count(details, "cached_tokens")
-            + (int(getattr(u, "prompt_cache_hit_tokens", 0) or 0) if u else 0)
-        ),
+        cache_read_tokens=cached,
+        cached_in_input_tokens=cached,
         prompt_cache_miss_tokens=int(getattr(u, "prompt_cache_miss_tokens", 0) or 0)
             if u else 0,
         # A part of ``output_tokens``, never an addition to it: do not price it
@@ -763,6 +786,7 @@ def _metadata_from_llm_result(result: object, *, model_name: str | None) -> Mode
         input_tokens=u.input_tokens,
         output_tokens=u.output_tokens,
         cache_read_tokens=u.cache_read_tokens,
+        cached_in_input_tokens=getattr(u, "cached_in_input_tokens", 0),
         cache_create_tokens=u.cache_create_tokens,
         cache_create_1h_tokens=u.cache_create_1h_tokens,
         prompt_cache_miss_tokens=u.prompt_cache_miss_tokens,

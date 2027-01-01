@@ -39,7 +39,7 @@ from krepis.anthropic_payload import (
     build_messages_payload,
     build_web_search_tool,
 )
-from krepis.cost import usage_count, usage_field
+from krepis.cost import openai_cached_tokens, usage_count, usage_field
 from krepis.llm_config import (
     ROUTER_EDGE_PROVIDER,
     TRANSPORT_ANTHROPIC,
@@ -563,6 +563,7 @@ def _absorb_usage(into: "LLMUsage", other: "Optional[LLMUsage]") -> None:
         "input_tokens",
         "output_tokens",
         "cache_read_tokens",
+        "cached_in_input_tokens",
         "cache_create_tokens",
         "cache_create_1h_tokens",
         "prompt_cache_miss_tokens",
@@ -1184,6 +1185,8 @@ class LLMUsage:
     # True when at least one attempt reported no usage. The counts are then
     # incomplete and ``krepis.cost`` refuses to price the call: unknown, not 0.
     usage_unknown: bool = False
+    # Cache reads already included in input_tokens on the OpenAI wire format.
+    cached_in_input_tokens: int = 0
 
 
 @dataclass
@@ -2311,10 +2314,9 @@ class LLMClient:
         # return the default.
         completion_details = usage_field(u, "completion_tokens_details")
         usage.reasoning_tokens += usage_count(completion_details, "reasoning_tokens")
-        details = usage_field(u, "prompt_tokens_details")
-        usage.cache_read_tokens += usage_count(details, "cached_tokens")
-        # DeepSeek reports its cache counters at the top level of the usage.
-        usage.cache_read_tokens += int(getattr(u, "prompt_cache_hit_tokens", 0) or 0)
+        cached = openai_cached_tokens(u)
+        usage.cache_read_tokens += cached
+        usage.cached_in_input_tokens += cached
         usage.prompt_cache_miss_tokens += int(getattr(u, "prompt_cache_miss_tokens", 0) or 0)
         # OpenRouter's count of server-side searches. The SDK does not declare
         # this field and keeps it as a plain dict, so ``getattr`` alone would

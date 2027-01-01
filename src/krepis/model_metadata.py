@@ -30,6 +30,8 @@ class ModelMetadata(BaseModel):
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     cache_read_tokens: int = Field(default=0, ge=0)
+    # The part of cache_read_tokens already counted in input_tokens.
+    cached_in_input_tokens: int = Field(default=0, ge=0)
     # Cache writes with the 5-minute TTL and with the 1-hour TTL. They have
     # different prices; neither includes the other.
     cache_create_tokens: int = Field(default=0, ge=0)

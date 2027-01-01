@@ -1,6 +1,7 @@
 """Tests for ``krepis.llm.LLMClient`` — both transports via fake clients."""
 
 import logging
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,12 @@ from dataclasses import replace
 from pydantic import BaseModel, Field
 
 import krepis.llm as _llm
+from krepis.cost import (
+    load_default_pricing,
+    metadata_from_openai_completion,
+    recompute_cost,
+    record_llm_call,
+)
 from krepis.session_dlp import (
     DLP_BLOCKED,
     DLP_DISABLED,
@@ -271,6 +278,24 @@ class TestComplete:
         )
         assert result.served_provider is None
 
+    def test_cached_input_is_charged_once(self):
+        usage = _openai_usage(prompt=100_000, completion=0, cached=92_000)
+        resp = _openai_resp("OK", usage=usage)
+        result = _client(OPENROUTER_SPEC, FakeOpenAI([resp])).complete(
+            system="s", user_content="u"
+        )
+        at = date(2026, 7, 3)
+        pricing = load_default_pricing()
+        card = pricing.get(resp.model, at)
+        expected = (8_000 * card.input_per_1m + 92_000 * card.cache_read_per_1m) / 1_000_000
+        record = record_llm_call(result, pricing=pricing, at=at)
+        assert record["input_tokens"] == 100_000
+        assert record["cache_read_tokens"] == record["cached_in_input_tokens"] == 92_000
+        assert record["cost_source"] == "price_card"
+        assert record["cost_usd"] == pytest.approx(expected)
+        md = metadata_from_openai_completion(resp)
+        assert recompute_cost(md, pricing, at=at) == pytest.approx(expected)
+
     def test_openrouter_includes_usage_accounting(self):
         fake = FakeOpenAI([
             _openai_resp("hey", usage=_openai_usage(cached=25, cost=0.00123))
@@ -401,6 +426,24 @@ class TestStructuredAnthropic:
 
 
 class TestStructuredOpenAI:
+    @pytest.mark.parametrize("exhausted", [False, True])
+    def test_cached_input_is_priced_across_both_attempts(self, exhausted):
+        first = _openai_resp(
+            "" if exhausted else "{}",
+            usage=_openai_usage(cached=40, completion=1024 if exhausted else 10),
+            finish_reason="length" if exhausted else "stop",
+        )
+        second = _openai_resp('{"name": "a", "score": 5}', usage=_openai_usage(cached=80))
+        fake = FakeOpenAI([first, second])
+        result = _client(OPENROUTER_SPEC, fake).structured(
+            system="s", user_content="u", schema=Spec, schema_name="emit_spec"
+        )
+        at = date(2026, 7, 3)
+        record = record_llm_call(result, at=at)
+        assert record["cached_in_input_tokens"] == 120
+        expected = sum(record_llm_call(resp, at=at)["cost_usd"] for resp in (first, second))
+        assert record["cost_usd"] == pytest.approx(expected)
+
     def test_strict_json_schema(self):
         fake = FakeOpenAI([_openai_resp('{"name": "a", "score": 5}')])
         result = _client(OPENROUTER_SPEC, fake).structured(
