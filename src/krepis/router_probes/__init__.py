@@ -1,26 +1,15 @@
-"""Scheduled probes and the spend export for a krepis router deployment.
+"""The spend export of a krepis router deployment.
 
-Five command-line components, each run by the operator's scheduler with one
-``--config`` file (:class:`~krepis.router_probes.settings.RouterProbeSettings`):
+:mod:`krepis.router_probes.spend_export` writes the router's calls to a
+runtime-neutral artifact and grades the day's real traffic. The operator's
+scheduler runs it with one ``--config`` file
+(:class:`~krepis.router_probes.settings.RouterProbeSettings`).
 
-* :mod:`krepis.router_probes.funded_depth` sends one ``max_tokens=1`` call to
-  every entry the router offers or the registry declares active here, and
-  reports which can serve and how deep each group is.
-* :mod:`krepis.router_probes.plan_usage` checks hourly whether the router can
-  tell if new work may start on each subscription plan.
-* :mod:`krepis.router_probes.model_probe_host` runs :mod:`krepis.model_probe`
-  on a host, including subscription lanes that must run under their own
-  identity, and stores one row per model.
-* :mod:`krepis.router_probes.spend_export` writes the router's calls to
-  a runtime-neutral artifact and grades the day's real traffic.
-* :mod:`krepis.router_probes.declared_routes` asks once a week for what the
-  registry declares and no other probe asks: forced tool calls, structured
-  outputs, and a group's direct route when the router fails.
-
-Every CLI exits 0 when the run measured everything it was given and found
-nothing, 3 when it measured everything and has a finding, and 2 when it could
-not measure all of its input, whatever else it found; that run's check is
-``error``. Stored and published diagnostics are reason codes, exception class
-names, HTTP status and SQLSTATE, never a provider body or exception text. No host, bucket, parameter or account appears
-here: those are fields of the settings file.
+It exits 0 when the run measured everything it was given and found nothing, 3
+when it delivered its check and has something to tell, be it a finding or an item
+that was not measured, and 2 when it measured nothing or a write did not arrive.
+An unmeasured item makes the check ``error``. Stored and published diagnostics are
+reason codes, exception class names, HTTP status and SQLSTATE, never a provider
+body or exception text. No host, bucket, parameter or account appears here: those
+are fields of the settings file.
 """

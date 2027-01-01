@@ -177,20 +177,11 @@ def test_no_follow_up_for_undeclared_models_failed_calls_or_thinking_already_see
 
 
 def test_follow_up_tokens_and_time_enter_the_existing_sums(monkeypatch):
-    import krepis.router_probes.model_probe_host as host
-
     monkeypatch.setattr(router, "resolve_model_spec", lambda mid, exec_context: (_spec(THINKING, False), {}))
     client = FakeClient([_result("391", output_tokens=3), _result("401", output_tokens=500)])
     got = mp.probe_api_model("m1", exec_context="ec2", client_factory=lambda s: client)
-    rows = host.store_rows(mp.build_record([got])["results"], run_id="ec2/cycle",
-                           ran_at="2026-01-01T00:00:00+00:00", context="ec2")
-    assert len(rows) == 1, "one row per model, as before"
-    row = rows[0]
-    assert len(row) == 14, "the table keeps its shape"
-    assert row[8] == 2, "both calls are counted"
-    assert row[9] == sum(int(c["reasoning_tokens"]) for c in got.calls) == 0
-    assert row[10] == 503
-    assert row[11] == sum(int(c["elapsed_ms"]) for c in got.calls)
+    row, = mp.build_record([got])["results"]
+    assert [(c["output_tokens"], c["reasoning_tokens"]) for c in row["calls"]] == [(3, 0), (500, 0)]
 
 
 @pytest.mark.parametrize("streaming", [False, True])

@@ -1,6 +1,6 @@
-"""What the router probes share: the account every run finishes through,
-secret-free failure text, the validated registry and its wire names, the
-Postgres row writer, and the host I/O a run reaches through (injected, so
+"""What the spend export and the model version check share: the account every run
+finishes through, secret-free failure text, the validated registry and its wire
+names, and the host I/O a run reaches through (injected, so
 tests never touch a network, a database or a bucket)."""
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import fcntl
 import json
 import logging
 import stat
-from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib import import_module
@@ -30,7 +30,7 @@ from krepis.strict_config import json_document
 
 from .settings import RouterProbeSettings
 
-#: How often a probe runs, unless it says otherwise.
+#: How often each of them runs.
 CADENCE_MINUTES = 1440
 #: Findings and reasons named in one summary line; the check carries them all.
 SUMMARY_ITEMS = 12
@@ -69,16 +69,6 @@ def _checked(registry: Registry) -> Registry:
 
 def load_registry(settings: RouterProbeSettings) -> Registry:
     return _checked(_load_registry(settings.registry_path))
-
-
-def native_registry(registry: Registry) -> Registry | None:
-    """The registry's native section, held to the same rules; every row must declare the native transport."""
-    if "native_registry" not in registry.doc:
-        return None
-    native = _checked(Registry(registry.path, registry.doc["native_registry"]))
-    if any(entry_transport(row) != "native" for row in native.models.values()):
-        raise Unmeasured("native_registry has a row without the native transport")
-    return native
 
 
 class Route(NamedTuple):
@@ -174,8 +164,6 @@ class Notice(NamedTuple):
     action: str
     auto_fix: str = "none"
     severity: str = "WARNING"
-    #: Empty lists the findings themselves.
-    issue: str = ""
 
 
 DEFAULT_NOTICE = Notice(impact="calls that depend on these are refused or answered wrongly",
@@ -198,12 +186,9 @@ class Account:
     :meth:`finish` sends one alert for the items that are failing or that name a condition, on 2 as well.
     """
 
-    def __init__(self, logger: logging.Logger, run_id: str, owed: Iterable[str] = (), *,
-                 switched_off: Sequence[str] = ()) -> None:
-        """*switched_off*: what the registry says is out of use on purpose. Named in the summary, never owed."""
+    def __init__(self, logger: logging.Logger, run_id: str, owed: Iterable[str] = ()) -> None:
         self.logger = logger
         self.run_id = run_id
-        self.switched_off = switched_off
         self.published = False
         self._ends: dict[str, _End | None] = {}
         self._undelivered: dict[str, str] = {}
@@ -277,9 +262,6 @@ class Account:
     def _ended(self, *outcomes: str) -> dict[str, str]:
         return {item: end.detail for item, end in self._all_ends().items() if end.outcome in outcomes}
 
-    def failing(self) -> set[str]:
-        return set(self._ended("error"))
-
     def measured(self, item: str) -> bool:
         return item not in self._ended("unmeasured")
 
@@ -288,11 +270,6 @@ class Account:
         if self._ended("unmeasured", "error"):
             return "error"
         return "attention" if self._ended("attention") else "ok"
-
-    @property
-    def complete(self) -> bool:
-        """Everything owed was measured, and every write arrived."""
-        return not self._ended("unmeasured")
 
     @property
     def code(self) -> int:
@@ -313,8 +290,6 @@ class Account:
             more = [f"{len(named) - SUMMARY_ITEMS} more"] if len(named) > SUMMARY_ITEMS else []
             if named:
                 parts.append(f"{title}: " + ", ".join(named[:SUMMARY_ITEMS] + more))
-        if self.switched_off:
-            parts.append("off on purpose: " + ", ".join(self.switched_off))
         return "; ".join(parts)
 
     def findings(self) -> list[dict[str, object]]:
@@ -329,85 +304,37 @@ class Account:
                     out.append(finding)
         return out
 
-    def _alert(self, io: HostIO, notice: Notice, *, source: str, label: str, details_url: str | None) -> None:
+    def _alert(self, io: HostIO, notice: Notice, *, check_id: str, label: str, details_url: str | None) -> None:
         told = {item: end for item, end in self._ends.items()
                 if end and end.condition and not (end.outcome == "unmeasured" and self.code == 2)}  # then the failed job tells it
         if not told:
             return
         named = [f"{item} ({' '.join(end.detail.split())[:200]})" for item, end in told.items()]
         more = [f"{len(named) - SUMMARY_ITEMS} more"] if len(named) > SUMMARY_ITEMS else []
-        issue = notice.issue or f"{label}: {', '.join(named[:SUMMARY_ITEMS] + more)}"
+        issue = f"{label}: {', '.join(named[:SUMMARY_ITEMS] + more)}"
         conditions = sorted({end.condition for end in told.values()})
         self.deliver("alert", lambda: io.alert(
             f"{issue}.", impact=notice.impact, auto_fix=notice.auto_fix, action=notice.action,
-            severity=notice.severity, source=source, condition=f"{source}:{notice.severity}:{','.join(conditions)}",
+            severity=notice.severity, source=check_id, condition=f"{check_id}:{notice.severity}:{','.join(conditions)}",
             details_url=details_url))
 
-    def finish(self, io: HostIO | None = None, *, check_id: str = "", source: str = "", label: str = "",
+    def finish(self, io: HostIO | None = None, *, check_id: str = "", label: str = "",
                deep_link: str | None = None, extra: Mapping[str, object] | None = None,
-               cadence_minutes: int = CADENCE_MINUTES, notice: Notice = DEFAULT_NOTICE, record: Callable[[], None] | None = None) -> int:
-        """Send the alert, if one is due, and publish the check (*io* is None for a step or a dry run that has
-        neither), log the end, return the exit code. *source* is the alert's, if not *check_id*. *record* makes
-        the writes that say whether the alert went out."""
+               notice: Notice = DEFAULT_NOTICE) -> int:
+        """Send the alert, if one is due, and publish the check (*io* is None for a dry run, which has
+        neither), log the end, return the exit code."""
         if io is not None:
-            self._alert(io, notice, source=source or check_id, label=label, details_url=deep_link)
-        if record is not None:
-            record()
-        if io is not None:
+            self._alert(io, notice, check_id=check_id, label=label, details_url=deep_link)
+
             def publish() -> None:
                 io.publish_check(check_id=check_id, label=label, status=self.status, summary=self.summary,
-                                 cadence_minutes=cadence_minutes, findings=self.findings(), deep_link=deep_link,
+                                 cadence_minutes=CADENCE_MINUTES, findings=self.findings(), deep_link=deep_link,
                                  extra={"run_id": self.run_id, "coverage": self.coverage, **(extra or {})})
                 self.published = True
             self.deliver("check", publish)
         log_step(self.logger, "finish", run_id=self.run_id, outcome=self.status, exit_code=self.code,
                  check_published=self.published, summary=self.summary)
         return self.code
-
-
-class Cursor(Protocol):
-    @property
-    def rowcount(self) -> int: ...
-
-    def execute(self, sql: str, params: Sequence[object] | None = ...) -> object: ...
-
-
-class Connection(Protocol):
-    def cursor(self) -> Cursor: ...
-
-    def commit(self) -> None: ...
-
-    def rollback(self) -> None: ...
-
-    def close(self) -> None: ...
-
-
-def write_rows(connect: Callable[[], Connection], *, ddl: Sequence[str], table: str, columns: Sequence[str],
-               rows: Sequence[Sequence[object]]) -> None:
-    """Apply the table's re-runnable DDL and write the run's rows in one
-    transaction, as an upsert on ``(run_id, model)``: a run done again ends
-    with one row per model, the ones its check reports. Raises when not every
-    row was written."""
-    conn = connect()
-    try:
-        cur = conn.cursor()
-        for statement in ddl:
-            _ = cur.execute(statement)
-        one = "(" + ", ".join(["%s"] * len(columns)) + ")"
-        _ = cur.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES " + ", ".join([one] * len(rows))
-                        + " ON CONFLICT (run_id, model) DO UPDATE SET "
-                        + ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c not in ("run_id", "model")), [v for row in rows for v in row])
-        written = cur.rowcount
-        conn.commit()
-    except Exception:
-        with suppress(Exception):
-            conn.rollback()
-        raise
-    finally:
-        with suppress(Exception):
-            conn.close()
-    if written != len(rows):
-        raise Unmeasured(f"{table}: {written} of {len(rows)} rows written")
 
 
 class PublishCheck(Protocol):
@@ -429,11 +356,10 @@ class _ObjectStore(Protocol):
 class HostIO:
     """Everything a run reaches outside the process."""
 
-    connect: Callable[[], Connection]
+    connect: Callable[[], object]
     put_object: Callable[[str, str, bytes, str | None], None]
     publish_check: PublishCheck
     alert: Alert
-    get_secret: Callable[[str], str]
 
 
 def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
@@ -444,7 +370,6 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
     from krepis import alert_tiers
     from krepis.agent_slot.metrics import connect_store
     from krepis.alerts import publish, resolve_delivery_tier
-    from krepis.secrets import get_secret
 
     s3 = cast(_ObjectStore, boto3.client("s3", region_name=settings.region))  # pyright: ignore[reportUnknownMemberType]
 
@@ -465,7 +390,7 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
 
     def alert(message: str, *, impact: str, auto_fix: str, action: str, severity: str, source: str,
               condition: str, details_url: str | None) -> None:
-        # The console page is the same for every probe; without one the alert links to the run's record.
+        # The console page comes from the settings; without one the alert links to the run's record.
         # A lasting condition is told once each UTC day, and again when its declared tier changes.
         # A source declared stored or tracked-only asked for the record and no message. It has no key:
         # the library would call a repeat a duplicate though the record of the first was lost.
@@ -490,10 +415,6 @@ def live_io(settings: RouterProbeSettings, application_name: str) -> HostIO:
             raise Unmeasured("the alert log did not take the alert" if record_only else
                              "no channel a person reads accepted the alert")
 
-    def secret(name: str) -> str:
-        return str(get_secret(name, required=True))
-
     connect = partial(connect_store, settings.metrics_dsn_parameter, region=settings.region,
                       application_name=application_name)
-    return HostIO(connect=cast("Callable[[], Connection]", connect),
-                  put_object=put_object, publish_check=publish_check, alert=alert, get_secret=secret)
+    return HostIO(connect=connect, put_object=put_object, publish_check=publish_check, alert=alert)

@@ -1,24 +1,20 @@
-"""krepis.router_probes: the host CLIs, offline.
+"""krepis.router_probes: the spend export and the account it finishes through, offline.
 
-Every external system is a fake injected through ``HostIO``/``RouterIO``; no
-test reaches a network, a database or a bucket. ``declared_routes`` runs the real
-router client and SDK against servers on this host.
+Every external system is a fake injected through ``HostIO``; no test reaches a
+network, a database or a bucket.
 """
 from __future__ import annotations
 
 import dataclasses
 import gzip
 import hashlib
-import itertools
 import json
 import logging
 import os
 import sys
 import threading
 import tracemalloc
-import urllib.request
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,12 +22,7 @@ import pytest
 import yaml
 
 from krepis import alerts
-from krepis import model_probe as mp
-from krepis.llm_config import PROVIDER_REGISTRY
 from krepis.router_probes import _common
-from krepis.router_probes import declared_routes as dr
-from krepis.router_probes import funded_depth as fd
-from krepis.router_probes import model_probe_host as host
 from krepis.router_probes import spend_export as se
 from krepis.router_probes._common import Account, HostIO, live_io
 from krepis.router_probes.settings import RouterProbeSettings
@@ -58,53 +49,21 @@ REGISTRY = {
 
 
 @pytest.fixture(autouse=True)
-def _isolated_environ(monkeypatch):
-    """``export_router_env`` writes the process environment; keep it per test."""
-    monkeypatch.setattr(os, "environ", os.environ.copy())
-    for module in (dr, fd, host, se):  # it replaces every handler, pytest's included
-        monkeypatch.setattr(module, "start_logging", lambda own: None)
-    monkeypatch.setattr(fd, "CONFIRM_AFTER_S", 0)
+def _own_log_handlers(monkeypatch):
+    """It replaces every handler, pytest's included."""
+    monkeypatch.setattr(se, "start_logging", lambda own: None)
 
 
 class Recorder:
     """A HostIO whose every call is kept for assertions."""
 
     def __init__(self, connect=None):
-        self.objects, self.checks, self.alerts, self.sql, self.rows = {}, [], [], [], {}
+        self.objects, self.checks, self.alerts = {}, [], []
         self._connect = connect
 
     def io(self) -> HostIO:
-        return HostIO(connect=self._connect or self._db, put_object=self._put, publish_check=self._check,
-                      alert=self._alert, get_secret=lambda name: "k")
-
-    def _db(self):
-        sql, table, pending = self.sql, self.rows, {}
-
-        class Cursor:
-            rowcount = 0
-
-            def execute(self, q, p=None):
-                sql.append((q, p))
-                self.rowcount = q.count("(%s")
-                if self.rowcount:  # the store's upsert: one row per (run_id, model)
-                    assert "ON CONFLICT (run_id, model) DO UPDATE SET" in q
-                    width = len(p) // self.rowcount
-                    pending.update({tuple(p[i:i + 2]): p[i + 2:i + width] for i in range(0, len(p), width)})
-
-        class Conn:
-            def cursor(self):
-                return Cursor()
-
-            def commit(self):
-                table.update(pending)
-
-            def rollback(self):
-                pass
-
-            def close(self):
-                pass
-
-        return Conn()
+        return HostIO(connect=self._connect or _raise, put_object=self._put, publish_check=self._check,
+                      alert=self._alert)
 
     def _put(self, bucket, key, body, encoding):
         self.objects[key] = body
@@ -120,79 +79,16 @@ def _settings(tmp_path, registry=REGISTRY, **over):
     reg = tmp_path / "registry.yaml"
     reg.write_text(registry if isinstance(registry, str) else yaml.safe_dump(registry))
     doc = {"region": "us-east-1", "exec_context": "ec2", "registry_path": str(reg),
-           "router_url": "https://example.net:8443", "router_credential_secret": "ROUTER_PROBE",
-           "metrics_dsn_parameter": "/x/DSN", "results_bucket": "bucket-x", "funded_depth_prefix": "fd",
-           "spend_export_prefix": "spend", "router_calls_table": "x.call", "state_dir": str(tmp_path / "state"), "request_timeout_s": 5,
+           "metrics_dsn_parameter": "/x/DSN", "results_bucket": "bucket-x",
+           "spend_export_prefix": "spend", "router_calls_table": "x.call", "state_dir": str(tmp_path / "state"),
            **over}
     path = tmp_path / "settings.yaml"
     path.write_text(yaml.safe_dump({"router_probes": doc}))
-    lanes = [*over.get("cli_lanes", {}), *([over["native_lane"]["agent_id"]] if "native_lane" in over else [])]
-    for name in ("requests", "results", "spend", *(f"results/{lane}" for lane in lanes)):
-        (tmp_path / "state" / name).mkdir(parents=True, exist_ok=True, mode=0o755)
+    (tmp_path / "state" / "spend").mkdir(parents=True, exist_ok=True, mode=0o755)
     return path
 
 
-def _router(offered, verdicts):
-    def serve(model):
-        v = verdicts.get(model, "servable")
-        if isinstance(v, BaseException):
-            raise v
-        return v, 200 if v == "servable" else 402
-    return fd.RouterIO(list_models=lambda: offered if isinstance(offered, dict) else _offer(*offered), serve=serve)
-
-
-def _offer(*ids):
-    return {"object": "list", "data": [{"id": i} for i in ids]}
-
-
-def _answers(status="ok", **call):
-    """An API probe whose one call was answered."""
-    return lambda mid, exec_context: mp.ProbeResult(
-        mid, "api", "api", status, calls=[{"measured": True, "status": status, **call}])
-
-
-ALL_OK = _answers()
-
-
-# --- exit 2: empty, malformed and partly unexaminable input, every CLI --------------------------
-
-def _fd_case(registry, offered, verdicts=None):
-    def run(tmp_path):
-        rec = Recorder()
-        code = fd.main(["--config", str(_settings(tmp_path, registry))], io=rec.io(),
-                       router=_router(offered, verdicts or {}))
-        assert [c["status"] for c in rec.checks] == ["error"]
-        return code
-    return run
-
-
-def _publish_case(registry, **over):
-    def run(tmp_path):
-        rec, cfg = Recorder(), str(_settings(tmp_path, registry, **over))
-        host.main(["--config", cfg, "prepare"], resolve=lambda a: {"argv": ["codex", "exec"], "prompt": "arg"})
-        code = host.main(["--config", cfg, "publish"], io=rec.io(), api=_answers())
-        assert [c["status"] for c in rec.checks] == ["error"]
-        return code
-    return run
-
-
-def _agent_case(request):
-    def run(tmp_path):
-        cfg = _settings(tmp_path, cli_lanes={"codex-sub": ["--json"]})
-        if request is not None:
-            (tmp_path / "state" / "requests" / "codex-sub.json").write_text(request)
-        return host.main(["--config", str(cfg), "agent", "codex-sub"], run_cli=lambda a, s: b"")
-    return run
-
-
-def _prepare_partial(tmp_path):
-    def resolve(agent_id):
-        if agent_id == "broken":
-            raise LookupError("not active")
-        return {"argv": ["codex", "exec"], "prompt": "stdin"}
-    cfg = _settings(tmp_path, cli_lanes={"good": ["--json"], "broken": ["--json"]})
-    return host.main(["--config", str(cfg), "prepare"], resolve=resolve)
-
+# --- exit 2: empty, malformed and partly unexaminable input -------------------------------------
 
 LATEST = datetime.max.replace(tzinfo=timezone.utc)
 
@@ -253,30 +149,17 @@ def _export_case(spend, **kw):
     return run
 
 
-def _bad_config(module):
-    def run(tmp_path):
-        bad = tmp_path / "bad.yaml"
-        bad.write_text(yaml.safe_dump({"router_probes": {"region": "us-east-1"}}))
-        argv = ["--config", str(bad)] + (["publish"] if module is host else [])
-        return module.main(argv, io=Recorder().io())
-    return run
-
-
-def _native_registry(*rows):
-    rows = [r if isinstance(r, dict) else {"id": r, "status": "active", "execution_transport": "native"} for r in rows]
-    return {**REGISTRY, "native_registry": {"models": rows, "model_groups": {"n": [r.get("id") for r in rows]}}}
-
-
-#: Nothing here can be measured: every row is reachable from somewhere else, and the only group fails by design.
-NOTHING_HERE = {"schema_version": 1, "models": [{**REGISTRY["models"][3], "reachable_from": ["laptop"]}],
-                "model_groups": {"chaos_probe": ["chaos"]}}
+def _bad_config(tmp_path):
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(yaml.safe_dump({"router_probes": {"region": "us-east-1"}}))
+    return se.main(["--config", str(bad)], io=Recorder().io())
 
 
 def _without_groups():
     return {k: v for k, v in REGISTRY.items() if k != "model_groups"}
 
 
-#: One defect each, that every CLI must refuse to grade around.
+#: One defect each, that the export must refuse to grade around.
 BAD_REGISTRIES = {
     "no models": {"models": [], "model_groups": {}},
     "models not a list": "models: 3\n",
@@ -289,98 +172,45 @@ BAD_REGISTRIES = {
     "group not a list": {**REGISTRY, "model_groups": {"low": "alpha"}},
     "group of unknown model": {**REGISTRY, "model_groups": {"low": ["alpha", "nobody"]}},
 }
-NATIVE = {"id": "nat", "status": "active", "execution_transport": "native"}
 
 CASES_NOT_MEASURED = {
-    **{f"{cli}/registry: {defect}": case(registry) for defect, registry in BAD_REGISTRIES.items() for cli, case in {
-        "funded_depth": lambda reg: _fd_case(reg, ["alpha", "beta"]),
-        "model_probe_publish": _publish_case,
-        "spend_export": lambda reg: _export_case([_spend()], registry=reg)}.items()},
-    "funded_depth/nothing to measure": _fd_case(NOTHING_HERE, ["chaos_probe"]),
-    "model_probe_publish/nothing to measure": _publish_case(NOTHING_HERE),
-    "funded_depth/offer id that names a group's item": _fd_case(REGISTRY, ["alpha", "group:low"]),
-    "funded_depth/offer empty": _fd_case(REGISTRY, []),
-    "funded_depth/offer entry without id": _fd_case(REGISTRY, {"data": [{"id": "alpha"}, {"object": "model"}]}),
-    "funded_depth/offer id not text": _fd_case(REGISTRY, {"data": [{"id": "alpha"}, {"id": 7}]}),
-    "funded_depth/offer not a list": _fd_case(REGISTRY, {"error": "x"}),
-    "funded_depth/partial": _fd_case(REGISTRY, ["alpha", "beta"], {"beta": TimeoutError("hung")}),
-    "funded_depth/partial beside a finding": _fd_case(REGISTRY, ["alpha", "beta"],
-                                                      {"alpha": "unfunded", "beta": TimeoutError("hung")}),
-    "funded_depth/config": _bad_config(fd),
-    "model_probe_publish/agents malformed": _publish_case({**REGISTRY, "agent_registry": {"agents": []}}),
-    "model_probe_publish/native empty": _publish_case(_native_registry()),
-    "model_probe_publish/native row without id": _publish_case(_native_registry({**NATIVE, "id": None})),
-    "model_probe_publish/native row not native": _publish_case(_native_registry({"id": "nat", "status": "active"})),
-    "model_probe_publish/native row hidden by a duplicate": _publish_case(
-        _native_registry(NATIVE, {**NATIVE, "status": "deprecated"})),
-    "model_probe_publish/native target with no lane": _publish_case(_native_registry(NATIVE)),
-    "model_probe_publish/lane not run": _publish_case(REGISTRY, cli_lanes={"codex-sub": ["--json"]}),
-    "model_probe_publish/lane named like a model": _publish_case(REGISTRY, skipped_lanes={"beta": "hidden"}),
-    "model_probe_publish/config": _bad_config(host),
-    "model_probe_agent/empty": _agent_case(None),
-    "model_probe_agent/malformed": _agent_case("[1, 2]"),
-    "model_probe_prepare/partial": _prepare_partial,
-    "spend_export/table absent": _export_case(None),
-    "spend_export/spend empty": _export_case([], newest=None),
-    "spend_export/copy stopped within the day": _export_case([_spend()], newest=YESTERDAY),
-    "spend_export/no call that day": _export_case([_spend(started_at=YESTERDAY - timedelta(days=1))]),
-    "spend_export/served under an unrouted name": _export_case([_spend(), _spend(asked="nobody")]),
-    "spend_export/unknown served model": _export_case([_spend(), _spend(model="openai/unknown-x")]),
-    "spend_export/no price card": _export_case([_spend(), _spend(model="openai/m-chaos")]),
-    **{f"spend_export/no {column}": _export_case([_spend(), _spend(**{column: None})])
+    **{f"registry: {defect}": _export_case([_spend()], registry=registry) for defect, registry in BAD_REGISTRIES.items()},
+    "table absent": _export_case(None),
+    "spend empty": _export_case([], newest=None),
+    "copy stopped within the day": _export_case([_spend()], newest=YESTERDAY),
+    "no call that day": _export_case([_spend(started_at=YESTERDAY - timedelta(days=1))]),
+    "served under an unrouted name": _export_case([_spend(), _spend(asked="nobody")]),
+    "unknown served model": _export_case([_spend(), _spend(model="openai/unknown-x")]),
+    "no price card": _export_case([_spend(), _spend(model="openai/m-chaos")]),
+    **{f"no {column}": _export_case([_spend(), _spend(**{column: None})])
        for column in ("status", "model", "spend_usd", "input_tokens", "output_tokens")},
-    **{f"spend_export/no word on {what}": _export_case([_spend(), _spend("fallback_served", **{column: None})]) for what, column in {
+    **{f"no word on {what}": _export_case([_spend(), _spend("fallback_served", **{column: None})]) for what, column in {
         "a fallback": "fallbacks", "which group a fallback answered for": "group_asked"}.items()},
-    "spend_export/spend not finite": _export_case([_spend(), _spend(spend_usd=float("inf"))]),
-    "spend_export/a zoned time of the next UTC day": _export_case(
+    "spend not finite": _export_case([_spend(), _spend(spend_usd=float("inf"))]),
+    "a zoned time of the next UTC day": _export_case(
         [_spend(started_at=YESTERDAY.replace(hour=23, tzinfo=timezone(timedelta(hours=-5))))]),
-    "spend_export/config": _bad_config(se),
+    "config": _bad_config,
 }
-
-
-#: Something else was measured in these: the check is red, and the job did its work.
-PARTLY = {"funded_depth/partial", "funded_depth/partial beside a finding", "model_probe_prepare/partial",
-          "model_probe_publish/native target with no lane", "model_probe_publish/lane not run"}
 
 
 @pytest.mark.parametrize("case", sorted(CASES_NOT_MEASURED))
 def test_a_run_that_did_not_examine_all_its_input_never_exits_ok(case, tmp_path):
-    assert CASES_NOT_MEASURED[case](tmp_path) == (EXIT_FINDING if case in PARTLY else 2)
+    assert CASES_NOT_MEASURED[case](tmp_path) == 2
 
 
-def _run_cli(cli, tmp_path, rec):
-    """One healthy run of *cli* against *rec*."""
-    if cli == "funded_depth":
-        return fd.main(["--config", str(_settings(tmp_path))], io=rec.io(), router=_router(["alpha", "beta"], {}))
-    if cli == "model_probe":
-        assert host.main(["--config", str(_settings(tmp_path)), "prepare"]) == 0
-        return host.main(["--config", str(_settings(tmp_path)), "publish"], io=rec.io(), api=_answers())
-    return _export(tmp_path, [_spend()], rec=rec)[1]
-
-
-CLIS = ("funded_depth", "model_probe", "spend_export")
-
-
-@pytest.mark.parametrize("cli", CLIS)
-def test_a_healthy_run_is_ok_and_says_what_it_covered(cli, tmp_path):
-    rec = Recorder()
-    assert _run_cli(cli, tmp_path, rec) == 0
+def test_a_healthy_run_is_ok_and_says_what_it_covered(tmp_path):
+    _, code, _, rec = _export(tmp_path, [_spend()])
     coverage = rec.checks[0]["extra"]["coverage"]
-    assert rec.checks[0]["status"] == "ok" and coverage["owed"] == coverage["ok"] > 0 and rec.alerts == []
+    assert code == 0 and rec.checks[0]["status"] == "ok" and coverage["owed"] == coverage["ok"] > 0 and rec.alerts == []
 
 
-@pytest.mark.parametrize(("cli", "broken"), [
-    *((cli, "publish_check") for cli in CLIS), ("funded_depth", "put_object"), ("spend_export", "put_object"),
-    *((cli, broken) for cli in ("funded_depth", "model_probe") for broken in ("connect", "insert"))])
-def test_a_result_that_did_not_reach_a_store_is_not_ok(cli, broken, tmp_path, caplog):
+@pytest.mark.parametrize("broken", ["publish_check", "put_object"])
+def test_a_result_that_did_not_reach_a_store_is_not_ok(broken, tmp_path, caplog):
     caplog.set_level("INFO")
     rec = Recorder()
-    if broken == "insert":  # the store took none of the rows
-        rec._connect = lambda: SimpleNamespace(cursor=lambda: SimpleNamespace(execute=lambda *a: None, rowcount=0),
-                                               commit=lambda: None, rollback=lambda: None, close=lambda: None)
     good = rec.io()
-    rec.io = lambda: good if broken == "insert" else dataclasses.replace(good, **{broken: _raise})
-    assert _run_cli(cli, tmp_path, rec) == 2
+    rec.io = lambda: dataclasses.replace(good, **{broken: _raise})
+    assert _export(tmp_path, [_spend()], rec=rec)[1] == 2
     end = json.loads(caplog.messages[-1])
     assert (end["outcome"], end["check_published"]) == ("error", broken != "publish_check")
 
@@ -390,9 +220,9 @@ def test_a_check_the_store_did_not_confirm_is_not_published(tmp_path, monkeypatc
     """The fleet check library never raises: it returns None when nothing was written."""
     monkeypatch.setitem(sys.modules, "nousergon_lib.fleet_check_result",
                         SimpleNamespace(build=lambda **kw: kw, emit=lambda envelope: confirmed))
-    rec, live = Recorder(), live_io(RouterProbeSettings.load(_settings(tmp_path)), "x")
-    io = dataclasses.replace(rec.io(), publish_check=live.publish_check)
-    assert fd.main(["--config", str(_settings(tmp_path))], io=io, router=_router(["alpha", "beta"], {})) == code
+    settings = RouterProbeSettings.load(_settings(tmp_path))
+    io = dataclasses.replace(_store([_spend()], Recorder()), publish_check=live_io(settings, "x").publish_check)
+    assert se.run(settings, io, dry_run=False, now=NOW) == code
 
 
 @pytest.mark.parametrize(("sent", "delivered"), [
@@ -426,6 +256,13 @@ class _Tomorrow(datetime):
     @classmethod
     def now(cls, tz=None):
         return datetime.now(tz) + timedelta(days=1)
+
+
+def _run_with_a_finding(io):
+    account = Account(logging.getLogger("t"), "r", ["x", "y"])
+    account.ok("y")
+    account.find("x", "bad", failing=True)
+    return account.finish(io, check_id="probe", label="Probe")
 
 
 def _real_publisher(monkeypatch, boto3, chat, tier):
@@ -522,7 +359,7 @@ def test_an_alert_the_chat_missed_is_sent_by_the_next_run_once_and_again_the_nex
 
     def run():
         io = dataclasses.replace(Recorder().io(), alert=live.alert)
-        code = fd.run(settings, io, _router(["alpha", "beta"], {"beta": "unfunded"}), dry_run=False)[1]
+        code = _run_with_a_finding(io)
         seen.append(len(sent))
         chat_up[0] = len(seen) > 1
         return code
@@ -564,30 +401,21 @@ def test_an_alert_whose_run_was_killed_while_sending_is_not_delivered_until_a_la
     monkeypatch.setattr(_common, "datetime", Clock)
     settings = RouterProbeSettings.load(_settings(tmp_path))
     io = dataclasses.replace(Recorder().io(), alert=live_io(settings, "x").alert)
-
-    def run():
-        return fd.run(settings, io, _router(["alpha", "beta"], {"beta": "unfunded"}), dry_run=False)[1]
     with pytest.raises(KeyboardInterrupt):
-        run()
+        _run_with_a_finding(io)
     dead[0] = False
     now[0] += timedelta(minutes=1)
-    assert (run(), sent) == (2, [])
+    assert (_run_with_a_finding(io), sent) == (2, [])
     now[0] += timedelta(minutes=6)
-    assert (run(), len(sent)) == (EXIT_FINDING, 1)
+    assert (_run_with_a_finding(io), len(sent)) == (EXIT_FINDING, 1)
 
 
-@pytest.mark.parametrize("cli", ["funded_depth", "spend_export"])
-def test_a_dry_run_writes_nothing_and_logs_no_error(cli, tmp_path, caplog):
+def test_a_dry_run_writes_nothing_and_logs_no_error(tmp_path, caplog):
     caplog.set_level("INFO")
-    cfg, rec = str(_settings(tmp_path)), Recorder()
-    if cli == "funded_depth":
-        code = fd.main(["--config", cfg, "--dry-run"], io=rec.io(), router=_router(["alpha", "beta"], {"beta": "unfunded"}))
-    else:
-        cur = Cur([_spend()])
-        io = dataclasses.replace(rec.io(), connect=cur.connection)
-        code = se.run(RouterProbeSettings.load(Path(cfg)), io, dry_run=True, now=NOW)
-    found = EXIT_FINDING if cli == "funded_depth" else 0  # a finding that a real run would alert
-    assert (code, rec.objects, rec.checks, rec.alerts, rec.sql) == (found, {}, [], [], [])
+    rec = Recorder()
+    settings = RouterProbeSettings.load(_settings(tmp_path))
+    assert se.run(settings, _store([_spend(spend_usd=0)], rec), dry_run=True, now=NOW) == EXIT_FINDING  # a real run would alert it
+    assert (rec.objects, rec.checks, rec.alerts) == ({}, [], [])
     assert "error" not in caplog.text and list((tmp_path / "state" / "spend").iterdir()) == []
 
 
@@ -652,375 +480,19 @@ def test_an_item_is_owed_once_and_ends_once(act):
         _account(["x"], act)
 
 
-# --- funded depth ------------------------------------------------------------------------------
-
-def _funded(tmp_path, offered, verdicts, **over):
-    rec = Recorder()
-    record, code = fd.run(RouterProbeSettings.load(_settings(tmp_path, **over)), rec.io(), _router(offered, verdicts),
-                          dry_run=False, now=NOW)
-    return record, code, rec
-
-
-@pytest.mark.parametrize(("needed", "found"), [(1, {"beta"}), (2, {"beta", "group:low"})])
-def test_a_group_with_fewer_providers_than_the_operator_asked_for_goes_unseen(tmp_path, needed, found):
-    _, _, rec = _funded(tmp_path, ["alpha", "beta", "chaos"], {"beta": "not_served"}, group_providers=needed)
-    assert {f["key"] for f in rec.checks[0]["findings"]} == found
-
-
-@pytest.mark.parametrize("group", ["low", "alpha"])  # a group may have the name of a model that is in none
-@pytest.mark.parametrize("name", ["alpha", "laptop-only", "in-no-registry"])
-@pytest.mark.parametrize(("verdict", "severity", "says"), [
-    ("servable", None, ""), ("unauthorized", "CRITICAL", "can serve NOTHING"), ("no answer", "WARNING", "could not be measured")])
-def test_a_model_in_no_group_stops_answering_and_nobody_is_told(tmp_path, monkeypatch, group, name, verdict, severity, says):
-    waited = []
-    monkeypatch.setattr(fd, "time", SimpleNamespace(sleep=waited.append, monotonic=fd.time.monotonic))
-    registry = {**REGISTRY, "model_groups": {group: ["beta"], "chaos_probe": ["chaos"]}}
-    rec = Recorder()
-    router = fd.RouterIO(list_models=lambda: _offer(*{"alpha", "beta", "chaos", name}),
-                         serve=lambda m: ("servable", 200) if m != name or verdict == "servable" else (verdict, 0 if severity == "WARNING" else 401))
-    fd.run(RouterProbeSettings.load(_settings(tmp_path, registry=registry, group_providers=1)), rec.io(), router, dry_run=False, now=NOW)
-    assert [(kw["severity"], kw["condition"]) for _, kw in rec.alerts] == ([(severity, f"router-funded-depth:{severity}:{name}")] if severity else [])
-    assert all(f"model(s) {name} {says}" in text for text, _ in rec.alerts)
-    assert len(waited) == bool(severity)  # it is asked again before a person is told
-
-
-def _with_beta_off():
-    models = [{**row, "status": "unavailable"} if row["id"] == "beta" else row for row in REGISTRY["models"]]
-    return {**REGISTRY, "models": models, "model_groups": {"low": ["alpha"], "chaos_probe": ["chaos"]},
-            "keywords": {"beta": {**KEYWORD, "versions": [{**KEYWORD["versions"][0], "model": "m-beta"}]}}}
-
-
-@pytest.mark.parametrize("probe", ["depth", "daily"])
-def test_a_model_that_is_off_on_purpose_reads_as_a_fault(tmp_path, probe):
-    if probe == "depth":
-        _, code, rec = _funded(tmp_path, ["alpha", "chaos"], {}, registry=_with_beta_off(), group_providers=1)
-    else:
-        lanes = Lanes(tmp_path, _with_beta_off())
-        assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
-        code, rec = lanes.publish()[0], lanes.rec
-    assert (code, rec.checks[0]["findings"]) == (0, []) and not rec.alerts
-    assert rec.checks[0]["summary"].endswith("ok; off on purpose: beta")
-
-
-def test_unfunded_entry_is_a_finding_alerts_and_lands_as_rows(tmp_path):
-    record, code, rec = _funded(tmp_path, ["alpha", "beta", "low", "low-alpha", "chaos", "chaos_probe"],
-                                {"beta": "unfunded", "chaos": "not_served"})
-    assert code == EXIT_FINDING and record["status"] == "attention"
-    # aliases, deployment names and other contexts are not owed
-    assert sorted(e["model"] for e in record["entries"]) == ["alpha", "beta"]
-    assert {s["model"] for s in record["skipped"]} == {"low", "low-alpha", "chaos_probe"}
-    assert [g["group"] for g in record["groups"]] == ["low"]  # the chaos group never reads as an empty group
-    assert {f["key"] for f in rec.checks[0]["findings"]} == {"beta", "group:low"}
-    assert rec.checks[0]["cadence_minutes"] == 60  # it runs hourly: a missed run turns stale within hours, not days
-    assert [(kw["severity"], kw["condition"]) for _, kw in rec.alerts] == [("WARNING", "router-funded-depth:WARNING:beta")]
-    insert = rec.sql[-1]
-    assert "INSERT INTO praxis.router_funded_depth" in insert[0] and "chaos_probe" in insert[1]
-    assert f"fd/hosts/ec2/runs/{NOW:%Y%m%dT%H%M%SZ}.json" in rec.objects
-
-
-def test_group_with_no_servable_member_is_critical(tmp_path):
-    record, code, rec = _funded(tmp_path, ["alpha", "beta"], {"alpha": "unauthorized", "beta": "unfunded"})
-    assert (record["status"], code) == ("error", EXIT_FINDING)
-    [(text, sent)] = rec.alerts
-    assert sent["condition"] == "router-funded-depth:CRITICAL:beta,low" and "can serve NOTHING" in text and "funding fixes only" in sent["action"]
-
-
-def test_one_refused_call_is_not_reported_as_a_group_that_can_serve_nothing(tmp_path, monkeypatch):
-    asked, waited = [], []
-    # Only this module's clock: a thread left by another test sleeps on the global one.
-    monkeypatch.setattr(fd, "time", SimpleNamespace(sleep=waited.append, monotonic=fd.time.monotonic))
-
-    def serve(model):
-        asked.append(model)
-        if model == "beta":
-            return "unfunded", 402
-        return ("servable", 200) if asked.count(model) > 1 else ("cooled_down", 429)
-
-    rec = Recorder()
-    router = fd.RouterIO(list_models=lambda: _offer("alpha", "beta"), serve=serve)
-    record, _ = fd.run(RouterProbeSettings.load(_settings(tmp_path)), rec.io(), router, dry_run=False)
-    assert len(waited) == 1 and (asked.count("alpha"), asked.count("beta")) == (2, 1)
-    assert [g["servable_members"] for g in record["groups"] if g["group"] == "low"] == [["alpha"]]
-    assert [kw["severity"] for _, kw in rec.alerts] == ["WARNING"]  # beta's empty account, not the group
-
-
-def test_an_alert_from_another_host_keeps_the_components_name_which_its_tier_is_declared_for(tmp_path):
-    _, _, rec = _funded(tmp_path, ["laptop-only"], {"laptop-only": "unfunded"}, exec_context="laptop")
-    assert rec.checks[0]["check_id"] == "router-funded-depth-laptop"
-    assert [(kw["source"], kw["condition"].partition(":")[0]) for _, kw in rec.alerts] == [("router-funded-depth",) * 2]
-
-
-def test_a_failed_alert_is_on_the_record_as_well_as_the_check(tmp_path):
-    rec = Recorder()
-    io = dataclasses.replace(rec.io(), alert=_raise)
-    _, code = fd.run(RouterProbeSettings.load(_settings(tmp_path)), io, _router(["alpha", "beta"], {"beta": "unfunded"}),
-                     dry_run=False, now=NOW)
-    record = json.loads(rec.objects["fd/hosts/ec2/latest.json"])
-    assert (code, record["status"], record["summary"]) == (2, rec.checks[0]["status"], rec.checks[0]["summary"])
-
-
-def test_a_model_named_like_a_group_member_is_probed_not_taken_for_an_alias(tmp_path):
-    record, code, rec = _funded(tmp_path, ["alpha", "beta", "low-rogue"], {})
-    assert "low-rogue" in [e["model"] for e in record["entries"]]
-    assert [f["key"] for f in rec.checks[0]["findings"]] == ["low-rogue"] and code == EXIT_FINDING
-
-
-def _request(base_url, *, model, key, timeout):
-    """The provider answer's contract: a transport failure is status 0, never an exception."""
-    try:
-        with urllib.request.urlopen(base_url + "/chat/completions", timeout=timeout,
-                                    data=b'{"model": "m", "messages": []}') as resp:
-            return resp.status, ""
-    except OSError as exc:
-        return 0, type(exc).__name__
-
-
-def test_a_router_that_gives_no_answer_is_unmeasured_not_unable_to_serve(tmp_path, monkeypatch):
-    """Through the live adapter, against a closed port."""
-    keys = set()
-
-    def ask(url, *, model, key, timeout):
-        keys.add(key)
-        return _request(url, model=model, key=key, timeout=timeout)
-    monkeypatch.setattr(fd, "ask", ask)
-    rec, cfg = Recorder(), _settings(tmp_path, router_url="https://localhost:1")
-    settings = RouterProbeSettings.load(cfg)
-    router = dataclasses.replace(fd.live_router(settings, "k"), list_models=lambda: _offer("alpha", "beta"))
-    record, code = fd.run(settings, rec.io(), router, dry_run=False, now=NOW)
-    assert (record["status"], code, rec.alerts) == ("error", 2, [])
-    assert set(record["coverage"]["unmeasured"]) == {"alpha", "beta", "chaos", "group:low"}
-    assert keys == {"k"}
-    assert fd.main(["--config", str(cfg)], io=rec.io()) == 2  # nor is an offer that never came
-
-
-def test_a_group_nobody_could_measure_is_told_beside_measured_ones(tmp_path):
-    """The job succeeds, so its own alert is the only one that pages."""
-    registry = {**REGISTRY, "model_groups": {**REGISTRY["model_groups"], "low": ["alpha"], "med": ["beta"]}}
-    rec = Recorder()
-    settings = RouterProbeSettings.load(_settings(tmp_path, registry))
-    record, code = fd.run(settings, rec.io(), _router(["alpha", "beta"], {"beta": TimeoutError("hung")}), dry_run=False, now=NOW)
-    (text, kw), = rec.alerts
-    assert (code, record["status"], kw["condition"]) == (EXIT_FINDING, "error", "router-funded-depth:WARNING:med")
-    assert text == "router: group(s) med could not be measured." and alerts.declares_operator_action(text, kw["action"])
-
-
-# --- model probe host --------------------------------------------------------------------------
-
-def _events(*events):
-    return "\n".join(json.dumps(e) for e in events).encode()
-
-
-def _message(text):
-    return {"type": "item.completed", "item": {"type": "agent_message", "text": text}}
-
-
-RIGHT = _events(_message("391"), {"type": "turn.completed", "usage": {"reasoning_output_tokens": 9}})
-NO_THINKING = _events(_message("391"), {"type": "turn.completed", "usage": {}})
-
-
-@pytest.mark.parametrize(("stdout", "measured", "reason"), [
-    (b"", False, "stream_broken"),
-    (_events(_message("391")), False, "stream_broken"),
-    (b"not json\n", False, "stream_broken"),
-    (_events(_message("392"), {"type": "turn.completed", "usage": {}}), True, "wrong_answer"),
-    (_events({"type": "turn.failed"}), True, "agent_failed"),
-    (_events({"type": "error", "message": "Reconnecting... 1/5"}, _message("391"), {"type": "turn.completed"}), True, None),
-    (_events({"type": "error", "message": "gave up"}), False, "stream_broken"),
-    # json keeps the last of two equal keys, which would read a failed turn as a completed one
-    (_events(_message("391")) + b'\n{"type": "turn.failed", "type": "turn.completed", "usage": {}}', False, "stream_broken"),
-    (RIGHT, True, None),
-    (RIGHT.replace(b"391", "391\u2028".encode()), True, None),  # JSON may hold it unescaped; it ends no line
-])
-def test_codex_stream_is_graded_only_when_complete(stdout, measured, reason):
-    graded = host.grade_codex_events(stdout)
-    assert (graded["measured"], graded["reason"]) == (measured, reason)
-
-
-class Native:
-    """A native router client that counts what it was sent."""
-
-    def __init__(self, text="391", error=None, refusal=None):
-        self.text, self.error, self.refusal, self.sent = text, error, refusal, []
-
-    def readiness(self):
-        return SimpleNamespace(ready=self.refusal is None, reason=self.refusal)
-
-    def submit(self, request_id, content):
-        self.sent.append(request_id)
-        if self.error:
-            raise self.error
-        return SimpleNamespace(text=self.text)
-
-
-class Lanes:
-    """One host with a CLI lane, a native lane and a skipped one, driven through the CLI."""
-
-    def __init__(self, tmp_path, registry=REGISTRY):
-        lane = {"agent_id": "claude-sub", "client_root": str(tmp_path), "client": "pkg.mod:Client", "socket": "/x"}
-        self.state = tmp_path / "state"
-        self.cfg = _settings(tmp_path, registry, cli_lanes={"codex-sub": ["--json", "--sandbox", "read-only"]},
-                             native_lane=lane, skipped_lanes={"cursor-sub": "runs through its own SDK"})
-
-    def step(self, *argv, **kw):
-        return host.main(["--config", str(self.cfg), *argv], **kw)
-
-    def prepare(self):
-        return self.step("prepare", resolve=lambda a: {"argv": ["codex", "exec", "-m", "x"], "prompt": "arg"})
-
-    def agent(self, stdout=RIGHT):
-        return self.step("agent", "codex-sub", run_cli=lambda argv, stdin: stdout)
-
-    def native(self, client=None):
-        return self.step("native", native=client or Native())
-
-    def publish(self, api=ALL_OK):
-        """``(exit code, check status, {id: result})``."""
-        rec = self.rec = Recorder()
-        code = self.step("publish", io=rec.io(), api=api)
-        check = rec.checks[0]
-        return code, check["status"], {r["id"]: r for r in check["extra"].get("results", [])}
-
-
-def test_a_cycle_runs_each_lane_once_and_publishes_it(tmp_path):
-    lanes, seen = Lanes(tmp_path), []
-    assert lanes.prepare() == 0
-    assert lanes.step("agent", "codex-sub", run_cli=lambda a, s: seen.append((a, s)) or RIGHT) == 0
-    assert seen[0][0][:5] == ["codex", "exec", "--json", "--sandbox", "read-only"] and seen[0][1] == b""
-    assert lanes.native() == 0
-    code, status, rows = lanes.publish()
-    assert (code, status) == (0, "ok")  # the skipped target is reported, not owed
-    assert {i: r["status"] for i, r in rows.items() if "sub" in i} == {
-        "codex-sub": "ok", "claude-sub": "ok", "cursor-sub": "skipped"}
-    assert rows["codex-sub"]["thinking"] == "observed"
-
-
-KEYWORD = {"offers": r"p1/alpha-[\d.]+", "versions": [
-    {"model": "m-alpha", "offered_as": "p1/alpha-5", "since": NOW.date()}]}
-
-
-def test_the_daily_probe_leaves_the_versions_to_the_gateway_job(tmp_path):
-    lanes = Lanes(tmp_path, {**REGISTRY, "keywords": {"alpha": KEYWORD}})
-    assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
-    assert lanes.publish()[:2] == (0, "ok")
-    assert not lanes.rec.checks[0]["findings"]
-
-
-REPORTED = {"output_tokens": 0, "usage_unknown": False}
-
-
-@pytest.mark.parametrize(("calls", "unknown"), [
-    ([REPORTED], False), ([REPORTED, {"output_tokens": 0, "usage_unknown": True}], True),
-    ([REPORTED, {"reason": "stream_broken"}], True), ([], None)])
-def test_a_stored_row_says_whether_its_token_sums_are_complete(calls, unknown):
-    row = host.store_rows([{"id": "m", "status": "fail", "detail": "stream: stream_broken", "calls": calls}],
-                          run_id="r", ran_at="t", context="ec2")[0]
-    assert dict(zip(host.COLUMNS, row, strict=True))["usage_unknown"] is unknown
-    assert dict(zip(host.COLUMNS, row, strict=True))["detail"] == "stream: stream_broken"
-
-
-def _stored(lane_result):
-    published = mp.build_record([host.LaneResult.parse(lane_result).probe_result()])["results"]
-    return dict(zip(host.COLUMNS, host.store_rows(published, run_id="r", ran_at="t", context="ec2")[0], strict=True))
-
-
-def _turn(**usage):
-    return host.grade_codex_events(_events(_message("391"), {"type": "turn.completed", "usage": usage}))
-
-
-@pytest.mark.parametrize(("given", "unknown"), [
-    ({"measured": True, "reason": None, "thinking": "cli_internal"}, True), (_turn(), True),
-    # what the CLI prints when its provider reports nothing
-    (_turn(input_tokens=0, output_tokens=0, reasoning_output_tokens=0), True), (_turn(input_tokens=7, output_tokens=0), False)])
-def test_a_lane_that_reports_no_tokens_is_stored_as_unknown_usage(given, unknown):
-    lane = host.LaneResult(cycle="c", lane="a", elapsed_ms=1, **given)
-    assert _stored(lane.model_dump_json())["usage_unknown"] is unknown
-
-
-@pytest.mark.parametrize("thinking", ["cli_internal", "observed"])
-def test_a_lane_result_that_does_not_say_whether_usage_is_known_is_stored_as_unknown(thinking):
-    """A lane can end before an upgrade and be published after it."""
-    before = {"cycle": "c", "lane": "a", "measured": True, "reason": None, "thinking": thinking, "error": None,
-              "reasoning_tokens": 0, "output_tokens": 0, "elapsed_ms": 1}
-    row = _stored(json.dumps(before))
-    assert (row["status"], row["usage_unknown"]) == ("ok", True)
-
-
-@pytest.mark.parametrize(("stdout", "code"), [(RIGHT, 0), (NO_THINKING, EXIT_FINDING)])
-def test_a_repeated_publish_keeps_the_first_result_and_exit_code(tmp_path, stdout, code):
-    lanes, probed, rec = Lanes(tmp_path), [], Recorder()
-    assert (lanes.prepare(), lanes.agent(stdout), lanes.native()) == (0, code, 0)
-    assert lanes.publish()[0] == code
-    api = lambda mid, exec_context: probed.append(mid)
-    assert lanes.step("publish", io=rec.io(), api=api) == code
-    assert (rec.checks, rec.sql, probed) == ([], [], [])
-
-
-PUBLISH_STEPS = ("load_registry", "probe", "connect", "check", "published")
-
-
-def _break_at(monkeypatch, step, error):
-    """Makes the next publish die or fail at *step*; returns its ``(io changes, api)``."""
-    def fail(*_, **__):
-        raise error
-    real = host.atomic_text
-    if step == "load_registry":
-        monkeypatch.setattr(host, "load_registry", fail)
-    if step == "published":
-        monkeypatch.setattr(host, "atomic_text", lambda path, text: fail() if path.name == step else real(path, text))
-    return {"connect": {"connect": fail}, "check": {"publish_check": fail}}.get(step, {}), fail if step == "probe" else _answers()
-
-
-@pytest.mark.parametrize("killed", [True, False])
-@pytest.mark.parametrize("step", PUBLISH_STEPS)
-def test_a_publish_that_died_or_failed_at_any_step_is_done_again_under_the_same_cycle(tmp_path, monkeypatch, step, killed):
-    lanes, rec, client = Lanes(tmp_path), Recorder(), Native()
-    assert (lanes.prepare(), lanes.agent(), lanes.native(client)) == (0, 0, 0)
-    with monkeypatch.context() as broken:
-        changes, api = _break_at(broken, step, KeyboardInterrupt() if killed else Leaky())
-        first = lambda: lanes.step("publish", io=dataclasses.replace(rec.io(), **changes), api=api)
-        if killed:
-            with pytest.raises(KeyboardInterrupt):
-                first()
-        else:
-            assert first() == (EXIT_FINDING if step == "probe" else 2) and all(c["status"] == "error" for c in rec.checks[-1:])
-    assert not (lanes.state / "requests" / "published").exists()
-    later = datetime.now(timezone.utc) + timedelta(seconds=5)
-    assert host.publish(RouterProbeSettings.load(lanes.cfg), rec.io(), api=_answers(), now=later) == 0
-    assert rec.checks[-1]["status"] == "ok" and len(client.sent) == 1
-    # One set of rows under the cycle's id, whichever attempts wrote them.
-    run_id = "ec2/" + json.loads((lanes.state / "requests" / "cycle").read_text())["id"]
-    assert set(rec.rows) == {(run_id, r["id"]) for r in rec.checks[-1]["extra"]["results"]}
-
-
-@pytest.mark.parametrize("cli", ["model_probe", "spend_export"])
-def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path, cli):
+def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path):
     entered, go, rec, codes, working = threading.Event(), threading.Event(), Recorder(), [], []
 
-    def slow():
+    def connect():
         working.append(1)
         entered.set()
         assert go.wait(20) and len(working) == 1  # nobody else is inside
-
-    def api(mid, exec_context):
-        slow() if mid == "alpha" else None
-        try:
-            return _answers()(mid, exec_context)
-        finally:
-            working.clear() if mid == "alpha" else None
-
-    def connect():
-        slow()
         working.clear()
         cur = Cur([_spend(started_at=datetime.now(timezone.utc) - timedelta(days=1, hours=1))])
         return cur.connection()
 
-    if cli == "model_probe":
-        cfg = str(_settings(tmp_path))
-        assert host.main(["--config", cfg, "prepare"]) == 0
-        run = lambda: codes.append(host.main(["--config", cfg, "publish"], io=rec.io(), api=api))
-    else:
-        cfg = str(_settings(tmp_path))
-        run = lambda: codes.append(se.main(["--config", cfg], io=dataclasses.replace(rec.io(), connect=connect)))
+    cfg = str(_settings(tmp_path))
+    run = lambda: codes.append(se.main(["--config", cfg], io=dataclasses.replace(rec.io(), connect=connect)))
     threads = [threading.Thread(target=run) for _ in range(2)]
     threads[0].start()
     assert entered.wait(20)
@@ -1031,79 +503,12 @@ def test_of_two_overlapping_runs_the_second_waits_and_agrees(tmp_path, cli):
     for t in threads:
         t.join(20)
     assert codes == [0, 0]
-    # A probe cycle has one check; the export publishes the same one again.
-    assert len(rec.checks) == (1 if cli == "model_probe" else 2)
-    assert len({(c["status"], c["summary"]) for c in rec.checks}) == 1
+    assert len(rec.checks) == 2 and len({(c["status"], c["summary"]) for c in rec.checks}) == 1  # the same check again
 
 
-def test_a_publish_refused_after_a_success_is_followed_by_one_that_measures(tmp_path, monkeypatch):
-    lanes, client = Lanes(tmp_path), Native()
-    assert (lanes.prepare(), lanes.agent(), lanes.native(client), lanes.publish()[0]) == (0, 0, 0, 0)
-    with monkeypatch.context() as broken:
-        broken.setattr(host, "read_state", _raise)
-        _input_error(lanes)
-    assert lanes.publish()[:2] == (0, "ok") and len(client.sent) == 1
-
-
-@pytest.mark.parametrize("lane", ["published", "cycle", "lock"])
-def test_a_lane_may_be_named_like_a_state_file(tmp_path, lane):
-    cfg, io = str(_settings(tmp_path, cli_lanes={lane: ["--json"]})), Recorder().io()
-    for _ in range(2):  # each cycle: every step, and publish again
-        assert host.main(["--config", cfg, "prepare"], resolve=lambda a: {"argv": ["codex", "exec"], "prompt": "arg"}) == 0
-        assert host.main(["--config", cfg, "agent", lane], run_cli=lambda a, s: RIGHT) == 0
-        assert [host.main(["--config", cfg, "publish"], io=io, api=_answers()) for _ in range(2)] == [0, 0]
-
-
-def test_a_second_cycle_within_hours_never_gets_the_first_ones_result(tmp_path):
-    lanes = Lanes(tmp_path)
-    assert (lanes.prepare(), lanes.agent(), lanes.native(), lanes.publish()[0]) == (0, 0, 0, 0)
-    assert (lanes.prepare(), lanes.agent(), lanes.native(Native(text="392"))) == (0, 0, EXIT_FINDING)
-    assert lanes.publish()[0] == EXIT_FINDING
-    assert [kw["source"] for _, kw in lanes.rec.alerts] == [mp.CHECK_ID]  # the wrong answer, once
-
-
-def test_a_prepare_killed_before_its_end_leaves_no_cycle_to_publish(tmp_path):
-    lanes = Lanes(tmp_path)
-    assert (lanes.prepare(), lanes.agent(), lanes.native(), lanes.publish()[0]) == (0, 0, 0, 0)
-
-    def die(agent_id):
-        raise KeyboardInterrupt
-    with pytest.raises(KeyboardInterrupt):
-        lanes.step("prepare", resolve=die)
-    assert _input_error(lanes) == "state file cycle is missing"
-
-
-def _input_error(lanes, now=None):
-    """Publishes, expecting a refusal; returns why the check says nothing was measured."""
-    rec, probed = Recorder(), []
-    code = host.publish(RouterProbeSettings.load(lanes.cfg), rec.io(), api=lambda *a, **k: probed.append(a), now=now)
-    assert (code, probed, rec.sql, [c["status"] for c in rec.checks]) == (2, [], [], ["error"])
-    return rec.checks[0]["findings"][0]["detail"]
-
-
-@pytest.mark.parametrize(("argv", "flags"), [
-    (["codex", "exec", "--sandbox", "danger-full-access", "-"], ["--json", "--sandbox", "read-only"]),
-    (["codex", "exec", "--sandbox=danger-full-access"], ["--sandbox", "read-only"]),
-    (["codex", "-c", "model=x", "exec"], ["-c", "approval_policy=never"]),
-    (["codex", "-"], ["--json"]),
-])
-def test_a_lane_whose_argv_sets_one_of_its_flags_is_refused_not_merged(argv, flags):
-    with pytest.raises(host.Unmeasured):
-        host.lane_command(argv, flags)
-    assert host.lane_command(["codex", "exec", "-"], flags) == ["codex", "exec", *flags, "-"]
-
-
-@pytest.mark.parametrize(("step", "damage"), [("agent", "another owner"), ("spend", "another owner"), *(
-    (step, damage) for step in ("prepare", "agent", "publish", "spend")
-    for damage in ("writable by others", "a link", "missing"))])
-def test_a_state_directory_another_lane_could_write_is_not_used(tmp_path, step, damage, monkeypatch):
-    lanes = Lanes(tmp_path)
-    if step in ("agent", "publish"):
-        assert lanes.prepare() == 0
-    if step == "publish":
-        assert (lanes.agent(), lanes.native()) == (0, 0)
-    path = lanes.state / {"prepare": "requests", "agent": "results/codex-sub", "publish": "results",
-                          "spend": "spend"}[step]
+@pytest.mark.parametrize("damage", ["another owner", "writable by others", "a link", "missing"])
+def test_a_state_directory_another_user_could_write_is_not_used(tmp_path, damage, monkeypatch):
+    cfg, path = _settings(tmp_path), tmp_path / "state" / "spend"
     if damage == "writable by others":
         path.chmod(0o777)
     elif damage == "another owner":
@@ -1112,188 +517,7 @@ def test_a_state_directory_another_lane_could_write_is_not_used(tmp_path, step, 
         path.rename(path.with_name("moved"))
         if damage == "a link":
             path.symlink_to("moved")
-    ran = {"prepare": lanes.prepare, "agent": lanes.agent, "publish": lambda: lanes.publish()[0],
-           "spend": lambda: se.main(["--config", str(lanes.cfg)], io=Recorder().io())}[step]
-    assert ran() == (EXIT_FINDING if step == "publish" else 2)  # publish still measured the API models
-
-
-def test_a_result_planted_by_another_user_is_not_the_lanes(tmp_path, monkeypatch):
-    lanes = Lanes(tmp_path)
-    assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
-    real = Path.lstat
-    monkeypatch.setattr(Path, "lstat", lambda self: SimpleNamespace(st_uid=4001) if self.name == "result.json" else real(self))
-    code, status, rows = lanes.publish()
-    assert (code, status, rows["codex-sub"]["reason"]) == (EXIT_FINDING, "error", "lane_result_invalid")
-
-
-@pytest.mark.parametrize("published_before", [True, False])
-def test_an_old_cycle_is_neither_sent_nor_published(tmp_path, published_before):
-    lanes, client = Lanes(tmp_path), Native()
-    settings = RouterProbeSettings.load(lanes.cfg)
-    old = datetime.now(timezone.utc) - host.CYCLE_MAX_AGE - timedelta(minutes=1)
-    host.prepare(settings, resolve=lambda a: {"argv": ["codex", "exec"], "prompt": "arg"}, now=old)
-    host.run_lane(settings, "codex-sub", lambda q: host.grade_codex_events(RIGHT), now=old)
-    if published_before:
-        host.run_lane(settings, "claude-sub", lambda q: host.ask_native(q, Native()), now=old)
-        host.publish(settings, Recorder().io(), api=_answers(), now=old)
-        assert (lanes.state / "requests" / "published").exists()
-    assert lanes.native(client) == 2 and client.sent == []
-    assert _input_error(lanes) == "the cycle is too old: prepare did not run"
-
-
-@pytest.mark.parametrize("damage", [
-    {"lane": "claude-sub"},
-    {"cycle": "20261221T000000Z-" + "0" * 32},
-    {"reason": "made up"},
-    {"measured": False},
-    {"elapsed_ms": None},
-    {"result": {"id": "codex-sub", "calls": [{"status": "ok"}]}},
-])
-def test_a_result_not_bound_to_this_lane_and_cycle_is_unmeasured(tmp_path, damage):
-    lanes = Lanes(tmp_path)
-    assert (lanes.prepare(), lanes.agent(), lanes.native()) == (0, 0, 0)
-    path = lanes.state / "results" / "codex-sub" / "result.json"
-    path.write_text(json.dumps({**json.loads(path.read_text()), **damage}))
-    _codex_unmeasured(lanes)
-
-
-def _codex_unmeasured(lanes):
-    code, status, rows = lanes.publish()
-    assert (code, status, rows["codex-sub"]["status"]) == (EXIT_FINDING, "error", "unavailable")
-
-
-def test_a_result_that_says_two_things_is_unmeasured(tmp_path):
-    lanes = Lanes(tmp_path)
-    assert (lanes.prepare(), lanes.agent(_events(_message("392"), {"type": "turn.completed"})), lanes.native()) == (0, EXIT_FINDING, 0)
-    path = lanes.state / "results" / "codex-sub" / "result.json"
-    path.write_text(path.read_text().replace("{", '{"reason":"wrong_answer",', 1).replace('"reason":"wrong_answer","thinking"', '"reason":null,"thinking"'))
-    assert json.loads(path.read_text())["reason"] is None
-    _codex_unmeasured(lanes)
-
-
-@pytest.mark.parametrize(("client", "first"), [
-    (Native(), 0), (Native(text="392"), EXIT_FINDING), (Native(error=TimeoutError("sent, no answer")), 2)])
-def test_a_native_cycle_is_submitted_once_whatever_the_first_run_did(tmp_path, client, first):
-    lanes = Lanes(tmp_path)
-    assert lanes.prepare() == 0
-    assert lanes.native(client) == first
-    assert lanes.native(client) == 2 and len(client.sent) == 1
-    lanes.agent()
-    assert lanes.publish()[:2] == {0: (0, "ok"), EXIT_FINDING: (EXIT_FINDING, "error"), 2: (EXIT_FINDING, "error")}[first]  # the first run's result stands
-    assert lanes.prepare() == 0 and lanes.native(client) == first and len(client.sent) == 2
-
-
-def test_a_submit_killed_before_it_wrote_a_result_is_not_repeated(tmp_path):
-    lanes, client = Lanes(tmp_path), Native(error=KeyboardInterrupt())
-    assert lanes.prepare() == 0
-    with pytest.raises(KeyboardInterrupt):
-        lanes.native(client)
-    assert lanes.native(client) == 2 and len(client.sent) == 1
-
-
-@pytest.mark.parametrize("paused_at", ["request read", "asked", "sent"])
-def test_a_run_paused_across_a_cycle_change_never_sends_twice_or_replaces_a_newer_result(tmp_path, monkeypatch, paused_at):
-    """One run of cycle A stops at that point; another run of A, then cycle B's prepare and run, start meanwhile."""
-    lanes, sent, codes, results = Lanes(tmp_path), [], {}, []
-    result_file = lanes.state / "results" / "claude-sub" / "result.json"
-    paused, go, first = threading.Event(), threading.Event(), threading.get_ident()
-
-    def pause(where):
-        if where == paused_at and threading.get_ident() == first:
-            paused.set()
-            assert go.wait(20)
-
-    class Client(Native):
-        def submit(self, request_id, content):
-            sent.append(request_id)
-            pause("sent")
-            return super().submit(request_id, content)
-
-    def after(real, where, name):
-        def call(path, arg):
-            out = real(path, arg)
-            pause(where) if path.name == name else None
-            results.append(json.loads(arg)["cycle"]) if path == result_file else None
-            return out
-        return call
-    monkeypatch.setattr(host, "read_state", after(host.read_state, "request read", "claude-sub.json"))
-    monkeypatch.setattr(host, "atomic_text", after(host.atomic_text, "asked", "asked"))
-
-    def start(name):
-        def run():
-            nonlocal first
-            first = threading.get_ident() if name == "A" else first
-            codes[name] = lanes.native(Client())
-        thread = threading.Thread(target=run)
-        thread.start()
-        return thread
-    cycle = lambda: json.loads((lanes.state / "requests" / "cycle").read_text())["id"]
-    assert lanes.prepare() == 0
-    a = cycle()
-    threads = [start("A")]
-    assert paused.wait(20)
-    threads.append(start("A again"))
-    threads[1].join(0.2)
-    assert lanes.prepare() == 0
-    b = cycle()
-    threads.append(start("B"))
-    threads[2].join(0.2)
-    assert codes == {}  # both wait for the lane
-    go.set()
-    for thread in threads:
-        thread.join(20)
-    # Whichever of the two waiting runs is first asks B; the other finds it asked.
-    assert sorted([codes["A again"], codes["B"]]) == [0, 2]
-    done = [b] if paused_at == "request read" else [a, b]  # A's cycle was replaced before it asked: it does not
-    assert (codes["A"], sent, results) == (2 if done == [b] else 0, [f"model-probe-{c}" for c in done], done)
-    assert (lanes.agent(), lanes.publish()[0]) == (0, 0)
-
-
-@pytest.mark.parametrize("text", ["", "{}", "[]", '{"cycle": "x", "cycle": "y"}'])
-def test_a_lane_that_cannot_tell_what_it_was_asked_sends_nothing(tmp_path, text):
-    lanes, client = Lanes(tmp_path), Native()
-    assert lanes.prepare() == 0
-    (lanes.state / "results" / "claude-sub" / "asked").write_text(text)
-    assert lanes.native(client) == 2 and client.sent == []
-
-
-@pytest.mark.parametrize("killed_at", ["claude-sub", "codex-sub", "cycle"])
-def test_a_lane_is_not_asked_for_a_cycle_that_prepare_did_not_finish(tmp_path, monkeypatch, killed_at):
-    """Such a cycle is never published, and a request the kill left behind may be an older cycle's."""
-    lanes, client, real = Lanes(tmp_path), Native(), host.atomic_text
-    assert lanes.prepare() == 0  # an earlier cycle, whose lane never ran
-
-    def write(path, text):
-        if path.stem == killed_at:
-            raise KeyboardInterrupt
-        real(path, text)
-    with monkeypatch.context() as broken, pytest.raises(KeyboardInterrupt):
-        broken.setattr(host, "atomic_text", write)
-        lanes.prepare()
-    assert lanes.native(client) == 2 and client.sent == []
-    assert (lanes.prepare(), lanes.native(client), len(client.sent)) == (0, 0, 1)
-
-
-def test_a_lane_whose_request_failed_is_not_asked_an_older_one(tmp_path):
-    lanes, ran = Lanes(tmp_path), []
-    assert lanes.prepare() == 0
-    assert lanes.step("prepare", resolve=_raise) == EXIT_FINDING  # publish reports the lane
-    assert lanes.step("agent", "codex-sub", run_cli=lambda a, s: ran.append(a) or RIGHT) == 2 and ran == []
-
-
-@pytest.mark.parametrize("lane", ["no lane", "empty stream", "native refusal", "client preflight"])
-def test_an_unmeasured_target_beside_a_measured_finding_goes_unreported(tmp_path, lane):
-    lanes = Lanes(tmp_path, _native_registry("other-sub") if lane == "no lane" else REGISTRY)
-    preflight = mp.ProbeResult("beta", "api", "api", "fail", reason="probe_configuration_invalid")
-    wrong = _answers("fail", reason="wrong_answer")
-    lanes.prepare()
-    lanes.agent(b"" if lane == "empty stream" else RIGHT)
-    lanes.native(Native(refusal="made_up_reason" if lane == "native refusal" else None))
-    code, status, rows = lanes.publish(lambda mid, exec_context: preflight
-                                       if (mid, lane) == ("beta", "client preflight")
-                                       else wrong(mid, exec_context=exec_context))
-    assert (code, status) == (EXIT_FINDING, "error") and rows["alpha"]["reason"] == "call_failed"
-    assert [i for i, row in rows.items() if row["status"] == "fail" and not row["calls"]] == []
+    assert se.main(["--config", str(cfg)], io=Recorder().io()) == 2
 
 
 # --- no secret, body or exception text leaves the process --------------------------------------
@@ -1315,25 +539,6 @@ def _raise(*_, **__):
     raise Leaky
 
 
-def _leak_funded(tmp_path, rec):
-    router = fd.RouterIO(list_models=lambda: _offer("alpha", "beta"), serve=_raise)
-    fd.main(["--config", str(_settings(tmp_path))], io=rec.io(), router=router)
-    fd.main(["--config", str(_settings(tmp_path))], io=rec.io(), router=fd.RouterIO(list_models=_raise, serve=_raise))
-
-
-def _leak_model_probe(tmp_path, rec):
-    lanes = Lanes(tmp_path)
-    lanes.step("prepare", resolve=_raise)
-    lanes.prepare()
-    lanes.step("agent", "codex-sub", run_cli=_raise)
-    lanes.native(Native(refusal=SENTINEL))
-    answer = SimpleNamespace(text="391", model=SENTINEL, thinking_level=None,
-                             usage=SimpleNamespace(output_tokens=1, reasoning_tokens=0))
-    clients = {"alpha": _raise, "beta": lambda **_: answer}
-    lanes.step("publish", io=rec.io(), api=lambda mid, exec_context: mp.ProbeResult(
-        mid, "api", "api", "fail", calls=[mp._one_call(SimpleNamespace(complete=clients[mid]), stream=False, max_tokens=9)]))
-
-
 def _leak_export(tmp_path, rec):
     rows = [_spend(), *({**row, "started_at": YESTERDAY} for row in CALLER_TEXT.values())]
     # LiteLLM keeps the caller's text in all of these, so none of them may pass unchecked.
@@ -1348,19 +553,18 @@ def _leak_export(tmp_path, rec):
 
 
 def _leak_settings(tmp_path, rec):
-    for module, argv in ((dr, []), (fd, []), (se, []), (host, ["publish"])):
-        cfg = _settings(tmp_path, router_url=SENTINEL, **{SENTINEL: 1})
-        assert module.main(["--config", str(cfg), *argv], io=rec.io()) == 2
+    cfg = _settings(tmp_path, results_bucket=SENTINEL, **{SENTINEL: 1})
+    assert se.main(["--config", str(cfg)], io=rec.io()) == 2
 
 
-@pytest.mark.parametrize("leak", [_leak_funded, _leak_model_probe, _leak_export, _leak_settings])
+@pytest.mark.parametrize("leak", [_leak_export, _leak_settings])
 def test_no_secret_reaches_a_log_row_artifact_check_or_state_file(tmp_path, leak, caplog, capsys):
     caplog.set_level("INFO")
     rec = Recorder(connect=_raise)
     leak(tmp_path, rec)
     state = "".join(p.read_text() for p in (tmp_path / "state").rglob("*") if p.is_file())
-    out = "".join([caplog.text, *capsys.readouterr(), repr((rec.objects, rec.checks, rec.alerts, rec.sql)), state])
-    assert ("router_url" if leak is _leak_settings else "Leaky") in out  # the cause is still named
+    out = "".join([caplog.text, *capsys.readouterr(), repr((rec.objects, rec.checks, rec.alerts)), state])
+    assert ("results_bucket" if leak is _leak_settings else "Leaky") in out  # the cause is still named
     assert [t for t in SENTINEL_TEXTS if t in out] == []
 
 
@@ -1749,457 +953,27 @@ def test_an_unusable_covered_through_is_named_and_kept(tmp_path, text):
     assert "state file covered_through" in found["input"]
 
 
-@pytest.mark.parametrize("cli", CLIS)
 @pytest.mark.parametrize("file", ["settings", "registry"])
-def test_a_config_that_repeats_a_key_is_refused(tmp_path, monkeypatch, cli, file):
-    """PyYAML keeps the last one, so a second ``models`` or ``skipped_lanes`` would quietly shrink what is owed."""
-    real = _settings
-
-    def doubled(*args, **kw):
-        path = real(*args, **kw)
-        target = path if file == "settings" else tmp_path / "registry.yaml"
-        key, _, value = target.read_text().partition(":")
-        target.write_text(f"{key}: {SENTINEL}\n{key}:{value}")
-        return path
-    if cli == "model_probe":
-        assert host.main(["--config", str(real(tmp_path)), "prepare"]) == 0
-    monkeypatch.setattr(sys.modules[__name__], "_settings", doubled)
-    rec, cfg = Recorder(), str(doubled(tmp_path))
-    argv = ["--config", cfg] + (["publish"] if cli == "model_probe" else [])
-    module = {"funded_depth": fd, "model_probe": host, "spend_export": se}[cli]
-    more = {"funded_depth": {"router": _router(["alpha", "beta"], {})}, "model_probe": {"api": _answers()}}.get(cli, {})
-    assert module.main(argv, io=rec.io(), **more) == 2
+def test_a_config_that_repeats_a_key_is_refused(tmp_path, file):
+    """PyYAML keeps the last one, so a second ``models`` would quietly shrink what is owed."""
+    path = _settings(tmp_path)
+    target = path if file == "settings" else tmp_path / "registry.yaml"
+    key, _, value = target.read_text().partition(":")
+    target.write_text(f"{key}: {SENTINEL}\n{key}:{value}")
+    rec = Recorder()
+    assert se.main(["--config", str(path)], io=_store([_spend()], rec)) == 2
     assert SENTINEL not in repr(rec.checks) and [c["status"] for c in rec.checks] == ["error"] * (file == "registry")
-    assert rec.sql == []  # refused before anything was read or written
+    assert rec.objects == {}
 
 
-@pytest.mark.parametrize("argv", [["--SENT"], ["--config"], ["--config", "x", "SENT"], ["--config", "x", "agent", "a", "SENT"]])
-@pytest.mark.parametrize("module", [dr, fd, host, se])
-def test_a_refused_command_line_is_not_repeated(module, argv, capsys):
+@pytest.mark.parametrize("argv", [["--SENT"], ["--config"], ["--config", "x", "SENT"]])
+def test_a_refused_command_line_is_not_repeated(argv, capsys):
     with pytest.raises(SystemExit) as refused:
-        module.main([a.replace("SENT", SENTINEL) for a in argv])
+        se.main([a.replace("SENT", SENTINEL) for a in argv])
     assert refused.value.code == 2 and SENTINEL not in "".join(capsys.readouterr())
 
 
-def test_an_offer_that_repeats_its_list_is_refused(tmp_path, monkeypatch):
-    """The second list would hide a model that the router offers and nobody declared."""
-    import krepis.http_retry
-    body = b'{"data": [{"id": "alpha"}, {"id": "rogue"}], "data": [{"id": "alpha"}]}'
-    monkeypatch.setattr(krepis.http_retry, "request_with_retry",
-                        lambda *a, **k: SimpleNamespace(content=body, raise_for_status=lambda: None))
+def test_settings_refuse_a_context_nobody_knows(tmp_path):
     settings = RouterProbeSettings.load(_settings(tmp_path))
     with pytest.raises(ValueError):
-        fd.live_router(settings, "k").list_models()
-
-
-def test_settings_are_the_one_home_of_router_env(tmp_path):
-    settings = RouterProbeSettings.load(_settings(tmp_path))
-    settings.export_router_env()
-    assert os.environ["KREPIS_LITELLM_PROXY_URL"] == "https://example.net:8443"
-    for bad in ({"exec_context": "mars"}, {"cli_lanes": {"a": ()}, "skipped_lanes": {"a": "why"}}):
-        with pytest.raises(ValueError):
-            RouterProbeSettings.model_validate({**settings.model_dump(), **bad})
-
-
-# --- declared routes: the real client and SDK, against servers on this host -----------------------
-
-ASKED_FOR = {"tool_choice": {"tool_calls": [{"id": "1", "type": "function", "function": {"name": dr.TOOL, "arguments": '{"value": "Paris"}'}}]},
-             "response_format": {"content": '{"answer": "Paris"}'}}
-
-
-def _message_of(body):
-    """What a model that honours every request answers."""
-    return next((shape for key, shape in ASKED_FOR.items() if key in body), {"content": "Paris"})
-
-
-def _tool(name, arguments, **more):
-    return {"tool_calls": [{"id": "1", "type": "function", "function": {"name": name, "arguments": arguments}}], **more}
-
-
-def _obeys_the_text_only(body):
-    """A model that ignores both flags but does whatever the prompt names."""
-    prompt = body["messages"][-1]["content"]
-    if dr.TOOL in prompt:
-        return _tool(dr.TOOL, '{"value": "ok"}')
-    return {"content": '{"answer": "ok"}' if "json" in prompt.lower() else "Paris"}
-
-
-class Server:
-    """A router edge, an egress proxy or an endpoint that always fails.
-
-    *answer* takes a request body to ``(status, message)``; ``None`` for it drops the connection."""
-
-    def __init__(self, health=200, answer=lambda body: (200, _message_of(body)), upstream=None):
-        self.health, self.answer, self.upstream, self.asked = health, answer, upstream, []
-        outer = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.reply(outer.health, {})
-
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-                outer.asked.append(body)
-                if outer.upstream and self.headers.get("X-Upstream-Host") != outer.upstream:
-                    return self.reply(400, {"error": {"message": f"missing-host-header {SENTINEL}"}})
-                answer = outer.answer(body)
-                if answer is None:
-                    return self.connection.close()
-                status, message = answer
-                if self.path == "/v1/messages" and status == 200:
-                    return self.reply(200, {
-                        "id": "x", "type": "message", "role": "assistant", "model": body["model"], "stop_sequence": None,
-                        "stop_reason": message.get("finish", "end_turn"), "usage": {"input_tokens": 1, "output_tokens": 0},
-                        "content": [{"type": "text", "text": message["content"]}] if message["content"] else []})
-                self.reply(status, {"error": {"message": message.get("error_message", SENTINEL)}} if status != 200 else {
-                    "id": "x", "object": "chat.completion", "created": 1, "model": body["model"],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": message.get("tokens", 1), "total_tokens": 2},
-                    "choices": [{"index": 0, "finish_reason": message.get("finish", "stop"), "message": {
-                        "role": "assistant", "content": None, **{k: v for k, v in message.items() if k not in ("finish", "tokens")}}}]})
-
-            def reply(self, status, document):
-                text = json.dumps(document).encode()
-                self.send_response(status)
-                self.send_header("content-type", "application/json")
-                self.send_header("content-length", str(len(text)))
-                self.end_headers()
-                self.wfile.write(text)
-
-            def log_message(self, *_):
-                pass
-
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.http.server_port}"
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
-
-    def stop(self):
-        self.http.shutdown()
-        self.http.server_close()
-
-
-class Declared:
-    """One host: its edge, its egress proxy, the endpoint that always fails, and the registry."""
-
-    def __init__(self, tmp_path, monkeypatch):
-        for name, value in {"KREPIS_DLP_DISABLED": "1", "LITELLM_MASTER_KEY": SENTINEL, "ALPHA_ENGINE_SECRETS_SOURCE": "env"}.items():
-            monkeypatch.setenv(name, value)
-        self.tmp_path, self.settings = tmp_path, {}
-        self.edge, self.proxy, self.failing = Server(), Server(upstream="up.example.com"), Server(health=503)
-        row = {"status": "active", "route": "egress_proxy", "reachable_from": ["ec2"], "api_base": self.proxy.url,
-               "upstream_host": "up.example.com", "cost_per_1m_input": 1.0, "cost_per_1m_output": 2.0}
-        self.tool = {**row, "id": "tool-row", "provider": "p1", "model": "m-tool", "capabilities": {"tool_choice": True},
-                     "reachable_from": ["ec2", "laptop"]}
-        self.json = {**row, "id": "json-row", "provider": "p2", "model": "m-json", "params": {"structured_outputs": True, "max_tokens": 1024}}
-        self.chaos = {**row, "id": "chaos", "provider": "p1", "model": "m-chaos", "route": "direct",
-                      "api_base": self.failing.url, "chaos_probe": True}
-        self.groups = {"low": ["tool-row", "json-row"], "med": ["tool-row"], "high": ["json-row"], "chaos_probe": ["chaos"]}
-
-    def run(self, rec=None, **kw):
-        """``(exit code, {finding key: detail}, recorder)``."""
-        registry = {"schema_version": 1, "models": [self.tool, self.json, self.chaos], "model_groups": self.groups}
-        settings = RouterProbeSettings.load(_settings(self.tmp_path, registry, router_credential_secret="LITELLM_MASTER_KEY", **self.settings))
-        rec = rec or Recorder()
-        code = dr.run(settings.model_copy(update={"router_url": self.edge.url}), rec.io(), now=NOW, **kw)
-        return code, {f["key"]: f["detail"] for f in rec.checks[-1]["findings"]} if rec.checks else {}, rec
-
-
-@pytest.fixture
-def declared(tmp_path, monkeypatch):
-    made = Declared(tmp_path, monkeypatch)
-    yield made
-    for server in (made.edge, made.proxy, made.failing):
-        server.stop()
-
-
-def test_each_declared_flag_and_each_direct_route_is_asked_once(declared):
-    """Also the undamaged run that every case below damages."""
-    code, found, rec = declared.run()
-    assert (code, found, rec.checks[0]["status"]) == (0, {}, "ok")
-    assert [body["model"] for body in declared.edge.asked] == ["tool-row", "json-row"]
-    # one call for each group, though low and med share a model; the endpoint that fails is only asked for its health
-    assert sorted((b["model"], b["max_tokens"]) for b in declared.proxy.asked) == [("m-json", 1024), ("m-tool", 4096), ("m-tool", 4096)]
-    assert declared.failing.asked == [] and rec.alerts == rec.sql == [] and rec.checks[0]["cadence_minutes"] == 10080
-    # tool_choice, structured_outputs; 3 fallbacks; low, med, high refused in lambda and ci, and high on the laptop
-    assert rec.checks[0]["extra"]["coverage"]["owed"] == 12
-    assert rec.checks[0]["extra"]["direct_routes_not_reachable_from_here"] == ["low:laptop", "med:laptop"]
-
-
-def _on(server, answer):
-    return lambda d: setattr(getattr(d, server), "answer", answer)
-
-
-TOOL_ITEM, JSON_ITEM = "tool_choice:tool-row", "structured_outputs:json-row"
-TOOL_ROUTES = ["fallback:low:ec2", "fallback:med:ec2"]
-
-
-#: One damage each: what is done to the host, the exit code, and the items it touches.
-DAMAGED = {
-    "a flag the model ignores": (_on("edge", lambda body: (200, {"content": "ok"})), 3, [TOOL_ITEM, JSON_ITEM]),
-    "a model that follows the prompt and ignores the flags": (_on("edge", lambda body: (200, _obeys_the_text_only(body))),
-                                                              3, [TOOL_ITEM, JSON_ITEM]),
-    **{f"a tool call with {what}": (_on("edge", lambda body, call=call: (200, call if "tools" in body else _message_of(body))), code, [TOOL_ITEM])
-       for what, call, code in (("another name", _tool("other", '{"value": "Paris"}'), 3), ("arguments not json", _tool(dr.TOOL, "not json"), 3),
-                                ("no declared field", _tool(dr.TOOL, "{}"), 3), ("a field of another type", _tool(dr.TOOL, '{"value": 1}'), 3),
-                                ("arguments cut off", _tool(dr.TOOL, '{"val', finish="length"), 3))},
-    "json of another shape": (_on("edge", lambda body: (200, {"content": '{"answer": 1}'} if "response_format" in body
-                                                       else _message_of(body))), 3, [JSON_ITEM]),
-    "a flag the provider refuses": (_on("edge", lambda body: (400, {})), 3, [TOOL_ITEM, JSON_ITEM]),
-    "an answer cut off": (_on("edge", lambda body: (200, {"content": '{"ans', "finish": "length"})), 3, [TOOL_ITEM, JSON_ITEM]),
-    "thinking that used up the limit": (_on("edge", lambda body: (200, {"content": "", "tokens": dr.MAX_TOKENS})), 3, [TOOL_ITEM, JSON_ITEM]),
-    "a busy provider": (_on("edge", lambda body: (429, {})), 3, [TOOL_ITEM, JSON_ITEM]),
-    "a provider down": (_on("edge", lambda body: (503, {})), 3, [TOOL_ITEM, JSON_ITEM]),
-    "a lost connection": (_on("edge", lambda body: None), 3, [TOOL_ITEM, JSON_ITEM]),
-    "the router down": (lambda d: d.edge.stop(), 3, [TOOL_ITEM, JSON_ITEM]),
-    "a direct route that refuses": (lambda d: setattr(d.proxy, "upstream", "another.example.com"), 3, [*TOOL_ROUTES, "fallback:high:ec2"]),
-    "a direct route whose provider fails": (_on("proxy", lambda body: (500, {}) if body["model"] == "m-tool" else (200, {"content": "Paris"})),
-                                            3, TOOL_ROUTES),
-    "a direct route that drops the call": (_on("proxy", lambda body: None if body["model"] == "m-tool" else (200, {"content": "Paris"})),
-                                           3, TOOL_ROUTES),
-    "a direct route whose answer is empty": (_on("proxy", lambda body: (200, {"content": "" if body["model"] == "m-tool" else "Paris"})),
-                                             3, TOOL_ROUTES),
-    "the egress proxy down": (lambda d: d.proxy.stop(), 3, [*TOOL_ROUTES, "fallback:high:ec2"]),
-    "the failing endpoint healthy": (lambda d: setattr(d.failing, "health", 200), 3, None),
-    "no failing endpoint declared": (lambda d: d.chaos.pop("chaos_probe") and d.groups.pop("chaos_probe"), 2, ["input"]),
-    "nothing asked": (lambda d: d.groups.update(low=["chaos"], med=["chaos"], high=["chaos"]) or d.tool.pop("capabilities")
-                      and d.json.pop("params"), 2, ["measurements"]),
-}
-
-
-@pytest.mark.parametrize("case", sorted(DAMAGED))
-def test_what_the_deployment_does_not_do_is_found_and_what_could_not_be_asked_is_unmeasured(declared, caplog, capsys, case):
-    damage, code, items = DAMAGED[case]
-    caplog.set_level("INFO", "krepis.router_probes")
-    damage(declared)
-    got, found, rec = declared.run()
-    assert (got, rec.checks[0]["status"]) == (code, "error")
-    if items is None:  # every group item, and none of the capabilities
-        assert len(found) == 10 and {TOOL_ITEM, JSON_ITEM}.isdisjoint(found)
-    else:
-        assert sorted(found) == sorted(items)
-    if not case.startswith("the router down"):
-        assert len(declared.edge.asked) == (0 if items in (["input"], ["measurements"]) else 2)  # a refused or lost call is paid for once
-    own = "".join(r.getMessage() for r in caplog.records if r.name.startswith("krepis.router_probes"))
-    assert SENTINEL not in repr(rec.checks) + own + "".join(capsys.readouterr())
-
-
-@pytest.mark.parametrize("status, message", [(402, {}), (429, {"error_message": "insufficient balance or no resource package"})])
-@pytest.mark.parametrize("server, items", [("edge", [TOOL_ITEM, JSON_ITEM]), ("proxy", [*TOOL_ROUTES, "fallback:high:ec2"])])
-def test_an_account_without_credit_is_named_and_does_not_make_the_check_red(declared, status, message, server, items):
-    _on(server, lambda body: (status, message))(declared)
-    code, found, rec = declared.run()
-    assert (code, rec.checks[0]["status"], rec.alerts) == (3, "attention", [])
-    assert set(found) == set(items)
-    assert all("has no credit" in detail for detail in found.values())
-
-
-def test_a_fallback_that_is_refused_for_another_reason_still_fails(declared):
-    declared.proxy.answer = lambda body: (429, {}) if body["model"] == "m-json" else (200, _message_of(body))
-    code, found, rec = declared.run()
-    assert (code, rec.checks[0]["status"], list(found)) == (3, "error", ["fallback:high:ec2"])
-    assert len(rec.alerts) == 1
-
-
-def test_a_setting_only_one_group_sends_is_asked_though_another_group_shares_its_model(declared):
-    """The provider refuses the thinking level of one of two rows for the same model."""
-    declared.tool["params"] = {"reasoning": {"effort": "low"}}
-    declared.json.update({k: declared.tool[k] for k in ("provider", "model")}, params={"reasoning": {"effort": "max"}})
-    declared.proxy.answer = lambda body: (400, {}) if '"max"' in json.dumps(body) else (200, _message_of(body))
-    code, found, rec = declared.run()
-    assert (code, list(found)) == (EXIT_FINDING, ["fallback:high:ec2"])
-    assert [kw["condition"] for _, kw in rec.alerts] == ["router-declared-routes:WARNING:fallback:high:ec2"]
-
-
-def test_a_run_that_is_out_of_time_says_so_before_systemd_ends_it(declared, monkeypatch):
-    clock, longest = [0.0], next(m.le for m in RouterProbeSettings.model_fields["request_timeout_s"].metadata if hasattr(m, "le"))
-    monkeypatch.setattr(dr, "monotonic", lambda: clock[0])
-
-    def slow(body):
-        clock[0] += longest
-        return 200, _message_of(body)
-    declared.edge.answer = slow
-    _deploys(declared, _with_a_new_row(declared))
-    code, found, rec = declared.run()
-    assert (code, rec.checks[0]["status"]) == (EXIT_FINDING, "error")
-    assert len(declared.edge.asked) == 3 and declared.proxy.asked and "out of time" in found["tool_choice:new-row"]
-    unit = Path(__file__).parent / "fixtures/host_jobs_units/krepis-declared-routes.service"
-    limit = int(unit.read_text().split("TimeoutStartSec=")[1].split()[0])
-    assert dr.BUDGET_S + 3 * longest + 60 <= limit  # connect, send and read each wait that long
-
-
-def test_a_route_given_where_the_registry_declares_none_is_found(declared, monkeypatch):
-    real = dr.router.resolve_group_spec
-    monkeypatch.setattr(dr.router, "resolve_group_spec", lambda group, *, exec_context, **kw: real(group, exec_context="ec2", **kw))
-    code, found, _ = declared.run()
-    assert code == EXIT_FINDING and sorted(found) == sorted(
-        [f"refusal:{group}:{context}" for group in ("low", "med", "high") for context in ("lambda", "ci")] + ["refusal:high:laptop"])
-    assert len(declared.proxy.asked) == 3  # and nothing was sent there
-
-
-def test_a_host_without_direct_routes_is_healthy_when_every_group_refuses_and_only_then(declared):
-    declared.settings["direct_routes"] = False
-    code, found, _ = declared.run()
-    assert code == EXIT_FINDING and set(found) == {f"refusal:{group}:ec2" for group in declared.groups if group != "chaos_probe"}
-    assert not declared.proxy.asked  # a route that must not exist gets no prompt
-    declared.proxy.stop()
-    assert declared.run()[:2] == (0, {})
-
-
-def test_a_weekly_check_that_was_not_stored_is_not_ok(declared):
-    rec = Recorder()
-    good = rec.io()
-    rec.io = lambda: dataclasses.replace(good, publish_check=_raise)
-    assert declared.run(rec)[0] == 2
-
-
-@pytest.mark.parametrize("defect", sorted(BAD_REGISTRIES))
-def test_declared_routes_refuses_a_registry_it_cannot_examine(tmp_path, defect):
-    rec = Recorder()
-    assert dr.main(["--config", str(_settings(tmp_path, BAD_REGISTRIES[defect]))], io=rec.io()) == 2
-    assert [c["status"] for c in rec.checks] == ["error"]
-
-
-def _deploys(declared, *steps):
-    """The settings file's registry goes through *steps* (text, or None to remove it), one per question asked of the edge."""
-    path, left, answer = declared.tmp_path / "registry.yaml", list(steps), declared.edge.answer
-
-    def deploy(body):
-        if left:
-            text = left.pop(0)
-            path.unlink() if text is None else path.write_text(text)
-        return answer(body)
-    declared.edge.answer = deploy
-
-
-def _with_a_new_row(declared, name="new-row"):
-    new = {**declared.tool, "id": name, "model": f"m-{name}"}
-    return yaml.safe_dump({"schema_version": 1, "models": [declared.tool, declared.json, declared.chaos, new],
-                           "model_groups": {**declared.groups, "low": [*declared.groups["low"], name]}})
-
-
-def test_a_registry_deployed_during_the_run_is_the_one_that_is_asked(declared):
-    _deploys(declared, _with_a_new_row(declared))
-    code, found, rec = declared.run()
-    assert (code, found, len(rec.checks), rec.checks[0]["extra"]["coverage"]["owed"]) == (0, {}, 1, 13)
-    assert rec.checks[0]["extra"]["registry_sha256"] == hashlib.sha256((declared.tmp_path / "registry.yaml").read_bytes()).hexdigest()
-    # the first attempt keeps to its own registry; the second asks everything, the new row too
-    assert [b["model"] for b in declared.edge.asked] == ["tool-row", "json-row", "tool-row", "json-row", "new-row"]
-
-
-@pytest.mark.parametrize("last, item", [("another deploy", "registry"), (None, "input"), ("models: [", "input")])
-def test_a_run_whose_registry_is_not_the_deployed_one_is_not_ok(declared, last, item):
-    again = _with_a_new_row(declared)
-    # the first attempt asks the edge twice, so the third step lands in the second attempt
-    _deploys(declared, *([again, again, _with_a_new_row(declared, "newer-row")] if item == "registry" else [last]))
-    code, found, rec = declared.run()
-    assert (code, list(found), rec.checks[0]["status"]) == (2, [item], "error")
-
-
-def test_what_a_registry_that_is_gone_answered_is_not_alerted(declared):
-    again = _with_a_new_row(declared)
-    declared.edge.answer = lambda body: (400, {})  # every flag is refused: findings, in both attempts
-    _deploys(declared, again, again, _with_a_new_row(declared, "newer-row"))
-    code, found, rec = declared.run()
-    assert (code, list(found), rec.alerts, rec.checks[0]["extra"]["coverage"]["owed"]) == (2, ["registry"], [], 1)
-    assert rec.checks[0]["extra"]["registry_sha256"] is None
-
-
-#: What a row can say about each thing that a direct route depends on; ``DROP`` leaves the key out.
-DROP = object()
-ROW_SAYS = {
-    "provider": ["openai", "anthropic", DROP], "status": ["active", DROP, None, "deprecated"], "execution_transport": [DROP, "native"],
-    "reachable_from": [["ec2"], [], ["laptop"], DROP],
-    "endpoints": [DROP, None, {}, {"openai": ""}, {"openai": None}, {"openai": "http://127.0.0.1:1/"}, {"anthropic": "http://127.0.0.1:1"}],
-    "api_base": [DROP, "", "http://127.0.0.1:1/v1/"], "route": ["direct", "openrouter"],
-}
-
-
-def test_the_registry_declares_a_direct_route_exactly_where_the_real_resolver_gives_one(declared, monkeypatch):
-    """Every kind of row, alone in a group and behind a live row that is not reachable from here."""
-    rows = [{"id": f"row-{n}", "model": f"m-{n}", **{k: v for k, v in zip(ROW_SAYS, said, strict=True) if v is not DROP}}
-            for n, said in enumerate(itertools.product(*ROW_SAYS.values()))]
-    away = {"id": "away", "provider": "p1", "model": "m", "status": "active", "route": "direct", "reachable_from": [], "api_base": "http://x"}
-    groups = {**{f"alone-{r['id']}": [r["id"]] for r in rows}, **{f"behind-{r['id']}": ["away", r["id"]] for r in rows}}
-    registry = dr.Registry(declared.tmp_path, {"models": [away, *rows], "model_groups": groups})
-    monkeypatch.setattr("krepis.model_registry.load_registry", lambda path: registry)
-    monkeypatch.setattr(dr.router, "_litellm_edge_admission", lambda: (False, "", []))
-    monkeypatch.setenv("LLM_MODEL_REGISTRY_PATH", str(declared.tmp_path))
-    given = {}
-    for group in groups:
-        try:
-            given[group] = bool(dr.router.resolve_group_spec(group, exec_context="ec2", max_tokens=1))
-        except ValueError:
-            given[group] = False
-    assert given == {group: dr.has_direct_route(registry, group, "ec2") for group in groups}
-    assert 0 < sum(given.values()) < len(given)
-
-
-@pytest.mark.parametrize(("message", "code", "found"), [
-    ({"content": "Paris"}, 0, []), ({"content": " "}, 3, ["fallback:high:ec2"]), ({"content": ""}, 3, ["fallback:high:ec2"]),
-    ({"content": "", "finish": "max_tokens"}, 3, ["fallback:high:ec2"])])
-def test_an_anthropic_members_direct_route_is_asked_on_its_own_wire(declared, message, code, found):
-    """Asked on the OpenAI wire it has no route, and a refusal was recorded as what the registry declares.
-    An answer without text was recorded as an answer."""
-    del declared.json["api_base"]
-    declared.json.update(provider="anthropic", endpoints={"anthropic": declared.proxy.url})
-    declared.groups["low"] = ["tool-row"]
-    declared.proxy.answer = lambda body: (200, message if body["model"] == "m-json" else {"content": "Paris"})
-    got = declared.run()
-    assert (got[0], sorted(got[1])) == (code, found)
-    assert [b["model"] for b in declared.proxy.asked].count("m-json") == 1
-
-
-def test_a_direct_route_at_the_providers_default_endpoint_is_asked(declared, monkeypatch):
-    monkeypatch.setitem(PROVIDER_REGISTRY, "openai", dataclasses.replace(PROVIDER_REGISTRY["openai"], base_url=declared.proxy.url))
-    declared.proxy.upstream = None
-    declared.json.update(provider="openai", route="direct", endpoints={"openai": ""})
-    assert declared.run()[:2] == (0, {})
-    assert sorted(b["model"] for b in declared.proxy.asked) == ["m-json", "m-tool", "m-tool"]
-
-
-def test_findings_with_different_causes_are_not_one_alert() -> None:
-    account = _common.Account(logging.getLogger("test"), "run-1")
-    host.account_result(
-        account,
-        mp.ProbeResult("lane-a", "agent", "subscription", "unavailable", reason="agent_failed", detail="exit 1", thinking="not_observed", calls=[]),
-    )
-    host.account_result(
-        account,
-        mp.ProbeResult("model-b", "api", "p1", "fail", reason="payment_required", detail="402", thinking="not_observed", calls=[{"measured": True}]),
-    )
-    host.account_result(
-        account,
-        mp.ProbeResult("model-c", "api", "p1", "ok", reason=None, detail="", thinking="not_observed", calls=[{"measured": True}]),
-    )
-    account.owe("plain")
-    account.find("plain", "no cause attached")
-    by_key = {f["key"]: f for f in account.findings()}
-    assert by_key["lane-a"]["condition"] == "agent_failed"
-    assert by_key["model-b"]["condition"] == "payment_required"
-    assert by_key["model-c"]["condition"] == "thinking_not_observed"
-    assert "condition" not in by_key["plain"]
-
-
-def test_an_account_out_of_credit_is_told_from_a_broken_route() -> None:
-    models = ["m-ok", "m-unfunded", "m-broken"]
-    pop = fd.Population(
-        probe=models,
-        owed=models,
-        offered=frozenset(models),
-        skipped=[],
-        chaos=frozenset(),
-        groups={"short-unfunded": ["m-ok", "m-unfunded"], "short-broken": ["m-ok", "m-broken"]},
-        providers={"m-ok": "p1", "m-unfunded": "p2", "m-broken": "p3"},
-    )
-    results: list[fd.Entry] = [
-        {"model": "m-ok", "verdict": "servable", "http_status": 200, "detail": "", "duration_s": 0.1},
-        {"model": "m-unfunded", "verdict": "unfunded", "http_status": 402, "detail": "", "duration_s": 0.1},
-        {"model": "m-broken", "verdict": "upstream_error", "http_status": 500, "detail": "", "duration_s": 0.1},
-    ]
-    account = _common.Account(logging.getLogger("test"), "run-2", owed=["m-ok", "m-unfunded", "m-broken", "group:short-unfunded", "group:short-broken"])
-    fd.account_entries(account, results, pop)
-    fd.account_groups(account, results, pop, 2)
-    by_key = {f["key"]: f for f in account.findings()}
-    assert by_key["m-unfunded"]["condition"] == "unfunded"
-    assert by_key["m-broken"]["condition"] == "upstream_error"
-    assert by_key["group:short-unfunded"]["condition"] == "unfunded"
-    assert by_key["group:short-broken"]["condition"] == "group_depth"
+        RouterProbeSettings.model_validate({**settings.model_dump(), "exec_context": "mars"})

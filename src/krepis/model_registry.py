@@ -384,11 +384,6 @@ class Registry:
         """
         return self.live_models_for("api")
 
-    @property
-    def switched_off(self) -> List[str]:
-        """The models a person took out of use for now (``unavailable``): nothing offers, asks or grades them."""
-        return sorted(mid for mid, entry in self.models.items() if entry.get("status") == "unavailable")
-
     def live_models_for(self, transport: str) -> Dict[str, RegistryMapping]:
         """Live models for an explicitly selected execution transport."""
         entry_transport({"execution_transport": transport})

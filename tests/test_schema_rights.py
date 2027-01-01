@@ -9,7 +9,6 @@ import pytest
 from krepis.llm_usage import daily
 from krepis.llm_usage.settings import DailySettings
 from krepis.router_calls import sync
-from krepis.router_probes import funded_depth, model_probe_host
 
 USAGE = DailySettings(dsn_parameter="example", table="rights_a.usage_day", router_calls_table="rights_a.call",
                       timezone="UTC",
@@ -19,8 +18,6 @@ PROGRAMS = {
     "router_calls": ("rights_a",
                      [sync._sql("schema.sql").format(schema="rights_a", table="rights_a.call", name="call")]),
     "llm_usage": ("rights_a, rights_b", [daily._sql("schema.sql", USAGE)]),
-    "funded_depth": ("praxis", funded_depth.DDL),
-    "model_probe": ("praxis", model_probe_host.DDL),
 }
 
 
