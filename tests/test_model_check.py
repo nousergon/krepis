@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler
 from socket import socketpair
 from threading import Thread
@@ -45,7 +46,6 @@ def check(tmp_path, monkeypatch, caplog, capsys):
             self.reply(body["model"])
 
     config = tmp_path / "config.yaml"
-    config.write_text(f"model_check: {{region: example, address: {ADDRESS}, key_parameter: /example/key}}")
     secret = Mock(return_value=KEY)
     report = Mock(return_value=True)
     wait = Mock()
@@ -69,7 +69,12 @@ def check(tmp_path, monkeypatch, caplog, capsys):
 
     monkeypatch.setattr(HTTPSConnection, "connect", connect)
 
-    def run(*, fails=False, published=True):
+    def run(*, fails=False, published=True, store=None):
+        settings = {"region": "example", "address": ADDRESS, "key_parameter": "/example/key"}
+        if store is not None:
+            settings["list_to"] = "s3://example/check/models.json"
+            monkeypatch.setattr("boto3.client", Mock(return_value=store))
+        config.write_text(json.dumps({"model_check": settings}))
         report.return_value = published
         assert model_check.main(["--config", str(config)]) == (2 if fails or not published else 0)
         secret.assert_called_once_with("/example/key", region="example")
@@ -81,6 +86,44 @@ def check(tmp_path, monkeypatch, caplog, capsys):
         return summary
 
     return run, replies, calls, wait
+
+
+def test_copy_keeps_router_order_and_plan_metadata_before_probing(check):
+    run, replies, calls, _ = check
+    rows = [PLANS[1] | {"display_name": "Four", "description": "A plan"}, RESPONSES,
+            PLANS[0], CHAT | {"display_name": "One"}]
+    replies["/v1/models"] = [(200, {"data": [rows[0] | {"extra": KEY}, *rows[1:]]})]
+
+    def put(**kwargs):
+        assert not calls
+
+    store = Mock()
+    store.put_object.side_effect = put
+    run(store=store)
+    store.put_object.assert_called_once()
+    request = store.put_object.call_args.kwargs
+    assert (request["Bucket"], request["Key"]) == ("example", "check/models.json")
+    assert request["ContentType"] == "application/json"
+    assert KEY.encode() not in request["Body"]
+    copy = json.loads(request["Body"])
+    assert datetime.fromisoformat(copy.pop("read_at")).utcoffset() == timedelta(0)
+    assert copy == {"models": rows}
+
+
+def test_caller_key_in_plan_description_never_reaches_the_store(check):
+    run, replies, _, _ = check
+    replies["/v1/models"] = [(200, {"data": [CHAT, PLANS[0] | {"description": f"Bearer {KEY}"}]})]
+    store = Mock()
+    assert "model list write failed" in run(fails=True, store=store)
+    store.put_object.assert_not_called()
+
+
+def test_failed_list_write_reports_error_and_still_asks_each_model(check):
+    run, _, calls, _ = check
+    store = Mock()
+    store.put_object.side_effect = OSError(KEY)
+    assert "model list write failed: OSError" in run(fails=True, store=store)
+    assert [body["model"] for _, body in calls] == ["one", "two"]
 
 
 def test_each_api_gets_one_short_request_and_neither_plan_is_called(check):
@@ -177,7 +220,9 @@ def test_truncated_or_failed_chat_answer_is_not_an_answer(check, body):
 def test_a_missing_empty_or_broken_list_fails_before_any_model_is_asked(check, status, body):
     run, replies, calls, _ = check
     replies["/v1/models"] = [(status, body)]
-    run(fails=True)
+    store = Mock()
+    run(fails=True, store=store)
+    store.put_object.assert_not_called()
     assert not calls
 
 

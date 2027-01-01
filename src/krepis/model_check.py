@@ -4,8 +4,10 @@ The gateway supplies the targets at run time, and a refusal can mean an empty ac
 """
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from time import sleep
 from typing import Final, Literal, cast
@@ -16,7 +18,8 @@ from pydantic import BaseModel, Field
 from krepis import check_record, host_cli
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel
-from krepis.llm_usage.settings import Name
+from krepis.llm_usage.__main__ import publisher
+from krepis.llm_usage.settings import Name, S3Object
 from krepis.provider_answer import out_of_credit
 from krepis.router_host.settings import PLANS
 from krepis.router_probes.settings import Origin, Parameter
@@ -32,11 +35,14 @@ class Settings(StrictModel):
     region: Name
     address: Origin
     key_parameter: Parameter
+    list_to: str | None = Field(default=None, pattern=r"^s3://[a-z0-9.-]+/(?:[^/?#\s]+/)*models\.json$")
 
 
 class Model(BaseModel):
     id: str = Field(pattern=r"^\S+$")
     mode: str = Field(pattern=r"^\S+$")
+    display_name: str | None = None
+    description: str | None = None
 
 
 class Offer(BaseModel):
@@ -44,7 +50,7 @@ class Offer(BaseModel):
     data: list[Model]
 
 
-def models(session: requests.Session, address: str, key: str) -> list[Model]:
+def models(session: requests.Session, address: str, key: str) -> tuple[list[Model], list[Model]]:
     answer = session.get(f"{address}/v1/models", timeout=30, allow_redirects=False)
     if answer.status_code != 200:
         answer.raise_for_status()
@@ -53,7 +59,17 @@ def models(session: requests.Session, address: str, key: str) -> list[Model]:
     targets = [row for row in rows if row.mode not in PLANS]
     if not targets or len({row.id for row in rows}) != len(rows) or any(key in row.id for row in rows):
         raise ValueError("no callable models or invalid model ids")
-    return targets
+    return rows, targets
+
+
+def write_list(address: str, region: str, rows: list[Model], key: str) -> None:
+    read_at = datetime.now(timezone.utc).isoformat()
+    entries = [row.model_dump(exclude_none=True) for row in rows]
+    if any(key in value for entry in entries for value in entry.values()):
+        raise ValueError("caller key in model list")
+    bucket, _, path = address.removeprefix("s3://").partition("/")
+    publish = publisher(S3Object(bucket=bucket, key=path), region)
+    publish(json.dumps({"read_at": read_at, "models": entries}).encode())
 
 
 @dataclass(frozen=True)
@@ -123,14 +139,20 @@ def run(settings: Settings) -> tuple[str | None, str]:
     with requests.Session() as session:
         session.trust_env = False
         session.headers.update({"Authorization": f"Bearer {key}", "krepis-call-site": JOB_NAME})
-        targets = models(session, settings.address, key)
+        rows, targets = models(session, settings.address, key)
+        errors: list[str] = []
+        if settings.list_to:
+            try:
+                write_list(settings.list_to, settings.region, rows, key)
+            except Exception as exc:  # noqa: BLE001 - report the failed write alongside any failed probes
+                errors.append(f"model list write failed: {failure(exc)}")
         results = {model.id: ask(session, settings.address, model) for model in targets}
         again = [model for model in targets if results[model.id].error]
         if again:
             sleep(60)
             for model in again:
                 results[model.id] = ask(session, settings.address, model)
-    errors = [f"{name} {result.error}" for name, result in results.items() if result.error]
+    errors.extend(f"{name} {result.error}" for name, result in results.items() if result.error)
     empty = [name for name, result in results.items() if result.empty]
     summary = f"checked {len(results)} models"
     if empty:
