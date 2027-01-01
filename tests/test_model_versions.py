@@ -46,6 +46,15 @@ def _run(tmp_path, monkeypatch, listed, *, models=MODELS, skip=None, delivered=T
     return code, check
 
 
+@pytest.mark.parametrize("provider", ["p1", "p+1"])
+def test_public_id_punctuation_hides_a_newer_version(tmp_path, monkeypatch, provider):
+    listed = [_listed(f"{provider}/alpha-5", 10), _listed("p2/beta@preview", 11), _listed(f"{provider}/alpha-6", 12)]
+    code, check = _run(tmp_path, monkeypatch, listed)
+    finding, = check["findings"]
+    assert (code, finding["condition"]) == (3, mv.NEWER)
+    assert f"new: {provider}/alpha-6 " in finding["detail"]
+
+
 def test_a_newer_version_of_a_model_goes_unseen(tmp_path, monkeypatch):
     code, check = _run(tmp_path, monkeypatch, [_listed("p1/alpha-5.1", 12), RUNNING, _listed("p1/alpha-6", 14, "0.000003")])
     finding, = check["findings"]
@@ -58,9 +67,10 @@ def test_a_newer_version_of_a_model_goes_unseen(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("listed", "skip"), [
     ([RUNNING], {}),
     ([RUNNING, _listed("p1/alpha-4", 1)], {}),
+    ([RUNNING, _listed("p1/alpha-*", 14)], {}),
     ([RUNNING, _listed("p1/alpha-6-mini", 14), _listed("p1/alpha-6:batch", 14), _listed("p2/alpha-6", 14)], {}),
     ([RUNNING, _listed("p1/alpha-6", 14)], {"alpha": ["p1/alpha-6"]}),
-], ids=["nothing new", "an older one", "another model", "skipped"])
+], ids=["nothing new", "an older one", "literal star", "another model", "skipped"])
 def test_a_version_that_nobody_has_to_look_at_is_reported(tmp_path, monkeypatch, listed, skip):
     code, check = _run(tmp_path, monkeypatch, listed, skip=skip)
     assert (code, check["status"], check["findings"]) == (0, "ok", [])
@@ -69,10 +79,11 @@ def test_a_version_that_nobody_has_to_look_at_is_reported(tmp_path, monkeypatch,
 @pytest.mark.parametrize("listed", [
     [_listed("p1/alpha-6", 14)], [], OSError("SECRET"), [RUNNING, {"id": "p1/alpha-6"}],
     [RUNNING, _listed("p2/alpha-5", 10)], None, [RUNNING, RUNNING],
+    [RUNNING, _listed("p2/SECRET\ninvalid", 11)],
     [dict(RUNNING, created=False)], [_listed("p1/alpha-5", 10, "Infinity")],
     '{"data": [], "data": [' + json.dumps(RUNNING) + ']}',
 ], ids=["the running version is gone", "empty", "no answer", "no date or price", "ambiguous provider", "HTTP error",
-        "duplicate version", "invalid date", "nonfinite price", "duplicate data key"])
+        "duplicate version", "multiline id", "invalid date", "nonfinite price", "duplicate data key"])
 def test_a_list_that_cannot_be_compared_passes_for_nothing_new(tmp_path, monkeypatch, listed):
     code, check = _run(tmp_path, monkeypatch, listed)
     assert (check["status"], code) == ("error", 2)

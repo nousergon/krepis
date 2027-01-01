@@ -26,6 +26,8 @@ from krepis.strict_config import json_document, yaml_document
 #: The short name of the finding, by which a reader of the check raises one alert.
 NEWER = "newer_model_version"
 Name = Annotated[str, StringConstraints(pattern=r"^[\w./:-]+$")]
+# OpenRouter chooses the punctuation in its ids independently of gateway names.
+PublicId = Annotated[str, StringConstraints(pattern=r"^[^\s\p{C}]+$")]
 
 
 class Settings(StrictModel):
@@ -65,7 +67,7 @@ class _Rates(BaseModel):
 
 class Offer(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
-    id: str
+    id: PublicId
     created: int = Field(strict=True, gt=0)
     pricing: _Rates
 
@@ -97,9 +99,9 @@ def _matches(version: str, offered: str) -> bool:
     return version in (public, re.sub(r"(?<=\d)\.(?=\d)", "-", public))
 
 
-def _family(key: str) -> tuple[str, str]:
+def _family(key: str) -> tuple[str, ...]:
     provider, _, model = key.rpartition("/")
-    return provider, re.sub(r"\d+(?:\.\d+)*", "*", model, count=1)
+    return provider, *re.split(r"\d+(?:\.\d+)*", model, maxsplit=1)
 
 
 def newer_version(version: str, listed: dict[str, Mapping[str, object]], skip: list[str]) -> Newer | None:
@@ -121,7 +123,7 @@ def account_versions(account: Account, settings: Settings) -> None:
     listed: dict[str, Mapping[str, object]] | str
     try:
         rows = fetch_offers()
-        name_type = TypeAdapter(Name)
+        name_type = TypeAdapter(PublicId)
         listed = {name_type.validate_python(row["id"]): row for row in rows}
         if len(listed) != len(rows):
             raise Unmeasured("the public model list repeats a version")
