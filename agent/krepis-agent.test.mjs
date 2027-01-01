@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -79,7 +79,7 @@ const codex = {
 };
 
 /** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', slot = false, maxTurns, shared, usage } = {}) {
+async function fixture(t, { question, plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', slot = false, maxTurns, shared, usage } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
@@ -123,6 +123,8 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
       } else if (status !== 200) {
         response.writeHead(status, { 'content-type': 'application/json', 'retry-after': '60' });
         response.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: signIn + ' ' + key } }));
+      } else if (plan?.response) {
+        json(plan.response);
       } else if (plan) {
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         response.end(plan.answer(body, tool).map((event) => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n').join(''));
@@ -141,7 +143,7 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
   await once(server, 'listening');
   t.after(() => { server.close(); server.closeAllConnections(); });
   const renew = shared?.renew ?? 'http://127.0.0.1:' + server.address().port + '/renew';
-  const child = spawn(process.execPath, ['krepis-agent.mjs', model], {
+  const child = spawn(process.execPath, ['krepis-agent.mjs', ...(question === undefined ? [] : ['ask']), model], {
     env: {
       PATH: process.env.PATH, TMPDIR: process.env.TMPDIR,
       KREPIS_ROUTER_URL: 'http://127.0.0.1:' + server.address().port,
@@ -160,8 +162,6 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
   const seen = [];
   let stderr = '';
   child.stderr.on('data', (part) => { stderr += part; });
-  const output = createInterface({ input: child.stdout });
-  const lines = output[Symbol.asyncIterator]();
   let next = 0;
   async function call(method, params) {
     const id = ++next;
@@ -193,6 +193,16 @@ async function fixture(t, { plan, meta, statuses = [200], tool, mode = 'write', 
     for (const folder of [cwd, codexHome]) rmSync(folder, { recursive: true, force: true });
     withoutSecrets(seen.join('\n') + stderr + JSON.stringify(requests.map(({ body }) => body)));
   });
+  if (question !== undefined) {
+    child.stdout.setEncoding('utf8').on('data', (part) => seen.push(part));
+    child.stdin.end(JSON.stringify(question));
+    const timeout = setTimeout(() => child.kill(), 30000);
+    const [status] = await closed;
+    clearTimeout(timeout);
+    return { status, stdout: seen.join(''), stderr, requests };
+  }
+  const output = createInterface({ input: child.stdout });
+  const lines = output[Symbol.asyncIterator]();
   const hello = await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
   if (hello.error) return { hello, requests };
   assert.equal(hello.result?.agentCapabilities?.mcpCapabilities?.http, true, JSON.stringify(hello));
@@ -468,4 +478,93 @@ test('questions at the same time renew one sign-in without losing it', async (t)
   assert.deepEqual(answers.map(({ result }) => result?.stopReason), Array(3).fill('end_turn'));
   assert.ok(asked > 1, 'they did not renew it at the same time');
   assert.equal(JSON.parse(readFileSync(join(codexHome, 'auth.json'), 'utf8')).tokens.refresh_token, 'invented-refresh-second');
+});
+
+const question = { system: 'Answer in English', prompt: 'Say hello' };
+const chat = {
+  mode: 'chat', path: '/v1/chat/completions',
+  response: { choices: [{ finish_reason: 'stop', message: { content: 'Hello' } }] },
+};
+const responses = {
+  mode: 'responses', path: '/v1/responses',
+  response: { status: 'completed', output: [{ type: 'reasoning' }, { type: 'message', content: [
+    { type: 'output_text', text: 'Hel' }, { type: 'output_text', text: 'lo' },
+  ] }] },
+};
+
+test('ACP setup errors keep the request id across Unicode separators', () => {
+  const input = JSON.stringify({ id: 1, method: 'session/prompt', params: { prompt: [{ type: 'text', text: 'a\u2028b\u2029c' }] } });
+  const { stdout, status } = spawnSync(process.execPath, ['krepis-agent.mjs', model], { input: input + '\n', env: {} });
+  assert.equal(status, 1);
+  assert.equal(JSON.parse(stdout).id, 1);
+});
+
+test('ask keeps Unicode separators in both directions through the plan', async (t) => {
+  const question = { system: 'Answer\u2028in English', prompt: 'Say\u2029hello' };
+  const text = 'Hello\u2028from the\u2029fake router';
+  const tool = () => events.map((event) => event.delta?.type === 'text_delta' ? { ...event, delta: { ...event.delta, text } } : event);
+  const { status, stdout, stderr, requests } = await fixture(t, { question, tool });
+  assert.equal(status, 0, stderr);
+  assert.equal(stdout, text);
+  assert.ok(requests.some(({ body }) => JSON.stringify(body.system).includes(question.system)));
+  assert.ok(requests.some(({ body }) => JSON.stringify(body.messages).includes(question.prompt)));
+});
+
+for (const plan of [chat, responses]) {
+  test('ask sends both texts to ' + plan.mode + ' and prints only the answer', async (t) => {
+    const { status, stdout, stderr, requests } = await fixture(t, { question, plan });
+    assert.equal(status, 0, stderr);
+    assert.equal(stdout, 'Hello');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].headers.authorization, 'Bearer sk-' + key);
+    assert.deepEqual(requests[0].body, plan === chat
+      ? { model, messages: [{ role: 'system', content: question.system }, { role: 'user', content: question.prompt }] }
+      : { model, instructions: question.system, input: question.prompt });
+  });
+}
+
+async function refused(t, options, code, resetsAt) {
+  const { status, stdout, stderr, requests } = await fixture(t, { question, ...options });
+  assert.equal(status, 1);
+  assert.equal(stdout, '');
+  const failure = JSON.parse(stderr.trim().split('\n').at(-1));
+  assert.equal(failure.step, 'failed');
+  assert.equal(failure.code, code);
+  assert.ok(failure.meaning);
+  assert.equal(failure.resetsAt, resetsAt);
+  return requests;
+}
+
+test('ask reports when a closed plan opens again', async (t) => {
+  const until = '2100-01-01T00:00:00.000Z';
+  const usage = { 'claude-plan': { open: false, resets_at: until } };
+  assert.deepEqual(await refused(t, { usage }, -32003, until), []);
+});
+
+test('ask reports no credit without printing the error body', async (t) => {
+  await refused(t, { plan: chat, statuses: [402] }, -32004);
+});
+
+test('ask withholds incomplete and empty answers', async (t) => {
+  await refused(t, { plan: { ...responses, response: { ...responses.response, status: 'incomplete' } } }, -32005);
+  const message = { ...responses.response.output.at(-1), status: 'incomplete' };
+  const response = { status: 'completed', output: [message] };
+  await refused(t, { plan: { ...responses, response } }, -32005);
+  for (const [finish_reason, content] of [['length', 'half'], ['stop', '']]) {
+    const response = { choices: [{ finish_reason, message: { content } }] };
+    await refused(t, { plan: { ...chat, response } }, -32005);
+  }
+});
+
+test('ask rejects malformed questions before router setup', () => {
+  for (const input of ['{', 'null', '{"prompt":"hello"}', JSON.stringify({ ...question, prompt: ' ' })]) {
+    const { status, stdout, stderr } = spawnSync(process.execPath, ['krepis-agent.mjs', 'ask', 'unwanted-model'], {
+      input, encoding: 'utf8', env: {},
+    });
+    assert.equal(status, 1);
+    assert.equal(stdout, '');
+    assert.equal(JSON.parse(stderr).code, -32602);
+    assert.ok(!stderr.includes('hello'));
+    withoutSecrets(stderr);
+  }
 });

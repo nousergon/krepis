@@ -5,9 +5,12 @@
   "license": "MIT",
   "type": "module",
   "bin": { "krepis-agent": "./krepis-agent.mjs" },
-  "files": ["krepis-agent.mjs"],
+  "files": ["krepis-agent.mjs", "npm-shrinkwrap.json"],
   "engines": { "node": ">=22" },
-  "scripts": { "test": "node --test" },
+  "scripts": {
+    "test": "node --test",
+    "prepack": "cp package-lock.json npm-shrinkwrap.json"
+  },
   "dependencies": {
     "@agentclientprotocol/claude-agent-acp": "0.119.2",
     "@agentclientprotocol/codex-acp": "2.18.0"
