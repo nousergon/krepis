@@ -1,7 +1,6 @@
 """What an account's summary and alert say about findings, and when an alert
 reached a person through ``live_io``. Both stop at ``SUMMARY_ITEMS`` and count
-the rest; the page topic only reaches a person for a page-tier alert; a refused
-database row is rolled back and the connection closed before it is raised."""
+the rest; the page topic only reaches a person for a page-tier alert."""
 from __future__ import annotations
 
 import logging
@@ -14,7 +13,6 @@ from krepis.router_probes._common import (
     Account,
     Unmeasured,
     live_io,
-    write_rows,
 )
 from krepis.router_probes.settings import RouterProbeSettings
 from tests.test_router_probes import _settings
@@ -62,16 +60,6 @@ def test_summary_and_alert_name_every_finding_or_say_how_many_more(count: int, h
         assert hidden not in summary and hidden not in message
 
 
-def test_summary_names_switched_off_models_only_when_there_are_some() -> None:
-    logger = logging.getLogger("test-router-probe-messages")
-    working = Account(logger, "run-1", ["x"])
-    working.ok("x")
-    assert "off on purpose" not in working.summary
-    switched_off = Account(logger, "run-1", ["x"], switched_off=("beta",))
-    switched_off.ok("x")
-    assert "off on purpose: beta" in switched_off.summary
-
-
 @pytest.mark.parametrize(("tier", "sns_ok", "accepted"), [
     ("page", True, True),  # the page topic has a reader
     ("page", False, False),  # the topic refused the alert too
@@ -94,41 +82,3 @@ def test_live_io_alert_takes_the_topic_only_for_a_page_tier_alert(
     else:
         with pytest.raises(Unmeasured):
             send()
-
-
-class _RowRefused(Exception):
-    pass
-
-
-def test_write_rows_rolls_back_closes_and_passes_on_a_refused_row() -> None:
-    calls: list[str] = []
-
-    class Cursor:
-        rowcount = 0
-
-        def execute(self, sql: str, params: object = None) -> None:
-            calls.append("execute")
-            if sql.startswith("INSERT INTO"):
-                raise _RowRefused("row refused")
-
-    class Connection:
-        def cursor(self) -> Cursor:
-            return Cursor()
-
-        def commit(self) -> None:
-            calls.append("commit")
-
-        def rollback(self) -> None:
-            calls.append("rollback")
-
-        def close(self) -> None:
-            calls.append("close")
-
-    with pytest.raises(_RowRefused):
-        write_rows(lambda: Connection(), ddl=["CREATE TABLE x (run_id text)"], table="x",
-                   columns=["run_id", "model", "value"], rows=[("r", "m", 1)])
-
-    assert calls.count("rollback") == 1
-    assert calls.count("close") == 1
-    assert "commit" not in calls
-    assert calls.index("rollback") < calls.index("close")

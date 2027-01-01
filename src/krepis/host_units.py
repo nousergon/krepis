@@ -10,7 +10,6 @@ from krepis.agent_slot.settings import UnitPath
 from krepis.unit_memory import Memory
 
 Account = Annotated[str, StringConstraints(pattern=r"^[a-z_][a-z0-9_-]{0,31}$")]
-CONFINED = ("ProtectSystem=strict", "ProtectHome=yes")
 #: The instance metadata service, which serves the host role's credentials. A unit that acts for
 #: anyone but the host denies it (IPAddressDeny=).
 METADATA_SERVICE = "169.254.169.254 fd00:ec2::254"
@@ -48,7 +47,7 @@ class Units:
         self.path: tuple[str, ...] = path
 
     def service(self, name: str, description: str, module: str, *settings: str, user: str, limit_s: int,
-                memory: Memory, after: tuple[str, ...] = (), wants: tuple[str, ...] = ()) -> None:
+                memory: Memory) -> None:
         """A oneshot that runs *module* (with its arguments) on the active release and its configuration."""
         current = f"{self.deploy.root}/current"
         command, _, arguments = module.partition(" ")
@@ -56,7 +55,7 @@ class Units:
         path = (f"Environment=PATH={':'.join(self.path)}",) if self.path else ()
         self.files[f"{name}.service"] = "\n".join((
             "[Unit]", f"Description={description}",
-            " ".join(("Wants=network-online.target", *wants)), " ".join(("After=network-online.target", *after)),
+            "Wants=network-online.target", "After=network-online.target",
             "", "[Service]", "Type=oneshot", f"User={user}",
             " ".join(filter(None, (f"ExecStart={current}/venv/bin/python -I -m {command} {config}", arguments))),
             f"TimeoutStartSec={limit_s}", "NoNewPrivileges=yes", "PrivateTmp=yes", *path, *settings,

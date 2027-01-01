@@ -97,7 +97,6 @@ router-tools = ["boto3>=1.41", "psutil>=6", "nousergon-lib>=0.124.150"]
 # git credential helper.
 agent-slot-host = ["nousergon-lib[github_app]>=0.124.566", "psycopg2-binary>=2.9.10"]
 dev = [
-    # The router probes' tests call a local server through the real Messages client.
     "krepis[anthropic]",
     "pytest>=7.0",
     # krepis.agent_slot.deployment types its deploy section with nousergon_lib.host_deploy, so

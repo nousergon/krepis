@@ -38,8 +38,7 @@ is the fleet check-record shape (``schema_version``, ``check_id``, ``status``,
 ``summary``, ``findings``) plus ``results``. Nothing here names a host, bucket
 or account: those are operator configuration.
 
-Real calls are billed. :mod:`krepis.router_probes.model_probe_host` runs this
-on a schedule.
+Real calls are billed. Nothing here runs this on a schedule.
 """
 from __future__ import annotations
 

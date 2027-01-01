@@ -20,7 +20,7 @@ Doc = dict[str, Any]
 JOBS = {
     "llm_usage": {"llm-usage-daily"},
     "router_calls": {"router-calls"},
-    "router_probes": {"funded-depth", "model-probe", "spend-export", "declared-routes", "plan-usage"},
+    "router_probes": {"spend-export"},
     "edge_secrets": {"edge-secrets"},
 }
 
@@ -39,15 +39,9 @@ def document() -> Doc:
             "jobs": {
                 "llm-usage-daily": {"user": "metrics", "on_calendar": "*-*-* 01:15:00 Europe/Paris", "memory": memory(10)},
                 "router-calls": {"user": "metrics", "on_calendar": "*-*-* *:05:00 UTC", "memory": memory(15)},
-                "funded-depth": {"user": "probe", "on_calendar": "*-*-* 11:30:00 UTC", "memory": memory(20)},
-                "model-probe": {"user": "probe", "on_calendar": "*-*-* 12:00:00 UTC", "memory": memory(30)},
                 "spend-export": {"user": "export", "on_calendar": "*-*-* 06:20:00 UTC", "memory": memory(40)},
-                "declared-routes": {"user": "probe", "on_calendar": "Mon *-*-* 07:00:00 UTC", "memory": memory(50)},
-                "plan-usage": {"user": "probe", "on_calendar": "hourly", "memory": memory(25)},
                 "edge-secrets": {"user": "root", "on_calendar": "daily", "memory": memory(60)},
             },
-            "lanes": {"cli-one": {"user": "lane-one", "memory": memory(70), "writable": ["/var/lib/lane-one"]},
-                      "native-one": {"user": "lane-two", "memory": memory(80), "groups": ["native-clients"]}},
         },
         "llm_usage": {
             "region": "example-region-1",
@@ -58,12 +52,8 @@ def document() -> Doc:
                          "table": "x.call"},
         "router_probes": {
             "region": "us-east-1", "exec_context": "ec2", "registry_path": "/srv/example/current/config/models.yaml",
-            "router_url": GATEWAY, "router_credential_secret": "PROBE",
-            "metrics_dsn_parameter": "/example/dsn", "results_bucket": "example", "funded_depth_prefix": "depth",
-            "spend_export_prefix": "spend", "router_calls_table": "x.call", "state_dir": "/var/lib/router-probes", "request_timeout_s": 60,
-            "cli_lanes": {"cli-one": ["--json"]},
-            "native_lane": {"agent_id": "native-one", "client_root": "/srv/native", "client": "client:Client",
-                            "socket": "/run/native.sock"},
+            "metrics_dsn_parameter": "/example/dsn", "results_bucket": "example",
+            "spend_export_prefix": "spend", "router_calls_table": "x.call", "state_dir": "/var/lib/router-probes",
         },
         "edge_secrets": {
             "region": "example-region-1", "consumers": [{"name": "alpha", "parameter": "/example/alpha"}],
@@ -94,8 +84,6 @@ def only(section: str) -> Doc:
         del doc[other]
         for job in JOBS[other]:
             del doc["systemd"]["jobs"][job]
-    if section != "router_probes":
-        del doc["systemd"]["lanes"]
     return doc
 
 
@@ -122,18 +110,17 @@ def test_model_versions_can_run_daily_without_router_probes(tmp_path: Path) -> N
     assert "-m krepis.model_versions --config" in service and "SuccessExitStatus=3" in service
 
 
-@pytest.mark.parametrize("plan_usage", [True, False], ids=["with-plan-usage", "without-plan-usage"])
-def test_a_changed_unit_is_seen_in_review(tmp_path: Path, plan_usage: bool) -> None:
-    """A wrong user, limit, order or missing timer that nobody looked at."""
+def today() -> dict[str, str]:
+    """The units of :func:`document`, as reviewed."""
     expected = {path.name: path.read_text() for path in UNITS.iterdir()}
     expected["krepis-edge-secrets.service"] = expected["krepis-edge-secrets.service"].replace(
         "TimeoutStartSec=420\n", f"TimeoutStartSec={420 + ROUTER_WAIT}\n")
-    doc = document()
-    if not plan_usage:
-        del doc["systemd"]["jobs"]["plan-usage"]
-        del expected["krepis-plan-usage.service"]
-        del expected["krepis-plan-usage.timer"]
-    assert render(tmp_path, doc) == expected
+    return expected
+
+
+def test_a_changed_unit_is_seen_in_review(tmp_path: Path) -> None:
+    """A wrong user, limit, order or missing timer that nobody looked at."""
+    assert render(tmp_path, document()) == today()
 
 
 def gateway_check() -> Doc:
@@ -155,33 +142,13 @@ def test_the_gateway_check_runs_hourly_without_the_old_probes(tmp_path: Path) ->
         render(tmp_path, doc)
 
 
-def gateway_with_export() -> Doc:
-    doc = gateway_check()
-    probes = only("router_probes")
-    doc["router_probes"] = probes["router_probes"]
-    doc["systemd"]["jobs"]["spend-export"] = probes["systemd"]["jobs"]["spend-export"]
-    return doc
-
-
-def test_the_spend_export_outlives_the_old_probes(tmp_path: Path) -> None:
-    units = render(tmp_path, gateway_with_export())
-    assert units.keys() == {f"krepis-{job}.{kind}" for job in ("model-check", "spend-export")
-                            for kind in ("service", "timer")}
-
-
-@pytest.mark.parametrize("job", sorted(JOBS["router_probes"] - {"spend-export"}))
-def test_both_kinds_of_check_would_ask_the_same_models(tmp_path: Path, job: str) -> None:
-    doc = gateway_with_export()
-    doc["systemd"]["jobs"][job] = document()["systemd"]["jobs"][job]
-    with pytest.raises(SystemExit):
-        render(tmp_path, doc)
-
-
-def test_the_gateway_check_refuses_old_probe_lanes(tmp_path: Path) -> None:
-    doc = gateway_with_export()
-    doc["systemd"]["lanes"] = document()["systemd"]["lanes"]
-    with pytest.raises(SystemExit):
-        render(tmp_path, doc)
+def test_old_router_probes_are_never_scheduled(tmp_path: Path) -> None:
+    doc, check = document(), gateway_check()
+    doc["model_check"] = check["model_check"]
+    doc["systemd"]["jobs"] |= check["systemd"]["jobs"]
+    units = render(tmp_path, doc)
+    assert units.keys() == today().keys() | {"krepis-model-check.service", "krepis-model-check.timer"}
+    assert today().items() <= units.items()
 
 
 def test_the_unit_outlives_the_wait_for_the_router(tmp_path: Path) -> None:
@@ -195,9 +162,7 @@ def test_the_unit_outlives_the_wait_for_the_router(tmp_path: Path) -> None:
 def test_a_folder_with_one_package_gets_only_its_own_jobs(tmp_path: Path, section: str) -> None:
     """A second product rendering, and so taking over, the units of the first."""
     names = render(tmp_path, only(section)).keys()
-    steps = {name for name in names if name.startswith("krepis-model-probe-")}
-    assert names - steps == {f"krepis-{job}.{kind}" for job in JOBS[section] for kind in ("service", "timer")}
-    assert bool(steps) == (section == "router_probes")
+    assert names == {f"krepis-{job}.{kind}" for job in JOBS[section] for kind in ("service", "timer")}
 
 
 INJECTED = "x\nExecStartPre=+/bin/LEAKED"
@@ -211,22 +176,19 @@ INJECTED = "x\nExecStartPre=+/bin/LEAKED"
     (changed(["/bin/%LEAKED"], "systemd", "path"), "systemd.path"),
     (changed(INJECTED, "systemd", "jobs", "edge-secrets", "user"), "user"),
     (changed(f"daily {INJECTED}", "systemd", "jobs", "edge-secrets", "on_calendar"), "on_calendar"),
-    (changed([f"b {INJECTED}"], "systemd", "lanes", "cli-one", "groups"), "groups"),
-    (changed(["/LEAKED /etc"], "systemd", "lanes", "cli-one", "writable"), "writable"),
     (changed(f"/var/lib/{INJECTED}", "router_probes", "state_dir"), "state_directory"),
     (changed("/var/lib/LEAKED/../../etc", "router_probes", "state_dir"), "state_directory"),
     (changed("/tmp/LEAKED", "router_probes", "state_dir"), "state_directory"),
-    (changed({INJECTED: ["--json"]}, "router_probes", "cli_lanes"), "string_pattern_mismatch"),
+    (changed({"LEAKED": ["--json"]}, "router_probes", "cli_lanes"), "router_probes.<key>: extra_forbidden"),
+    (changed({"LEAKED": {}}, "systemd", "lanes"), "systemd.<key>: extra_forbidden"),
+    (changed({"user": "LEAKED", "on_calendar": "daily", "memory": memory(20)}, "systemd", "jobs", "funded-depth"), "literal_error"),
     (changed("LEAKED", "systemd", "user"), "extra_forbidden"),
     (changed(None, "systemd", "jobs", "edge-secrets", "memory"), "jobs.<key>.memory: missing"),
-    (changed(None, "systemd", "lanes", "cli-one", "memory"), "lanes.<key>.memory: missing"),
     (changed(None, "systemd", "jobs", "edge-secrets", "memory", "high"), "memory.high: missing"),
     (changed("infinity", "systemd", "jobs", "edge-secrets", "memory", "max"), "memory.max"),
     (changed({"high": "2G", "max": "2047M"}, "systemd", "jobs", "edge-secrets", "memory"), "high_above_max"),
     (changed(None, "systemd", "jobs", "spend-export"), "jobs_differ_from_sections"),
-    (changed(None, "systemd", "jobs", "declared-routes"), "jobs_differ_from_sections"),
     (changed(None, "edge_secrets"), "jobs_differ_from_sections"),
-    (changed(None, "systemd", "lanes", "native-one"), "lanes_differ_from_probes"),
     (changed(None, "deploy", "deploy_unit"), "deploy.deploy_unit"),
     (changed([["/usr/bin/true"]], "deploy", "health", "commands"), "edge_not_started_at_deploy"),
     (changed([["/usr/bin/systemctl", "--no-block", "start", "krepis-edge-secrets.service"]], "deploy", "health", "commands"),
@@ -238,54 +200,6 @@ def test_a_value_that_could_change_a_unit_or_lose_a_job_is_refused_and_not_repea
         main(["config", "check", "--config", str(write(tmp_path, doc))])
     error = capsys.readouterr().err
     assert refused.value.code == 2 and where in error and "LEAKED" not in error
-
-
-def lane_registry(path: Path, *live: str, retired: str = "retired-one") -> Path:
-    native = [{"id": lane, "status": "active", "execution_transport": "native"} for lane in live]
-    native.append({"id": retired, "status": "deprecated", "execution_transport": "native"})
-    path.write_text(yaml.safe_dump({"models": [{"id": "alpha", "status": "active"}], "model_groups": {"low": ["alpha"]},
-                                    "native_registry": {"models": native, "model_groups": {"all": [*live, retired]}}}))
-    return path
-
-
-@pytest.mark.parametrize("live, message", [
-    (("cli-one", "native-one", "new-one"), "neither a lane nor skipped: new-one"),
-    (("cli-one",), "1 of the lanes and skipped lanes are no live target"),  # its id is not the registry's: not named
-    ((), "the registry could not be examined"),
-])
-def test_a_lane_that_only_one_file_knows_is_refused_before_it_is_deployed(
-        tmp_path: Path, capsys: pytest.CaptureFixture[str], live: tuple[str, ...], message: str) -> None:
-    """A subscription that no probe asks, or a lane whose result is always missing: a check that is red on every run."""
-    config, registry = write(tmp_path, document()), tmp_path / "models.yaml"
-    argv = ["config", "check", "--config", str(config), "--registry", str(registry)]
-    assert main([*argv[:-1], str(lane_registry(registry, "cli-one", "native-one"))]) == 0
-    if live:
-        _ = lane_registry(registry, *live)
-    else:
-        registry.write_text("models: [{id: LEAKED")
-    with pytest.raises(SystemExit) as refused:
-        main(argv)
-    error = capsys.readouterr().err
-    assert refused.value.code == 2 and message in error
-    assert not any(text in error for text in ("LEAKED", "native-one", "retired-one"))
-
-
-def test_plan_usage_without_probe_settings_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    doc = only("llm_usage")
-    doc["systemd"]["jobs"]["plan-usage"] = document()["systemd"]["jobs"]["plan-usage"]
-    with pytest.raises(SystemExit) as refused:
-        main(["config", "check", "--config", str(write(tmp_path, doc))])
-    assert refused.value.code == 2 and "jobs_differ_from_sections" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("doc", [only("llm_usage"), gateway_with_export()])
-def test_a_registry_given_to_a_folder_without_probes_is_refused(
-        tmp_path: Path, capsys: pytest.CaptureFixture[str], doc: Doc) -> None:
-    """A check that passes because it compared nothing."""
-    config, registry = write(tmp_path, doc), lane_registry(tmp_path / "models.yaml")
-    with pytest.raises(SystemExit):
-        main(["config", "check", "--config", str(config), "--registry", str(registry)])
-    assert "no lanes to compare" in capsys.readouterr().err
 
 
 def test_a_job_scheduled_twice_is_refused(tmp_path: Path) -> None:

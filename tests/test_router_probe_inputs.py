@@ -1,4 +1,4 @@
-"""Inputs the router probes refuse to examine: the registry, the wire names and the state directory.
+"""Inputs the spend export refuses to examine: the registry, the wire names and the state directory.
 
 Each test here pins one condition in ``krepis.router_probes._common`` whose removal would let a
 probe report "ok" about a model, a name or a directory it never actually looked at.
