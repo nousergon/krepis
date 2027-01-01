@@ -305,7 +305,9 @@ mod tests {
         }
         // A password, and code that only handles one.
         let password = |value: &str| message(&["db_password", value].join(" = "));
-        assert_eq!(status(&app, password(concat!("hunter2", "Vq9xL4mT")), None).await, 400);
+        for value in [concat!("hunter2", "Vq9xL4mT"), concat!("qzmxrvktpwfjhn", "bcsygl-8274")] {
+            assert_eq!(status(&app, password(value), None).await, 400, "{value}");
+        }
         for code in [
             "secrets.token_urlsafe(32)",
             "config.smtp_password",
