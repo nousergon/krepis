@@ -311,6 +311,9 @@ mod tests {
             "config.smtp_password",
             "Optional[str]",
             "/example/db_password",
+            "avg_dollar_volume_20d_60",
+            "avg_dollar_volume_20",
+            "some-model-4-1-flash",
         ] {
             assert_eq!(status(&app, password(code), None).await, 200, "{code}");
         }
