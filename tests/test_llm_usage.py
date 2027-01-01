@@ -583,6 +583,65 @@ def test_a_console_login_that_reads_only_its_schema_sees_each_apps_calls(connect
                     ("unknown", "other", 1, 0, 8)]
 
 
+@pytest.fixture
+def served(connection, settings):
+    """The view over an empty table, and the last midnight UTC by the clock that it reads in this transaction."""
+    run(connection, settings)
+    cursor = connection.cursor()
+    cursor.execute("SELECT now()")
+    now = cursor.fetchone()[0].astimezone(timezone.utc)
+    return cursor, now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def test_served_calls_are_summed_by_utc_day_and_provider(connection, served):
+    cursor, midnight = served
+    before, second = midnight - timedelta(seconds=1), timedelta(seconds=1)
+    router(connection, "before", at=before, app="app-a", cached_tokens=60)
+    router(connection, "first", at=midnight, app="app-a", cached_tokens=40)
+    router(connection, "no-cached", at=midnight + second, app="app-a", spend=0.25)
+    router(connection, "no-tokens", at=midnight + 2 * second, app="app-a", tokens=0, out=0, spend=0, cached_tokens=0)
+    router(connection, "other-provider", at=midnight, provider="azure", app="app-a")
+    router(connection, "no-provider", at=midnight, provider=None, tokens=0, out=0, spend=0, cached_tokens=0)
+    router(connection, "empty-provider", at=midnight + second, provider="", tokens=0, out=0, spend=0)
+    router(connection, "failed", at=midnight, status="failure", app="app-a")
+    router(connection, "no-outcome", at=midnight, status=None, app="app-a")
+    cursor.execute("SELECT * FROM console.router_usage_day ORDER BY day, provider")
+    assert [column[0] for column in cursor.description] == [
+        "day", "provider", "model", "app", "calls", "calls_unreported", "input_tokens", "cached_tokens", "output_tokens",
+        "spend_usd", "first_call", "last_call"]
+    today = midnight.date()
+    assert cursor.fetchall() == [
+        (before.date(), "openai", "model-a", "app-a", 1, 0, 100, 60, 10, 0.5, before, before),
+        (today, "azure", "model-a", "app-a", 1, 0, 100, None, 10, 0.5, midnight, midnight),
+        (today, "openai", "model-a", "app-a", 3, 1, 200, 40, 20, 0.75, midnight, midnight + 2 * second),
+        (today, None, "model-a", None, 2, 2, None, None, None, 0, midnight, midnight + second)]
+
+
+def test_served_calls_cover_35_whole_utc_days(connection, served):
+    cursor, midnight = served
+    oldest = midnight - timedelta(days=34)
+    for name, at in {"too-old": oldest - timedelta(seconds=1), "oldest": oldest,
+                     "tomorrow": midnight + timedelta(days=1)}.items():
+        router(connection, name, at=at)
+    cursor.execute("SELECT day, calls FROM console.router_usage_day")
+    assert cursor.fetchall() == [(oldest.date(), 1)]
+
+
+def test_a_console_login_reads_served_calls_and_no_text_that_a_caller_declared(connection, served):
+    cursor, midnight = served
+    key = "sk-invented-key"
+    declared = dict.fromkeys(("callsite", "trace_id", "span_id", "run_id", "group_asked"), key)
+    router(connection, "served", at=midnight, **declared)
+    router(connection, "failed", at=midnight, status="failure", **{**declared, "model": key, "provider": key})
+    cursor.execute("CREATE ROLE usage_served_read; GRANT USAGE ON SCHEMA console TO usage_served_read;"
+                   "GRANT SELECT ON ALL TABLES IN SCHEMA console TO usage_served_read; SET LOCAL ROLE usage_served_read")
+    cursor.execute("SELECT calls, to_jsonb(v)::text FROM console.router_usage_day v")
+    [(count, text)] = cursor.fetchall()
+    assert (count, key in text) == (1, False)
+    with pytest.raises(Exception, match="permission denied"):  # Closing the connection takes the role back.
+        cursor.execute("SELECT 1 FROM usage.router_calls")
+
+
 def test_a_table_stored_before_apps_keeps_its_days_and_gains_them(connection, settings):
     steady(connection)
     router(connection, "a", app="batch")
