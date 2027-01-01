@@ -38,11 +38,20 @@ class Settings(StrictModel):
     list_to: str | None = Field(default=None, pattern=r"^s3://[a-z0-9.-]+/(?:[^/?#\s]+/)*models\.json$")
 
 
-class Model(BaseModel):
+class ModelInfo(BaseModel):
     id: str = Field(pattern=r"^\S+$")
-    mode: str = Field(pattern=r"^\S+$")
     display_name: str | None = None
     description: str | None = None
+
+
+class Model(ModelInfo):
+    mode: str = Field(pattern=r"^\S+$")
+
+
+class NamedOffer(BaseModel):
+    error: None = None
+    has_more: Literal[False] = False
+    data: list[ModelInfo]
 
 
 class Offer(BaseModel):
@@ -50,16 +59,30 @@ class Offer(BaseModel):
     data: list[Model]
 
 
-def models(session: requests.Session, address: str, key: str) -> tuple[list[Model], list[Model]]:
-    answer = session.get(f"{address}/v1/models", timeout=30, allow_redirects=False)
+def model_list(session: requests.Session, address: str, *, named: bool = False) -> object:
+    headers = {"anthropic-version": "2023-06-01"} if named else {}
+    answer = session.get(f"{address}/v1/models", headers=headers, timeout=30, allow_redirects=False)
     if answer.status_code != 200:
         answer.raise_for_status()
         raise ValueError("unexpected model list status")
-    rows = Offer.model_validate(json_document(answer.content.decode())).data
+    return json_document(answer.content.decode())
+
+
+def models(session: requests.Session, address: str, key: str) -> tuple[list[Model], list[Model]]:
+    rows = Offer.model_validate(model_list(session, address)).data
     targets = [row for row in rows if row.mode not in PLANS]
     if not targets or len({row.id for row in rows}) != len(rows) or any(key in row.id for row in rows):
         raise ValueError("no callable models or invalid model ids")
     return rows, targets
+
+
+def named_models(session: requests.Session, address: str, rows: list[Model]) -> list[Model]:
+    # LiteLLM gives modes in the plain list and names in the Anthropic view.
+    details = NamedOffer.model_validate(model_list(session, address, named=True)).data
+    by_id = {item.id: item for item in details}
+    if len(by_id) != len(details) or by_id.keys() != {row.id for row in rows}:
+        raise ValueError("model lists disagree")
+    return [Model(mode=row.mode, **by_id[row.id].model_dump()) for row in rows]
 
 
 def write_list(address: str, region: str, rows: list[Model], key: str) -> None:
@@ -143,7 +166,8 @@ def run(settings: Settings) -> tuple[str | None, str]:
         errors: list[str] = []
         if settings.list_to:
             try:
-                write_list(settings.list_to, settings.region, rows, key)
+                named = named_models(session, settings.address, rows)
+                write_list(settings.list_to, settings.region, named, key)
             except Exception as exc:  # noqa: BLE001 - report the failed write alongside any failed probes
                 errors.append(f"model list write failed: {failure(exc)}")
         results = {model.id: ask(session, settings.address, model) for model in targets}
