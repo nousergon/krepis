@@ -323,13 +323,16 @@ class BoxRuntime:
             and not retained.exists()
         if not first and not never_bundled:
             preserve_bundle(self.root, bundle)
+        # An earlier attempt at this release left its copy; `backup_state` never writes over a file.
+        before = image_dir / "before.db"
+        before.unlink(missing_ok=True)
         if not first:
-            backup_state(Path(self.deployment.state), image_dir / "before.db", self.deployment.state_tables)
+            backup_state(Path(self.deployment.state), before, self.deployment.state_tables)
         elif Path(self.deployment.state).exists():
             # Left by an earlier first install that was taken off again; it may have stopped before its tables.
             # No release was ever kept, so a copy that cannot be made is no reason to refuse the next try.
             try:
-                backup_state(Path(self.deployment.state), image_dir / "before.db", self.deployment.state_tables)
+                backup_state(Path(self.deployment.state), before, self.deployment.state_tables)
             except (ValueError, sqlite3.Error) as error:
                 print(json.dumps({"event": "agent_first_install_backup", "outcome": "skipped",
                                   "reason": type(error).__name__}))
