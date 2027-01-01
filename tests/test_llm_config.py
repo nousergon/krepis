@@ -307,14 +307,3 @@ class TestInProcessLitellmTransportIsRetired:
 
         assert not hasattr(_llm, "_get_router")
         assert not hasattr(_llm.LLMClient, "_structured_litellm")
-
-    def test_the_alias_still_resolves_for_older_importers(self):
-        """`TRANSPORT_LITELLM` was importable; keep the name resolving so a
-        consumer pinned to an older krepis does not fail at IMPORT time, which
-        would be a worse error than the one the guard gives it."""
-        from krepis.llm_config import (
-            REFUSED_IN_PROCESS_PROVIDER,
-            TRANSPORT_LITELLM,
-        )
-
-        assert TRANSPORT_LITELLM == REFUSED_IN_PROCESS_PROVIDER == "litellm"

@@ -2345,8 +2345,8 @@ def _route_to_spec(
     # The router route is the EDGE, not the in-process Router.
     #
     # `resolve_group_structured` reports `provider: "litellm"` for the proxy
-    # route, and ModelSpec maps that name to TRANSPORT_LITELLM — which is
-    # `get_router()`, an in-process LiteLLM Router built from the registry
+    # route. That is REFUSED_IN_PROCESS_PROVIDER, which ModelSpec refuses: it
+    # names `get_router()`, an in-process LiteLLM Router built from the registry
     # that calls each provider DIRECTLY from the consumer, reading
     # OPENROUTER_API_KEY out of the environment as it goes.
     #

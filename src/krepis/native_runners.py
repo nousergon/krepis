@@ -70,14 +70,6 @@ RUNNERS: dict[str, AnyRunner] = {runner.kind: runner for runner in (
 )}
 
 
-def for_spec(spec: NativeSpec) -> AnyRunner:
-    """The one runner registered for ``spec``'s family."""
-    matches = [row for row in RUNNERS.values() if type(spec) is row.spec]
-    if len(matches) != 1:
-        raise ValueError("no native runner is registered for this spec")
-    return matches[0]
-
-
 def for_response_path(path: str) -> AnyRunner:
     """The runner whose CLI posts to exactly ``path``: the egress picks its receipt
     decoder by the one response path its instance serves."""
