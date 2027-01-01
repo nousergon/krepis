@@ -383,6 +383,7 @@ def lead_units(check_minutes: int, *, agent: str, python: str, config: str, path
     Its stop hook removes the instance's credential ramfs, so a killed run leaves none behind."""
     service = f"""[Unit]
 Description=Agent {agent}: track lead %i
+CollectMode=inactive-or-failed
 Wants=network-online.target
 After=network-online.target {network.GUARD_UNIT}
 BindsTo={network.GUARD_UNIT}

@@ -1733,6 +1733,27 @@ def test_the_two_audiences_of_a_data_question_must_state_the_same_numbers(dm, me
         assert slot.verdict_of(cases)[0] == "fail"
 
 
+def test_only_the_lead_service_collects_failed_instances(tmp_path, settings, deployment):
+    from krepis.agent_slot.deployment import Deployment
+    from krepis.agent_slot.render import render
+
+    document = config_document(settings, deployment)
+    document["slot"]["state_root"] = "/var/lib/example-slot"
+    document["live"][AGENT].update(root=f"/var/lib/example-agent/{AGENT}", leads={"secrets": {}})
+    output = tmp_path / "units"
+    render(Deployment.model_validate(document), output)
+
+    collected = []
+    for path in output.iterdir():
+        section = ""
+        for line in path.read_text().splitlines():
+            if line.startswith("["):
+                section = line
+            if line.startswith("CollectMode="):
+                collected.append((path.name, section, line))
+    assert collected == [(f"agent-lead-{AGENT}@.service", "[Unit]", "CollectMode=inactive-or-failed")]
+
+
 def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_token(tmp_path, settings, deployment,
                                                                                     monkeypatch):
     """The routine token is mounted only into the lead's short-lived container, written just before the run and
