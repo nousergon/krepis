@@ -9,11 +9,14 @@ import { request as httpsRequest } from 'node:https';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { json } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-const model = process.argv[2];
+const asking = process.argv[2] === 'ask';
+const model = process.argv[asking ? 3 : 2];
+let reportedModel = asking ? undefined : model; // Only log a caller's choice once the router lists it.
 const key = process.env.KREPIS_ROUTER_KEY;
 const signIn = process.env.CLAUDE_CODE_OAUTH_TOKEN;
 // Which part of the product asks and for which task, such as "reviewer example#12", for the router's record of calls.
@@ -171,18 +174,20 @@ const reportedModes = new Map(); // By session: the mode that the adapter named 
 
 /** One line for each failure. A body never goes in: it can quote the sign-in or the request. */
 function note(step, facts) {
-  process.stderr.write(JSON.stringify({ program: 'krepis-agent', step, model, ...facts }) + '\n');
+  process.stderr.write(JSON.stringify({ program: 'krepis-agent', step, model: reportedModel, ...facts }) + '\n');
+}
+
+function redact(value) {
+  if (typeof value !== 'string') return value;
+  for (const secret of [signIn, key && 'sk-' + key, key, pass]) {
+    if (secret) value = value.replaceAll(secret, '[redacted]');
+  }
+  return value;
 }
 
 function send(message) {
   // Child diagnostics and upstream error bodies can contain credentials.
-  const wire = JSON.stringify(message, (_name, value) => {
-    if (typeof value !== 'string') return value;
-    for (const secret of [signIn, key && 'sk-' + key, key, pass]) {
-      if (secret) value = value.replaceAll(secret, '[redacted]');
-    }
-    return value;
-  });
+  const wire = JSON.stringify(message, (_name, value) => redact(value));
   process.stdout.write(wire + '\n');
 }
 
@@ -260,9 +265,14 @@ function mayStart(usage, mode) {
   throw said?.open === false ? { code: -32003, resetsAt: isoTime(Date.parse(said.resets_at)) } : -32000;
 }
 
-async function discover(router) {
+async function listedModel(router) {
   const { rows: listed, usage } = await read(router, '/v1/models');
   const { mode } = listed?.find((row) => row.id === model) ?? {};
+  return { mode, usage };
+}
+
+async function discover(router) {
+  const { mode, usage } = await listedModel(router);
   if (!Object.hasOwn(plans, mode)) throw -32602;
   plan = plans[mode];
   mayStart(usage, mode);
@@ -554,27 +564,145 @@ async function connect(router, version) {
   }
 }
 
+async function askPlan({ system, prompt }) {
+  const child = spawn(process.execPath, [process.argv[1], model], { stdio: ['pipe', 'pipe', 'ignore'] });
+  await once(child, 'spawn');
+  const closed = once(child, 'close');
+  const stop = () => child.kill(); // The connector reaps the whole adapter group.
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, stop);
+  child.stdin.once('error', stop);
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  let next = 0;
+  let text = '';
+  let messageId;
+  async function call(method, params) {
+    const id = ++next;
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    for (;;) {
+      const line = await lines.next();
+      if (line.done) throw -32005;
+      const message = JSON.parse(line.value);
+      if (message.method === 'session/update') {
+        const update = message.params.update;
+        if (update.sessionUpdate === 'agent_message_chunk' && method === 'session/prompt') {
+          if (update.messageId != null && update.messageId !== messageId) {
+            messageId = update.messageId;
+            text = '';
+          }
+          if (update.content.type === 'text') {
+            if (typeof update.content.text !== 'string') throw -32005;
+            text += update.content.text;
+          }
+        }
+      } else if (message.method && message.id !== undefined) {
+        throw -32005; // No tools or permission requests.
+      } else if (message.id === id) {
+        if (message.error) throw { code: message.error.code, resetsAt: message.error.data?.resetsAt };
+        return message.result;
+      }
+    }
+  }
+  try {
+    await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    const { sessionId } = await call('session/new', {
+      cwd: process.cwd(), mcpServers: [], _meta: { krepis: { externalTools: true, systemPrompt: system } },
+    });
+    const result = await call('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
+    if (result.stopReason !== 'end_turn') throw -32005;
+    return text;
+  } finally {
+    child.stdin.end();
+    await closed;
+    for (const signal of ['SIGINT', 'SIGTERM']) process.off(signal, stop);
+  }
+}
+
+async function readQuestion() {
+  let question;
+  try {
+    question = await json(process.stdin);
+  } catch {
+    throw -32602;
+  }
+  const { system, prompt } = question ?? {};
+  if (typeof system !== 'string' || typeof prompt !== 'string' || !prompt.trim()) throw -32602;
+  return { system, prompt };
+}
+
+async function ask(router, question) {
+  const { system, prompt } = question;
+  const { mode } = await listedModel(router);
+  const chat = mode === 'chat';
+  const byPlan = typeof mode === 'string' && Object.hasOwn(plans, mode);
+  if (!byPlan && !chat && mode !== 'responses') throw -32602;
+  reportedModel = redact(model);
+  if (byPlan) return askPlan(question);
+  const target = new URL(router + (chat ? '/v1/chat/completions' : '/v1/responses'));
+  const headers = { authorization: 'Bearer sk-' + key, 'content-type': 'application/json', 'krepis-call-site': callSite };
+  const body = JSON.stringify(chat
+    ? { model, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] }
+    : { model, instructions: system, input: prompt });
+  const answer = await patiently(() => forward(target, headers, 'POST', body));
+  if (answer.statusCode !== 200) {
+    answer.destroy();
+    const code = codes[answer.statusCode] ?? -32005;
+    throw { code, resetsAt: code === -32003 ? resetTime(answer.headers) : undefined };
+  }
+  const data = await json(answer);
+  if (data.error != null) throw -32005;
+  if (chat) {
+    const choice = data.choices[0];
+    if (choice.finish_reason !== 'stop') throw -32005;
+    return choice.message.content;
+  }
+  if (data.status !== 'completed') throw -32005;
+  let text = '';
+  for (const item of data.output) {
+    if (item.type !== 'message') continue;
+    if (item.status !== undefined && item.status !== 'completed') throw -32005;
+    for (const part of item.content) {
+      if (part.type !== 'output_text') continue;
+      if (typeof part.text !== 'string') throw -32005;
+      text += part.text;
+    }
+  }
+  return text;
+}
+
 let setup;
 try {
-  if (process.argv.length !== 3 || !model) throw -32602;
+  if (process.argv.length !== (asking ? 4 : 3) || !model) throw -32602;
+  const question = asking && await readQuestion();
   // RFC 6750's token, as the router's own key list takes it. Nothing in it can end a header.
   if (!/^[\w.~+/-]+=*$/.test(key ?? '')) throw -32000;
   const url = new URL(process.env.KREPIS_ROUTER_URL);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash
       || url.pathname.replace(/\/$/, '').endsWith('/v1')) throw -32000;
   const router = url.href.replace(/\/$/, '');
-  const version = await discover(router);
-  if (!plan.signedIn()) throw -32000;
-  setup = { router, version };
+  if (asking) {
+    const text = await ask(router, question).catch((error) => {
+      throw typeof error === 'number' || error.code < 0 ? error : -32005;
+    });
+    if (typeof text !== 'string' || !text.trim()) throw -32005;
+    process.stdout.write(redact(text));
+  } else {
+    const version = await discover(router);
+    if (!plan.signedIn()) throw -32000;
+    setup = { router, version };
+  }
 } catch (error) {
   const { code, resetsAt } = typeof error === 'number' ? { code: error } : error.code < 0 ? error : { code: -32000 };
-  // A client must be able to distinguish a failed setup from a crashed transport.
-  for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
-    try {
-      const { id } = JSON.parse(line);
-      if (id !== undefined) fail(id, code, resetsAt);
-    } catch {
-      fail(null, -32602);
+  if (asking) {
+    note('failed', { code, meaning: messages[code], resetsAt });
+  } else {
+    // A client must be able to distinguish a failed setup from a crashed transport.
+    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      try {
+        const { id } = JSON.parse(line);
+        if (id !== undefined) fail(id, code, resetsAt);
+      } catch {
+        fail(null, -32602);
+      }
     }
   }
   process.exitCode = 1;
