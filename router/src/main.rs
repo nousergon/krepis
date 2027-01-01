@@ -8,6 +8,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
+    handler::Handler,
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
 };
@@ -24,16 +25,18 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{net::UnixListener, sync::Semaphore, task::spawn_blocking};
-use tower::ServiceBuilder;
+use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
 use tower_http::decompression::RequestDecompressionLayer;
 
 const LARGEST_REQUEST: usize = 32 << 20;
+const REQUESTS_IN_FLIGHT: usize = 8;
 /// A list repeats its name for each of its texts, so the lines can be longer than the request.
 const LONGEST_TEXT: usize = 2 * LARGEST_REQUEST;
 /// agentgateway waits a little longer than this for an answer.
 const LONGEST_SCAN: Duration = Duration::from_secs(20);
 /// A scan takes a whole processor.
-static SCANS: Semaphore = Semaphore::const_new(2);
+const PARALLEL_SCANS: usize = 2;
+static SCANS: Semaphore = Semaphore::const_new(PARALLEL_SCANS);
 
 /// JSON without a field that is there twice: programs differ in which of the two they read, so no scan could answer for it.
 enum Json {
@@ -227,10 +230,17 @@ fn scanner(ours: &Path) -> Result<Scanner> {
 }
 
 fn app(scanner: Scanner) -> Router {
-    Router::new().fallback(judge).with_state(Arc::new(scanner)).layer(
+    app_with_limit(scanner, REQUESTS_IN_FLIGHT)
+}
+
+fn app_with_limit(scanner: Scanner, requests: usize) -> Router {
+    // Limit the service before axum clones it for "/" and the other paths, so they share one limit.
+    Router::new().fallback_service(
         ServiceBuilder::new()
+            .layer(ConcurrencyLimitLayer::new(requests))
             .layer(DefaultBodyLimit::max(LARGEST_REQUEST))
-            .layer(RequestDecompressionLayer::new()), // Codex compresses what it sends on a plan
+            .layer(RequestDecompressionLayer::new()) // Codex compresses what it sends on a plan
+            .service(judge.with_state(Arc::new(scanner))),
     )
 }
 
@@ -282,6 +292,36 @@ mod tests {
         json!({"model": "any", "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}]})
             .to_string()
             .into()
+    }
+
+    #[tokio::test]
+    async fn bodies_wait_before_they_are_read() {
+        use futures_util::{poll, stream};
+        use std::{convert::Infallible, pin::pin};
+
+        let rules = Rules::from_toml_file(Path::new("rules.toml"), Confidence::Medium).unwrap();
+        let scanner = Scanner::new(Arc::new(RulesDatabase::from_rule_collection(rules).unwrap()));
+        let app = app_with_limit(scanner, 1);
+        let turns = SCANS.acquire_many(PARALLEL_SCANS as u32).await.unwrap();
+        let request = Request::post("/").body(Body::from("{}")).unwrap();
+        let mut first = pin!(app.clone().oneshot(request));
+        assert!(poll!(&mut first).is_pending());
+        // A caller that gives up in the queue must leave the next turn free.
+        assert!(poll!(pin!(status(&app, "", None))).is_pending());
+
+        let (read, mut polled) = tokio::sync::oneshot::channel();
+        let body = Body::from_stream(stream::once(async move {
+            read.send(()).unwrap();
+            Ok::<_, Infallible>(Bytes::from_static(b"{}"))
+        }));
+        let mut second = pin!(status(&app, body, None));
+        assert!(poll!(&mut second).is_pending());
+        assert!(poll!(&mut polled).is_pending());
+
+        drop(turns);
+        assert_eq!(first.await.unwrap().status(), 200);
+        assert_eq!(second.await, 200);
+        polled.await.unwrap();
     }
 
     // One test, since reading the rules takes most of a minute.

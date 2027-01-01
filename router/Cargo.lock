@@ -1634,6 +1634,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "futures-util",
  "kingfisher-rules",
  "kingfisher-scanner",
  "listenfd",
@@ -2606,8 +2607,10 @@ dependencies = [
  "pin-project-lite",
  "sync_wrapper",
  "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
