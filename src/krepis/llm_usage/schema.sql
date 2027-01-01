@@ -51,22 +51,37 @@ FROM {table};
 -- The router's calls by UTC day and provider, as a provider bills them. The table above has neither: its days start at a
 -- configured hour. Nothing is stored, so days older than the router's calls are not here, and today's row still grows.
 -- Only the last 35 days, today included: a full read of 90 busy ones took more than 5 seconds.
+-- A caller can write any text, even a key, into the call site, and into the provider and model of a call that is not served.
+-- So those two are shown only when a served call here has them too, and a part only in the shape the spend export keeps.
 CREATE OR REPLACE VIEW {console_schema}.router_usage_day AS
-SELECT (started_at AT TIME ZONE 'UTC')::date AS day,
-       nullif(provider, '') AS provider,             -- NULL: not known
-       model, app,
-       nullif(split_part(ltrim(callsite), ' ', 1), '') AS part,  -- callers name their part and then the task
-       count(*) AS calls,
-       count(*) FILTER (WHERE status = 'failure') AS calls_failed,
-       -- The router stores zero tokens for a call that reported none.
-       count(*) FILTER (WHERE status IS DISTINCT FROM 'failure' AND input_tokens = 0 AND output_tokens = 0)
-           AS calls_unreported,
+WITH calls AS (  -- The names are checked once per group: for each call it would take far longer.
+    SELECT (started_at AT TIME ZONE 'UTC')::date AS day, provider, model, app, status = 'success' AS served,
+           split_part(ltrim(callsite), ' ', 1) AS part,  -- callers name their part and then the task
+           count(*) AS calls,
+           count(*) FILTER (WHERE status = 'failure') AS calls_failed,
+           -- The router stores zero tokens for a call that reported none.
+           count(*) FILTER (WHERE status IS DISTINCT FROM 'failure' AND input_tokens = 0 AND output_tokens = 0)
+               AS calls_unreported,
+           sum(input_tokens) AS input_tokens, sum(cached_tokens) AS cached_tokens, sum(output_tokens) AS output_tokens,
+           sum(spend_usd) AS spend_usd, min(started_at) AS first_call, max(started_at) AS last_call
+    FROM {router_calls_table}
+    WHERE started_at >= ((now() AT TIME ZONE 'UTC')::date - 34)::timestamp AT TIME ZONE 'UTC'
+    GROUP BY 1, 2, 3, 4, 5, 6
+)
+SELECT day,
+       CASE WHEN provider <> '' AND provider IN (SELECT provider FROM calls WHERE served) THEN provider END
+           AS provider,                              -- NULL: not known
+       CASE WHEN model IN (SELECT model FROM calls WHERE served) THEN model ELSE '{not_offered}' END
+           AS model,                                 -- LiteLLM's own name for one it does not offer
+       app,
+       CASE WHEN part ~ '^(?:{callsite_shape})$' THEN part END AS part,
+       sum(calls)::bigint AS calls, sum(calls_failed)::bigint AS calls_failed,
+       sum(calls_unreported)::bigint AS calls_unreported,
        sum(input_tokens)::bigint AS input_tokens,
        sum(cached_tokens)::bigint AS cached_tokens,  -- NULL: no call reported it
        sum(output_tokens)::bigint AS output_tokens,
-       sum(spend_usd) AS spend_usd, min(started_at) AS first_call, max(started_at) AS last_call
-FROM {router_calls_table}
-WHERE started_at >= ((now() AT TIME ZONE 'UTC')::date - 34)::timestamp AT TIME ZONE 'UTC'
+       sum(spend_usd) AS spend_usd, min(first_call) AS first_call, max(last_call) AS last_call
+FROM calls
 GROUP BY 1, 2, 3, 4, 5;
 
 -- A PostgreSQL view keeps the credit in step with backfills and corrections to stored days.

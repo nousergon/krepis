@@ -7,6 +7,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Protocol, cast
 
+from krepis.router_probes.spend_export import DECLARED, NOT_OFFERED
+
 from .settings import DailySettings
 
 
@@ -38,6 +40,7 @@ def _sql(name: str, settings: DailySettings) -> str:
     text = Path(__file__).with_name(name).read_text(encoding="utf-8")
     return (text.replace("{schema}", settings.table.split(".")[0]).replace("{table}", settings.table)
             .replace("{router_calls_table}", settings.router_calls_table)
+            .replace("{callsite_shape}", DECLARED["callsite_id"].pattern).replace("{not_offered}", NOT_OFFERED)
             .replace("{view}", settings.view).replace("{console_schema}", settings.console_schema))
 
 

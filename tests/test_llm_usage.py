@@ -627,6 +627,20 @@ def test_a_console_login_reads_calls_by_utc_day_and_provider(connection, setting
     assert view == table
 
 
+def test_a_key_that_a_caller_wrote_into_a_call_reaches_the_console(connection, settings):
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "router_call_rows.json").read_text())["caller_text"]
+    now = datetime.now(timezone.utc)
+    for name, row in fixture.items():
+        router(connection, **{**row, "request_id": name, "at": now, "ended_at": now})
+    run(connection, settings)
+    cursor = connection.cursor()
+    cursor.execute("SELECT provider, model, app, part, calls, calls_failed FROM console.router_usage_day ORDER BY 1, 2, 3")
+    assert cursor.fetchall() == [
+        ("openai", "openai/m-alpha", "probe", None, 2, 1), ("openai", "openai/m-alpha", None, None, 1, 1),
+        ("openai", "openai/m-beta", "probe", None, 1, 0), (None, "openai/m-alpha", "probe", None, 1, 1),
+        (None, "unknown-model", "probe", None, 2, 2), (None, "unknown-model", None, None, 1, 1)]
+
+
 def test_the_oldest_utc_day_in_the_console_is_whole(connection, settings):
     run(connection, settings)
     cursor = connection.cursor()
