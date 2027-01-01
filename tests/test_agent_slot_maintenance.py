@@ -165,6 +165,33 @@ def test_malformed_slack_scopes_cannot_publish_free_text(tmp_path: Path) -> None
         publish_agens_health.health_record(path, lambda: NOW, 60, 300, "worker", isolation=ISOLATED)
 
 
+GITHUB_LIMIT = {"limit": 5000, "remaining": 0, "resets": "2025-01-02T01:00:00.000Z", "read_at": "2025-01-02T00:00:00Z"}
+
+
+@pytest.mark.parametrize(("reading", "published"), [
+    pytest.param({**GITHUB_LIMIT, "note": "private text"}, GITHUB_LIMIT, id="the limit is dropped or leaks other fields"),
+    pytest.param(None, None, id="an unread limit changes the state"),
+    pytest.param([5000], None, id="a reading that is no object crashes"),
+    pytest.param({**GITHUB_LIMIT, "remaining": "private text"}, None, id="text passes as a count"),
+    pytest.param({**GITHUB_LIMIT, "remaining": True}, None, id="a boolean passes as a count"),
+    pytest.param({**GITHUB_LIMIT, "limit": -1}, None, id="a negative count is published"),
+    pytest.param({**GITHUB_LIMIT, "resets": 1735779600}, None, id="a number passes as a time"),
+    pytest.param({**GITHUB_LIMIT, "resets": "2025-01-02T01:00:00+02:00"}, None, id="a local time passes as UTC"),
+    pytest.param({**GITHUB_LIMIT, "read_at": "2025-02-30T00:00:00Z"}, None, id="a day that does not exist is published"),
+    pytest.param({k: v for k, v in GITHUB_LIMIT.items() if k != "read_at"}, None, id="a partial reading is published"),
+])
+def test_github_limit_is_published_whole_or_as_null_and_changes_nothing_else(tmp_path: Path, reading: object,
+                                                                             published: object) -> None:
+    path = tmp_path / "heartbeat.json"
+    beat = {"updated": NOW.timestamp(), "connected": True, "inference_available": True}
+    path.write_text(json.dumps(beat))
+    before = publish_agens_health.health_record(path, lambda: NOW, 60, 300, "worker", isolation=ISOLATED)
+    assert (before["state"], before["worker"]["github_limit"]) == ("healthy", None)
+    path.write_text(json.dumps({**beat, "github_limit": reading}))
+    record = publish_agens_health.health_record(path, lambda: NOW, 60, 300, "worker", isolation=ISOLATED)
+    assert record == {**before, "worker": {**before["worker"], "github_limit": published}}
+
+
 def test_publication_keeps_the_latest_daily_sample_for_the_shared_window(
         tmp_path: Path, settings: Settings, health: HealthPublishSettings) -> None:
     outbox = Path(health.metrics_outbox)
