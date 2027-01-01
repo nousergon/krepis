@@ -118,6 +118,34 @@ def slack_reason(scopes: list[str]) -> str:
     return f"Slack app lacks: {', '.join(scopes)}. Add them under OAuth & Permissions and reinstall the app"
 
 
+#: The UTC ISO times that the record accepts. Any other text is refused, so no free text reaches the record.
+UTC_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|\+00:00)")
+
+
+def _is_utc_time(value: object) -> bool:
+    if not isinstance(value, str) or not UTC_TIME.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def github_limit(heartbeat: dict[str, object]) -> dict[str, object] | None:
+    """The GitHub App's hourly request limit as Agens last read it. None unless all four values are well formed,
+    so a partial reading is never published as a limit."""
+    reading = heartbeat.get("github_limit")
+    if not isinstance(reading, dict):
+        return None
+    entry = cast(dict[str, object], reading)
+    counts = {key: entry.get(key) for key in ("limit", "remaining")}
+    times = {key: entry.get(key) for key in ("resets", "read_at")}
+    if not all(type(n) is int and n >= 0 for n in counts.values()) or not all(map(_is_utc_time, times.values())):
+        return None
+    return {**counts, **times}
+
+
 def _stale_detail(age: float | None, started: object, now: float) -> str:
     """Why a beat is stale: a restart that has not beaten yet, or a process up but not beating."""
     if (age is None or isinstance(started, bool) or not isinstance(started, (int, float))
@@ -193,6 +221,7 @@ def health_record(path: Path, clock: Callable[[], datetime], freshness: int, sta
         details["tool_failures"] = tools[0]
     details["models_setup_failed"] = broken
     details["slack_scopes_missing"] = scopes
+    details["github_limit"] = github_limit(heartbeat)
     return {
         "schema_version": 1,
         "observed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
