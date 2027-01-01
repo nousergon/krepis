@@ -7,8 +7,8 @@ This module adds a machine-readable side-channel: the two alert chokepoints
 (:func:`krepis.alerts.publish` and :func:`krepis.telegram.send_message`) also
 emit a versioned, structured **alert event** onto an EventBridge custom bus,
 where the overseer response plane consumes it.
-Emission is purely additive — delivery behavior of the human channels is
-byte-identical whether or not emission succeeds.
+With handover enabled, an acknowledged event can take the place of a
+local Telegram send.
 
 **Public API:**
 
@@ -200,7 +200,7 @@ def _build_detail(
         "source": _resolve_source(source),
         "severity": severity,
         "severity_raw": severity_raw,
-        "body": body[:MAX_BODY_CHARS],
+        "body": body,
         "dedup_key": dedup_key,
         # Condition lifecycle. Optional and additive: origins with no
         # lifecycle concept (direct Telegram sends) carry null, which is
@@ -310,11 +310,16 @@ def _put_event(detail: Dict[str, object]) -> None:
             }
         ]
     )
-    if resp.get("FailedEntryCount"):
-        entry = resp["Entries"][0]
-        raise RuntimeError(
-            f"PutEvents rejected: {entry.get('ErrorCode')} {entry.get('ErrorMessage')}"
-        )
+    if detail.get("handed_over"):
+        entries = resp["Entries"]
+        if (
+            type(resp["FailedEntryCount"]) is not int or resp["FailedEntryCount"] != 0
+            or len(entries) != 1 or not entries[0].get("EventId", "").strip()
+            or "ErrorCode" in entries[0] or "ErrorMessage" in entries[0]
+        ):
+            raise RuntimeError("PutEvents did not acknowledge handover")
+    elif resp.get("FailedEntryCount"):
+        raise RuntimeError("PutEvents rejected")
 
 
 def _write_fallback(detail: Dict[str, object]) -> None:
@@ -337,6 +342,13 @@ def _write_fallback(detail: Dict[str, object]) -> None:
     )
 
 
+class ChatOptions(TypedDict, total=False):
+    """Optional chat arguments to emit_alert_event."""
+
+    handed_over: bool
+    disable_notification: Optional[bool]
+
+
 def emit_alert_event(
     *,
     origin: str,
@@ -354,18 +366,21 @@ def emit_alert_event(
     registry_unreadable: Optional[bool] = None,
     send: Optional[str] = None,
     send_rule: Optional[str] = None,
+    handed_over: bool = False,
 ) -> bool:
     """Emit one structured alert event to the overseer intake. Never raises.
 
-    Transport order: EventBridge ``PutEvents`` → S3 drop-zone fallback →
+    For ordinary events: EventBridge ``PutEvents`` → S3 drop-zone fallback →
     WARNING log. Returns ``True`` when either transport accepted the event
     (``False`` on total failure or guard suppression) so chokepoint callers
     can observe outcomes without branching on them.
 
+    :param handed_over: Ask the sorter to send the full body. Only a bus
+        acknowledgement counts. On failure the caller sends locally and
+        emits its ordinary event with the usual S3 fallback.
     :param origin: Emitting chokepoint (``alerts.publish`` /
         ``telegram.send_message``).
-    :param body: Human-facing alert text (truncated to 4000 chars in the
-        event; the human channel always carries the full text).
+    :param body: Human-facing alert text, capped at 4000 chars except on handover.
     :param severity_raw: The caller's free-form severity string; the event
         carries both this and its :func:`normalize_severity` mapping.
     :param source: Origin identifier; falls back to ``KREPIS_EVENT_SOURCE``,
@@ -392,7 +407,7 @@ def emit_alert_event(
 
     detail = _build_detail(
         origin=origin,
-        body=body,
+        body=body if handed_over else body[:MAX_BODY_CHARS],
         severity_raw=severity_raw,
         source=source,
         dedup_key=dedup_key,
@@ -408,14 +423,20 @@ def emit_alert_event(
         send_rule=send_rule,
     )
 
+    if handed_over:
+        detail["handed_over"] = True
+
     try:
         _put_event(detail)
         return True
     except Exception as exc:
+        if handed_over:
+            logger.warning("fleet_events._put_event: handover failed error=%s", type(exc).__name__)
+            return False
         # Swallowed by design: emission is a side-channel and must never
         # block or fail the human alert path. Recording surface: the S3
         # fallback write below (drained by the overseer alongside the queue).
-        logger.warning("fleet_events: PutEvents failed, using S3 fallback: %s", exc)
+        logger.warning("fleet_events._put_event: PutEvents failed, using S3 fallback error=%s", type(exc).__name__)
 
     try:
         _write_fallback(detail)
@@ -440,9 +461,9 @@ def emit_alert_event(
         #    envelope whose absence the console renders MISSED. That is the
         #    detector; this marker is only the evidence it points at.
         logger.error(
-            "fleet_events: emission failed on both transports "
-            "[NOUSERGON_ALERT_EVENT_EMIT_FAILED]: %s",
-            exc,
+            "fleet_events._write_fallback: emission failed on both transports "
+            "[NOUSERGON_ALERT_EVENT_EMIT_FAILED] error=%s",
+            type(exc).__name__,
         )
     return False
 

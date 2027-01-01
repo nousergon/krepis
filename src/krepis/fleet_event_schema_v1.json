@@ -11,7 +11,13 @@
   "severity",
   "body"
  ],
+ "if": { "required": ["handed_over"] },
+ "else": { "properties": { "body": { "maxLength": 4000 } } },
  "properties": {
+  "handed_over": {
+   "const": true,
+   "description": "The sorter should send the full body to Telegram."
+  },
   "schema_version": {
    "const": 1
   },
@@ -53,8 +59,7 @@
   },
   "body": {
    "type": "string",
-   "maxLength": 4000,
-   "description": "Alert text, truncated to 4000 chars (human channels carry the full text)."
+   "description": "Alert text, truncated to 4000 chars except on handover."
   },
   "dedup_key": {
    "type": [

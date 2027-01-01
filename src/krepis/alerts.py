@@ -1628,8 +1628,8 @@ def publish(
     # never suppresses: the alert is delivered exactly as it would have been.
     # ── Auto-fix line ────────────────────────────────
     # Every alert says what is being fixed automatically. Added to the
-    # delivered text on every channel (SNS email included), never to the bus
-    # event's raw `body` or the dedup identity. Before the provenance suffix,
+    # delivered text on every channel (SNS email included), never to the ordinary
+    # bus event's raw `body` or the dedup identity. Before the provenance suffix,
     # which stays the last line.
     # Informational (a report, a recovery, a digest) carries NO footer
     # (boilerplate under a report is noise). Everything
@@ -2000,6 +2000,38 @@ def publish(
                     )
 
     telegram_delivered = False
+    # An explicit push choice wins. Without one, a page row buzzes and
+    # a page without a row keeps the severity default.
+    chat_silent = silent if silent is not None else (
+        tier != alert_tiers.TIER_PAGE or (False if row_decides else None)
+    )
+
+    def emit(handed_over: bool = False) -> bool:
+        chat_options: fleet_events.ChatOptions = {}
+        if handed_over:
+            chat_options.update(handed_over=True, disable_notification=chat_silent)
+        return fleet_events.emit_alert_event(
+            origin="alerts.publish",
+            body=redact_secrets(telegram_text) if handed_over else message,
+            severity_raw=severity,
+            source=source,
+            dedup_key=dedup_key,
+            channels={
+                "sns": result.sns.ok if sns else None,
+                "telegram": result.telegram.ok if telegram and not handed_over else None,
+                **_telegram.delivery_evidence(telegram_delivered, telegram_text, action),
+            },
+            state=state,
+            identity_key=effective_identity,
+            delivery_tier=result.tier,
+            alert_class=result.alert_class,
+            registry_drift=result.registry_drift,
+            registry_unreadable=result.registry_unreadable,
+            send=result.send,
+            send_rule=result.send_rule,
+            **chat_options,
+        )
+
     if telegram and tier == alert_tiers.TIER_TRACKED_ONLY:
         # TRACKED-ONLY: zero notification. The SNS leg above and the bus
         # event below carry the record; the detail says which of them did.
@@ -2028,27 +2060,24 @@ def publish(
             # one rich event itself below; without the guard every publish
             # would land twice on the Overseer intake bus.
             try:
-                with fleet_events.suppress_emission():
-                    result.telegram = _publish_telegram(
-                        telegram_text,
-                        severity=severity,
-                        # The tier decides the buzz. `silent=False` is still an
-                        # explicit caller demand for a push and is honoured;
-                        # `None` at a non-page tier
-                        # now means silent rather than severity-derived.
-                        silent=(
-                            silent if silent is not None
-                            else (tier != alert_tiers.TIER_PAGE or (False if row_decides else None))
-                        ),
-                        parse_mode=parse_mode,
-                        informational=informational,
-                        destination=resolved,
-                        chat_id=log_chat_id if resolved == DESTINATION_LOG_CHAT else None,
-                        message_thread_id=(
-                            log_thread_id if resolved == DESTINATION_LOG_CHAT else None
-                        ),
-                    )
-                    telegram_delivered = result.telegram.ok
+                if alert_send.try_hand_over(row, destination, emit):
+                    result.event_emitted = True
+                    result.telegram = ChannelResult(ok=True, detail="handed over")
+                else:
+                    with fleet_events.suppress_emission():
+                        result.telegram = _publish_telegram(
+                            telegram_text,
+                            severity=severity,
+                            silent=chat_silent,
+                            parse_mode=parse_mode,
+                            informational=informational,
+                            destination=resolved,
+                            chat_id=log_chat_id if resolved == DESTINATION_LOG_CHAT else None,
+                            message_thread_id=(
+                                log_thread_id if resolved == DESTINATION_LOG_CHAT else None
+                            ),
+                        )
+                        telegram_delivered = result.telegram.ok
             finally:
                 if settle_chat is not None:
                     settle_chat(result.telegram.ok)
@@ -2068,26 +2097,8 @@ def publish(
     # Emitted only when channels were actually attempted: the test-env
     # guard and dedup-skip paths return earlier, so suppressed repeats and
     # test runs never reach the bus.
-    result.event_emitted = fleet_events.emit_alert_event(
-        origin="alerts.publish",
-        body=message,
-        severity_raw=severity,
-        source=source,
-        dedup_key=dedup_key,
-        channels={
-            "sns": result.sns.ok if sns else None,
-            "telegram": result.telegram.ok if telegram else None,
-            **_telegram.delivery_evidence(telegram_delivered, telegram_text, action),
-        },
-        state=state,
-        identity_key=effective_identity,
-        delivery_tier=result.tier,
-        alert_class=result.alert_class,
-        registry_drift=result.registry_drift,
-        registry_unreadable=result.registry_unreadable,
-        send=result.send,
-        send_rule=result.send_rule,
-    )
+    if not result.event_emitted:
+        result.event_emitted = emit()
     if telegram and tier == alert_tiers.TIER_TRACKED_ONLY:
         # Only now is it known who holds the record. A sender without AWS
         # credentials reaches neither, and must not claim otherwise.
