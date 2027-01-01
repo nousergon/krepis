@@ -48,6 +48,27 @@ SELECT day, source, category, model, app, state, calls, calls_failed, calls_unkn
        output_tokens, cached_tokens, latency_ms_p50, latency_ms_p95, spend_usd, day_start, day_end, written_at
 FROM {table};
 
+-- The router's calls by UTC day and provider, as a provider bills them. The table above has neither: its days start at a
+-- configured hour. Nothing is stored, so days older than the router's calls are not here, and today's row still grows.
+-- Only the last 35 days, today included: a full read of 90 busy ones took more than 5 seconds.
+CREATE OR REPLACE VIEW {console_schema}.router_usage_day AS
+SELECT (started_at AT TIME ZONE 'UTC')::date AS day,
+       nullif(provider, '') AS provider,             -- NULL: not known
+       model, app,
+       nullif(split_part(ltrim(callsite), ' ', 1), '') AS part,  -- callers name their part and then the task
+       count(*) AS calls,
+       count(*) FILTER (WHERE status = 'failure') AS calls_failed,
+       -- The router stores zero tokens for a call that reported none.
+       count(*) FILTER (WHERE status IS DISTINCT FROM 'failure' AND input_tokens = 0 AND output_tokens = 0)
+           AS calls_unreported,
+       sum(input_tokens)::bigint AS input_tokens,
+       sum(cached_tokens)::bigint AS cached_tokens,  -- NULL: no call reported it
+       sum(output_tokens)::bigint AS output_tokens,
+       sum(spend_usd) AS spend_usd, min(started_at) AS first_call, max(started_at) AS last_call
+FROM {router_calls_table}
+WHERE started_at >= ((now() AT TIME ZONE 'UTC')::date - 34)::timestamp AT TIME ZONE 'UTC'
+GROUP BY 1, 2, 3, 4, 5;
+
 -- A PostgreSQL view keeps the credit in step with backfills and corrections to stored days.
 CREATE OR REPLACE VIEW {console_schema}.credit_day AS
 WITH daily AS (

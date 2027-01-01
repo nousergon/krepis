@@ -14,10 +14,10 @@ USAGE = DailySettings(dsn_parameter="example", table="rights_a.usage_day", route
                       timezone="UTC",
                       day_start_hour=0, retention_days=90, categories={"example": "x"},
                       export={"bucket": "example", "key": "table.json"}, console_schema="rights_b")
+CALLS = sync._sql("schema.sql").format(schema="rights_a", table="rights_a.call", name="call")
 PROGRAMS = {
-    "router_calls": ("rights_a",
-                     [sync._sql("schema.sql").format(schema="rights_a", table="rights_a.call", name="call")]),
-    "llm_usage": ("rights_a, rights_b", [daily._sql("schema.sql", USAGE)]),
+    "router_calls": ("rights_a", [CALLS]),
+    "llm_usage": ("rights_a, rights_b", [CALLS, daily._sql("schema.sql", USAGE)]),  # Its view reads the calls.
 }
 
 

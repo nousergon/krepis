@@ -583,6 +583,63 @@ def test_a_console_login_that_reads_only_its_schema_sees_each_apps_calls(connect
                     ("unknown", "other", 1, 0, 8)]
 
 
+def test_a_console_login_reads_calls_by_utc_day_and_provider(connection, settings):
+    """The configured day starts at 23:00 or 0:00 UTC and the session is in Tokyo: neither may move a call."""
+    # The view counts back from the server's clock.
+    midnight = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=5)
+    before, noon = midnight - timedelta(seconds=1), midnight + timedelta(hours=12)
+    router(connection, "before", at=before, callsite="review example#1", app="app-a", cached_tokens=60)
+    router(connection, "after", at=midnight, callsite="review example#1", app="app-a", cached_tokens=40)
+    router(connection, "other-task", at=noon, callsite="review example#2", app="app-a", tokens=300)  # No cached_tokens.
+    router(connection, "failed", at=noon, callsite="review", app="app-a", status="failure", tokens=0, out=0, spend=0)
+    router(connection, "silent", at=noon, callsite="review", app="app-a", status=None, tokens=0, out=0, spend=0)
+    router(connection, "elsewhere", at=noon, callsite="review", app="app-a", provider="azure")
+    router(connection, "unknown", at=noon, provider=None, spend=2)
+    router(connection, "blank", at=noon, provider="", callsite="", spend=4)
+    cursor = connection.cursor()
+    cursor.execute("DROP ROLE IF EXISTS usage_console_read; CREATE ROLE usage_console_read; CREATE SCHEMA console;"
+                   "GRANT USAGE ON SCHEMA console TO usage_console_read;"
+                   "ALTER DEFAULT PRIVILEGES IN SCHEMA console GRANT SELECT ON TABLES TO usage_console_read")
+    connection.commit()
+    run(connection, settings)
+    connection.commit()
+    sums = "sum(input_tokens), sum(cached_tokens), sum(output_tokens), sum(spend_usd), min({}), max({}) FROM "
+    cursor.execute("SELECT count(*), count(*) FILTER (WHERE status = 'failure'), " + sums.format(*["started_at"] * 2)
+                   + "usage.router_calls")
+    table = cursor.fetchall()
+    cursor.execute("SET ROLE usage_console_read")
+    cursor.execute("SELECT * FROM console.router_usage_day ORDER BY day, provider")
+    seen = cursor.fetchall()
+    cursor.execute("SELECT sum(calls), sum(calls_failed), " + sums.format("first_call", "last_call")
+                   + "console.router_usage_day")
+    view = cursor.fetchall()
+    with pytest.raises(Exception, match="permission denied"):
+        cursor.execute("SELECT 1 FROM usage.router_calls")
+    connection.rollback()
+    cursor.execute("RESET ROLE; DROP OWNED BY usage_console_read; DROP ROLE usage_console_read")
+    connection.commit()
+    first, second = before.date(), midnight.date()
+    assert seen == [
+        (first, "openai", "model-a", "app-a", "review", 1, 0, 0, 100, 60, 10, 0.5, before, before),
+        (second, "azure", "model-a", "app-a", "review", 1, 0, 0, 100, None, 10, 0.5, noon, noon),
+        (second, "openai", "model-a", "app-a", "review", 4, 1, 1, 400, 40, 20, 1, midnight, noon),
+        (second, None, "model-a", None, None, 2, 0, 0, 200, None, 20, 6, noon, noon)]
+    assert view == table
+
+
+def test_the_oldest_utc_day_in_the_console_is_whole(connection, settings):
+    run(connection, settings)
+    cursor = connection.cursor()
+    cursor.execute("SELECT now()")  # The view's clock until this transaction ends.
+    today = cursor.fetchall()[0][0].astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    oldest = today - timedelta(days=34)
+    router(connection, "too-old", at=oldest - timedelta(seconds=1))
+    router(connection, "oldest", at=oldest)
+    router(connection, "today", at=today)
+    cursor.execute("SELECT day, calls FROM console.router_usage_day ORDER BY day")
+    assert cursor.fetchall() == [(oldest.date(), 1), (today.date(), 1)]
+
+
 def test_a_table_stored_before_apps_keeps_its_days_and_gains_them(connection, settings):
     steady(connection)
     router(connection, "a", app="batch")
