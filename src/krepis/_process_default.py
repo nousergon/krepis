@@ -2,8 +2,8 @@
 
 **Why this exists.** :mod:`krepis.cost_sink` and :mod:`krepis.trace_sink` each keep one sink per process, and the
 machinery that does it is the same in both: a lock, the environment key the memoized sink was built for, a test that
-both environment variables are set or neither, a flush, a decorator that flushes when a Lambda handler returns, and a
-reset for tests. The second module's copy of it was copied from the first, so a fix — the unconditional log line, say
+both environment variables are set or neither, a flush, and a reset for tests.
+The second module's copy of it was copied from the first, so a fix — the unconditional log line, say
 — had to be made twice and the copies drifted.
 
 So the machinery lives here, once. :class:`ProcessDefault` holds the lock, the key and the sink. The two sink modules
@@ -23,13 +23,11 @@ import logging
 import os
 import threading
 from collections.abc import Callable
-from typing import Generic, Optional, ParamSpec, TypeVar, cast
+from typing import Generic, Optional, TypeVar, cast
 
 __all__ = ["ProcessDefault"]
 
 S = TypeVar("S")
-P = ParamSpec("P")
-R = TypeVar("R")
 
 
 class ProcessDefault(Generic[S]):
@@ -127,29 +125,6 @@ class ProcessDefault(Generic[S]):
         if sink is None:
             return 0
         return self._flush_sink(sink)
-
-    def flush_on_exit(self, func: Callable[P, R]) -> Callable[P, R]:
-        """Decorator: flush the process default when ``func`` returns or raises. Never raises.
-
-        The flush is logged on its own line when it fails, because the handler's result has already been produced
-        and a crash here would turn a written result into a failed invocation.
-        """
-        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            try:
-                return func(*args, **kwargs)
-            finally:
-                sink = self.current()
-                if sink is not None:
-                    try:
-                        self._flush_sink(sink)
-                    except Exception as exc:  # noqa: BLE001 — a telemetry fault must not reach the caller
-                        self._logger.error("%s: flush on handler exit failed: %s", self._label, exc)
-
-        wrapper.__name__ = func.__name__
-        wrapper.__qualname__ = func.__qualname__
-        wrapper.__doc__ = func.__doc__
-        wrapper.__module__ = func.__module__
-        return wrapper
 
     def reset(self) -> None:
         """Drop the memoized sink. Tests only."""
