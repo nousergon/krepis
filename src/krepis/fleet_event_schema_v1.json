@@ -18,6 +18,10 @@
    "const": true,
    "description": "The sorter should send the full body to Telegram."
   },
+  "parse_mode": {
+   "enum": ["HTML", "Markdown"],
+   "description": "Telegram markup for a handed-over body. Omitted for plain text."
+  },
   "schema_version": {
    "const": 1
   },

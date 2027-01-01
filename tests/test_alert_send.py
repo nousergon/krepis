@@ -154,13 +154,14 @@ def test_a_handed_over_alert_is_sent_twice(index, run, monkeypatch):
     publish, sends, events = run
     settle = MagicMock()
     with patch.object(alerts._dedup, "claim_chat_marker", return_value=(True, "claimed", settle)):
-        result = publish("disk full", action="Free space")
+        result = publish("disk full", action="Free space", details_url="https://example.org/disk_full")
     assert result.telegram.ok and result.telegram.detail == "handed over"
     assert result.sns.ok and result.event_emitted and not sends
     settle.assert_called_once_with(True)
     event, = events
     assert event["handed_over"] is True and event["disable_notification"] is False
     assert "disk full" in event["body"] and "Free space" in event["body"]
+    assert r"/disk\_full" in event["body"]
     assert event["channels"]["telegram"] is None
 
 
@@ -175,8 +176,11 @@ def test_refused_handover_loses_the_publish_or_its_chat_receipt(index, run, monk
     ):
         result = publish("disk full", action="Free space")
     attempt, record = emit.call_args_list
-    assert attempt.kwargs["handed_over"] and sends == [(attempt.kwargs["body"], False)]
+    assert attempt.kwargs["handed_over"] and len(sends) == 1
+    text, silent = sends[0]
+    assert silent is False and telegram._escape_markdown(text) == attempt.kwargs["body"]
     assert "handed_over" not in record.kwargs and "disable_notification" not in record.kwargs
+    assert "parse_mode" not in record.kwargs
     assert record.kwargs["channels"]["telegram"] is True
     assert result.telegram.ok and result.event_emitted
     settle.assert_called_once_with(True)
@@ -205,16 +209,46 @@ def direct_bus(index, monkeypatch):
         yield client, deliver
 
 
+def _validate_event(detail: dict[str, object]) -> None:
+    schema = Path(alerts.fleet_events.__file__).with_name("fleet_event_schema_v1.json")
+    pytest.importorskip("jsonschema").validate(detail, json.loads(schema.read_text()))
+
+
 def test_direct_handover_loses_the_footer_or_sends_twice(direct_bus):
     client, deliver = direct_bus
-    assert telegram.send_message("x" * 4000, source="box-health", action="Free space")
+    assert telegram.send_message("x" * 4000, source="box-health", action="Restart disk_check")
     deliver.assert_not_called()
     client.put_events.assert_called_once()
     detail = json.loads(client.put_events.call_args.kwargs["Entries"][0]["Detail"])
     assert detail["handed_over"] is True and detail["disable_notification"] is True
-    assert "Free space" in detail["body"]
-    schema = Path(alerts.fleet_events.__file__).with_name("fleet_event_schema_v1.json")
-    pytest.importorskip("jsonschema").validate(detail, json.loads(schema.read_text()))
+    assert r"Restart disk\_check" in detail["body"]
+    assert detail["parse_mode"] == "Markdown"
+    _validate_event(detail)
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("mode", ["HTML", "Markdown", None])
+def test_handover_loses_markup_or_leaves_invalid_html_after_redaction(direct_bus, direct, mode):
+    client, deliver = direct_bus
+    message = "<b>Failed</b> ?apiKey=private-test-value" if mode == "HTML" else r"*Failed* [spot_backtest] `a\b`"
+    if direct:
+        assert telegram.send_message(message, source="box-health", parse_mode=mode)
+    else:
+        assert alerts.publish(message, source="box-health", sns=False, parse_mode=mode).event_emitted
+    deliver.assert_not_called()
+    detail = json.loads(client.put_events.call_args.kwargs["Entries"][0]["Detail"])
+    assert detail["handed_over"] is True
+    if mode is None:
+        assert "parse_mode" not in detail
+        assert message in detail["body"]
+    else:
+        assert detail["parse_mode"] == mode
+    if mode == "HTML":
+        assert "<b>Failed</b> ?apiKey=&lt;REDACTED&gt;" in detail["body"]
+        assert "private" not in detail["body"]
+    elif mode == "Markdown":
+        assert r"*Failed* \[spot\_backtest\] \`a\\b\`" in detail["body"]
+    _validate_event(detail)
 
 
 @pytest.mark.parametrize("failure", [
@@ -233,6 +267,7 @@ def test_an_alert_is_lost_when_the_bus_refuses_it(direct_bus, failure, caplog):
     assert deliver.call_args.args[1]["disable_notification"] is True
     client.put_object.assert_called_once()
     detail = json.loads(client.put_object.call_args.kwargs["Body"])["detail"]
+    assert "parse_mode" not in detail
     assert "handed_over" not in detail and detail["channels"]["telegram"] is True
 
 

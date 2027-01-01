@@ -2008,11 +2008,15 @@ def publish(
 
     def emit(handed_over: bool = False) -> bool:
         chat_options: fleet_events.ChatOptions = {}
+        body = message
         if handed_over:
+            body = _telegram.escape_for_delivery(_telegram.redact_message(telegram_text, parse_mode), parse_mode)
             chat_options.update(handed_over=True, disable_notification=chat_silent)
+            if parse_mode is not None:
+                chat_options["parse_mode"] = parse_mode
         return fleet_events.emit_alert_event(
             origin="alerts.publish",
-            body=redact_secrets(telegram_text) if handed_over else message,
+            body=body,
             severity_raw=severity,
             source=source,
             dedup_key=dedup_key,
