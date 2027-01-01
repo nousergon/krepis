@@ -1201,6 +1201,38 @@ def test_openai_metadata_reads_deepseek_native_cache_fields():
     assert md.prompt_cache_miss_tokens == 100
 
 
+def test_a_cached_count_sent_twice_is_read_once():
+    md = metadata_from_openai_completion(_Completion(_Usage(
+        prompt_tokens=100_000, prompt_tokens_details=_Details(92_000),
+        prompt_cache_hit_tokens=92_000,
+    )))
+    assert md.cache_read_tokens == md.cached_in_input_tokens == 92_000
+
+
+@pytest.mark.parametrize(("nested", "hit", "expected"), [
+    (70, 80, 70),
+    ("70", "80", 70),
+    (0, 80, 80),
+    (None, None, 0),
+    (120, None, 100),
+    (None, 120, 100),
+])
+def test_openai_cache_prefers_positive_details_and_never_exceeds_prompt(nested, hit, expected):
+    md = metadata_from_openai_completion(_Completion(_Usage(
+        prompt_tokens=100, prompt_tokens_details=_Details(nested),
+        prompt_cache_hit_tokens=hit,
+    )))
+    assert md.cache_read_tokens == md.cached_in_input_tokens == expected
+
+
+@pytest.mark.parametrize("hit", [-1, "invalid-count", "", [], False, 1.5])
+def test_malformed_cache_hit_is_rejected_without_echoing_the_value(hit):
+    with pytest.raises(ValueError, match="^(Invalid|Negative) OpenAI prompt token count$"):
+        metadata_from_openai_completion(_Completion(_Usage(
+            prompt_tokens=100, prompt_cache_hit_tokens=hit,
+        )))
+
+
 def test_openai_metadata_reads_standard_cached_tokens():
     md = metadata_from_openai_completion(
         _Completion(_Usage(prompt_tokens=1000, completion_tokens=50,
