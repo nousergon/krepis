@@ -237,8 +237,10 @@ def test_a_swap_during_the_eval_looks_like_a_failed_agent(host, deployment, step
     """On 2027-01-01 a swap stopped the container two minutes into the questions, and that fired the alert."""
     root = Path(deployment.root)
     command = host.command
+    steps = []
 
     def swapped(argv, *, timeout):
+        steps.append(argv[1])
         if argv[1] == step:
             swap.atomic_json(root / "pointer.json", {**swap.read_pointer(root), "pending": True})
             if code == -1:
@@ -250,6 +252,7 @@ def test_a_swap_during_the_eval_looks_like_a_failed_agent(host, deployment, step
     host.command = swapped
     status, event = host.run()
     assert (status, event["outcome"]) == (0, "busy")
+    assert ("exec" in steps) == (step == "exec"), "a swap before the questions must cost no model call"
     assert not host.objects
     assert json.loads((root / "questions-attempts.json").read_text()) == {}
 

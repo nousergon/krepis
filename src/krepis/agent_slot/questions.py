@@ -229,6 +229,8 @@ def evaluate(*, settings: Settings, deployment: LiveSettings, agent: str, comman
         swap.atomic_json(attempts, {**counts, token: count + 1})
         try:
             argv = container_command(settings, deployment, current, command)
+            if swap.read_pointer(root) != pointer:  # The container may be the next version's, so no question is asked.
+                raise ValueError("swapped")
             result = command(argv, timeout=job.EXEC_TIMEOUT_S)
             if result.returncode:
                 raise ValueError("eval failed")
