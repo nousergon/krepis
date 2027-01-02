@@ -803,7 +803,18 @@ def _write_plan(**fields):
 
 TRACES = S3Prefix(bucket="example-traces", key_prefix="api/runs")
 TRACE_ID = "ab" * 16
-TRACE = gzip.compress(json.dumps({"trace_id": TRACE_ID}).encode() + b'\n{"second":true}\n')
+ROOT = {"traceId": TRACE_ID, "spanId": "01" * 8, "name": "invoke_agent", "kind": 1,
+        "startTimeUnixNano": "1767052800000000000", "endTimeUnixNano": "1767052802000000000"}
+CHAT = {**ROOT, "spanId": "02" * 8, "parentSpanId": ROOT["spanId"], "name": "chat", "kind": 3}
+
+
+def trace_line(*spans):
+    """A line of OpenTelemetry's JSON, as Agens writes it."""
+    return json.dumps({"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "agens"}}]},
+                       "scopeSpans": [{"scope": {"name": "agens"}, "spans": list(spans)}]}).encode() + b"\n"
+
+
+TRACE = gzip.compress(trace_line(ROOT) + trace_line(CHAT))
 
 
 @pytest.fixture
@@ -839,7 +850,7 @@ def test_a_lead_run_uploads_its_trace_under_the_dated_key_even_when_stopped(trac
                         "Body": TRACE, "ContentType": "application/gzip", "IfNoneMatch": "*"}]
 
 
-@pytest.mark.parametrize("kind", ["symlink", "fifo", "oversize", "missing", "bad_id", "truncated", "partial_span", "mixed"])
+@pytest.mark.parametrize("kind", ["symlink", "fifo", "oversize", "missing", "truncated", "partial_span"])
 def test_an_unsafe_or_missing_trace_is_a_finding_and_never_uploaded(traced_run, kind):
     path, execute = traced_run
     if kind == "symlink":
@@ -852,15 +863,37 @@ def test_an_unsafe_or_missing_trace_is_a_finding_and_never_uploaded(traced_run, 
         with path.open("wb") as handle:
             handle.write(TRACE)
             handle.truncate(lead_run.MAX_TRACE + 1)
-    elif kind == "bad_id":
-        path.write_bytes(gzip.compress(b'{"trace_id":"../private"}'))
     elif kind == "truncated":
         path.write_bytes(TRACE[:-1])
-    elif kind in ("partial_span", "mixed"):
-        tail = b'{"partial":' if kind == "partial_span" else json.dumps({"trace_id": FIRE * 2}).encode()
-        path.write_bytes(gzip.compress(gzip.decompress(TRACE) + tail))
+    elif kind == "partial_span":
+        path.write_bytes(gzip.compress(gzip.decompress(TRACE) + b'{"partial":'))
     status, line = execute(lambda **fields: pytest.fail("unsafe upload"))
     assert status == 0 and line["trace_upload_error"] and "private" not in json.dumps(line)
+
+
+OTHER = {**CHAT, "traceId": FIRE * 2}
+
+
+@pytest.mark.parametrize("data, error", [
+    (b"", "empty_trace"),
+    (json.dumps({"trace_id": TRACE_ID}).encode(), "invalid_span"),
+    (b"[]", "invalid_span"),
+    (b'{"scopeSpans":{}}', "invalid_span"),
+    (b'{"scopeSpans":["private"]}', "invalid_span"),
+    (b'{"scopeSpans":[{"spans":"private"}]}', "invalid_span"),
+    (trace_line(), "invalid_span"),
+    (trace_line(ROOT, "private"), "invalid_span"),
+    (trace_line(ROOT) + trace_line({"name": "chat"}), "invalid_trace_id"),
+    (trace_line({**ROOT, "traceId": "../private"}), "invalid_trace_id"),
+    (trace_line({**ROOT, "traceId": "0" * 32}), "invalid_trace_id"),
+    (trace_line(ROOT) + trace_line(OTHER), "mixed_trace_ids"),
+    (trace_line(ROOT, OTHER), "mixed_trace_ids"),
+])
+def test_a_trace_without_one_valid_id_in_every_span_is_never_uploaded(traced_run, data, error):
+    path, execute = traced_run
+    path.write_bytes(gzip.compress(data))
+    status, line = execute(lambda **fields: pytest.fail("unsafe upload"))
+    assert status == 0 and line["trace_upload_error"] == error
 
 
 @pytest.mark.parametrize("same", [True, False])
