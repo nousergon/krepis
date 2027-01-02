@@ -28,12 +28,14 @@ from krepis.host_units import Account, Deploy, Units
 from krepis.llm_usage.settings import Settings as UsageSettings
 from krepis.model_versions import Settings as VersionSettings
 from krepis.router_calls import Settings as CallsSettings
+from krepis.router_calls.settings import COPY_LIMIT_S
 from krepis.router_probes.settings import RouterProbeSettings
 from krepis.safe_errors import start_logging
 from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
-JobName = Literal["llm-usage-daily", "router-calls", "model-check", "model-versions", "spend-export", "edge-secrets"]
+JobName = Literal["llm-usage-daily", "router-calls", "router-traces", "model-check", "model-versions", "spend-export",
+                  "edge-secrets"]
 #: systemd.time(7), with no line break and no specifier. systemd refuses to start a timer it cannot parse.
 Calendar = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9*][A-Za-z0-9*:/,.~ _+-]*$")]
 #: A directory that systemd can create for a unit.
@@ -78,6 +80,8 @@ class Deployment(StrictModel):
             jobs.add("model-versions")
         if self.router_calls:
             jobs.add("router-calls")
+            if self.router_calls.traces:
+                jobs.add("router-traces")
         if self.model_check:
             jobs.add(gateway_check.JOB_NAME)
         if self.router_probes:
@@ -118,7 +122,10 @@ def render(deployment: Deployment, directory: Path) -> None:
         units.job("model-versions", "Daily check for newer model versions", "krepis.model_versions",
                   "SuccessExitStatus=3", limit_s=300)
     if deployment.router_calls:
-        units.job("router-calls", "Hourly copy of the router's calls", "krepis.router_calls", limit_s=600)
+        units.job("router-calls", "Hourly copy of the router's calls", "krepis.router_calls", limit_s=COPY_LIMIT_S)
+        if deployment.router_calls.traces:
+            units.job("router-traces", "Daily check that the router's calls left a trace", "krepis.router_calls.traces",
+                      limit_s=600)
     if deployment.model_check:
         units.job(gateway_check.JOB_NAME, "Hourly check of the gateway's models", gateway_check.__name__, limit_s=1800)
     if deployment.router_probes:

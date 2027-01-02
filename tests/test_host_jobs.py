@@ -142,6 +142,17 @@ def test_the_gateway_check_runs_hourly_without_the_old_probes(tmp_path: Path) ->
         render(tmp_path, doc)
 
 
+def test_the_trace_check_is_set_up_but_never_runs(tmp_path: Path) -> None:
+    doc = only("router_calls")
+    doc["router_calls"]["traces"] = {"bucket": "example-traces", "apps": {"reviewer": ["traces/reviewer"]}}
+    with pytest.raises(SystemExit):
+        render(tmp_path, doc)
+    doc["systemd"]["jobs"]["router-traces"] = {"user": "metrics", "on_calendar": "*-*-* 03:10:00 UTC", "memory": memory(20)}
+    units = render(tmp_path, doc)
+    assert "OnCalendar=*-*-* 03:10:00 UTC" in units["krepis-router-traces.timer"]
+    assert " -m krepis.router_calls.traces --config " in units["krepis-router-traces.service"]
+
+
 def test_old_router_probes_are_never_scheduled(tmp_path: Path) -> None:
     doc, check = document(), gateway_check()
     doc["model_check"] = check["model_check"]
