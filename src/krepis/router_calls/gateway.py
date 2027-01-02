@@ -82,7 +82,7 @@ def store(cursor: Cursor, table: str, rows: list[dict[str, object]]) -> list[str
                        (json.dumps(rows),))
         return []
     except Exception as exc:  # noqa: BLE001 - every error but one about the data goes on
-        if not str(getattr(exc, "pgcode", None)).startswith("22"):
+        if not str(getattr(exc, "sqlstate", None)).startswith("22"):
             raise
         half = len(rows) // 2
         return store(cursor, table, rows[:half]) + store(cursor, table, rows[half:]) if half else [failure(exc)]

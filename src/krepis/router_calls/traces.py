@@ -118,7 +118,8 @@ def run(settings: Settings, days: list[date]) -> tuple[str | None, str, list[dic
     until = copied_until(s3)
     findings, unknown, calls = list[dict[str, object]](), list[str](), 0
     lacking, unrecorded = dict[str, None](), dict[str, str]()
-    with connected(connect_store(settings.dsn_parameter, region=settings.region, application_name=APPLICATION)) as ours:
+    with connected(connect_store(settings.dsn_parameter, region=settings.region, application_name=APPLICATION,
+                                 scripts=True)) as ours:
         cursor = ours.cursor()
         cursor.execute(_sql("traces.sql", days=settings.trace_days, console_schema=traces.console_schema))
         # Until the connection closes, no other run reads or replaces a day: an older reading would overwrite a newer one.

@@ -2,7 +2,8 @@
 
 With clear_after_days it then deletes older calls from LiteLLM's table, if ours holds them.
 Each run publishes a check record with its cadence, so a failed or stopped timer turns red.
-Exit status: 0 when our table holds every call that they do and no deletion failed, else 2.
+With instructions it also fails when an agent worked without its operator's instructions or with an old version.
+Exit status: 0 when our table holds every call that they do, no deletion failed and no agent lacked them, else 2.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from krepis.safe_errors import failure, invalid_fields, start_logging
 
 from .gateway import DAYS as GATEWAY_DAYS
 from .gateway import copy
+from .instructions import judged
 from .settings import Settings
 from .sync import Connection, Result, Unmeasured, clear, create_table, logger, sync
 
@@ -100,6 +102,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = Settings.load(cast(Path, args.config))
         error, summary = run(settings, now, run_id)
+        if settings.instructions and error is None:
+            with connected(our_database(settings)) as ours:
+                good, told = judged(ours.cursor(), settings.table, settings.instructions, now)
+            summary = f"{summary}; {told}" if good else f"{told}; {summary}"
+            error = None if good else summary
     except Unmeasured as exc:
         error = summary = str(exc)
     except ValidationError as exc:

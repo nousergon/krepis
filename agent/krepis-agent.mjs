@@ -55,7 +55,8 @@ const plans = {
     version: /^anthropic\/claude-plan\/(claude-[\w.-]+)$/,
     path: /^\/anthropic\/v1\/(?:messages(?:\/count_tokens)?|models)(?:\?|$)/,
     work: /^\/anthropic\/v1\/messages(?:\?|$)/,
-    modes: { write: 'auto', review: 'plan' },
+    // In its plan mode Claude would write a plan and wait for a yes. By default it asks for each command and each change.
+    modes: { write: 'auto', review: 'default' },
     signedIn: () => Boolean(signIn),
     // A request without tools is a helper of Claude Code's own: its auto mode has another Claude model judge each command.
     allows: (asked, version) => !asked.tools?.length || asked.model === version,
@@ -89,12 +90,12 @@ const plans = {
             // None of the project's settings: they can send the sign-in elsewhere, run commands and allow tools.
             // They would bring the project's instructions too, so Claude is told to read those.
             model: version, settingSources: [], persistSession: false,
-            // A review asks for each command. Auto mode's judge would let some of them write.
-            settings: { useAutoModeDuringPlan: false },
             ...(systemPrompt ? { systemPrompt: joined(given, systemPrompt, tools ? '' : INSTRUCTIONS) }
               : append ? { systemPrompt: { type: 'preset', preset: 'claude_code', append } } : {}),
             ...(Number.isInteger(maxTurns) ? { maxTurns } : {}),
             ...(tools ? { tools: [] } : {}),
+            // A helper agent has a system text of its own, without the operator's instructions. So the work has none.
+            ...(given && !tools ? { disallowedTools: ['Agent', 'Workflow'] } : {}),
             // Allowed for as long as the session lasts, so a review asks for these too, and can't follow in this session.
             ...(tools && mode === 'write' ? { allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
           },

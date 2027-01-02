@@ -42,7 +42,7 @@ def publisher(target: S3Object, region: str) -> Callable[[bytes], None]:
 def measure(settings: Settings, held: ExitStack[bool | None], since: date | None) -> str:
     """Run the day's computation. `held` keeps its lock until the check record is out. The clock is read under the lock."""
     connection = cast(daily.Connection, held.enter_context(
-        closing(connect_store(settings.daily.dsn_parameter, region=settings.region))))
+        closing(connect_store(settings.daily.dsn_parameter, region=settings.region, scripts=True))))
     daily.lock(connection, settings.daily)
     return daily.run(connection, settings.daily, publisher(settings.daily.export, settings.region),
                      now=datetime.now(timezone.utc), since=since)

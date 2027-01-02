@@ -33,6 +33,8 @@ class Busy(Exception):
 class Cursor(Protocol):
     def execute(self, sql: str, params: object = ...) -> object: ...
 
+    def set_result(self, index: int) -> object: ...
+
     def fetchall(self) -> Sequence[Sequence[object]]: ...
 
 
@@ -54,7 +56,7 @@ def lock(connection: Connection, settings: DailySettings) -> None:
     try:
         connection.cursor().execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (settings.table,))
     except Exception as exc:
-        if getattr(exc, "pgcode", None) != "55P03":
+        if getattr(exc, "sqlstate", None) != "55P03":
             raise
     else:
         return connection.commit()
@@ -87,6 +89,7 @@ def run(connection: Connection, settings: DailySettings, publish: Callable[[byte
     if too_early:
         raise Unmeasured("--since is before router retention; nothing was written")
     cursor.execute(_sql("days.sql", settings), values)
+    cursor.set_result(-1)  # Only the last of its statements tells what was done.
     last, written, kept, kept_older, gaps, older = cast(
         "tuple[date, list[date], list[date], list[date], list[date], list[date]]", cursor.fetchall()[0])
     if since is not None and since > last:

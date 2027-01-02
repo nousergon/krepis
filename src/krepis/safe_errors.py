@@ -30,7 +30,7 @@ def failure(error: BaseException) -> str:
     ours = [frame for frame in frames if _PACKAGE in Path(frame.filename).parents] or frames
     if ours:
         text += f" at {Path(ours[-1].filename).name}:{ours[-1].lineno}"
-    if isinstance(state := cast(object, getattr(error, "pgcode", None)), str):
+    if isinstance(state := cast(object, getattr(error, "sqlstate", None)), str):
         text += f", SQLSTATE {state}"
     # botocore keeps the parsed answer as nested mappings, not as a response object.
     answer = cast(object, getattr(error, "response", None))
