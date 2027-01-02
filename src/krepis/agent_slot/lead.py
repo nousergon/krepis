@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import lead_rows, lead_run, network, secret_files, swap
+from . import lead_rows, lead_run, network, secret_files, swap, traces
 from .job import agens_line, agens_warnings
 
 if TYPE_CHECKING:
@@ -172,8 +172,8 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     findings: list[dict[str, str]] = []
     if args[0] == "run":
         def trace(folder: int) -> str | None:
-            trace_id, error = lead_run.upload_trace(folder, args[2], s3, leads.traces,
-                                                    now.astimezone(timezone.utc).date().isoformat())
+            trace_id, error = traces.upload(folder, f"trace-{args[2]}.jsonl.gz", s3, leads.traces,
+                                             now.astimezone(timezone.utc).date().isoformat())
             if error and leads.traces is not None:
                 event[lead_run.TRACE_UPLOAD_ERROR] = error
                 findings.append({"key": lead_run.TRACE_UPLOAD_ERROR, "detail": error})

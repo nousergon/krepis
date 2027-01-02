@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document, yaml_document
 
-from . import backup_state, job, lead, questions, slot, wiki
+from . import backup_state, job, lead, questions, slot, traces, wiki
 from .publish_agens_health import BuildEnvelope, publish_failure
 from .settings import LeadSettings, LiveSettings, Settings, StrictModel
 
@@ -53,6 +53,8 @@ def identity(settings: Settings, agents: Mapping[str, LiveSettings], agent: str,
     """The check id, cadence and label the unit's own run publishes under."""
     if unit == "questions":
         return questions.check_id(agent), questions.CADENCE_MINUTES, questions.label(agent)
+    if unit == "traces":
+        return traces.check_id(agent), traces.CADENCE_MINUTES, traces.label(agent)
     if unit == "slot":
         return slot.check_id(agent), settings.slot_cadence, slot.label(agent)
     if unit == "job":
@@ -192,7 +194,7 @@ def stop_post(*, settings: Settings, check_id: str, cadence: int, label: str, en
 
 def main(argv: list[str] | None = None, *, s3: slot.ObjectStore | None = None, page: Page = default_page) -> int:
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job", "questions", "lead", "inputs", "wiki"))
+    parser.add_argument("unit", choices=("slot", "health", "state-backup", "job", "questions", "lead", "inputs", "wiki", "traces"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--job")

@@ -18,7 +18,7 @@ import pytest
 from botocore.exceptions import ClientError
 from nousergon_lib.agent_pr import GITHUB
 
-from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap
+from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap, traces
 from krepis.agent_slot.settings import LeadBot, LeadSettings, S3Prefix
 
 AGENT = "gen"
@@ -871,7 +871,7 @@ def test_an_unsafe_or_missing_trace_is_a_finding_and_never_uploaded(traced_run, 
     elif kind == "oversize":
         with path.open("wb") as handle:
             handle.write(TRACE)
-            handle.truncate(lead_run.MAX_TRACE + 1)
+            handle.truncate(traces.MAX_TRACE + 1)
     elif kind == "truncated":
         path.write_bytes(TRACE[:-1])
     elif kind == "partial_span":
@@ -917,7 +917,7 @@ def test_a_retry_only_accepts_an_existing_trace_if_the_bytes_match(folder, same)
     store = SimpleNamespace(put_object=put_object, get_object=lambda **fields: {"Body": existing})
     fd = agent_folder.open_folder(folder)
     try:
-        error = lead_run.upload_trace(fd, FIRE, store, TRACES, "2026-12-30")
+        error = traces.upload(fd, f"trace-{FIRE}.jsonl.gz", store, TRACES, "2026-12-30")
     finally:
         os.close(fd)
     assert existing.closed and error == (TRACE_ID, None if same else "trace_conflict")
