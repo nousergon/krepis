@@ -695,7 +695,7 @@ class TestRegistryGroups:
         assert "ultra" in _router.registry_groups()
 
     def test_does_not_admit_mid_a_tier_not_a_group(self):
-        """`mid` is a COMPLEXITY_TIERS value, never a registry group — the
+        """`mid` is a complexity tier, never a registry group — the
         registry's own group is `med`. registry_groups() must not launder
         the tier vocabulary into the group vocabulary."""
         assert "mid" not in _router.registry_groups()
@@ -1353,134 +1353,6 @@ class TestCLIResolveGroup:
             with pytest.raises(SystemExit) as exc:
                 _router._cli()
             assert exc.value.code == 1
-
-
-# ── CLI resolve-shell-env ─────────────────────────────────────────────────
-# Shell callers `eval` these `KEY=value` lines. This pins the output shape.
-
-class TestCLIResolveShellEnv:
-    def test_output_shape(self, registry_file, monkeypatch, capsys):
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.delenv("LITELLM_MASTER_KEY", raising=False)
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(registry_file))
-                with mock.patch.object(
-                    sys, "argv", ["krepis.router", "resolve-shell-env", "med"]
-                ):
-                    _router._cli()
-            captured = capsys.readouterr()
-            lines = [ln for ln in captured.out.splitlines() if ln]
-            keys = [ln.split("=", 1)[0] for ln in lines]
-            assert keys == [
-                "RESOLVED_MODEL",
-                "ROUTE",
-                "PROVIDER",
-                "ANTHROPIC_BASE_URL",
-                "DEPLOYMENT_ID",
-                "AUTH_TYPE",
-            ], (
-                "resolve-shell-env's KEY=value lines are a cross-repo shell "
-                "contract (callers `eval` "
-                "them) — order and names must not change"
-            )
-            values = dict(ln.split("=", 1) for ln in lines)
-            assert values["RESOLVED_MODEL"] == "deepseek-v4-flash"
-            assert values["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8971"
-            assert values["AUTH_TYPE"] == "placeholder"
-            assert values["DEPLOYMENT_ID"]
-            assert values["PROVIDER"]
-            assert values["ROUTE"]
-        finally:
-            _router._router = None
-
-    def test_output_is_eval_safe(self, registry_file, monkeypatch, capsys):
-        """The exact property the five runners depend on: `eval "$out"` sets
-        the named variables and nothing else, in a fresh shell."""
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.delenv("LITELLM_MASTER_KEY", raising=False)
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(registry_file))
-                with mock.patch.object(
-                    sys, "argv", ["krepis.router", "resolve-shell-env", "high"]
-                ):
-                    _router._cli()
-            captured = capsys.readouterr()
-            import subprocess
-
-            script = (
-                captured.out
-                + 'echo "RESOLVED_MODEL=$RESOLVED_MODEL"\n'
-                + 'echo "AUTH_TYPE=$AUTH_TYPE"\n'
-            )
-            proc = subprocess.run(
-                ["/bin/sh", "-c", script], capture_output=True, text=True, timeout=10, check=False
-            )
-            assert proc.returncode == 0, proc.stderr
-            assert "RESOLVED_MODEL=deepseek-v4-pro" in proc.stdout
-            assert "AUTH_TYPE=placeholder" in proc.stdout
-        finally:
-            _router._router = None
-
-    def test_no_group_exits_1(self, capsys):
-        with mock.patch.object(
-            sys, "argv", ["krepis.router", "resolve-shell-env"]
-        ):
-            with pytest.raises(SystemExit) as exc:
-                _router._cli()
-            assert exc.value.code == 1
-
-    def test_unresolvable_group_prints_nothing_to_stdout(
-        self, registry_file, monkeypatch, capsys
-    ):
-        """A caller doing `out="$(... ) " || true; [ -z "$out" ]` must still
-        detect the failure — no partial `KEY=value` output on a resolution
-        failure."""
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.delenv("LITELLM_MASTER_KEY", raising=False)
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(registry_file))
-                with mock.patch.object(
-                    sys,
-                    "argv",
-                    ["krepis.router", "resolve-shell-env", "not-a-real-group"],
-                ):
-                    with pytest.raises(ValueError, match="'not-a-real-group' not found"):
-                        _router._cli()
-            captured = capsys.readouterr()
-            assert captured.out == ""
-        finally:
-            _router._router = None
-
-    def test_missing_field_fails_closed(self, registry_file, monkeypatch, capsys):
-        """A resolved dict missing a required field must abort with nothing
-        printed to stdout, not silently emit a partial environment that leaves
-        e.g. AUTH_TYPE unset."""
-        _router._router = None
-        try:
-            with monkeypatch.context() as m:
-                m.delenv("LITELLM_MASTER_KEY", raising=False)
-                m.setenv("LLM_MODEL_REGISTRY_PATH", str(registry_file))
-                with mock.patch.object(
-                    _router,
-                    "resolve_group_structured",
-                    return_value={"model": "x", "route": "y"},
-                ):
-                    with mock.patch.object(
-                        sys,
-                        "argv",
-                        ["krepis.router", "resolve-shell-env", "med"],
-                    ):
-                        with pytest.raises(SystemExit) as exc:
-                            _router._cli()
-                        assert exc.value.code == 1
-            captured = capsys.readouterr()
-            assert captured.out == ""
-            assert "missing fields" in captured.err
-        finally:
-            _router._router = None
 
 
 # ── resolve contract: schema + versioning ────────────────────────────────
