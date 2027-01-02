@@ -1493,10 +1493,14 @@ def test_a_limit_that_would_not_be_enforced_is_refused(edge, store, router, capf
     assert refusal(capfd, {**store, **LONG})["code"] == "config_unusable"
 
 
+#: Of the length that an own key has at least, counted without the sk-.
+OWN = {"/example/beta": "beta-token_two~x"}
+
+
 @pytest.fixture
 def own_keys(edge, store, monkeypatch):
     """Settings without an upstream key, where a connection to any router fails the test."""
-    store.update(LONG)
+    store.update(LONG | OWN)
     del store["/example/up"], edge.document["upstream_parameter"]
     monkeypatch.setattr(socket.socket, "connect", lambda *args: pytest.fail("a router was asked"))
     return edge
@@ -1506,7 +1510,7 @@ def test_callers_keep_their_own_key_without_litellm(own_keys, store, capfd):
     """A caller sent on as nobody, or with another's key, where no litellm makes the keys."""
     assert own_keys() == 0
     content = own_keys.live.read_bytes()
-    assert sent(content) == {name: f"sk-{LONG[f'/example/{name}']}" for name in ("alpha", "beta")}
+    assert sent(content) == {name: f"sk-{store[f'/example/{name}']}" for name in ("alpha", "beta")}
     assert b"default" not in content.split(b"$router_upstream_authorization {")[1]
     del store["/example/beta"]
     assert own_keys() == 0, "a missing key is created"
@@ -1518,7 +1522,7 @@ def test_callers_keep_their_own_key_without_litellm(own_keys, store, capfd):
 
 
 @pytest.mark.parametrize("flags", [[], ["--check"]])
-@pytest.mark.parametrize("value, code", [("twelve-chars", "secret_too_short"), (f"sk-{LONG['/example/alpha']}", "secret_shared")])
+@pytest.mark.parametrize("value, code", [(LONG["/example/beta"], "secret_too_short"), (f"sk-{LONG['/example/alpha']}", "secret_shared")])
 def test_an_own_key_that_the_router_cannot_tell_apart_is_refused_without_litellm(own_keys, store, capfd, value, code, flags):
     """Two callers with one key, or a key short enough to guess, once no litellm refuses it."""
     assert own_keys() == 0

@@ -249,7 +249,9 @@ def resolve(config: Config, *, create: bool = True) -> dict[str, str]:
             value = _secret(config, owner, parameter, create=create)
             if not TOKEN.fullmatch(value):
                 raise Refused("secret_not_a_token", owner)
-            if (config.router_keys or config.own_keys) and owner != UPSTREAM and len(key_of(value)) < SHORTEST_KEY:
+            # litellm counts its key with the sk-; without litellm only the secret part counts.
+            counted = key_of(value) if config.router_keys else value
+            if (config.router_keys or config.own_keys) and owner != UPSTREAM and len(counted) < SHORTEST_KEY:
                 raise Refused("secret_too_short", owner)
             # Both forms of a token name its consumer, and one whose own key is the upstream key would have all its rights.
             if not owners.keys().isdisjoint((value, key_of(value))) or value in map(key_of, owners):
