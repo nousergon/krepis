@@ -273,10 +273,7 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
         findings.append({"key": "slack_scopes", "detail": slack_reason(cast(list[str], scopes))})
     if unkept := details.get("posts_unkept"):
         findings.append({"key": "posts_unkept", "detail": str(unkept)})
-    envelope = build(check_id=health.check_id, label=health.label, status=status,
-                     summary=f"{health.label} is healthy" if healthy else reason,
-                     cadence_minutes=health.cadence_minutes, findings=findings,
-                     now=now)
+    summary = f"{health.label} is healthy" if healthy else reason
     s3.put_object(Bucket=settings.bucket, Key=settings.check_path(health.record_key),
                   Body=(json.dumps(record, sort_keys=True) + "\n").encode(), ContentType="application/json")
 
@@ -285,9 +282,18 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
     error = metrics.queue_metrics({**record, "run_id": f"{health.check_id}:{now.date().isoformat()}"}, outbox)
     if error:
         raise RuntimeError(error)
-    metrics.flush_metrics(outbox, window_at=write_window, store_row=write_health)
+    unstored: Exception | None = None
+    try:
+        metrics.flush_metrics(outbox, window_at=write_window, store_row=write_health)
+    except Exception as failed:  # noqa: BLE001 - fails the unit below, once the check says why
+        unstored, status, summary = failed, "error", f"{health.label}: the daily rows could not be stored"
+        findings.append({"key": "daily_rows", "detail": "unwritten"})
 
-    publish_envelope(s3, settings, health.check_id, envelope)
+    publish_envelope(s3, settings, health.check_id, build(
+        check_id=health.check_id, label=health.label, status=status, summary=summary,
+        cadence_minutes=health.cadence_minutes, findings=findings, now=now))
+    if unstored:
+        raise unstored
     print(json.dumps({"event": "agens_health", "state": state, "status": status, "reason": reason,
                       "observed_at": record["observed_at"], "published": True}))
 

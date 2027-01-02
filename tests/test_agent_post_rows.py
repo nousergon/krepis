@@ -56,14 +56,15 @@ def test_a_post_is_stored_twice_or_lost_with_a_line_that_is_no_row(connect, caps
             ("gen", "job:todo:return-2", "todo", "return-2", True, at, "PRIVATE 2")]
     assert stored(connect) == both
     without_id = {key: value for key, value in post(5).items() if key != "event_id"}
-    assert keep(container(post(4), without_id, post(3, sent_at="yesterday"), end(3)), connect) is None
+    assert keep(container(post(4), without_id, post(3, sent_at="yesterday"), end(3)), connect) == "post_rows_left_out"
     assert [row[1] for row in stored(connect)] == ["job:todo:return-1", "job:todo:return-2", "job:todo:return-4"]
     said = capsys.readouterr().out
-    assert json.loads(said.splitlines()[-1]) == {"event": "agent_posts", "agent": "gen", "outcome": "ok", "posts": 1, "left_out": 2}
+    assert json.loads(said.splitlines()[-1]) == {"event": "agent_posts", "agent": "gen", "outcome": "post_rows_left_out", "posts": 1, "left_out": 2}
     assert "PRIVATE" not in said
 
 
 @pytest.mark.parametrize(("command", "reason"), [
+    (container({"event": "x"}, end(1)), "post_rows_left_out"),
     (container(post(2), post(1), end(5)), "job_list_cut"),
     (container(post(2), post(1)), "job_list_cut"),
     (container(output=json.dumps(post(1)) + "\n" + json.dumps(end(1))), "job_list_cut"),
@@ -80,8 +81,9 @@ def test_a_list_that_was_cut_or_refused_reads_as_a_whole_one(command, reason) ->
     assert keep(command, never) == reason
 
 
+@pytest.mark.parametrize("flushed", [True, False])
 def test_a_database_that_is_away_hides_the_agent_s_health(
-        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, monkeypatch: pytest.MonkeyPatch, capsys, flushed: bool) -> None:
     now = datetime(2030, 1, 2, 3, 2, tzinfo=timezone.utc)
     doc = test_agent_slot.config_document(settings, deployment, agent="worker")
     Path(deployment.quadlet_path).write_text("[Container]\n")
@@ -108,12 +110,21 @@ def test_a_database_that_is_away_hides_the_agent_s_health(
     monkeypatch.setattr(publish_agens_health.slot, "run_command", run)
     monkeypatch.setattr(publish_agens_health.network, "probe", lambda *_a, **_k: network.Isolation())
     monkeypatch.setattr(publish_agens_health.metrics, "connect_store", lambda *_a, **_k: test_agent_lead_rows.away())
-    monkeypatch.setattr(publish_agens_health.metrics, "flush_metrics", lambda *_a, **_k: None)
     monkeypatch.setattr(publish_agens_health, "load_builder", lambda: lambda **fields: {**fields, "now": None})
-    assert publish_agens_health.main(["--config", str(config), "--agent", "worker"]) == 0
+    command = ["--config", str(config), "--agent", "worker"]
+    monkeypatch.setattr(publish_agens_health.metrics, "metrics_write_window", lambda _at: now)
+    if flushed:
+        # This hour's daily rows are in already.
+        (tmp_path / "outbox").mkdir()
+        (tmp_path / "outbox" / "window").write_text(now.isoformat())
+        assert publish_agens_health.main(command) == 0
+    else:
+        with pytest.raises(RuntimeError, match="metrics flush failed"):
+            publish_agens_health.main(command)
     envelope = json.loads(s3.objects[settings.bucket, settings.check_path(f"{health['check_id']}/latest.json")])
-    assert (envelope["status"], envelope["findings"]) == (
-        "ok", [{"key": "state", "detail": "healthy"}, {"key": "posts_unkept", "detail": "post_rows_unwritten"}])
+    daily = [] if flushed else [{"key": "daily_rows", "detail": "unwritten"}]
+    assert (envelope["status"], envelope["findings"]) == ("ok" if flushed else "error", [
+        {"key": "state", "detail": "healthy"}, {"key": "posts_unkept", "detail": "post_rows_unwritten"}, *daily])
     record = json.loads(s3.objects[settings.bucket, settings.check_path(health["record_key"])])
     assert record[health["details_key"]]["posts_unkept"] == "post_rows_unwritten"
     assert "PRIVATE" not in str(s3.objects) + capsys.readouterr().out

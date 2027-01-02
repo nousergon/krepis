@@ -79,8 +79,8 @@ def read(command: Runner, *, podman: str, container: str, config: str) -> tuple[
 
 
 def keep(agent: str, command: Runner, *, podman: str, container: str, config: str, connect: Callable[[], Connection]) -> str | None:
-    """Store the posts that aren't yet stored. Return a fixed reason code when none were written, and never raise: the next
-    run reads the same list again."""
+    """Store the posts that aren't yet stored. Return a fixed reason code unless every post of the list is stored, and never
+    raise: the next run reads the same list again."""
     reason, rows, left_out = None, list[dict[str, object]](), 0
     try:
         rows, left_out = read(command, podman=podman, container=container, config=config)
@@ -92,7 +92,7 @@ def keep(agent: str, command: Runner, *, podman: str, container: str, config: st
                     _ = cursor.execute(statement)
                 _ = cursor.execute(INSERT, (agent, json.dumps(lead_rows.storable(rows))))
                 connection.commit()
-            reason = None
+        reason = "post_rows_left_out" if left_out else None
     except Unread as unread:
         reason = str(unread)
     except Exception:  # noqa: BLE001 - reported by reason code, never with its text
