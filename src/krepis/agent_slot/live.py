@@ -260,12 +260,10 @@ class BoxRuntime:
         jobs = cast(dict[str, object], object_file(self.health_path).get("jobs") or {})
         self.failed_before = int(cast(int, jobs.get("failed") or 0))
         try:
-            config = slot.pin_role(config, role, traced=manifest.traces is not None)
+            config = slot.pin_role(config, role, traced=manifest.traces)
         except ValueError as error:
             raise swap.Refused(str(error)) from None
         swap.atomic_json(image_dir / "config.json", config)
-        if manifest.traces is not None:
-            swap.atomic_json(image_dir / traces.DESTINATION, manifest.traces.model_dump())
         self._stage_timers(image_dir, manifest.jobs)
         # The bind-mounted config has no secrets. The mapped user must be able to read it.
         (image_dir / "config.json").chmod(0o644)
@@ -274,6 +272,8 @@ class BoxRuntime:
             identity = pwd.getpwnam(self.deployment.account)
         except KeyError:
             raise swap.Refused("the agent's account does not exist on this host") from None
+        if manifest.traces is not None:
+            traces.prepare(self.deployment, manifest.traces, uid=identity.pw_uid, gid=identity.pw_gid)
         parameter_refs = {**manifest.secrets, **manifest.live_secrets}
         # Names only: the unit's ExecStartPre reads the values from SSM onto a ramfs.
         refs = image_dir / "secrets.json"

@@ -225,19 +225,17 @@ WantedBy=timers.target
         if len(state.parts) < 3 or state == PurePosixPath("/var/lib") or ".." in state.parts:
             raise RenderRefused("an agent needs its own state folder")
         account = agent.account
-        traced = traces.timer(name) in release.enable
         uid = agent.uid if agent.uid is not None else "-"
         _ = (sysusers / f"agent-{name}.conf").write_text(f"u {account} {uid}\n", encoding="utf-8")
         _ = (tmpfiles / f"agent-{name}.conf").write_text(
             f"d {state} 0700 {account} {account} -\n"
             f"d {agent.root} 0700 root root -\n"
-            f"d {deployment.slot.state_root}/{name} 0700 root root -\n"
-            + (f"d {state / traces.FOLDER} 0700 {account} {account} -\n" if traced else ""), encoding="utf-8")
+            f"d {deployment.slot.state_root}/{name} 0700 root root -\n", encoding="utf-8")
 
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
                              registry=unit.failure_registry, limits=unit.health_memory,
-                             evaluate=questions.timer(name) in release.enable, traced=traced,
+                             evaluate=questions.timer(name) in release.enable, traced=traces.timer(name) in release.enable,
                              watch_reports=f"{wiki.unit(name)}.path" in release.enable)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")

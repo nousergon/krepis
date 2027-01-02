@@ -17,7 +17,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Protocol, cast
 
 from krepis.plan_meter import PLAN_MODEL
@@ -142,10 +142,14 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout,
     secrets = manifest_secrets(row.get("secrets", {}), f"{where}: slot.secrets", env)
     live = ctx.mapping(doc.get("live") or {}, f"{where}: live")
     live_secrets = manifest_secrets(live.get("secrets", {}), f"{where}: live.secrets", {**env, **secrets})
+    traced = traces.destination(doc)
+    if traced is not None and defaults is None:
+        # Such a deployment doesn't read the manifest, so nothing would start the hourly unit.
+        raise ValueError(f"{where}: live.traces needs the agents' folder inside the host product")
     return Slot(env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
                 proc_unmask=manifest_proc_unmask(row.get("proc_unmask", []), where),
                 prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None,
-                jobs=ctx.live_jobs(doc), traces=traces.destination(doc))
+                jobs=ctx.live_jobs(doc), traces=traced)
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +177,7 @@ def reusable(last: dict[str, object] | None, inputs: str, now: float, *, runner_
     return verdict == "unknown" and isinstance(at, (int, float)) and now - at < RETRY_S
 
 
-def pin_role(committed: dict[str, object], role_dir: Path, *, traced: bool = False) -> dict[str, object]:
+def pin_role(committed: dict[str, object], role_dir: Path, *, traced: S3Prefix | None = None) -> dict[str, object]:
     """The committed config pointed at the staged role files by path and hash: the brief, the
     policies when staged, and each scheduled job's prompt. The config's `jobs` must name exactly the
     staged prompts (agent.yaml `live.jobs`), so no job runs an unpinned prompt."""
@@ -248,14 +252,14 @@ def pin_reports(config: dict[str, object], rules: tuple[str, str] | None) -> dic
                                   "outbox_path": f"{state}/{REPORTS_OUTBOX}"}}
 
 
-def pin_traces(config: dict[str, object], traced: bool) -> dict[str, object]:
+def pin_traces(config: dict[str, object], traced: S3Prefix | None) -> dict[str, object]:
     """An agent with agent.yaml `live.traces` writes its traces under the state directory, where the host takes them
     (`traces.store`). The committed config never names the folder, so the bench's and the live agent's stay apart."""
     if "traces_path" in config:
         raise ValueError("config takes its traces_path from agent.yaml live.traces and state_path")
-    if not traced:
+    if traced is None:
         return config
-    return {**config, "traces_path": f"{Path(ctx.text(config, 'state_path', 'config')).parent}/{traces.FOLDER}"}
+    return {**config, "traces_path": f"{Path(ctx.text(config, 'state_path', 'config')).parent}/{traces.place(traced)}"}
 
 
 def pin_leads(config: dict[str, object], brief: tuple[str, str] | None) -> dict[str, object]:
@@ -275,7 +279,7 @@ def pin_leads(config: dict[str, object], brief: tuple[str, str] | None) -> dict[
                                                  "out_path": f"{state}/{lead_run.RUNS}", "workdir": f"{state}/{lead_run.WORK}"}}}
 
 
-def slot_config(committed: dict[str, object], role_dir: Path, *, traced: bool = False) -> dict[str, object]:
+def slot_config(committed: dict[str, object], role_dir: Path, *, traced: S3Prefix | None = None) -> dict[str, object]:
     """Enable the committed config for the bench with fresh state and pinned role files. The bash
     tool's workdir moves into the run directory too: the bench's root filesystem is read-only, and
     a bench must not see the live agent's files."""
@@ -506,7 +510,9 @@ def _json_file(path: Path) -> dict[str, object] | None:
 def prepare_run_dir(run_dir: Path, *, config: dict[str, object], events: list[dict[str, str]]) -> None:
     """Everything the container reads, copied into one directory it owns (`:U`), so a
     user-namespaced container never needs the live agent's private files' permissions."""
-    (run_dir / "state" / traces.FOLDER).mkdir(parents=True)
+    (run_dir / "state").mkdir(parents=True)
+    if "traces_path" in config:
+        (run_dir / PurePosixPath(cast(str, config["traces_path"])).relative_to(SLOT_MOUNT)).mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps(config, sort_keys=True))
     (run_dir / "events.json").write_text(json.dumps(events, sort_keys=True))
 
@@ -584,7 +590,7 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
     role_dir = work / "ctx" / "role"
     role = (role_dir / "CONTEXT.md").read_bytes()
     committed = ctx.config_document((work / "ctx" / "config.json").read_bytes())
-    config = slot_config(committed, role_dir, traced=slot.traces is not None)
+    config = slot_config(committed, role_dir, traced=slot.traces)
     events = script_events(staged["agent_inputs_sha256"], prompts)
     resolve = resolve_secret or partial(secret_files.ssm_secret, region=settings.region)
     cleanup: list[str] = []
@@ -608,7 +614,7 @@ def execute(*, agent: str, sha: str, repo: Path, run: Runner, work: Path, cgroup
         finally:
             # Also after a failed bench: its traces show what went wrong, and the folder goes with this run.
             if slot.traces is not None:
-                traces.after_bench(agent, run_dir / "state", s3, slot.traces)
+                traces.after_bench(agent, run_dir, s3, slot.traces)
         if proc.returncode != 0 and outcome == "copied":
             # The script's diagnostics may include credentials from its sign-in.
             raise StepFailed(f"podman run script exited {proc.returncode}")

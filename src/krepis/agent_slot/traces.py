@@ -1,13 +1,18 @@
 """Store the traces that an agent wrote: one file for each call of its model, in a folder under its state directory.
 
 The container has no right to store anything, so the host does it: every hour for the live agent, and after each bench
-for the bench's own folder. A file goes only after the store has confirmed it, and one that could not be stored stays
-for the next hour. The agent names the destination in agent.yaml `live.traces`. Each live release keeps it beside its
-config (`DESTINATION`), so the folder and the destination always belong to the version that runs."""
+for the bench's own folder. It first moves each finished file to a folder of its own (`own` of `store`), where the agent
+can't change it. It is deleted only after the store has confirmed it; what could not be stored stays for the next hour.
+
+The agent names the destination in agent.yaml `live.traces`. Each destination has its own folder, named by `place`, and
+the host keeps the destination under its own root. So a file always goes where the version that wrote it said, also when
+another version is live by then. An agent that drops the setting loses its hourly unit with it: what it wrote in the last
+hour stays on the host until the setting is back."""
 from __future__ import annotations
 
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -15,6 +20,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, cast
+from uuid import uuid4
 
 from pydantic import ValidationError
 
@@ -29,10 +35,8 @@ if TYPE_CHECKING:
     from .publish_agens_health import BuildEnvelope
     from .slot import ObjectStore
 
-#: The folder under the state directory that the agent writes its traces to.
+#: The folder under the state directory that the agent writes its traces to, and the host's own one under its root.
 FOLDER = "traces"
-#: The file in a live release that says where they go.
-DESTINATION = "traces.json"
 #: A finished trace. Agens writes it under another name first.
 NAME = re.compile(r"trace-.+\.jsonl\.gz")
 MAX_TRACE = 16 << 20
@@ -63,6 +67,27 @@ def destination(manifest: dict[str, object]) -> S3Prefix | None:
         return S3Prefix.model_validate(live["traces"])
     except ValidationError:
         raise ValueError("live.traces needs exactly a bucket and a key_prefix") from None
+
+
+def place(traces: S3Prefix) -> str:
+    """Where the traces for this destination are, from the state directory."""
+    return f"{FOLDER}/{hashlib.sha256(f'{traces.bucket}/{traces.key_prefix}'.encode()).hexdigest()[:16]}"
+
+
+def prepare(deployment: LiveSettings, traces: S3Prefix, *, uid: int, gid: int) -> None:
+    """Before a version with this destination starts: its folder, for the agent to write, and the host's note of it."""
+    note = Path(deployment.root) / f"{place(traces)}.json"
+    note.parent.mkdir(mode=0o700, exist_ok=True)
+    for name in (FOLDER, place(traces)):
+        fd = agent_folder.open_folder(Path(deployment.state).parent, *name.split("/"), create=True)
+        try:
+            if os.fstat(fd).st_dev != note.parent.stat().st_dev:
+                raise swap.Refused("traces need the agent's state and root on one file system")
+            os.fchown(fd, uid, gid)
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    swap.atomic_json(note, traces.model_dump())
 
 
 def _trace_ids(line: object) -> list[object]:
@@ -131,38 +156,46 @@ def upload(folder: int, name: str, s3: ObjectStore, traces: S3Prefix | None, dat
     return found, None
 
 
-def store(state: Path, s3: ObjectStore, traces: S3Prefix) -> tuple[int, list[str]]:
-    """Store every finished trace under `state` and delete it. Returns how many, and the fixed reason of each that stays.
-    Raises OSError when the folder itself can't be read."""
+def _claim(state: Path, claimed: int, traces: S3Prefix) -> None:
+    """Move every finished trace out of the agent's reach. The new name is the host's own, so nothing is replaced."""
     try:
-        folder = agent_folder.open_folder(state, FOLDER)
+        written = agent_folder.open_folder(state, *place(traces).split("/"))
     except FileNotFoundError:
-        return 0, []
+        return
+    try:
+        for name in filter(NAME.fullmatch, os.listdir(written)):
+            with contextlib.suppress(FileNotFoundError):
+                os.rename(name, f"trace-{uuid4().hex}.jsonl.gz", src_dir_fd=written, dst_dir_fd=claimed)
+    finally:
+        os.close(written)
+
+
+def store(state: Path, own: Path, s3: ObjectStore, traces: S3Prefix) -> tuple[int, list[str]]:
+    """Store every finished trace for this destination and delete it, with what an earlier run left in `own`, the host's
+    folder on the same file system. Returns how many, and the fixed reason of each that stays. Raises OSError when a
+    folder can't be read."""
+    own.mkdir(mode=0o700, exist_ok=True)
+    claimed = os.open(own, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     stored, left = 0, list[str]()
     try:
-        for name in sorted(filter(NAME.fullmatch, os.listdir(folder))):
-            try:
-                changed = os.stat(name, dir_fd=folder, follow_symlinks=False).st_mtime
-            except FileNotFoundError:
-                continue  # Another run has just stored it.
-            _, error = upload(folder, name, s3, traces, datetime.fromtimestamp(changed, timezone.utc).date().isoformat())
-            if error == FileNotFoundError.__name__:
-                continue
+        _claim(state, claimed, traces)
+        for name in sorted(os.listdir(claimed)):
+            changed = os.stat(name, dir_fd=claimed, follow_symlinks=False).st_mtime
+            _, error = upload(claimed, name, s3, traces, datetime.fromtimestamp(changed, timezone.utc).date().isoformat())
             if error is not None:
                 left.append(error)
                 continue
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(name, dir_fd=folder)
+            os.unlink(name, dir_fd=claimed)
             stored += 1
     finally:
-        os.close(folder)
+        os.close(claimed)
     return stored, left
 
 
-def after_bench(agent: str, state: Path, s3: ObjectStore, traces: S3Prefix) -> None:
+def after_bench(agent: str, run_dir: Path, s3: ObjectStore, traces: S3Prefix) -> None:
     """Store a bench's traces before its folder goes. Whatever fails is one log line and never the bench's verdict."""
     try:
-        stored, left = store(state, s3, traces)
+        stored, left = store(run_dir / "state", run_dir / "claimed", s3, traces)
     except Exception as error:  # noqa: BLE001 - a trace is no part of the verdict
         stored, left = 0, [type(error).__name__]
     print(json.dumps({"event": "agent_slot_traces", "agent": agent, "outcome": "attention" if left else "ok",
@@ -177,12 +210,11 @@ def run(*, settings: Settings, deployment: LiveSettings, agent: str, s3: ObjectS
                                 "run_id": f"{check_id(agent)}:{now.strftime('%Y-%m-%dT%H:%M')}"}
     try:
         stored, left = 0, list[str]()
-        current = swap.read_pointer(Path(deployment.root))["current"]
-        written = swap.release_dir(Path(deployment.root), current) / DESTINATION if isinstance(current, str) else None
-        # The timer can start before the first release with this setting is live.
-        if written is not None and written.exists():
-            traces = S3Prefix.model_validate(json_document(written.read_text()))
-            stored, left = store(Path(deployment.state).parent, s3, traces)
+        # None before the first version with this setting, and one for each destination that a version has had.
+        for note in sorted((Path(deployment.root) / FOLDER).glob("*.json")):
+            traces = S3Prefix.model_validate(json_document(note.read_text()))
+            more, stay = store(Path(deployment.state).parent, note.with_suffix(""), s3, traces)
+            stored, left = stored + more, left + stay
     except Exception as error:  # noqa: BLE001 - reported by reason code, never with its text
         return 1, {**event, "outcome": "error", "reason": "traces_unread", "error_type": type(error).__name__}
     event.update(stored=stored, left=len(left), **({"first_reason": left[0]} if left else {}))
