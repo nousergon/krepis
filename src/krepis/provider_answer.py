@@ -1,9 +1,8 @@
 """What a provider's refusal of one call means.
 
 A refusal is an HTTP status and a body, and the meaning of that pair is the same
-for the model probe, the hourly model check and the router. This module is
-that one reading, so a prepaid account that has run dry reads the same
-everywhere: ``unfunded`` here, ``payment_required`` in the model probe.
+for the hourly model check and the router. This module is that one reading, so a
+prepaid account that has run dry reads the same everywhere.
 """
 from __future__ import annotations
 

@@ -651,7 +651,7 @@ def test_a_chatgpt_call_that_used_tokens_and_has_no_model_is_a_finding(tmp_path)
 
 
 @pytest.mark.parametrize(("field", "kept", "refused"), [
-    ("callsite_id", ["krepis.model_probe", "research.rank.v1", "a-b/c:d_e"],
+    ("callsite_id", ["krepis.model_check", "research.rank.v1", "a-b/c:d_e"],
      ["jane.doe@example.net", "Prose with spaces", "sk-a1b2c3d4e5f6a7b8", "0af76519-16cd-43dd-8448-eb211c80319c",
       "averyveryverylongword", "a.b\n", "a..b", "-".join(["word"] * 14), "", None]),
     ("trace_id", ["0af7651916cd43dd8448eb211c80319c"], ["0AF7651916CD43DD8448EB211C80319C", "0af7651916cd43dd8448eb211c80319c\n", "t1"]),

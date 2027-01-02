@@ -7,9 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from krepis import model_probe
 from krepis.cost import record_llm_call
-from krepis.llm import LLMClient, LLMError, LLMResult, LLMUsage, SearchOptions
+from krepis.llm import LLMClient, LLMError, SearchOptions
 from krepis.llm_config import ModelSpec
 from krepis.thinking import ThinkingLevelError
 
@@ -190,10 +189,3 @@ def test_a_call_that_sent_nothing_used_nothing():
     _, row = _call(OPENAI, [], thinking="no-such-level")
     assert row["error"] and row["krepis"]["content"]["input_sha256"] is None
     assert _unknown(row) is False
-
-
-@pytest.mark.parametrize(("usage", "unknown"), [(LLMUsage(), True), (LLMUsage(attempts=1), False)])
-def test_a_probe_does_not_report_unmeasured_tokens_as_zero(usage, unknown):
-    answer = LLMResult(text="391", model="m", provider="p", usage=usage, raw_request={})
-    client = SimpleNamespace(complete=lambda **_: answer)
-    assert model_probe._one_call(client, stream=False, max_tokens=9)["usage_unknown"] is unknown
