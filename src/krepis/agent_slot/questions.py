@@ -4,10 +4,11 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
-from contextlib import closing
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, BinaryIO, cast
+from typing import TYPE_CHECKING, Annotated, BinaryIO, Literal, cast
 
 from pydantic import AwareDatetime, Field, StringConstraints
 
@@ -27,6 +28,21 @@ ATTEMPTS = 3
 KEEP = 10
 Hash = Annotated[str, StringConstraints(pattern=f"^{swap.INPUTS.pattern}$")]
 Text = Annotated[str, StringConstraints(pattern=r"\S")]
+
+
+class Progress:
+    """Names the step of a run that failed, in words of our own: the error's text may hold questions or answers."""
+    Stage = Literal["release", "prompts", "history", "attempts", "attempts_invalid", "attempts_exhausted", "container",
+                    "answers", "publish"]
+    failed: Stage | Literal["unknown"] = "unknown"
+
+    @contextmanager
+    def step(self, stage: Stage) -> Generator[None]:
+        try:
+            yield
+        except Exception:
+            self.failed = stage
+            raise
 
 
 def check_id(agent: str) -> str:
@@ -183,82 +199,103 @@ def container_command(settings: Settings, deployment: LiveSettings, current: Ver
 
 
 def evaluate(*, settings: Settings, deployment: LiveSettings, agent: str, command: Runner,
-             s3: slot.ObjectStore, build: BuildEnvelope, now: datetime) -> str:
+             s3: slot.ObjectStore, build: BuildEnvelope, now: datetime, progress: Progress) -> str:
     from . import live
     from .publish_agens_health import publish_envelope
 
-    root = Path(deployment.root)
+    root, step = Path(deployment.root), progress.step
     # Probe for either a dispatch (shared) or a swap (exclusive). Never hold their lock during eval.
     with (root / swap.LEADS_LOCK).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return "busy"
-    pointer = swap.read_pointer(root)
-    if pointer["pending"] or pointer.get("current") is None:
-        return "busy"
-    staged = version(root, pointer)
+    with step("release"):
+        pointer = swap.read_pointer(root)
+        if pointer["pending"] or pointer.get("current") is None:
+            return "busy"
+        staged = version(root, pointer)
     if staged is None:
         return "busy"
     current, data = staged
-    expected = prompts(data)
+    with step("prompts"):
+        expected = prompts(data)
     identity = check_id(agent)
     key = settings.check_path(f"{identity}/rows.json")
-    rows = history(s3, settings, key)
+    with step("history"):
+        rows = history(s3, settings, key)
     unchanged = bool(rows and rows[0].version == current)
-    if swap.read_pointer(root) != pointer:
-        return "busy"
+    with step("release"):
+        if swap.read_pointer(root) != pointer:
+            return "busy"
     if unchanged:
         saved = rows[0].questions
-        if len(saved) != len(expected) or {a.id: a.question for a in saved} != expected:
-            raise ValueError("incomplete history")
+        with step("history"):
+            if len(saved) != len(expected) or {a.id: a.question for a in saved} != expected:
+                raise ValueError("incomplete history")
     else:
         attempts = root / "questions-attempts.json"
-        try:
-            counts = context.mapping(json_document(attempts.read_text()), "attempts")
-        except FileNotFoundError:
-            counts = {}
         token = hashlib.sha256(current.model_dump_json().encode()).hexdigest()
-        count = counts.get(token, 0)
-        if type(count) is not int or not 0 <= count < ATTEMPTS:
-            raise ValueError("evaluation attempts exhausted")
+        with step("attempts"):
+            try:
+                ledger = attempts.read_bytes()
+            except FileNotFoundError:
+                ledger = b"{}"
+        with step("attempts_invalid"):
+            counts = context.mapping(json_document(ledger.decode()), "attempts")
+            count = counts.get(token, 0)
+            if type(count) is not int or count < 0:
+                raise ValueError("invalid count of evaluation attempts")
+        with step("attempts_exhausted"):
+            if count >= ATTEMPTS:
+                raise ValueError("evaluation attempts exhausted")
         if deployment.leads and live.BoxRuntime(root, Path(settings.repo), agent=agent, settings=settings,
                                                 deployment=deployment, run=command).leads_running():
             return "busy"
         # Charge before starting Podman so a kill, even during inspect, cannot reset the limit.
-        swap.atomic_json(attempts, {**counts, token: count + 1})
-        try:
-            argv = container_command(settings, deployment, current, command)
-            if swap.read_pointer(root) != pointer:  # The container may be the next version's, so no question is asked.
-                raise ValueError("swapped")
-            result = command(argv, timeout=job.EXEC_TIMEOUT_S)
-            if result.returncode:
-                raise ValueError("eval failed")
-        except Exception:  # noqa: BLE001 - whatever a swap broke is no failure of the agent
-            if swap.read_pointer(root) == pointer:
-                raise
-            result = None
+        with step("attempts"):
+            swap.atomic_json(attempts, {**counts, token: count + 1})
+        with step("container"):
+            try:
+                argv = container_command(settings, deployment, current, command)
+                if swap.read_pointer(root) != pointer:  # The container may be the next version's, so no question is asked.
+                    raise ValueError("swapped")
+                result = command(argv, timeout=job.EXEC_TIMEOUT_S)
+                if result.returncode:
+                    raise ValueError("eval failed")
+            except Exception:  # noqa: BLE001 - whatever a swap broke is no failure of the agent
+                if swap.read_pointer(root) == pointer:
+                    raise
+                result = None
         # A swap writes its pointer before it stops the container. It took this version's turn, not one of its attempts.
-        if result is None or swap.read_pointer(root) != pointer:
-            swap.atomic_json(attempts, counts)
+        with step("release"):
+            if swap.read_pointer(root) != pointer:
+                result = None
+        if result is None:
+            with step("attempts"):
+                swap.atomic_json(attempts, counts)
             return "busy"
-        record = Record(version=current, ran_at=now, questions=answers(expected, result.stdout, current.model))
+        with step("answers"):
+            record = Record(version=current, ran_at=now, questions=answers(expected, result.stdout, current.model))
         rows = [record, *rows[:KEEP - 1]]
-        s3.put_object(Bucket=settings.bucket, Key=key, Body=History(rows=rows).model_dump_json().encode(),
-                      ContentType="application/json")
+        with step("publish"):
+            s3.put_object(Bucket=settings.bucket, Key=key, Body=History(rows=rows).model_dump_json().encode(),
+                          ContentType="application/json")
         _ = counts.pop(token, None)
-        swap.atomic_json(attempts, counts)
+        with step("attempts"):
+            swap.atomic_json(attempts, counts)
     missing = [a.id for a in rows[0].questions if a.error or not (a.reply or "").strip()]
-    envelope = build(check_id=identity, label=label(agent), status="attention" if missing else "ok",
-                     summary=f"{len(missing)} of {len(rows[0].questions)} unanswered", cadence_minutes=CADENCE_MINUTES,
-                     findings=[{"key": "unanswered", "detail": name} for name in missing], now=now)
-    publish_envelope(s3, settings, identity, envelope)
+    with step("publish"):
+        envelope = build(check_id=identity, label=label(agent), status="attention" if missing else "ok",
+                         summary=f"{len(missing)} of {len(rows[0].questions)} unanswered", cadence_minutes=CADENCE_MINUTES,
+                         findings=[{"key": "unanswered", "detail": name} for name in missing], now=now)
+        publish_envelope(s3, settings, identity, envelope)
     return "unchanged" if unchanged else "evaluated"
 
 
 def run(*, settings: Settings, deployment: LiveSettings, agent: str, command: Runner,
         s3: slot.ObjectStore, build: BuildEnvelope, now: datetime) -> tuple[int, dict[str, object]]:
-    event = {"event": "agent_questions", "agent": agent}
+    event, progress = {"event": "agent_questions", "agent": agent}, Progress()
     try:
         root = Path(deployment.root)
         if not root.exists():
@@ -269,10 +306,11 @@ def run(*, settings: Settings, deployment: LiveSettings, agent: str, command: Ru
             except BlockingIOError:
                 return 0, {**event, "outcome": "busy"}
             outcome = evaluate(settings=settings, deployment=deployment, agent=agent, command=command,
-                               s3=s3, build=build, now=now)
+                               s3=s3, build=build, now=now, progress=progress)
             return 0, {**event, "outcome": outcome}
     except Exception as error:  # noqa: BLE001 - never log questions, replies or command output
-        return 1, {**event, "outcome": "error", "reason": "questions_failed", "error_type": type(error).__name__}
+        return 1, {**event, "outcome": "error", "reason": "questions_failed", "failure_stage": progress.failed,
+                   "error_type": type(error).__name__}
 
 
 def main(argv: list[str] | None = None) -> int:
