@@ -152,26 +152,69 @@ fn shape(text: &[u8]) -> String {
     out.into_iter().collect()
 }
 
-/// The rules that found something, each with the shape of what it found and of the text before it: that tells a false alarm.
-fn found(scanner: &Scanner, body: &[u8]) -> Result<BTreeMap<String, String>> {
+/// The version of the operator's instructions that the request carries. Only where instructions stand: a user, a file or a
+/// tool can quote the line.
+fn version(request: &Json) -> Option<&str> {
+    fn items(value: &Json) -> &[Json] {
+        match value {
+            Json::List(list) => list,
+            one => std::slice::from_ref(one),
+        }
+    }
+    fn text(value: &Json) -> Option<&str> {
+        match value {
+            Json::Text(text) => Some(text),
+            Json::Fields(fields) => fields.get("text").and_then(text),
+            _ => None,
+        }
+    }
+    let Json::Fields(fields) = request else {
+        return None;
+    };
+    let top = ["system", "instructions"].iter().filter_map(|name| fields.get(*name));
+    let lists = ["messages", "input"].iter().filter_map(|name| fields.get(*name));
+    let messages = lists.flat_map(items).filter_map(|message| match message {
+        Json::Fields(message) => match message.get("role") {
+            Some(Json::Text(role)) if role == "system" || role == "developer" => message.get("content"),
+            _ => None,
+        },
+        _ => None,
+    });
+    let texts = top.chain(messages).flat_map(items).filter_map(text);
+    texts.flat_map(str::lines).find_map(|line| {
+        line.strip_prefix("Instructions version: ")
+            .filter(|digits| digits.len() == 12 && digits.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+    })
+}
+
+struct Found {
+    /// The rules that found something, each with the shape of what it found and of the text before it: that tells a false alarm.
+    rules: BTreeMap<String, String>,
+    version: Option<String>,
+}
+
+fn found(scanner: &Scanner, body: &[u8]) -> Result<Found> {
+    let request = serde_json::from_slice(body)?;
     let mut text = String::new();
-    lines(&mut Vec::new(), &serde_json::from_slice(body)?, &mut text);
+    lines(&mut Vec::new(), &request, &mut text);
     ensure!(text.len() <= LONGEST_TEXT, "its lines are too long");
     let found = scanner.scan_bytes_with_control(
         text.as_bytes(),
         &ScanControl::default().with_deadline(Instant::now() + LONGEST_SCAN),
     )?;
     let visible = found.into_iter().filter(|found| found.rule().visible());
-    Ok(visible
+    let rules = visible
         .map(|found| {
             let at = found.location;
             let around = text.as_bytes().get(at.start_offset.saturating_sub(60)..at.end_offset);
             (found.rule_id, shape(around.unwrap_or_default()))
         })
-        .collect())
+        .collect();
+    let version = version(&request).map(String::from);
+    Ok(Found { rules, version })
 }
 
-async fn scan(scanner: Arc<Scanner>, body: Bytes) -> Result<BTreeMap<String, String>> {
+async fn scan(scanner: Arc<Scanner>, body: Bytes) -> Result<Found> {
     let turn = SCANS.acquire().await?;
     spawn_blocking(move || {
         let _turn = turn; // until the scan is over, also when nobody waits for it any more
@@ -186,8 +229,13 @@ async fn judge(State(scanner): State<Arc<Scanner>>, headers: HeaderMap, body: By
     }
     let size = body.len();
     let (status, kind, why, shapes) = match scan(scanner, body).await {
-        Ok(rules) if rules.is_empty() => return StatusCode::OK.into_response(),
-        Ok(rules) => (
+        Ok(Found { rules, version }) if rules.is_empty() => {
+            return match version {
+                Some(version) => [("krepis-instructions", version)].into_response(), // agentgateway logs it
+                None => StatusCode::OK.into_response(),
+            };
+        }
+        Ok(Found { rules, .. }) => (
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             Vec::from_iter(rules.keys().map(String::as_str)).join(", "),
@@ -253,7 +301,7 @@ async fn main() -> Result<()> {
     // In parts, so that the repository's own secret scan sees no key here.
     let secret = json!({"input": concat!("sk-ant-", "api03-", "plantedplantedplanted")}).to_string();
     ensure!(
-        !found(&scanner, secret.as_bytes())?.is_empty(),
+        !found(&scanner, secret.as_bytes())?.rules.is_empty(),
         "the scan doesn't find a made-up secret"
     );
     let mut app = app(scanner);
@@ -276,16 +324,15 @@ mod tests {
     use tower::ServiceExt;
 
     async fn status(app: &Router, body: impl Into<Body>, encoding: Option<&str>) -> u16 {
+        answer(app, body, encoding).await.status().as_u16()
+    }
+
+    async fn answer(app: &Router, body: impl Into<Body>, encoding: Option<&str>) -> Response {
         let request = Request::post("/v1/messages").header("content-type", "application/json");
         let request = encoding
             .into_iter()
             .fold(request, |request, name| request.header("content-encoding", name));
-        app.clone()
-            .oneshot(request.body(body.into()).unwrap())
-            .await
-            .unwrap()
-            .status()
-            .as_u16()
+        app.clone().oneshot(request.body(body.into()).unwrap()).await.unwrap()
     }
 
     fn message(text: &str) -> Vec<u8> {
@@ -389,8 +436,66 @@ mod tests {
         assert_eq!(status(&app, codex.to_string(), None).await, 200);
         let packed = zstd::encode_all(&message(github)[..], 0).unwrap();
         assert_eq!(status(&app, packed, Some("zstd")).await, 400);
+        // The version of the instructions, packed and behind the limit of a plan. A refused request names none.
+        let told = |text: &str| {
+            json!({"system": [{"type": "text", "text": format!("{}\nX", line("0123456789ab"))}], "input": text})
+                .to_string()
+        };
+        let limited = limit::layer(app.clone(), "no-plans.json".into());
+        let packed = zstd::encode_all(told("").as_bytes(), 0).unwrap();
+        for (app, body, encoding) in [(&app, told("").into(), None), (&limited, packed, Some("zstd"))] {
+            let answer = answer(app, body, encoding).await;
+            assert_eq!(
+                (answer.status().as_u16(), &answer.headers()["krepis-instructions"]),
+                (200, &"0123456789ab".parse().unwrap())
+            );
+        }
+        let refused = answer(&app, told(github), None).await;
+        assert_eq!(
+            (refused.status().as_u16(), refused.headers().get("krepis-instructions")),
+            (400, None)
+        );
+        assert_eq!(
+            answer(&app, message("X"), None)
+                .await
+                .headers()
+                .get("krepis-instructions"),
+            None
+        );
         assert_eq!(status(&app, "not JSON", None).await, 503);
         assert_eq!(status(&app, "", None).await, 200);
+    }
+
+    fn line(digits: &str) -> String {
+        ["Instructions version", digits].join(": ")
+    }
+
+    #[test]
+    fn a_call_without_the_instructions_looks_like_one_with_them_or_the_reverse() {
+        let good = line("0123456789ab");
+        let of = |request: serde_json::Value| {
+            let request: Json = serde_json::from_value(request).unwrap();
+            version(&request).map(String::from)
+        };
+        let message = |role: &str, text: &str| json!({"role": role, "content": [{"type": "input_text", "text": text}]});
+        for request in [
+            json!({"system": [{"type": "text", "text": "You are X."}, {"type": "text", "text": format!("Y\n{good}\nZ")}], "messages": []}),
+            json!({"system": good, "instructions": line("ffffffffffff")}),
+            json!({"instructions": good}),
+            json!({"input": [message("user", &line("ffffffffffff")), message("developer", &good)]}),
+            json!({"messages": [{"role": "system", "content": good}]}),
+        ] {
+            assert_eq!(of(request.clone()).as_deref(), Some("0123456789ab"), "{request}");
+        }
+        for request in [
+            json!({"input": good}),
+            json!({"messages": [message("user", &good), message("assistant", &good)], "input": [message("tool", &good)]}),
+            json!({"input": [{"type": "function_call_output", "output": good}], "metadata": {"system": good}}),
+            json!({"system": [line("0123456789a"), line("0123456789abc"), line("0123456789AB"), format!(" {good}"), format!("{good} ")]}),
+            json!([{"system": good}]),
+        ] {
+            assert_eq!(of(request.clone()), None, "{request}");
+        }
     }
 
     #[test]
