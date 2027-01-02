@@ -7,12 +7,17 @@ import io
 import re
 from typing import TYPE_CHECKING, BinaryIO, cast
 
+from . import s3_surface
 from .agent_slot import agent_folder
 from .strict_config import json_document
 
 if TYPE_CHECKING:
     from .agent_slot.settings import S3Prefix
     from .agent_slot.slot import ObjectStore
+
+S3_SURFACE = (
+    s3_surface.caller_supplied("The caller supplies the trace bucket and key prefix in traces."),
+)
 
 MAX_TRACE = 16 << 20
 MAX_TRACE_EXPANDED = 64 << 20
