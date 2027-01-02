@@ -29,6 +29,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException
 
 from krepis.llm_errors import split_fallback_noise
+from krepis.plan_meter import CLAUDE_PLAN, PLANS
 from krepis.provider_answer import out_of_credit
 from krepis.safe_errors import failure
 from krepis.session_dlp import DLPVerdict, redact_request
@@ -37,7 +38,7 @@ from . import identity
 from .plan_line import PlanLine
 from .scan_alert import Told
 from .serve import Refused, log
-from .settings import CLAUDE_PLAN, PLAN_CALLERS, PLAN_USAGE, PLANS, PlanUsage
+from .settings import PLAN_CALLERS, PLAN_USAGE, PlanUsage
 
 if TYPE_CHECKING:
     from litellm.caching.dual_cache import DualCache

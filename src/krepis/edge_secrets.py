@@ -106,9 +106,9 @@ from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.edge_keys import SHORTEST_KEY, Keys, Limits, RouterKeys, ask, create_parameter, key_id, key_of, port_named
 from krepis.host_cli import section
-from krepis.router_host.settings import Filled
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import start_logging
+from krepis.strict_config import Filled
 
 #: RFC 6750 ``b64token``. No character in it can end or interpolate an nginx quoted
 #: string, and the length keeps an escaped token far below nginx's parameter limit.

@@ -20,6 +20,7 @@ from typing import Any, NoReturn, cast
 import pytest
 import yaml
 
+from krepis import host_identity
 from krepis.router_host import identity
 from krepis.router_host import serve as host
 from krepis.router_host.__main__ import main
@@ -150,7 +151,7 @@ def test_a_restart_metric_without_dimensions_is_a_command_that_aws_takes(tmp_pat
     yaml.safe_dump(_set("router", environment={"LITELLM_MASTER_KEY": "LEAKED"})),
     yaml.safe_dump(_set("router", environment={"leaked key LEAKED": "x"})),
     yaml.safe_dump(_set("router", LEAKED="x")),
-    yaml.safe_dump(_set("router.secrets", database_url="postgresql://u:LEAKED@host/db")),
+    yaml.safe_dump(_set("router.secrets", database_url="postgresql://u:LEAKED@host/db")),  # kingfisher:ignore - an invented password, which the test looks for
     "router: {secrets: {master_key: LEAKED: x",
     "router: !!int LEAKED",
     "router: !!timestamp LEAKED",
@@ -430,7 +431,7 @@ def test_a_call_signs_in_with_the_aws_role_of_the_host(monkeypatch: pytest.Monke
     monkeypatch.setattr(engine, "_clock", lambda: now[0])
     monkeypatch.setattr(engine, "_assertion_reader", engine._assertion_reader)  # puts it back after the test
     client = boto3.client("sts", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
-    monkeypatch.setattr(identity, "_sts", lambda: client)
+    monkeypatch.setattr(host_identity, "_sts", lambda: client)
     monkeypatch.setenv("LITELLM_ANTHROPIC_WIF_ALLOWED_HOSTS", "127.0.0.1")
     traded: list[str] = []
 
@@ -503,7 +504,7 @@ def test_a_host_whose_role_can_not_be_read_for_a_moment_signs_in_later(monkeypat
     role = Credentials("x", "x")
     found = iter([None, role])
     monkeypatch.setattr(Session, "get_credentials", lambda _session: next(found))
-    used: list[object] = [cast(Any, identity._sts())._request_signer._credentials for _ in range(2)]
+    used: list[object] = [cast(Any, host_identity._sts())._request_signer._credentials for _ in range(2)]
     assert used == [None, role]
 
 

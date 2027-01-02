@@ -19,7 +19,7 @@ from urllib.parse import urlencode, urlsplit
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from krepis.agent_slot.settings import StrictModel
-from krepis.router_host.settings import Filled
+from krepis.strict_config import Filled
 
 #: The metadata entry, naming the consumer, of every key made here. No other key is renamed or blocked.
 MARKER = "krepis_edge_consumer"

@@ -18,7 +18,7 @@ from typing import Self, cast
 from pydantic import AwareDatetime, TypeAdapter, model_validator
 
 from krepis.agent_slot.settings import StrictModel
-from krepis.router_host.plan_line import FRESH, NEW_WEEK, Line, Meter, Number, Record, unusable
+from krepis.plan_meter import FRESH, NEW_WEEK, Line, Meter, Number, Record, unusable
 from krepis.strict_config import json_document
 
 

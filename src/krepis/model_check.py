@@ -21,7 +21,7 @@ from krepis.agent_slot.settings import StrictModel
 from krepis.llm_usage.__main__ import publisher
 from krepis.llm_usage.settings import Name, S3Object
 from krepis.provider_answer import out_of_credit
-from krepis.router_host.settings import PLANS
+from krepis.plan_meter import PLANS
 from krepis.router_probes.settings import Origin, Parameter
 from krepis.safe_arguments import ArgumentParser
 from krepis.safe_errors import failure, start_logging
