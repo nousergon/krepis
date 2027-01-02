@@ -1493,6 +1493,59 @@ def test_a_limit_that_would_not_be_enforced_is_refused(edge, store, router, capf
     assert refusal(capfd, {**store, **LONG})["code"] == "config_unusable"
 
 
+#: Of the length that an own key has at least, counted without the sk-.
+OWN = {"/example/beta": "beta-token_two~x"}
+
+
+@pytest.fixture
+def own_keys(edge, store, monkeypatch):
+    """Settings without an upstream key, where a connection to any router fails the test."""
+    store.update(LONG | OWN)
+    del store["/example/up"], edge.document["upstream_parameter"]
+    monkeypatch.setattr(socket.socket, "connect", lambda *args: pytest.fail("a router was asked"))
+    return edge
+
+
+def test_callers_keep_their_own_key_without_litellm(own_keys, store, capfd):
+    """A caller sent on as nobody, or with another's key, where no litellm makes the keys."""
+    assert own_keys() == 0
+    content = own_keys.live.read_bytes()
+    assert sent(content) == {name: f"sk-{store[f'/example/{name}']}" for name in ("alpha", "beta")}
+    assert b"default" not in content.split(b"$router_upstream_authorization {")[1]
+    del store["/example/beta"]
+    assert own_keys() == 0, "a missing key is created"
+    assert sent(own_keys.live.read_bytes())["beta"] == f"sk-{store['/example/beta']}"
+    served = own_keys.live.read_bytes()
+    capfd.readouterr()
+    assert own_keys() == 0
+    assert (own_keys.live.read_bytes(), json.loads(capfd.readouterr().err)["outcome"]) == (served, "unchanged")
+
+
+@pytest.mark.parametrize("flags", [[], ["--check"]])
+@pytest.mark.parametrize("value, code", [(LONG["/example/beta"], "secret_too_short"), (f"sk-{LONG['/example/alpha']}", "secret_shared")])
+def test_an_own_key_that_the_router_cannot_tell_apart_is_refused_without_litellm(own_keys, store, capfd, value, code, flags):
+    """Two callers with one key, or a key short enough to guess, once no litellm refuses it."""
+    assert own_keys() == 0
+    served = own_keys.live.read_bytes()
+    capfd.readouterr()
+    store["/example/beta"] = value
+    assert edge_secrets.main(["--config", str(own_keys.path), *flags]) == 2
+    record = refusal(capfd, {**store, **LONG})
+    assert (record["consumer"], record["code"]) == ("beta", code)
+    assert own_keys.live.read_bytes() == served
+
+
+@pytest.mark.parametrize("changes", [
+    {"router_keys": {"url": "http://127.0.0.1:1", "upstream": "consumer"}},
+    {"upstream_parameter": None},
+    {"consumers": [{"name": "alpha", "parameter": "/example/alpha", "key": {"max_budget": 5}}]},
+])
+def test_settings_that_only_half_leave_litellm_are_refused(own_keys, store, capfd, changes):
+    """Keys that nothing can make, a cut-off setting taken for a choice, or a limit that nobody applies."""
+    assert own_keys(**changes) == 2
+    assert refusal(capfd, {**store, **LONG})["code"] == "config_unusable"
+
+
 def test_a_file_is_foreign_only_when_a_person_changed_what_was_kept():
     """A hand-written file deleted by rollback, or our own unchanged file taken as a person's repair."""
     marked = b'$router_generation { default "0123456789abcdef"; }\n'
