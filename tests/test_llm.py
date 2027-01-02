@@ -1256,6 +1256,23 @@ class TestEffectiveMaxTokens:
             "would pass on a spec where the distinction does not exist"
         )
 
+    @pytest.mark.parametrize("spec", [ANTHROPIC_SPEC, OPENROUTER_SPEC], ids=lambda s: s.provider)
+    @pytest.mark.parametrize("method, asked", [
+        ("complete", {}),
+        ("structured", {"schema": Spec, "schema_name": "Spec"}),
+        ("complete_grounded", {"search": SearchOptions()}),
+    ], ids=["complete", "structured", "complete_grounded"])
+    def test_every_result_names_its_registry_entry(self, method, asked, spec):
+        answer = {"name": "a", "score": 50}
+        if spec is ANTHROPIC_SPEC:
+            block = _tool_use_block("Spec", answer) if "schema" in asked else _text_block("hi")
+            fake = FakeAnthropic([_anthropic_msg([block])])
+        else:
+            fake = FakeOpenAI([_openai_resp(json.dumps(answer))])
+        client = _client(replace(spec, registry_id="the-entry"), fake)
+        result = getattr(client, method)(system="s", user_content="u", **asked)
+        assert result.registry_id == "the-entry"
+
     def test_a_hand_built_spec_records_no_registry_entry(self):
         """`None` means 'not resolved from the registry', which is a different
         statement from 'resolved and unknown'."""
