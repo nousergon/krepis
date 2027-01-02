@@ -15,7 +15,7 @@ from .metrics import MIGRATIONS, Connection, migration_statements
 
 #: Short, because the health publication waits for it.
 INSPECT_TIMEOUT_S, LIST_TIMEOUT_S = 10, 15
-UNWRITTEN = "post_rows_unwritten"
+NOT_WRITTEN = "post_rows_unwritten"
 #: A release without the command: the older ones take `list` for a stray word after `job`.
 UNKNOWN = ({"error": "invalid_command"}, {"error": "unexpected_error", "name": "TypeError"})
 INSERT = (
@@ -85,7 +85,7 @@ def keep(agent: str, command: Runner, *, podman: str, container: str, config: st
     try:
         rows, left_out = read(command, podman=podman, container=container, config=config)
         if rows:
-            reason = UNWRITTEN
+            reason = NOT_WRITTEN
             with closing(connect()) as connection:
                 cursor = connection.cursor()
                 for statement in migration_statements(MIGRATIONS):
