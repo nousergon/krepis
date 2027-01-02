@@ -22,7 +22,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "budget_refused_name_not_offered": {
    "app": null,
@@ -46,7 +47,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "chatgpt_models": {
    "app": "praxis",
@@ -70,7 +72,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "chatgpt_refused": {
    "app": "praxis",
@@ -94,7 +97,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "chatgpt_served": {
    "app": "praxis",
@@ -118,7 +122,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "claude_plan_claimed": {
    "app": "shipru",
@@ -142,7 +147,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "claude_plan_refused": {
    "app": "shipru",
@@ -166,7 +172,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "claude_plan_served": {
    "app": "shipru",
@@ -190,7 +197,8 @@
    "total_tokens": 2105,
    "cached_tokens": 2000,
    "output_tokens": 2,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "fallback_served": {
    "app": "probe",
@@ -214,7 +222,8 @@
    "total_tokens": 30,
    "cached_tokens": null,
    "output_tokens": 20,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "name_not_offered": {
    "app": "probe",
@@ -238,7 +247,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "name_not_offered_prose": {
    "app": "probe",
@@ -262,7 +272,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "no_name": {
    "app": "probe",
@@ -286,7 +297,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "served": {
    "app": "probe",
@@ -310,7 +322,8 @@
    "total_tokens": 30,
    "cached_tokens": null,
    "output_tokens": 20,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "upstream_failed": {
    "app": "probe",
@@ -334,7 +347,8 @@
    "total_tokens": 11,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   }
  },
  "caller_text": {
@@ -360,7 +374,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "budget_refused_name_not_offered": {
    "app": null,
@@ -384,7 +399,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "fallback_served": {
    "app": "probe",
@@ -408,7 +424,8 @@
    "total_tokens": 30,
    "cached_tokens": null,
    "output_tokens": 20,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "name_not_offered": {
    "app": "probe",
@@ -432,7 +449,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "name_not_offered_messages": {
    "app": "probe",
@@ -456,7 +474,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "provider_unknown": {
    "app": "probe",
@@ -480,7 +499,8 @@
    "total_tokens": 0,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "served": {
    "app": "probe",
@@ -504,7 +524,8 @@
    "total_tokens": 30,
    "cached_tokens": null,
    "output_tokens": 20,
-   "failure": null
+   "failure": null,
+   "instructions": null
   },
   "upstream_failed": {
    "app": "probe",
@@ -528,7 +549,8 @@
    "total_tokens": 11,
    "cached_tokens": null,
    "output_tokens": 0,
-   "failure": null
+   "failure": null,
+   "instructions": null
   }
  }
 }

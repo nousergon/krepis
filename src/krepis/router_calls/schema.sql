@@ -24,9 +24,14 @@ CREATE TABLE IF NOT EXISTS {table} (
     scan_seconds double precision,    -- includes the wait for the scanner
     scan_failed boolean,              -- true when the scan could not finish
     failure text,                     -- only of agentgateway's calls: the HTTP status, if one was sent, and the reason
+    instructions text,                -- only of agentgateway's calls: the version of the operator's instructions in the call, none without them; NULL: not looked at
     PRIMARY KEY (request_id, started_at)
 );
--- A table from before the column. ALTER only then: even one that changes nothing waits for every reader, and each run would.
-DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = '{table}'::regclass AND attname = 'failure') THEN
-    ALTER TABLE {table} ADD COLUMN failure text; END IF; END $$;
+-- A table from before a column. ALTER only then: even one that changes nothing waits for every reader, and each run would.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = '{table}'::regclass AND attname = 'failure') THEN
+        ALTER TABLE {table} ADD COLUMN failure text; END IF;
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = '{table}'::regclass AND attname = 'instructions') THEN
+        ALTER TABLE {table} ADD COLUMN instructions text; END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS {name}_started_at ON {table} (started_at);

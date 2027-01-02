@@ -442,12 +442,21 @@ def test_one_line_that_cannot_be_read_keeps_the_others_out_or_goes_unseen(router
     assert "could not be kept" in run(gateway_unit="gateway.service")[1]
 
 
-def test_a_table_from_before_a_column_stops_the_copy(router, run):
+@pytest.mark.parametrize("column", ["failure", "instructions"])
+def test_a_table_from_before_a_column_stops_the_copy(router, run, column):
     serve(router, "a")
     assert run()[0] == 0
-    router.cursor().execute("ALTER TABLE calls.call DROP COLUMN failure")
+    router.cursor().execute(f"ALTER TABLE calls.call DROP COLUMN {column}")
     serve(router, "b")
-    assert run()[0] == 0 and ours(router, "failure") == [(None,), (None,)]
+    for _ in range(2):
+        assert run()[0] == 0 and ours(router, column) == [(None,), (None,)]
+
+
+def test_the_version_of_the_instructions_is_lost_or_is_any_text(router, run, journal):
+    serve(router, "a")
+    journal(*(at(GATEWAY[0], instructions=said) for said in ("0123456789ab", "none", "<script>", "0123456789ab\n", 12, None)))
+    assert run(gateway_unit="gateway.service")[0] == 0
+    assert ours(router, "instructions")[1:] == [("0123456789ab",), ("none",), (None,), (None,), (None,), (None,)]
 
 
 def test_the_copy_runs_without_litellm(router, run, journal):
