@@ -83,14 +83,14 @@ const TRACE = '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01';
 const OTHER = '00-fedcba9876543210fedcba9876543210-fedcba9876543210-01';
 
 /** `statuses`: one for each request, and the last one for all that follow. `sent`: the trace that the router gets for `trace`. */
-async function fixture(t, { question, plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', slot = false, maxTurns, shared, usage, trace = TRACE, sent = trace, instructions } = {}) {
+async function fixture(t, { question, plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = externalTools ? 'first' : undefined, slot = false, maxTurns, shared, usage, trace = TRACE, sent = trace, instructions } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
   const codexHome = shared?.codexHome ?? mkdtempSync(join(tmpdir(), 'krepis-agent-codex-'));
   const signInFile = join(codexHome, 'auth.json');
   const lastRefresh = new Date().toISOString();
-  if (!shared) {
+  if (!shared && signedIn) {
     const tokens = chatgpt(signedIn);
     if (slot) tokens.refresh_token = '';
     writeFileSync(signInFile, JSON.stringify({ auth_mode: 'chatgpt', OPENAI_API_KEY: null, tokens, last_refresh: lastRefresh }), { mode: 0o600 });
@@ -506,6 +506,7 @@ test('a whole session of Codex asks the product, forgets its mode, stops after o
     assert.deepEqual(JSON.parse(offered), ['apply_patch', 'clock__curr_time', 'exec_command', 'list_mcp_resource_templates', 'list_mcp_resources',
       'message_user__request_user_input', 'read_mcp_resource', 'view_image', 'write_stdin']);
     assert.match(ran, /CARGO_HOME=/);
+    for (const { headers } of requests) assert.equal(headers.authorization, undefined); // The router adds the sign-in.
     withoutSecrets(ran);
     assert.match(JSON.stringify(requests[0].body.input), /CLAUDE\.md or AGENTS\.md/);
     const { sessionId } = session.result;
@@ -517,7 +518,17 @@ test('a whole session of Codex asks the product, forgets its mode, stops after o
   }
 });
 
-for (const [status, expected, attempts, externalTools] of [[429, -32003, 1], [429, -32003, 1, false], [402, -32004, 1], [403, -32000, 1], [503, -32005, 3], [400, -32602, 1]]) {
+test('a shell of Codex can read the sign-in to its plan', async (t) => {
+  const { session, requests } = await fixture(t, { plan: codex, externalTools: false, signedIn: 'first' });
+  assert.equal(session.error?.code, -32000);
+  assert.deepEqual(requests, []);
+  // With the product's own tools it needs none on this side either.
+  const routed = await fixture(t, { plan: codex, signedIn: null });
+  assert.equal((await routed.prompt()).result?.stopReason, 'end_turn');
+  assert.deepEqual(routed.requests.map(({ headers }) => headers.authorization), [undefined]);
+});
+
+for (const [status, expected, attempts, externalTools] of [[401, -32000, 1, false], [429, -32003, 1], [429, -32003, 1, false], [402, -32004, 1], [403, -32000, 1], [503, -32005, 3], [400, -32602, 1]]) {
   test('maps HTTP ' + status + ' to ACP ' + expected + ' for Codex too' + (externalTools === false ? ', in a whole session' : ''), async (t) => {
     const { prompt, requests } = await fixture(t, { plan: codex, statuses: [status], externalTools });
     const { error } = await prompt();

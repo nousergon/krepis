@@ -115,8 +115,16 @@ const plans = {
     // The file that `codex login` writes. Codex renews it and must keep the new one, so it stays where it is, and this
     // program never reads out what is in it. The product's sandbox keeps the product's tools from it. Of several Codex
     // that renew it at once one gets the new one, and the others find it in the file.
+    // Without the file the router adds the sign-in, and none is on this side.
     signedIn() {
-      const auth = JSON.parse(readFileSync(codexSignIn(), 'utf8'));
+      let auth;
+      try {
+        auth = JSON.parse(readFileSync(codexSignIn(), 'utf8'));
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        plan = { ...plan, routed: true, renews: false };
+        return true;
+      }
       const { tokens } = auth;
       if (tokens?.refresh_token) return true;
       // The agent slot copies a current ChatGPT sign-in without permission to renew it.
@@ -136,14 +144,14 @@ const plans = {
       }[info] ?? (typeof info === 'object' && info ? codes[status] ?? -32005 : undefined);
     },
     environment({ home, address, version }) {
-      symlinkSync(codexSignIn(), join(home, 'auth.json'));
+      if (!plan.routed) symlinkSync(codexSignIn(), join(home, 'auth.json'));
       return {
         CODEX_HOME: home, MODEL_PROVIDER: 'krepis', NO_BROWSER: '1', CODEX_ACP_EXTERNAL_SANDBOX: 'true',
         CODEX_CONFIG: JSON.stringify({
           model: version, model_provider: 'krepis',
           model_providers: {
             krepis: {
-              name: 'krepis', base_url: address + '/backend-api/codex', wire_api: 'responses', requires_openai_auth: true,
+              name: 'krepis', base_url: address + '/backend-api/codex', wire_api: 'responses', requires_openai_auth: !plan.routed,
               http_headers: { 'x-litellm-api-key': pass },
               request_max_retries: 0, // The relay tries again.
             },
@@ -155,6 +163,11 @@ const plans = {
     },
     session(params, { home, tools, mode, given, systemPrompt, maxTurns }) {
       if (opened || (tools && (mode !== 'write' || params._meta.krepis?.externalTools !== true))) throw -32602;
+      // A whole session has a shell, and what a shell can read, the model and the client can see.
+      if (!tools && !plan.routed) {
+        note('sign-in beside a shell', {});
+        throw -32000;
+      }
       opened = true;
       // With only the product's own tools it answers one prompt. Codex can't be without apply_patch: in this mode it asks for
       // each change, and only the product's tools get a yes.
