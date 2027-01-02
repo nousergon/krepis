@@ -37,6 +37,7 @@ pip install krepis
 | `ssm_log_capture` | SSM run-command log capture |
 | `usage_pacing` | Linear-pace short-circuit against a rolling reset-window quota |
 | `host_jobs` | Renders the systemd units and timers of `llm_usage`, `router_calls`, `router_probes` and `edge_secrets` for `nousergon_lib.host_deploy` |
+| `gateway_trial` | Runs the model gateway's real program with its real settings and stand-ins for everything outside: each model answers, and each wrong call is refused |
 | `llm_usage` | Daily LLM usage table, by app and model, from `router_calls` and `llm_trace.v1` rows, and its views in schema `console`, one of them served calls by UTC day and provider (`agent-slot-host` extra) |
 | `router_calls` | Hourly copy of the router's calls, from LiteLLM's spend log, agentgateway's lines in the journal or both, into one table of our own columns; it can then clear old ones in LiteLLM's; once a day `router_calls.traces` compares them with the stored trace files (`agent-slot-host` extra) |
 
