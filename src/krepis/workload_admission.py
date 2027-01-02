@@ -1,23 +1,17 @@
-"""Opt-in admission for subscription-backed, content-only router execution.
-
-This is a pure in-process contract, not an authenticator or dispatcher. Existing
-router consumers are unchanged. The server must supply a trusted profile bound
-to its authenticated identity and candidate metadata from the shared registry.
-It must derive request size, classification and trigger from trusted intake,
-not accept caller claims that downgrade them. Call before *every* attempt,
-including fallbacks. Admission does not reserve quota, sandbox tools, authorize
-account access, or prove qualification: those remain dispatch prerequisites.
-"""
+"""The request, the candidate and the result of one content-only run on a subscription plan."""
 from dataclasses import dataclass
 from typing import FrozenSet
 
 
-class AdmissionRefused(ValueError):
-    """A candidate or request does not satisfy the authenticated workload policy."""
+def _string(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("invalid " + field)
+    return value
 
 
 def _text(value: object, field: str) -> None:
-    if not isinstance(value, str) or not value.strip() or len(value) > 512:
+    text = _string(value, field)
+    if not text.strip() or len(text) > 512:
         raise ValueError("invalid " + field)
 
 
@@ -34,30 +28,6 @@ def _number(value: int, field: str, minimum: int = 1) -> None:
 
 
 @dataclass(frozen=True)
-class ContentProfile:
-    """Server-owned policy; revision must change whenever its contents change."""
-
-    consumer_id: str
-    revision: str
-    group: str
-    adapter_ids: FrozenSet[str]
-    processors: FrozenSet[str]
-    data_classes: FrozenSet[str]
-    triggers: FrozenSet[str]
-    max_input_bytes: int
-    max_output_bytes: int
-    timeout_seconds: int
-
-    def __post_init__(self) -> None:
-        for field in ("consumer_id", "revision", "group"):
-            _text(getattr(self, field), field)
-        for field in ("adapter_ids", "processors", "data_classes", "triggers"):
-            _members(getattr(self, field), field)
-        for field in ("max_input_bytes", "max_output_bytes", "timeout_seconds"):
-            _number(getattr(self, field), field)
-
-
-@dataclass(frozen=True)
 class ContentRequest:
     """Normalized trusted intake; byte limits cover the complete rendered input."""
 
@@ -69,7 +39,7 @@ class ContentRequest:
     input_bytes: int
     output_bytes: int
     timeout_seconds: int
-    execution_id: str = ""  # Minted durably by dispatch, never by caller intake.
+    execution_id: str = ""
 
     def __post_init__(self) -> None:
         if self.execution_id != "":
@@ -98,47 +68,22 @@ class ContentCandidate:
     execution_class: str
     billing: str
     qualification_ref: str
-    registry_id: str = ""
-    registry_revision: str = ""
 
     def __post_init__(self) -> None:
-        if self.registry_id or self.registry_revision:
-            _text(self.registry_id, "registry_id")
-            _text(self.registry_revision, "registry_revision")
-            if len(self.registry_revision) != 64 or any(c not in "0123456789abcdef" for c in self.registry_revision):
-                raise ValueError("invalid registry revision digest")
         for field in ("adapter_id", "group", "execution_class", "billing", "qualification_ref"):
             _text(getattr(self, field), field)
         _members(self.processors, "processors")
 
 
-def admit_content(
-    profile: ContentProfile,
-    request: ContentRequest,
-    candidate: ContentCandidate,
-    *,
-    authenticated_consumer: str,
-) -> None:
-    """Refuse unsafe selection; does not select a model or perform any effects.
+@dataclass(frozen=True)
+class ContentResult:
+    """An answer with the model and receipt that the transport reported, never the requested model."""
 
-    A successful check is not a reusable permit. Dispatch must recheck current
-    policy and deployment metadata after queueing and before each execution.
-    """
-    if authenticated_consumer != profile.consumer_id:
-        raise AdmissionRefused("consumer/profile mismatch")
-    if request.profile_revision != profile.revision:
-        raise AdmissionRefused("stale profile revision")
-    if request.group != profile.group or candidate.group != profile.group:
-        raise AdmissionRefused("group mismatch")
-    if request.data_class not in profile.data_classes or request.trigger not in profile.triggers:
-        raise AdmissionRefused("data class or trigger not permitted")
-    if (request.input_bytes > profile.max_input_bytes
-            or request.output_bytes > profile.max_output_bytes
-            or request.timeout_seconds > profile.timeout_seconds):
-        raise AdmissionRefused("request exceeds profile bounds")
-    if candidate.adapter_id not in profile.adapter_ids:
-        raise AdmissionRefused("adapter not permitted")
-    if not candidate.processors <= profile.processors:
-        raise AdmissionRefused("processor chain not permitted")
-    if candidate.execution_class != "content" or candidate.billing != "subscription":
-        raise AdmissionRefused("content-only subscription execution required")
+    text: str
+    served_model: str
+    trace_id: str
+
+    def __post_init__(self) -> None:
+        _string(self.text, "text")  # An empty answer is an answer.
+        for field in ("served_model", "trace_id"):
+            _text(getattr(self, field), field)
