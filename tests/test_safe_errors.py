@@ -50,7 +50,7 @@ def test_a_config_that_is_no_mapping_is_named_as_such() -> None:
 
 
 class DriverError(Exception):
-    pgcode = "28P01"
+    sqlstate = "28P01"
 
 
 class HTTPError(Exception):

@@ -91,7 +91,7 @@ router-tools = ["boto3>=1.41", "psutil>=6", "nousergon-lib>=0.124.150"]
 # Runtime dependencies for the systemd agent-slot host, `krepis.llm_usage` and `krepis.router_calls`. The deployment
 # file's `deploy` section is nousergon_lib.host_deploy's, and [github_app] provides the deploy's
 # git credential helper.
-agent-slot-host = ["nousergon-lib[github_app]>=0.124.566", "psycopg2-binary>=2.9.10"]
+agent-slot-host = ["nousergon-lib[github_app]>=0.124.566", "psycopg[binary]>=3.3"]
 dev = [
     "krepis[anthropic]",
     "pytest>=7.0",
@@ -107,7 +107,7 @@ dev = [
     "ruff==0.17.1",
     "basedpyright==1.40.2",
     # tests/test_llm_usage.py runs the packaged SQL on a real PostgreSQL server.
-    "psycopg2-binary>=2.9.10",
+    "psycopg[binary]>=3.3",
     # litellm 1.109.0 and later are excluded: the router moved its fallback
     # walk into `router_python_core`, so the
     # `litellm.router.run_async_fallback` seam

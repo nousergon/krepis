@@ -21,13 +21,13 @@ def connect():
         if os.environ.get("CI"):
             pytest.fail("KREPIS_TEST_DSN is unset in CI")
         pytest.skip("set KREPIS_TEST_DSN to a scratch PostgreSQL database")
-    psycopg2 = pytest.importorskip("psycopg2")
-    with closing(psycopg2.connect(dsn)) as held:
+    psycopg = pytest.importorskip("psycopg")
+    with closing(psycopg.connect(dsn)) as held:
         held.autocommit = True
         # One database for every pytest worker: a test waits here until the one before it has closed.
         held.cursor().execute("SELECT pg_advisory_lock(1)")
         held.cursor().execute("DROP SCHEMA IF EXISTS praxis CASCADE; CREATE SCHEMA praxis")
-        yield lambda: psycopg2.connect(dsn, options="-c lock_timeout=1s")
+        yield lambda: psycopg.connect(dsn, options="-c lock_timeout=1s")
         held.cursor().execute("DROP SCHEMA praxis CASCADE")
 
 
@@ -79,6 +79,26 @@ def test_a_run_keeps_one_row_with_its_end_after_the_folder_dropped_it(tmp_path: 
     later = lead_run.ledger(tmp_path, "gen", outcome.stat().st_mtime + lead_run.LEDGER_KEEP_S + 1)
     assert later == [] and lead_rows.store(later, connect=connect) is None
     assert stored(connect) == [ended]
+
+
+def test_a_lead_s_words_are_in_the_text_of_the_statement(connect) -> None:
+    """What the server keeps and shows of a statement is its text."""
+    class Watched:
+        def __init__(self) -> None:
+            self.real = connect()
+            self.cursor, self.close = self.real.cursor, self.real.close
+
+        def commit(self) -> None:
+            with closing(connect()) as conn:
+                kept.extend(conn.cursor().execute("SELECT query FROM pg_stat_activity WHERE pid = %s", (self.real.info.backend_pid,)))
+            self.real.commit()
+
+    kept, row = [], dict.fromkeys(("who", "fire", "track", "step", "reason", "model", "item", "pull", "trace_id"), "x")
+    run = {**row, "taken": None, "ended": None, "planned": [], "refused": [], "needs_person": [], "said": "only for the person"}
+    assert lead_rows.store([run], connect=Watched) is None
+    assert [stored_run["said"] for stored_run in stored(connect)] == ["only for the person"]
+    [(statement,)] = kept
+    assert "INSERT INTO praxis.lead_runs" in statement and "only for the person" not in statement
 
 
 def test_a_refused_write_is_named_without_the_database_s_words(connect) -> None:

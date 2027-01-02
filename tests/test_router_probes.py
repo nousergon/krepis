@@ -529,7 +529,7 @@ SENTINEL_TEXTS = (SENTINEL, SENTINEL[:8], SENTINEL[-4:], hashlib.sha256(SENTINEL
 class Leaky(Exception):
     """A driver or HTTP error that quotes a secret, as real ones do."""
 
-    pgcode = "08006"
+    sqlstate = "08006"
 
     def __init__(self):
         super().__init__(f"dsn=postgres://u:{SENTINEL}@h body={SENTINEL}")
