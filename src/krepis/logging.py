@@ -98,16 +98,22 @@ class JSONFormatter(logging.Formatter):
 # Patterns that :func:`redact_secrets` and the log filter replace. They prefer a
 # visible false positive to a leaked key.
 _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Credentials in a URL query string. The minimum of 16 characters keeps
-    # short ids readable.
+    # An API key or a token by its name, in a URL or anywhere else, quoted or not. It ends where a URL, a
+    # quoted string or a markup link does. The minimum of 16 characters keeps short ids readable.
+    (
+        re.compile(
+            r"((?:api_?key|\b(?:access_|auth_)?token)=\\?[\"']?)([^&\s\"'<>()\[\]\\]{16,})", re.IGNORECASE
+        ),
+        r"\1<REDACTED>",
+    ),
+    # A `key` only in a URL query string: elsewhere that word names many things.
     (
         re.compile(
             # The separator can arrive HTML-escaped (`&amp;apiKey=`). The value
             # class takes percent escapes and base64 characters, so that a
             # URL-encoded token is matched as a whole.
-            r"((?:[?&]|&amp;)(?:apikey|api_key|key|token|access_token|auth_token)=)"
+            r"((?:[?&]|&amp;)key=)"
             r"([A-Za-z0-9_\-\.~%+/=]{16,})",
-            # Providers spell the parameter differently, for example `apiKey`.
             re.IGNORECASE,
         ),
         r"\1<REDACTED>",
