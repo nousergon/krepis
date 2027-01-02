@@ -13,7 +13,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import yaml
 from botocore.exceptions import ClientError
 
 from krepis.agent_slot import failure_page, live, slot, traces
@@ -169,23 +168,44 @@ def test_a_folder_that_cannot_be_read_looks_healthy(agent):
     assert agent.run()[1].get("reason") == "traces_unread"
 
 
-def test_two_runs_at_once_lose_or_report_each_others_files(agent):
+def test_an_older_run_replaces_the_failure_that_a_newer_one_reported(agent, settings, deployment, monkeypatch, capsys):
+    from krepis.agent_slot import publish_agens_health
+
+    monkeypatch.setattr(traces.Settings, "load", lambda _: (settings, {AGENT: deployment}))
+    monkeypatch.setattr(publish_agens_health, "load_builder", lambda: lambda **fields: {
+        key: str(value) for key, value in fields.items()})
     agent.write(1, 1)
-    agent.write(2, 1)
-    put, second, lines = agent.store.put_object, [], []
+    records, newer = [], []
+    put = agent.store.put_object
 
     def slow(**fields):
-        if not second:
-            second.append(threading.Thread(target=lambda: lines.append(agent.run()[1])))
-            second[0].start()
-            second[0].join(0.3)
-            assert second[0].is_alive()
+        if fields["Bucket"] == settings.bucket:
+            records.append(json.loads(fields["Body"])["status"])
+        elif not newer:
+            agent.write(2, 1, b"no gzip")
+            newer.append(threading.Thread(target=traces.main, args=(["--config", "x", "--agent", AGENT],),
+                                          kwargs={"s3": agent.store}))
+            newer[0].start()
+            newer[0].join(0.3)
+            assert newer[0].is_alive()
         put(**fields)
 
     agent.store.put_object = slow
-    first = agent.run()[1]
-    second[0].join(10)
-    assert [(line["outcome"], line["stored"], line["left"]) for line in [first, *lines]] == [("ok", 2, 0), ("ok", 0, 0)]
+    assert traces.main(["--config", "x", "--agent", AGENT], s3=agent.store) == 0
+    newer[0].join(10)
+    assert records == ["ok", "attention"]
+    assert failure_page.identity(settings, {}, AGENT, "traces")[:2] == (traces.check_id(AGENT), 60)
+
+
+def test_a_store_that_hangs_holds_up_the_verdict_of_a_bench(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "state" / traces.place(PLACE)
+    folder.mkdir(parents=True)
+    (folder / "trace-1.jsonl.gz").write_bytes(trace(1))
+    released = threading.Event()
+    monkeypatch.setattr(traces, "BENCH_S", 0.1)
+    traces.after_bench(AGENT, tmp_path, SimpleNamespace(put_object=lambda **_: released.wait(10)), PLACE)
+    assert json.loads(capsys.readouterr().out)["reason"] == "deadline"
+    released.set()
 
 
 def test_the_bench_and_the_live_agent_share_a_folder_or_a_config_names_its_own(tmp_path):
@@ -251,7 +271,7 @@ def test_a_bench_loses_its_traces_or_is_judged_by_them(committed, tmp_path, caps
     assert (line["stored"], line["lost"]) == ((0, 1) if refused else (1, 0))
 
 
-def test_a_live_release_does_not_know_where_its_traces_go(committed, deployment, tmp_path, monkeypatch):
+def test_a_live_release_writes_traces_that_no_timer_takes(committed, deployment, tmp_path, monkeypatch):
     repo, sha, release, settings = committed
     Path(deployment.generator).touch()
     Path(deployment.root).mkdir()
@@ -266,7 +286,10 @@ def test_a_live_release_does_not_know_where_its_traces_go(committed, deployment,
     inputs = sample.context.stage(repo, sha, AGENT, tmp_path / "reference", settings.layout, role=sample.ROLE,
                                   digest=sample.DIGEST, defaults=sample.context.shared_defaults(
                                       settings.layout, "images", source=(repo, release.id)))["agent_inputs_sha256"]
-    limited = deployment.model_copy(update={"limits": UnitLimits(memory_max=1 << 30, tasks_max=64)})
+    timers = tmp_path / "timers"
+    timers.mkdir()
+    limited = deployment.model_copy(update={"limits": UnitLimits(memory_max=1 << 30, tasks_max=64),
+                                            "job_timer_dir": str(timers)})
     runtime = live.BoxRuntime(Path(deployment.root), repo, agent=AGENT, settings=settings, deployment=limited, run=run)
     runtime.prepare({"ops_sha": sha, "image": sample.PIN.reference, "image_digest": sample.DIGEST,
                      "inputs_sha256": inputs}, release)
@@ -274,44 +297,19 @@ def test_a_live_release_does_not_know_where_its_traces_go(committed, deployment,
     assert json.loads((staged / "config.json").read_text())["traces_path"] == f"/var/lib/agent/{traces.place(PLACE)}"
     assert json.loads((Path(deployment.root) / f"{traces.place(PLACE)}.json").read_text()) == PLACE.model_dump()
     assert (Path(deployment.state).parent / traces.place(PLACE)).is_dir() and owners == [(40, 41)] * 2
+    # The timer comes and goes with the release that runs, not with the deployed manifest.
+    timer = timers / f"agent-traces-{AGENT}.timer"
+    runtime.activate(f"rel:{inputs}")
+    assert "OnCalendar=hourly" in timer.read_text()
+    runtime._stage_timers(staged, {})
+    assert (staged / "jobs" / timer.name).exists()
+    shutil.rmtree(traces.notes(deployment))
+    runtime._stage_timers(staged, {})
+    runtime.activate(f"rel:{inputs}")
+    assert not timer.exists()
 
 
 def test_a_host_that_cannot_move_the_traces_still_gets_the_release(agent, monkeypatch):
     with monkeypatch.context() as patch, pytest.raises(traces.swap.Refused, match="one file system"):
         patch.setattr(traces.os, "fstat", lambda _: SimpleNamespace(st_dev=-1))
         agent.prepare(OTHER)
-
-
-def test_traces_pile_up_in_a_layout_whose_deployment_starts_no_unit(committed):
-    repo, sha, _, settings = committed
-    with pytest.raises(ValueError, match="live.traces needs the agents' folder"):
-        slot.slot_manifest(repo, sha, AGENT, settings.layout, None)
-
-
-@pytest.mark.parametrize("enabled", [True, False])
-def test_an_agent_gets_the_unit_without_the_setting_or_no_unit_with_it(committed, settings, deployment, tmp_path,
-                                                                     enabled):
-    from krepis.agent_slot.__main__ import main
-    from krepis.agent_slot.deployment import Deployment
-
-    repo, *_ = committed
-    release = tmp_path / "release.new"
-    config = release / "config/config.yaml"
-    (config.parent / AGENT).mkdir(parents=True)
-    manifest = yaml.safe_load((repo / "images" / AGENT / "agent.yaml").read_text())
-    (config.parent / AGENT / "agent.yaml").write_text(yaml.safe_dump(manifest if enabled else {**manifest, "live": {}}))
-    document = sample.config_document(settings, deployment)
-    document["deploy"]["source"]["config"] = "images/config.yaml"
-    document["slot"]["state_root"] = "/var/lib/example-slot"
-    document["live"][AGENT].update(root=f"/var/lib/example-agent/{AGENT}", state=f"/var/lib/example/{AGENT}/state.db")
-    config.write_text(yaml.safe_dump(document))
-    units = release / "systemd"
-    assert main(["deploy", "--config", str(config), "--render", str(units)]) == 0
-    base = f"agent-traces-{AGENT}"
-    assert (f"{base}.timer" in Deployment.load(config).deploy.enable) is enabled
-    assert len(list(units.glob(f"{base}.*"))) == (2 if enabled else 0)
-    if enabled:
-        assert "OnCalendar=hourly" in (units / f"{base}.timer").read_text()
-        service = (units / f"{base}.service").read_text()
-        assert "-m krepis.agent_slot.traces" in service and "failure_page traces" in service
-        assert failure_page.identity(settings, {}, AGENT, "traces")[:2] == (base, 60)

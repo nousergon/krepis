@@ -6,18 +6,18 @@ can't change it. It is deleted only after the store has confirmed it; what could
 
 The agent names the destination in agent.yaml `live.traces`. Each destination has its own folder, named by `place`, and
 the host keeps the destination under its own root. So a file always goes where the version that wrote it said, also when
-another version is live by then. An agent that drops the setting loses its hourly unit with it: what it wrote in the last
-hour stays on the host until the setting is back."""
+another version is live by then. The hourly timer belongs to the live release, like those of its jobs, so it changes with
+what really runs. A later version without the setting keeps it, for what the one before left."""
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import gzip
 import hashlib
 import io
 import json
 import os
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, cast
@@ -45,14 +45,31 @@ MAX_TRACE_EXPANDED = 64 << 20
 CADENCE_MINUTES = 60
 #: One run of the hourly unit. A busy hour leaves hundreds of files, each stored in well under a second.
 LIMIT_S = 15 * 60
+#: All of a bench's traces. Storing them takes seconds; the verdict doesn't wait longer for a store that hangs.
+BENCH_S = 60
 
 
 def check_id(agent: str) -> str:
     return f"agent-traces-{agent}"
 
 
-def timer(agent: str) -> str:
+def timer_name(agent: str) -> str:
     return f"{check_id(agent)}.timer"
+
+
+def timer(agent: str) -> str:
+    """Starts the rendered `agent-traces-<agent>.service` every hour."""
+    return f"""[Unit]
+Description={label(agent)}, every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+"""
 
 
 def label(agent: str) -> str:
@@ -73,6 +90,11 @@ def destination(manifest: dict[str, object]) -> S3Prefix | None:
 def place(traces: S3Prefix) -> str:
     """Where the traces for this destination are, from the state directory."""
     return f"{FOLDER}/{hashlib.sha256(f'{traces.bucket}/{traces.key_prefix}'.encode()).hexdigest()[:16]}"
+
+
+def notes(deployment: LiveSettings) -> Path:
+    """The host's folder with one note for each destination that a version of this agent has had."""
+    return Path(deployment.root) / FOLDER
 
 
 def prepare(deployment: LiveSettings, traces: S3Prefix, *, uid: int, gid: int) -> None:
@@ -174,12 +196,11 @@ def _claim(state: Path, claimed: int, traces: S3Prefix) -> None:
 def store(state: Path, own: Path, s3: ObjectStore, traces: S3Prefix) -> tuple[int, list[str]]:
     """Store every finished trace for this destination and delete it, with what an earlier run left in `own`, the host's
     folder on the same file system. Returns how many, and the fixed reason of each that stays. Raises OSError when a
-    folder can't be read. One run at a time has `own`, so the files in it are nobody else's until it ends."""
+    folder can't be read. The caller has `own` to itself."""
     own.mkdir(mode=0o700, exist_ok=True)
     claimed = os.open(own, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     stored, left = 0, list[str]()
     try:
-        fcntl.flock(claimed, fcntl.LOCK_EX)
         _claim(state, claimed, traces)
         for name in sorted(os.listdir(claimed)):
             changed = os.stat(name, dir_fd=claimed, follow_symlinks=False).st_mtime
@@ -195,11 +216,21 @@ def store(state: Path, own: Path, s3: ObjectStore, traces: S3Prefix) -> tuple[in
 
 
 def after_bench(agent: str, run_dir: Path, s3: ObjectStore, traces: S3Prefix) -> None:
-    """Store a bench's traces before its folder goes. Whatever fails is one log line and never the bench's verdict."""
-    try:
-        stored, left = store(run_dir / "state", run_dir / "claimed", s3, traces)
-    except Exception as error:  # noqa: BLE001 - a trace is no part of the verdict
-        stored, left = 0, [type(error).__name__]
+    """Store a bench's traces before its folder goes. Whatever fails is one log line and never the bench's verdict, and
+    after `BENCH_S` the bench goes on without them. Nothing else ends a thread that waits for the store, so it is a
+    daemon; the folder's end leaves it nothing to do."""
+    done: list[tuple[int, list[str]]] = []
+
+    def work() -> None:
+        try:
+            done.append(store(run_dir / "state", run_dir / "claimed", s3, traces))
+        except Exception as error:  # noqa: BLE001 - a trace is no part of the verdict
+            done.append((0, [type(error).__name__]))
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(BENCH_S)
+    stored, left = done[0] if done else (0, ["deadline"])
     print(json.dumps({"event": "agent_slot_traces", "agent": agent, "outcome": "attention" if left else "ok",
                       "stored": stored, "lost": len(left), **({"reason": left[0]} if left else {})}, sort_keys=True))
 
@@ -212,11 +243,10 @@ def run(*, settings: Settings, deployment: LiveSettings, agent: str, s3: ObjectS
                                 "run_id": f"{check_id(agent)}:{now.strftime('%Y-%m-%dT%H:%M')}"}
     try:
         stored, left, names = 0, list[str](), list[str]()
-        # None before the first version with this setting, and one for each destination that a version has had.
-        notes = Path(deployment.root) / FOLDER
+        folder = notes(deployment)
         with contextlib.suppress(FileNotFoundError):
-            names = os.listdir(notes)
-        for note in (notes / name for name in sorted(names) if name.endswith(".json")):
+            names = os.listdir(folder)
+        for note in (folder / name for name in sorted(names) if name.endswith(".json")):
             traces = S3Prefix.model_validate(json_document(note.read_text()))
             more, stay = store(Path(deployment.state).parent, note.with_suffix(""), s3, traces)
             stored, left = stored + more, left + stay
@@ -249,10 +279,12 @@ def main(argv: list[str] | None = None, *, s3: ObjectStore | None = None) -> int
     if args.agent not in agents:
         parser.refuse("a live agent is required")
     client, build = s3 or slot.s3_client(settings.region), load_builder()
-    status, line = run(settings=settings, deployment=agents[args.agent], agent=args.agent, s3=client, build=build,
-                       now=datetime.now(timezone.utc))
-    failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
-                                     unit="traces", s3=client, build=build)
+    # One run at a time, with its check record, so an older run never replaces what a newer one found.
+    with swap.run_lock(Path(agents[args.agent].root), check_id(args.agent)):
+        status, line = run(settings=settings, deployment=agents[args.agent], agent=args.agent, s3=client, build=build,
+                           now=datetime.now(timezone.utc))
+        failure_page.publish_run_failure(status, line, settings=settings, agents=agents, agent=args.agent,
+                                         unit="traces", s3=client, build=build)
     print(json.dumps(line, sort_keys=True))
     return status
 

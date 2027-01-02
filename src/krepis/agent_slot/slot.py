@@ -142,14 +142,10 @@ def slot_manifest(repo: Path, commit: str, agent: str, layout: ctx.Layout,
     secrets = manifest_secrets(row.get("secrets", {}), f"{where}: slot.secrets", env)
     live = ctx.mapping(doc.get("live") or {}, f"{where}: live")
     live_secrets = manifest_secrets(live.get("secrets", {}), f"{where}: live.secrets", {**env, **secrets})
-    traced = traces.destination(doc)
-    if traced is not None and defaults is None:
-        # Such a deployment doesn't read the manifest, so nothing would start the hourly unit.
-        raise ValueError(f"{where}: live.traces needs the agents' folder inside the host product")
     return Slot(env=cast(dict[str, str], env), secrets=secrets, live_secrets=live_secrets,
                 proc_unmask=manifest_proc_unmask(row.get("proc_unmask", []), where),
                 prompts=manifest_prompts(row["prompts"]) if "prompts" in row else None,
-                jobs=ctx.live_jobs(doc), traces=traced)
+                jobs=ctx.live_jobs(doc), traces=traces.destination(doc))
 
 
 # ---------------------------------------------------------------------------

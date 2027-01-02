@@ -24,8 +24,6 @@ from .context import (COMMIT, Defaults, Layout, config_document, live_questions,
 from .lead import check_timer as lead_timer
 from .questions import timer as questions_timer
 from .slot import report_settings
-from .traces import destination as traces_destination
-from .traces import timer as traces_timer
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
 from .settings import (ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, check_backup_buckets,
@@ -34,7 +32,7 @@ from .settings import (ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPa
 UNIT_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 #: A unit the render derives for one live agent: `enable` names only host-wide units.
 PER_AGENT_UNIT = re.compile(
-    r"^(?:agent-(?:slot|swap)@[^@.]+|agent-job-.+@[^@.]+|agent-(?:wiki|questions|traces)-.+|agent-lead-.+-check|"
+    r"^(?:agent-(?:slot|swap)@[^@.]+|agent-job-.+@[^@.]+|agent-(?:wiki|questions)-.+|agent-lead-.+-check|"
     r".+-(?:health|state-backup|inputs))\.(?:timer|service|path|socket)$")
 
 
@@ -113,8 +111,6 @@ class Deployment(StrictModel):
                         derived.append(f"{wiki_unit(name)}.path")
                 if live_questions(manifest):
                     derived.append(questions_timer(name))
-                if traces_destination(manifest) is not None:
-                    derived.append(traces_timer(name))
         named = [unit for unit in deploy.enable if PER_AGENT_UNIT.fullmatch(unit)]
         if named and sorted(named) != sorted(derived):
             raise ValueError(f"{', '.join(named)} in deploy.enable is refused: per-agent timers are derived from live; "
