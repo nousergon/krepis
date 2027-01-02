@@ -86,10 +86,11 @@ SELECT (started_at AT TIME ZONE 'UTC')::date AS day, nullif(provider, '') AS pro
        (sum(input_tokens) FILTER (WHERE reported))::bigint AS input_tokens,
        (sum(cached_tokens) FILTER (WHERE reported))::bigint AS cached_tokens,
        (sum(output_tokens) FILTER (WHERE reported))::bigint AS output_tokens,
-       sum(spend_usd) AS spend_usd,  -- as the router recorded it: zero also where it had no price
+       CASE WHEN count(known_spend) = count(*) THEN sum(known_spend) END AS spend_usd,  -- NULL: a call's cost is unknown
        min(started_at) AS first_call, max(started_at) AS last_call
 FROM {router_calls_table}
-CROSS JOIN LATERAL (SELECT input_tokens + output_tokens > 0 AS reported) r
+CROSS JOIN LATERAL (SELECT {reported} AS reported) r
+CROSS JOIN LATERAL (SELECT {known_spend} AS known_spend) s
 CROSS JOIN LATERAL (SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AS today) t
 WHERE status = 'success' AND started_at >= (today - interval '34 days') AT TIME ZONE 'UTC'
   AND started_at < (today + interval '1 day') AT TIME ZONE 'UTC'

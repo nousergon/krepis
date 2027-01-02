@@ -613,8 +613,24 @@ def test_served_calls_are_summed_by_utc_day_and_provider(connection, served):
     assert cursor.fetchall() == [
         (before.date(), "openai", "model-a", "app-a", 1, 0, 100, 60, 10, 0.5, before, before),
         (today, "azure", "model-a", "app-a", 1, 0, 100, None, 10, 0.5, midnight, midnight),
-        (today, "openai", "model-a", "app-a", 3, 1, 200, 40, 20, 0.75, midnight, midnight + 2 * second),
-        (today, None, "model-a", None, 2, 2, None, None, None, 0, midnight, midnight + second)]
+        (today, "openai", "model-a", "app-a", 3, 1, 200, 40, 20, None, midnight, midnight + 2 * second),
+        (today, None, "model-a", None, 2, 2, None, None, None, None, midnight, midnight + second)]
+
+
+@pytest.mark.parametrize(("zero", "alone", "with_a_priced_call"), [
+    ({}, None, None),
+    ({"cache_hit": "True", "tokens": 0, "out": 0}, None, None),
+    ({"cache_hit": "True"}, 0, 0.5),
+    ({"provider": "chatgpt"}, 0, 0.5),
+    ({"provider": "claude-plan"}, 0, 0.5),
+])
+def test_a_missing_price_is_not_shown_as_free_or_as_a_whole_sum(connection, served, zero, alone, with_a_priced_call):
+    cursor, midnight = served
+    router(connection, "alone", at=midnight, model="alone", spend=0, **zero)
+    router(connection, "zero", at=midnight, model="both", spend=0, **zero)
+    router(connection, "priced", at=midnight, model="both", provider=zero.get("provider", "openai"))
+    cursor.execute("SELECT model, spend_usd FROM console.router_usage_day")
+    assert dict(cursor.fetchall()) == {"alone": alone, "both": with_a_priced_call}
 
 
 def test_served_calls_cover_35_whole_utc_days(connection, served):
