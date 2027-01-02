@@ -582,10 +582,10 @@ def _trace_ids(line: object) -> list[object]:
     return ids
 
 
-def upload_trace(folder: int, fire: str, s3: ObjectStore, traces: S3Prefix, date: str
+def upload_trace(folder: int, fire: str, s3: ObjectStore, traces: S3Prefix | None, date: str
                  ) -> tuple[str | None, str | None]:
     """Put the exact bytes read from the sandbox once. Return the id of a sound trace, kept or not, and only a safe
-    finding on failure."""
+    finding on failure. Without a destination it only reads the id."""
     found: str | None = None
     try:
         data = agent_folder.read(folder, f"trace-{fire}.jsonl.gz", MAX_TRACE)
@@ -610,6 +610,8 @@ def upload_trace(folder: int, fire: str, s3: ObjectStore, traces: S3Prefix, date
         if trace_id is None:
             return None, "empty_trace"
         found = trace_id
+        if traces is None:
+            return found, None
         key = f"{traces.key_prefix}/date={date}/{trace_id}.jsonl.gz"
         try:
             _ = s3.put_object(Bucket=traces.bucket, Key=key, Body=data, ContentType="application/gzip", IfNoneMatch="*")

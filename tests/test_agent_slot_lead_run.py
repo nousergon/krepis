@@ -849,6 +849,16 @@ def test_a_lead_run_uploads_its_trace_under_the_dated_key_even_when_stopped(trac
                         "Body": TRACE, "ContentType": "application/gzip", "IfNoneMatch": "*"}]
 
 
+@pytest.mark.parametrize("trace, found", [(TRACE, TRACE_ID), (b"no gzip", None), (None, None)])
+def test_a_run_without_a_trace_store_loses_its_trace_s_id_or_reports_an_upload(traced_run, trace, found):
+    path, execute = traced_run
+    if trace is not None:
+        path.write_bytes(trace)
+    status, line = execute(None)
+    assert status == 0 and "trace_upload_error" not in line
+    assert json.loads((path.parent / f"outcome-{FIRE}.json").read_text())["trace_id"] == found
+
+
 @pytest.mark.parametrize("kind", ["symlink", "fifo", "oversize", "missing", "truncated", "partial_span"])
 def test_an_unsafe_or_missing_trace_is_a_finding_and_never_uploaded(traced_run, kind):
     path, execute = traced_run

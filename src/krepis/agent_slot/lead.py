@@ -172,13 +172,11 @@ def run(*, settings: Settings, agent: str, op: str, deployment: LiveSettings, co
     findings: list[dict[str, str]] = []
     if args[0] == "run":
         def trace(folder: int) -> str | None:
-            trace_id = None
-            if leads.traces is not None:
-                trace_id, error = lead_run.upload_trace(folder, args[2], s3, leads.traces,
-                                                        now.astimezone(timezone.utc).date().isoformat())
-                if error:
-                    event[lead_run.TRACE_UPLOAD_ERROR] = error
-                    findings.append({"key": lead_run.TRACE_UPLOAD_ERROR, "detail": error})
+            trace_id, error = lead_run.upload_trace(folder, args[2], s3, leads.traces,
+                                                    now.astimezone(timezone.utc).date().isoformat())
+            if error and leads.traces is not None:
+                event[lead_run.TRACE_UPLOAD_ERROR] = error
+                findings.append({"key": lead_run.TRACE_UPLOAD_ERROR, "detail": error})
             return trace_id
 
         # Only an API lead runs in the live container itself, whose sandbox holds no write credential.
