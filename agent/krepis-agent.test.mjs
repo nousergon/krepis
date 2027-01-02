@@ -298,7 +298,7 @@ test("an agent that writes starts without the operator's instructions, or reads 
   const texts = (plan, { body }) => JSON.stringify(plan ? body.input.filter(({ role }) => role === 'developer') : body.system);
   for (const [plan, meta, externalTools, then] of [
     [undefined, product, true, 'PRODUCT'], [undefined, undefined, false, 'CLAUDE.md or AGENTS.md'], [undefined, undefined, true, ''],
-    [codex, product, true, 'PRODUCT'], [codex, undefined, true, ''],
+    [codex, product, true, 'PRODUCT'], [codex, undefined, true, ''], [codex, undefined, false, 'CLAUDE.md or AGENTS.md'],
   ]) {
     const { prompt, requests } = await fixture(t, { plan, meta, externalTools, instructions });
     assert.equal((await prompt()).result?.stopReason, 'end_turn');
@@ -422,8 +422,8 @@ test('a model whose answers always stop halfway is down', async (t) => {
   assert.ok(requests.length > 2); // One lost answer is not enough.
 });
 
-test('a prompt that is cancelled in the middle of an answer is cancelled, however often', async (t) => {
-  const { child, prompt, requests, session } = await fixture(t, { statuses: ['open'] });
+for (const plan of [undefined, codex]) test('a prompt that is cancelled in the middle of an answer is cancelled, however often, ' + (plan ? 'by Codex' : 'by Claude Code'), async (t) => {
+  const { child, prompt, requests, session } = await fixture(t, { plan, statuses: ['open', 'open', 'open', 'open', 200], externalTools: !plan });
   const params = { sessionId: session.result.sessionId };
   for (let round = 1; round <= 4; round++) {
     const answer = prompt();
@@ -432,12 +432,16 @@ test('a prompt that is cancelled in the middle of an answer is cancelled, howeve
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params }) + '\n');
     assert.equal((await answer).result?.stopReason, 'cancelled', 'round ' + round);
   }
+  assert.equal((await prompt()).result?.stopReason, 'end_turn');
 });
 
 test('Codex asks its model as often as the product allows', async (t) => {
   const { prompt, requests } = await fixture(t, { plan: codex, tool: 'await tools.mcp__own__make({});', maxTurns: 1 });
   assert.equal((await prompt()).result?.stopReason, 'max_turn_requests');
   assert.equal(requests.length, 1);
+  // Over all prompts of a session.
+  const whole = await fixture(t, { plan: codex, externalTools: false, maxTurns: 2 });
+  for (const reason of ['end_turn', 'end_turn', 'max_turn_requests']) assert.equal((await whole.prompt()).result?.stopReason, reason);
 });
 
 test('runs Codex on a ChatGPT plan with a fixed model, and only the tools of the product', async (t) => {
@@ -477,7 +481,7 @@ test("Codex can't change a file in a session with only the product's tools", asy
 });
 
 test("Codex answers one prompt of a process, to write with the product's own tools", async (t) => {
-  for (const options of [{ externalTools: false }, { mode: 'review' }, { externalTools: false, meta: { claudeCode: { options: { tools: [] } } } }]) {
+  for (const options of [{ mode: 'review' }, { externalTools: false, mode: 'other' }, { externalTools: false, meta: { claudeCode: { options: { tools: [] } } } }]) {
     const { session } = await fixture(t, { plan: codex, ...options });
     assert.equal(session.error?.code, -32602);
   }
@@ -487,9 +491,35 @@ test("Codex answers one prompt of a process, to write with the product's own too
   assert.equal((await prompt()).error?.code, -32602);
 });
 
-for (const [status, expected, attempts] of [[429, -32003, 1], [402, -32004, 1], [403, -32000, 1], [503, -32005, 3], [400, -32602, 1]]) {
-  test('maps HTTP ' + status + ' to ACP ' + expected + ' for Codex too', async (t) => {
-    const { prompt, requests } = await fixture(t, { plan: codex, statuses: [status] });
+test('a whole session of Codex asks the product, forgets its mode, stops after one prompt or offers what spends', async (t) => {
+  const command = 'echo x > made.txt; env';
+  const tool = 'text(JSON.stringify(Object.keys(tools).sort())); text(await tools.exec_command({ cmd: ' + JSON.stringify(command) + ', max_output_tokens: 20000 }));';
+  for (const mode of ['write', 'review']) {
+    const { call, prompt, seen, requests, session, asked, cwd } = await fixture(t, { plan: codex, externalTools: false, mode, tool });
+    assert.deepEqual(session.result?.modes, { currentModeId: mode, availableModes: [{ id: 'write', name: 'Write' }, { id: 'review', name: 'Review' }] });
+    for (let round = 1; round <= 2; round++) assert.equal((await prompt()).result?.stopReason, 'end_turn', 'round ' + round);
+    assert.deepEqual(asked, []);
+    assert.equal(existsSync(join(cwd, 'made.txt')), true);
+    // All that Codex offers its model beside the four tools in the test above.
+    const { output } = requests[1].body.input.find(({ type }) => type === 'custom_tool_call_output');
+    const [offered, ran] = output.slice(-2).map(({ text }) => text);
+    assert.deepEqual(JSON.parse(offered), ['apply_patch', 'clock__curr_time', 'exec_command', 'list_mcp_resource_templates', 'list_mcp_resources',
+      'message_user__request_user_input', 'read_mcp_resource', 'view_image', 'write_stdin']);
+    assert.match(ran, /CARGO_HOME=/);
+    withoutSecrets(ran);
+    assert.match(JSON.stringify(requests[0].body.input), /CLAUDE\.md or AGENTS\.md/);
+    const { sessionId } = session.result;
+    const other = mode === 'write' ? 'review' : 'write';
+    seen.length = 0;
+    assert.ok((await call('session/set_mode', { sessionId, modeId: other })).result);
+    assert.doesNotMatch(seen.join('\n'), new RegExp('"currentModeId":"' + mode));
+    assert.equal((await call('session/new', { cwd, mcpServers: [], _meta: { krepis: { externalTools: false } } })).error?.code, -32602);
+  }
+});
+
+for (const [status, expected, attempts, externalTools] of [[429, -32003, 1], [429, -32003, 1, false], [402, -32004, 1], [403, -32000, 1], [503, -32005, 3], [400, -32602, 1]]) {
+  test('maps HTTP ' + status + ' to ACP ' + expected + ' for Codex too' + (externalTools === false ? ', in a whole session' : ''), async (t) => {
+    const { prompt, requests } = await fixture(t, { plan: codex, statuses: [status], externalTools });
     const { error } = await prompt();
     assert.equal(error?.code, expected, JSON.stringify(error));
     assert.deepEqual(error.data._meta.workedBy, [{ model, family: 'openai' }]);

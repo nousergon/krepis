@@ -109,11 +109,9 @@ const plans = {
     version: /^openai\/chatgpt-plan\/([\w.-]+)$/,
     path: /^\/backend-api\/codex\/(?:responses|models)(?:\?|$)/,
     work: /^\/backend-api\/codex\/responses(?:\?|$)/,
-    // For now a process answers one prompt, with only the product's own tools. Codex can't be without apply_patch: in this
-    // mode it asks for each change, and only the product's tools get a yes.
-    onePrompt: true,
     steers: /^(CODEX_|OPENAI_)/,
-    modes: { write: 'external-sandbox' },
+    // Codex's own sandbox can't start inside the product's. So for a review the product gives a folder that can't be written.
+    modes: { write: 'agent-full-access', review: 'agent-full-access' },
     // The file that `codex login` writes. Codex renews it and must keep the new one, so it stays where it is, and this
     // program never reads out what is in it. The product's sandbox keeps the product's tools from it. Of several Codex
     // that renew it at once one gets the new one, and the others find it in the file.
@@ -155,16 +153,21 @@ const plans = {
         }),
       };
     },
-    session(params, { home, given, systemPrompt, maxTurns }) {
-      if (params._meta?.krepis?.externalTools !== true || opened) throw -32602;
+    session(params, { home, tools, mode, given, systemPrompt, maxTurns }) {
+      if (opened || (tools && (mode !== 'write' || params._meta.krepis?.externalTools !== true))) throw -32602;
       opened = true;
+      // With only the product's own tools it answers one prompt. Codex can't be without apply_patch: in this mode it asks for
+      // each change, and only the product's tools get a yes.
+      if (tools) plan = { ...plan, onePrompt: true, modes: { write: 'external-sandbox' } };
       if (Number.isInteger(maxTurns)) turnsLeft = maxTurns;
       // The adapter trusts a project that no file speaks of, and then its .codex may run commands and allow tools.
-      // Off is all that reads, runs or spends beside the product's tools. What stays can only talk, or ask for a yes.
-      writeFileSync(join(home, 'config.toml'), ['web_search = "disabled"', '[features]', 'shell_tool = false', 'image_generation = false', 'view_image = false', 'goals = false', 'sleep_tool = false', '[agents]', 'enabled = false', '[skills]', 'include_instructions = false',
+      // Off is all that searches the web, makes pictures or starts more agents, and beside the product's tools all that
+      // reads or runs: then what stays can only talk, or ask for a yes.
+      const beside = tools ? ['shell_tool = false', 'view_image = false'] : [];
+      writeFileSync(join(home, 'config.toml'), ['web_search = "disabled"', '[features]', ...beside, 'image_generation = false', 'goals = false', 'sleep_tool = false', '[agents]', 'enabled = false', ...(tools ? ['[skills]', 'include_instructions = false'] : []),
         '[projects.' + JSON.stringify(resolve(params.cwd)) + ']', 'trust_level = "untrusted"', ''].join('\n'));
       params._meta = { codex: { ephemeral: true } };
-      const text = joined(given, systemPrompt);
+      const text = joined(given, systemPrompt, tools ? '' : INSTRUCTIONS);
       if (text) params.systemPrompt = { mode: 'append', content: [{ type: 'text', text }] };
     },
   },
@@ -195,6 +198,7 @@ let opened = false;
 let prompted = false;
 let turnsLeft = Infinity; // Only for Codex, which has no limit of its own: how often it may still ask its model.
 const reportedModes = new Map(); // By session: the mode that the adapter named last.
+let askedMode; // Ours that the caller asked for last. Codex has one mode for both.
 
 /** One line for each failure. A body never goes in: it can quote the sign-in or the request. */
 function note(step, facts) {
@@ -396,16 +400,17 @@ function relay(router, version, terminal) {
 
 function publicModes(payload) {
   const { modes } = plan;
+  const ours = (id) => [askedMode, ...Object.keys(modes)].find((name) => modes[name] === id);
   if (payload.modes) {
     const availableModes = Object.entries(modes)
       .filter(([, id]) => payload.modes.availableModes.some((mode) => mode.id === id))
       .map(([id]) => ({ id, name: id === 'write' ? 'Write' : 'Review' }));
-    const currentModeId = Object.keys(modes).find((name) => modes[name] === payload.modes.currentModeId);
+    const currentModeId = ours(payload.modes.currentModeId);
     if (currentModeId) payload.modes = { currentModeId, availableModes };
     else delete payload.modes;
   }
   if (payload.currentModeId) {
-    payload.currentModeId = Object.keys(modes).find((name) => modes[name] === payload.currentModeId);
+    payload.currentModeId = ours(payload.currentModeId);
     if (!payload.currentModeId) return false;
   }
   if (payload.configOptions) {
@@ -514,6 +519,7 @@ async function connect(router, version) {
             return;
           }
           if (tools) productTools.add(message.result.sessionId);
+          if (message.result.modes) reportedModes.set(message.result.sessionId, message.result.modes.currentModeId);
           publicModes(message.result);
           if (method === 'session/prompt') {
             message.result._meta = workedBy();
@@ -574,6 +580,7 @@ async function connect(router, version) {
         }
         wantedModes.set(id, { wanted: !tools || mode === 'review' || plan.onePrompt ? plan.modes[mode] : undefined, tools });
         params.configOptions = [{ configId: 'mode', value: plan.modes[mode] }];
+        askedMode = mode;
       } else if (method === 'session/set_mode') {
         if (!Object.hasOwn(plan.modes, message.params?.modeId) || productTools.has(message.params.sessionId)) {
           fail(id, -32602);
@@ -581,6 +588,7 @@ async function connect(router, version) {
         }
         const { modeId, sessionId } = message.params;
         message.params.modeId = plan.modes[modeId];
+        askedMode = modeId;
         wantedModes.set(id, { wanted: message.params.modeId, sessionId }); // The answer is empty: the adapter names the mode before it.
       } else if (method && !['initialize', 'session/prompt', 'session/cancel'].includes(method)) {
         if (id !== undefined) fail(id, -32602);
