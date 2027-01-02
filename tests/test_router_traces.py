@@ -210,6 +210,21 @@ def test_a_day_without_calls_or_a_refused_list_reads_as_healthy(database, store,
     assert run()[:2] == (2, "error")
 
 
+def test_an_overlapping_run_overwrites_a_newer_reading_with_its_older_one(database, store, call, run, monkeypatch):
+    call("a")
+    store.put("a", DAY + timedelta(hours=10))
+    other, list_files = [], store.paginate
+
+    def paginate(**where):
+        if not other:  # The first run has begun to read.
+            other.append(None)
+            other[0] = run()[:2]
+        return list_files(**where)
+
+    monkeypatch.setattr(store, "paginate", paginate)
+    assert run("--day", str(DAY.date())) == 0 and other == [(2, "error")], "the second run has to wait, here until its lock times out"
+
+
 def test_an_older_day_computed_again_replaces_the_daily_record(database, store, call, run):
     older = TODAY - timedelta(days=9)
     call("a", older)
@@ -220,7 +235,9 @@ def test_an_older_day_computed_again_replaces_the_daily_record(database, store, 
 
 @pytest.mark.parametrize(("settings", "named"), [
     ({"ignored": ["reviewer"]}, "app_named_twice"), ({"console_schema": "calls"}, "trace_day_taken"),
-    ({"apps": {"reviewer": ["/traces"]}}, "string_pattern_mismatch")])
-def test_a_program_in_two_lists_or_a_view_over_the_table_is_accepted(run, settings, named):
+    ({"apps": {"reviewer": ["/traces"]}}, "string_pattern_mismatch"),
+    ({"untraced": {"chat": "https://user:PRIVATE@example.com/1"}}, "string_pattern_mismatch"),
+    ({"untraced": {"chat": "https://example.com/1?token=PRIVATE"}}, "string_pattern_mismatch")])
+def test_a_program_in_two_lists_a_view_over_the_table_or_a_link_with_a_password_is_accepted(run, settings, named):
     code, status, summary, _ = run(**settings)
-    assert (code, status) == (2, "error") and named in summary
+    assert (code, status) == (2, "error") and named in summary and "PRIVATE" not in summary

@@ -117,10 +117,12 @@ def run(settings: Settings, days: list[date]) -> tuple[str | None, str, list[dic
     s3 = cast(_Store, boto3.client("s3", region_name=settings.region))  # pyright: ignore[reportUnknownMemberType]
     until = copied_until(s3)
     findings, unknown, calls = list[dict[str, object]](), list[str](), 0
-    lacking = dict[str, None]()  # A set that keeps the order.
+    lacking, unrecorded = dict[str, None](), dict[str, str]()
     with connected(connect_store(settings.dsn_parameter, region=settings.region, application_name=APPLICATION)) as ours:
         cursor = ours.cursor()
         cursor.execute(_sql("traces.sql", days=settings.trace_days, console_schema=traces.console_schema))
+        # Until the connection closes, no other run reads or replaces a day: an older reading would overwrite a newer one.
+        cursor.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (settings.trace_days,))
         for day in days:
             if until < datetime.combine(day + timedelta(days=1), time(), UTC):
                 unknown.append(f"{day} is not wholly copied yet")
@@ -132,13 +134,15 @@ def run(settings: Settings, days: list[date]) -> tuple[str | None, str, list[dic
                 continue
             calls += sum(row.calls for row in rows)
             for row in rows:
-                if row.app not in traces.untraced and (row.calls_without_trace or row.traces_missing or row.traces_early):
+                if row.app in traces.untraced:
+                    unrecorded[row.app] = traces.untraced[row.app]
+                elif (row.calls_without_trace or row.traces_missing or row.traces_early):
                     findings.append({"key": row.app, "detail": told(day, row)})
                     lacking[row.app] = None
     summary = f"{calls} call(s) from {min(days)} to {max(days)}: " + (
         f"traces are missing for {', '.join(lacking)}" if lacking else "each has its trace")
-    if traces.untraced:
-        summary += "; no recorder yet: " + ", ".join(f"{app} ({issue})" for app, issue in traces.untraced.items())
+    if unrecorded:
+        summary += "; no recorder yet: " + ", ".join(f"{app} ({issue})" for app, issue in unrecorded.items())
     error = "; ".join(unknown) or None
     return error, f"{error}; {summary}" if error else summary, findings
 

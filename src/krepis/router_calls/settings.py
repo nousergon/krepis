@@ -15,7 +15,8 @@ from krepis.llm_usage.settings import Name, Relation
 #: The longest that systemd lets one copy run.
 COPY_LIMIT_S = 600
 
-Address = Annotated[str, StringConstraints(pattern=r"^https://\S+$")]
+#: Each run logs and publishes it, so it has no place for a password or a token: no user, query or fragment.
+Address = Annotated[str, StringConstraints(pattern=r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9_.-]+)*$")]
 
 
 class Traces(StrictModel):
