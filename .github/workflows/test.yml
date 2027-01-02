@@ -173,7 +173,6 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          pip install --quiet basedpyright==1.40.2 ruff==0.17.1
           ruff check
           basedpyright
           if ! git diff --quiet -- .basedpyright/baseline.json; then

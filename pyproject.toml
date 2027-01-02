@@ -103,6 +103,9 @@ dev = [
     "pytest-impacted>=0.47.3",
     "moto>=5.0",
     "psutil>=6",
+    # The one version of the linter and the type checker, for CI and every other caller.
+    "ruff==0.17.1",
+    "basedpyright==1.40.2",
     # tests/test_llm_usage.py runs the packaged SQL on a real PostgreSQL server.
     "psycopg2-binary>=2.9.10",
     # litellm 1.109.0 and later are excluded: the router moved its fallback
