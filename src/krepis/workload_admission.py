@@ -3,8 +3,15 @@ from dataclasses import dataclass
 from typing import FrozenSet
 
 
+def _string(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("invalid " + field)
+    return value
+
+
 def _text(value: object, field: str) -> None:
-    if not isinstance(value, str) or not value.strip() or len(value) > 512:
+    text = _string(value, field)
+    if not text.strip() or len(text) > 512:
         raise ValueError("invalid " + field)
 
 
@@ -77,6 +84,6 @@ class ContentResult:
     trace_id: str
 
     def __post_init__(self) -> None:
-        # The text may be empty: an empty answer is an answer.
+        _string(self.text, "text")  # An empty answer is an answer.
         for field in ("served_model", "trace_id"):
             _text(getattr(self, field), field)

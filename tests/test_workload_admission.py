@@ -31,7 +31,7 @@ def test_unknown_processor_chain_or_qualification_is_not_eligible():
 
 
 @pytest.mark.parametrize("field,value", [
-    ("served_model", " "), ("served_model", "m" * 513), ("trace_id", ""), ("trace_id", "t" * 513),
+    ("text", None), ("text", b"answer"), ("served_model", " "), ("served_model", "m" * 513), ("trace_id", ""), ("trace_id", "t" * 513),
 ])
 def test_a_result_without_its_model_or_receipt_is_refused_but_an_empty_answer_is_not(field, value):
     result = ContentResult("", "model-a", "receipt-1")
