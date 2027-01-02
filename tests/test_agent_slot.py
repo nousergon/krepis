@@ -859,7 +859,7 @@ def test_metrics_make_schema_and_run_row_one_transaction():
     row = {"run_id": "example", "agent": AGENT, "ran_at": "2026-01-01T00:00:00Z",
            "verdict": "pass", "reason": "qualified", "swap": {"outcome": "kept"}}
     assert metrics.store(row, connect=Connection) is None
-    table, index, insert, *_ = executions
+    table, index, insert = [e for e in executions if metrics.SLOT_RUNS_TABLE in e[0]]
     # The schema is the database's; a login that may not create schemas still writes its rows.
     assert not any(isinstance(e, tuple) and "CREATE SCHEMA" in e[0] for e in executions)
     assert table[0].startswith(f"CREATE TABLE IF NOT EXISTS {metrics.SLOT_RUNS_TABLE} (")
@@ -1820,6 +1820,9 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
 
     op_dir = ["fire-42"]
 
+    def no_database():
+        raise RuntimeError("could not connect to the metrics database")
+
     def build(**kwargs):
         return {"status": kwargs["status"], "findings": kwargs["findings"]}
 
@@ -1827,7 +1830,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
         op_dir[0] = op
         return lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment, command=command,
                         resolve=lambda name: f"value-of-{name}", mount=mount, release=release, s3=Store(),
-                        build=build, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
+                        connect=no_database, build=build, now=datetime(2026, 12, 24, tzinfo=timezone.utc),
                         mounts=str(mounts), identity=lambda _: (os.getuid(), os.getgid()))
 
     # A manual fire before the first check has no item time.
@@ -1895,6 +1898,8 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     published.clear()
     status, line = run(command_for(0, json.dumps(tracks) + "\n")[2], op="check")
     assert (status, line["tracks_idle"], published[-1]["status"]) == (0, ["acme/widgets#8"], "ok")
+    # The database is away: the check still succeeds, and its record says why the runs were not stored.
+    assert {"key": "lead_rows_error", "detail": "lead_rows_database_away"} in published[-1]["findings"]
     assert {"key": "track_idle", "detail": "acme/widgets#8"} in published[-1]["findings"]
     assert (line["tracks_seen"], line["tracks_woken"], line["tracks_skipped"]) == (3, 1, 0)
     # Each check also writes the leads record: the run dispatched above is working, its item not yet chosen.
@@ -1902,6 +1907,7 @@ def test_lead_runs_in_its_own_container_and_the_live_container_never_holds_its_t
     assert len(records) == 2
     rows = cast("list[dict[str, object]]", records[0]["rows"])
     assert [(row["fire"], row["step"], row["item"]) for row in rows] == [("0123456789abcdef", "working", None)]
+    assert all("trace_id" not in row for row in rows)  # The file's readers see what they always did.
     assert not job_rows  # Older Agens has no needs field.
 
     # A lead that stops at night reaches the job on this check, with Agens's own times and reasons.

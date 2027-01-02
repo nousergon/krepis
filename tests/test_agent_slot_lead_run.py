@@ -910,7 +910,7 @@ def test_a_retry_only_accepts_an_existing_trace_if_the_bytes_match(folder, same)
         error = lead_run.upload_trace(fd, FIRE, store, TRACES, "2026-12-30")
     finally:
         os.close(fd)
-    assert existing.closed and error == (None if same else "trace_conflict")
+    assert existing.closed and error == (TRACE_ID, None if same else "trace_conflict")
 
 
 @pytest.mark.parametrize("end", ["done", "failed"])
@@ -927,6 +927,8 @@ def test_a_failed_trace_upload_is_a_finding_without_changing_the_run(traced_run,
     outcome = json.loads((path.parent / f"outcome-{FIRE}.json").read_text())
     assert outcome["outcome"] == ("failed" if status else "planned")
     assert "trace_upload_error" not in outcome
+    # The run keeps its trace's id: the model calls it made can still be found.
+    assert outcome["trace_id"] == TRACE_ID and lead_run.ledger(path.parent, AGENT, time.time())[0]["trace_id"] == TRACE_ID
 
 
 def _run_unit(folder, ask, *, apply="apply", command=None, put_trace=None):
@@ -953,7 +955,8 @@ def _run_unit(folder, ask, *, apply="apply", command=None, put_trace=None):
         deployment.state = str(Path(RUNS_TARGET).parent / "state.db")
     status, line = lead.run(settings=settings, agent=AGENT, op=op, deployment=deployment,
                             command=command or unexpected, resolve=unexpected, mount=unexpected, release=unexpected,
-                            s3=store, build=build, now=datetime(2026, 12, 30, tzinfo=timezone.utc), ask=ask)
+                            s3=store, build=build, connect=unexpected, now=datetime(2026, 12, 30, tzinfo=timezone.utc),
+                            ask=ask)
     failure_page.publish_run_failure(status, line, settings=settings, agents={AGENT: deployment}, agent=AGENT,
                                      unit="lead", op=op, s3=store, build=build)
     assert [record["status"] for record in published] == ["error" if status else "ok"]

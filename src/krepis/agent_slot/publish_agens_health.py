@@ -19,7 +19,7 @@ from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import job, lead_run, live, metrics, network, slot
+from . import job, lead_rows, lead_run, live, metrics, network, slot
 from .settings import HealthPublishSettings as HealthPublishSettings
 from .settings import Settings
 
@@ -42,7 +42,8 @@ def publish_envelope(s3: slot.ObjectStore, settings: Settings, check_id: str, en
 
 
 #: The fields of a failed run's structured line that its error envelope shows: fixed codes and numbers, never text.
-FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out", "invocation_id", lead_run.TRACE_UPLOAD_ERROR)
+FAILURE_FIELDS = ("reason", "step", "exit_code", "error_type", "timed_out", "invocation_id", lead_run.TRACE_UPLOAD_ERROR,
+                  lead_rows.STORE_ERROR)
 #: An Agens code: anything else in its fields is left out, so the envelope never carries free text.
 CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 

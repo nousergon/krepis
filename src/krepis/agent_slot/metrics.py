@@ -47,7 +47,7 @@ class _Cursor(Protocol):
     def execute(self, sql: str, params: Sequence[object] | None = ...) -> object: ...
 
 
-class _Connection(Protocol):
+class Connection(Protocol):
     def cursor(self) -> _Cursor: ...
 
     def commit(self) -> None: ...
@@ -57,9 +57,9 @@ class _Connection(Protocol):
     def close(self) -> None: ...
 
 
-def store(record: dict[str, object], *, connect: Callable[[], _Connection]) -> str | None:
+def store(record: dict[str, object], *, connect: Callable[[], Connection]) -> str | None:
     """Write the run's row; an error string on failure, never raised."""
-    conn: _Connection | None = None
+    conn: Connection | None = None
     try:
         statements = migration_statements(MIGRATIONS)
         conn = connect()
@@ -135,7 +135,7 @@ def metrics_write_window(now: datetime) -> datetime | None:
     return utc.replace(minute=0, second=0, microsecond=0) if utc.minute < 5 else None
 
 
-def connect_store(parameter: str, *, region: str, application_name: str = "agent_slot") -> _Connection:
+def connect_store(parameter: str, *, region: str, application_name: str = "agent_slot") -> Connection:
     """Read the DSN on demand and connect to it."""
     try:
         dsn = ssm_secret(parameter, region=region)
@@ -144,13 +144,13 @@ def connect_store(parameter: str, *, region: str, application_name: str = "agent
     return connect_dsn(dsn, application_name=application_name)
 
 
-def connect_dsn(dsn: str, *, application_name: str) -> _Connection:
+def connect_dsn(dsn: str, *, application_name: str) -> Connection:
     """Keep connection diagnostics free of credentials."""
     driver = import_module("psycopg2")
     if "-pooler." in dsn:
         raise ValueError("metrics DSN must use the direct PostgreSQL endpoint")
     try:
-        return cast(_Connection, driver.connect(
+        return cast(Connection, driver.connect(
             dsn, connect_timeout=20, application_name=application_name,
             options="-c statement_timeout=30s -c lock_timeout=5s",
         ))
@@ -192,7 +192,7 @@ def health_record_row(sample: dict[str, object], updated: datetime, *,
     )
 
 
-def write_health_record(sample: dict[str, object], *, connect: Callable[[], _Connection],
+def write_health_record(sample: dict[str, object], *, connect: Callable[[], Connection],
                         health: HealthPublishSettings) -> str | None:
     row = health_record_row(sample, datetime.now(timezone.utc), health=health)
     if row is None:
