@@ -298,7 +298,7 @@ def test_release_stages_and_enables_questions_only_when_configured(candidate, se
     if not enabled:
         assert not list(units.glob(f"{BASE}.*"))
         return
-    assert "OnCalendar=hourly" in (units / f"{BASE}.timer").read_text()
+    assert "OnCalendar=*:0/15" in (units / f"{BASE}.timer").read_text()
     service = (units / f"{BASE}.service").read_text()
     assert "-m krepis.agent_slot.questions" in service and "failure_page questions" in service
     assert failure_page.identity(settings, {}, AGENT, "questions")[:2] == (BASE, 60)

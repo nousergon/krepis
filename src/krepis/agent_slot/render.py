@@ -314,11 +314,12 @@ ExecStopPost=-{failure_page} questions {config} --agent {name}
 TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
 {memory(limits)}
 """
+        # Four tries an hour: a swap or a lead's run makes one wait, and a result is due within CADENCE_MINUTES.
         timer = f"""[Unit]
 Description={questions.label(name)}
 
 [Timer]
-OnCalendar=hourly
+OnCalendar=*:0/15
 Persistent=true
 
 [Install]
