@@ -255,18 +255,23 @@ def evaluate(*, settings: Settings, deployment: LiveSettings, agent: str, comman
         # Charge before starting Podman so a kill, even during inspect, cannot reset the limit.
         with step("attempts"):
             swap.atomic_json(attempts, {**counts, token: count + 1})
-        with step("container"):
-            try:
+        result = None
+        try:
+            with step("container"):
                 argv = container_command(settings, deployment, current, command)
-                if swap.read_pointer(root) != pointer:  # The container may be the next version's, so no question is asked.
-                    raise ValueError("swapped")
-                result = command(argv, timeout=job.EXEC_TIMEOUT_S)
-                if result.returncode:
-                    raise ValueError("eval failed")
-            except Exception:  # noqa: BLE001 - whatever a swap broke is no failure of the agent
-                if swap.read_pointer(root) == pointer:
-                    raise
-                result = None
+            with step("release"):  # The container may be the next version's, and then no question is asked.
+                unswapped = swap.read_pointer(root) == pointer
+            if unswapped:
+                with step("container"):
+                    result = command(argv, timeout=job.EXEC_TIMEOUT_S)
+                    if result.returncode:
+                        raise ValueError("eval failed")
+        except Exception:  # noqa: BLE001 - whatever a swap broke is no failure of the agent
+            with step("release"):
+                unswapped = swap.read_pointer(root) == pointer
+            if unswapped:
+                raise
+            result = None
         # A swap writes its pointer before it stops the container. It took this version's turn, not one of its attempts.
         with step("release"):
             if swap.read_pointer(root) != pointer:

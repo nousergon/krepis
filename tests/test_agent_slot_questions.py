@@ -329,6 +329,23 @@ def test_the_log_blames_the_wrong_step_or_shows_what_it_read(host, settings, dep
     assert "PRIVATE" not in str(event) and not host.calls
 
 
+@pytest.mark.parametrize("step", ["container", "exec"])
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_pointer_damaged_during_the_eval_is_blamed_on_the_container(host, deployment, step, code):
+    command = host.command
+
+    def damaged(argv, *, timeout):
+        result = command(argv, timeout=timeout)
+        if argv[1] == step:
+            (Path(deployment.root) / "pointer.json").write_text("PRIVATE")
+            result.returncode = code
+        return result
+
+    host.command = damaged
+    status, event = host.run()
+    assert (status, event["failure_stage"]) == (1, "release") and "PRIVATE" not in str(event)
+
+
 def test_a_count_that_is_no_number_reads_as_used_up(host, deployment):
     host.code = 1
     assert host.run()[0] == 1
