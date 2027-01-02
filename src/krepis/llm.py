@@ -113,6 +113,10 @@ class _Transport(Protocol):
     chat: _Chat
 
 
+class _SdkModel(Protocol):
+    def model_dump(self, *, mode: str, exclude_unset: bool, by_alias: bool) -> dict[str, object]: ...
+
+
 class _ParsedModel(Protocol):
     def model_dump(self) -> dict[str, object]: ...
 
@@ -995,6 +999,17 @@ def _accumulate_openai_stream(
         chunks=chunks,
         response_id=response_id,
     )
+
+
+def _wire_block(block: object) -> dict[str, object]:
+    """A content block of an answer as the plain JSON that is sent back.
+
+    The scan reads the request as JSON. In the text of an object a newline is
+    two letters, which can hide a secret that the SDK then sends.
+    """
+    if hasattr(block, "model_dump"):
+        return cast(_SdkModel, block).model_dump(mode="json", exclude_unset=True, by_alias=True)
+    return dict(vars(block))
 
 
 @dataclass
@@ -2784,7 +2799,10 @@ class LLMClient:
                     exc,
                 )
                 messages = messages + [
-                    {"role": "assistant", "content": cast(_AnthropicMessage, msg).content},
+                    {
+                        "role": "assistant",
+                        "content": [_wire_block(one) for one in cast(_AnthropicMessage, msg).content],
+                    },
                     {
                         "role": "user",
                         "content": (

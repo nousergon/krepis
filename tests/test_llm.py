@@ -2678,6 +2678,23 @@ class TestEveryStructuredRequestIsScanned:
         assert len(fake.payloads if spec is ANTHROPIC_SPEC else fake.kwargs) == len(seen) == 2
         assert ["failed validation" in one for one in seen] == [False, True]
 
+    @pytest.mark.parametrize("of_a_stream", [False, True])
+    def test_a_newline_in_an_earlier_answer_hides_a_secret_from_the_scan(self, of_a_stream, monkeypatch):
+        """The SDK's blocks are objects; the scan must see the text that the SDK makes of them."""
+        types = pytest.importorskip("anthropic").types
+        seen = self._scans(monkeypatch)
+        bad = {"name": "line\nZQ-secret", "score": 999}
+        block = types.ToolUseBlock(type="tool_use", id="tu_1", name="Spec", input=bad)
+        if of_a_stream:
+            block = SimpleNamespace(**block.model_dump(exclude_unset=True))
+        fake = FakeAnthropic([
+            _anthropic_msg([block]), _anthropic_msg([_tool_use_block("Spec", self._ANSWERS[1])]),
+        ])
+        self._ask(ANTHROPIC_SPEC, fake)
+        sent = {"type": "tool_use", "id": "tu_1", "name": "Spec", "input": bad}
+        assert json.loads(seen[1])["messages"][1]["content"] == [sent]
+        assert fake.payloads[1]["messages"][1]["content"] == [sent]
+
     def test_the_form_without_response_format_is_scanned(self, monkeypatch):
         seen = self._scans(monkeypatch)
         fake = FakeOpenAI([
