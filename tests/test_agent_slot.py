@@ -1652,6 +1652,62 @@ def test_a_job_with_rows_runs_only_for_new_ones_and_repeats_the_old_ones_once_a_
             watched(refused)
 
 
+def test_rows_day_must_match_the_jobs_day(tmp_path, settings, deployment):
+    """A rows file from another day fails the run before the container starts."""
+    from datetime import datetime, timezone
+
+    from krepis.agent_slot import job
+
+    timers, inputs = tmp_path / "systemd", Path(deployment.state).parent / "inputs"
+    timers.mkdir()
+    inputs.mkdir(parents=True)
+    deployment = deployment.model_copy(update={"job_timer_dir": str(timers)})
+    timer = timers / job.timer_name(AGENT, "sweep")
+    timer.write_text(job.timer(AGENT, "sweep", context.LiveJob("p.md", "07/2:00 America/Los_Angeles", "stuck.json")))
+    asked = []
+    summaries = []
+
+    def command(argv, *, timeout):
+        if "systemd-analyze" in argv:
+            return subprocess.CompletedProcess(argv, 0, ANALYZED, "")
+        if "inspect" in argv:
+            return subprocess.CompletedProcess(argv, 0, '["agent"]', "")
+        asked.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    class Store:
+        def put_object(self, **kwargs):
+            pass
+
+    morning = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+
+    def run(document):
+        (inputs / "stuck.json").write_text(json.dumps(document))
+        asked.clear()
+        summaries.clear()
+        (inputs / "sweep.given.json").unlink(missing_ok=True)
+        return job.run(settings=settings, agent=AGENT, job="sweep", deployment=deployment, command=command,
+                       s3=Store(), build=lambda **kwargs: summaries.append(kwargs["summary"]) or {}, now=morning)
+
+    status, line = run({"day": "2026-12-23", "rows": []})
+    assert (status, line["reason"]) == (1, "rows_failed")
+    assert asked == []
+    assert not (inputs / "sweep.given.json").exists()
+
+    status, line = run({"day": "2026-12-24", "rows": []})
+    assert (status, line.get("reason"), line["outcome"]) == (0, None, "ok")
+    assert asked == []
+    assert "nothing new" in summaries[-1]
+
+    status, line = run({"rows": []})
+    assert (status, line.get("reason"), line["outcome"]) == (0, None, "ok")
+    assert "nothing new" in summaries[-1]
+
+    status, line = run({"day": 5, "rows": []})
+    assert (status, line["reason"]) == (1, "rows_failed")
+    assert asked == []
+
+
 def test_style_misses_rising_three_benches_in_a_row_turn_the_check_to_attention():
     """Wording no longer refuses a bench, so its drift needs its own signal."""
     base = {"agent": AGENT, "ran_at": "2026-01-01T00:00:00Z", "verdict": "pass", "reason": "12/12 passed",

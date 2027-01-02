@@ -8,7 +8,7 @@ on one UTC day never posts twice; release staging refuses a calendar with two st
 
 A job with `rows` runs only when there is something new to say, and may start many times a day. `rows` names a JSON
 file in the agent's inputs folder (`krepis.agent_slot.fetch_inputs`), `{"rows": [{"kind": ..., "item": ...}]}`.
-If present, `day` beside `rows` must be today's date as `YYYY-MM-DD` text in the calendar's time zone or the run fails.
+If present, `day` beside `rows` must be today's `YYYY-MM-DD` text in the calendar's time zone or the run fails; a file without `day` is read as today, and a non-text `day` fails the same way.
 By default (`again: daily`) a row is new each morning. With `again: never` it is new again only after it disappears.
 With no new rows, no model is called and nothing is posted. Otherwise the job finds
 `<job>.new.json` beside it, `{"new": [rows], "known": [rows],
@@ -251,7 +251,8 @@ class Rows:
         history = True
         with opened(deployment) as folder:
             document, entries = listed(agent_folder.read(folder, name, MAX_BYTES), "rows", dict)
-            if document.get("day", day) != day:
+            day_value = document.get("day", day)
+            if not isinstance(day_value, str) or day_value != day:
                 raise ValueError("rows must be for today")
             rows = cast(list[dict[str, object]], entries)
             try:
