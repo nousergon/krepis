@@ -77,11 +77,12 @@ SELECT day, source, 'usd'::text AS unit, used, amount_usd * passed / days AS eve
        starts + days - 1 AS ends
 FROM running;
 
--- Served calls by UTC day, to check a provider's bill. Only calls with status success: a caller can write any text into the
--- model and provider of a refused one. Tokens are NULL where no call reported them; the router stores zero for those.
+-- Served calls by UTC hour, to set each program's tokens beside the movement of a plan's meter. Only calls with status
+-- success: a caller can write any text into the model and provider of a refused one. Tokens are NULL where no call reported
+-- them; the router stores zero for those.
 -- A read of 90 busy days took more than 5 seconds, so it covers 35, today included.
-CREATE OR REPLACE VIEW {console_schema}.router_usage_day AS
-SELECT (started_at AT TIME ZONE 'UTC')::date AS day, nullif(provider, '') AS provider, nullif(model, '') AS model,
+CREATE OR REPLACE VIEW {console_schema}.router_usage_hour AS
+SELECT date_trunc('hour', started_at, 'UTC') AS hour, nullif(provider, '') AS provider, nullif(model, '') AS model,
        nullif(app, '') AS app, count(*) AS calls, count(*) FILTER (WHERE NOT reported) AS calls_unreported,
        (sum(input_tokens) FILTER (WHERE reported))::bigint AS input_tokens,
        (sum(cached_tokens) FILTER (WHERE reported))::bigint AS cached_tokens,
@@ -94,4 +95,14 @@ CROSS JOIN LATERAL (SELECT {known_spend} AS known_spend) s
 CROSS JOIN LATERAL (SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AS today) t
 WHERE status = 'success' AND started_at >= (today - interval '34 days') AT TIME ZONE 'UTC'
   AND started_at < (today + interval '1 day') AT TIME ZONE 'UTC'
+GROUP BY 1, 2, 3, 4;
+
+-- The same by UTC day, to check a provider's bill.
+CREATE OR REPLACE VIEW {console_schema}.router_usage_day AS
+SELECT (hour AT TIME ZONE 'UTC')::date AS day, provider, model, app, sum(calls)::bigint AS calls,
+       sum(calls_unreported)::bigint AS calls_unreported, sum(input_tokens)::bigint AS input_tokens,
+       sum(cached_tokens)::bigint AS cached_tokens, sum(output_tokens)::bigint AS output_tokens,
+       CASE WHEN count(spend_usd) = count(*) THEN sum(spend_usd) END AS spend_usd,
+       min(first_call) AS first_call, max(last_call) AS last_call
+FROM {console_schema}.router_usage_hour
 GROUP BY 1, 2, 3, 4;
