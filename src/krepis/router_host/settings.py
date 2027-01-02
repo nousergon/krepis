@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, TypeVar
+from typing import Annotated
 
 from pydantic import (
     BeforeValidator,
@@ -18,19 +18,14 @@ from pydantic_core import PydanticCustomError
 from krepis.agent_slot.settings import LocalDsn, StrictModel, UnitPath
 from krepis.host_units import Deploy
 from krepis.model_registry import Host
-from krepis.strict_config import yaml_document
+from krepis.plan_meter import CHATGPT_PLAN, CLAUDE_PLAN, PLANS
+from krepis.strict_config import Filled, yaml_document
 
 #: An SSM parameter NAME. The value is resolved at start and never stored.
 ParameterName = Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9_.\-/]+$")]
 AwsName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")]
 EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]{0,127}$")]
 FileName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")]
-#: The plans that krepis-agent can start a program on: the `mode` of a plan's models, by which the scan and the products
-#: know them, and the registry's provider of these models.
-CLAUDE_PLAN, CHATGPT_PLAN = "claude-plan", "chatgpt-plan"
-PLANS = {CLAUDE_PLAN: "anthropic", CHATGPT_PLAN: "openai"}
-#: Ends the name of a plan's model, after the registry's keyword for that model: `claude-opus-plan`.
-PLAN_MODEL = "-plan"
 #: The variable that tells request_scan which router keys may use which plan.
 PLAN_CALLERS = "KREPIS_PLAN_CALLERS"
 #: The variable that gives request_scan the setting `plan_usage`.
@@ -51,23 +46,12 @@ UPSTREAM_KEY = "KREPIS_UPSTREAM_KEY_"
 AWS_PROOF = "oidc/aws/"
 
 Seconds = Annotated[PositiveInt, Field(strict=True)]
-T = TypeVar("T")
-
-
-def _filled(value: T) -> T:
-    if value is None:
-        raise ValueError("leave this setting out or give it a value")
-    return value
 
 
 def _text(value: object) -> str:
     if not isinstance(value, str):  # the number 0 would be read as every address of the host
         raise ValueError("an address is written as text")  # noqa: TRY004 - pydantic reports a ValueError
     return value
-
-
-#: An optional setting that is present but blank is a cut-off file, not a choice.
-Filled = BeforeValidator(_filled)
 
 
 class Secrets(StrictModel):

@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import subprocess
 import sys
 import tomllib
 from datetime import datetime, timedelta, timezone
@@ -28,7 +29,7 @@ def aws(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     client.get_web_identity_token.return_value = {"WebIdentityToken": "proof"}
     monkeypatch.setitem(sys.modules, "litellm", None)  # the job's own packages have none
     monkeypatch.setattr("boto3.client", lambda service, region_name: client)
-    monkeypatch.setattr("krepis.router_host.identity._sts", lambda: client)
+    monkeypatch.setattr("krepis.host_identity._sts", lambda: client)
     answer = MagicMock(json=lambda: {"access_token": "token"})
     client.post = MagicMock(return_value=answer)
     monkeypatch.setattr(gateway_keys.requests, "post", client.post)
@@ -170,3 +171,9 @@ def test_keys_alone_need_state_or_s3(aws: MagicMock, timer: Path, monkeypatch: p
     assert gateway_keys.main(str(timer)) == 0
     assert json.loads((timer.parent / "runtime/plans.json").read_text()) == {}
     aws.get_object.assert_not_called()
+
+
+def test_the_gateway_does_not_need_the_old_router() -> None:
+    modules = ("gateway_keys", "gateway_plans", "model_check", "edge_keys", "edge_secrets", "agent_slot.slot")
+    barred = "import sys; sys.modules['krepis.router_host'] = None; import " + ", ".join(f"krepis.{name}" for name in modules)
+    subprocess.run([sys.executable, "-c", barred], check=True)

@@ -17,10 +17,9 @@ import tomllib
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Generic, Protocol, TypeVar, cast
+from typing import Generic, Protocol, TypeVar, cast
 
-from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
-
+from krepis.plan_meter import NEW_WEEK, Line, Meter, Record, unusable
 from krepis.safe_errors import failure
 from krepis.strict_config import yaml_document
 
@@ -29,39 +28,10 @@ from .settings import PLAN_USAGE_HEADER, PlanUsage
 
 #: The table of the limits file that holds the line.
 TABLE = "x-usage-line"
-#: A record older than this says nothing about now.
-FRESH = timedelta(hours=6)
-#: How long a meter may take to read a new week. Until then nothing starts, but nothing is broken either.
-NEW_WEEK = timedelta(hours=1)
 #: How long to keep what was read, and how soon to look again after a failure.
 KEEP_S, RETRY_S = 300, 30
 
 T = TypeVar("T")
-Number = Annotated[float, Field(ge=0, allow_inf_nan=False)]
-
-
-class Line(BaseModel):
-    percent: Annotated[float, Field(gt=0, le=100)]
-    hours: Annotated[float, Field(gt=0, le=168)]
-
-
-class Meter(BaseModel):
-    record: Annotated[str, StringConstraints(pattern=r"^s3://[^/]+/.+")]
-
-
-class Week(BaseModel):
-    used_percent: Number
-    week_start: AwareDatetime
-    resets_at: AwareDatetime
-
-
-class Record(BaseModel):
-    """What a plan's meter wrote last."""
-
-    utc: AwareDatetime
-    weekly: Week
-
-
 class _Body(Protocol):
     def read(self) -> bytes: ...
 
@@ -77,13 +47,6 @@ def _store() -> _Store:
     # A program waits for the model list for five seconds.
     quick = Config(connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 1})
     return cast(_Store, boto3.client("s3", config=quick))  # pyright: ignore[reportUnknownMemberType]
-
-
-def unusable(record: Record, now: datetime) -> str | None:
-    """Why *record* says nothing about now."""
-    if record.utc < now - FRESH:
-        return "stale"
-    return None if record.weekly.week_start <= now < record.weekly.resets_at + NEW_WEEK else "another_week"
 
 
 def standing(record: Record, line: Line, now: datetime) -> dict[str, object]:
