@@ -1,8 +1,8 @@
-"""Copy the calls of the router, and of the new one, into our table. Install the agent-slot-host extra.
+"""Copy the calls of LiteLLM, of agentgateway or of both into our table. Install the agent-slot-host extra.
 
-With clear_after_days it then deletes older calls from the router's table, if ours holds them.
+With clear_after_days it then deletes older calls from LiteLLM's table, if ours holds them.
 Each run publishes a check record with its cadence, so a failed or stopped timer turns red.
-Exit status: 0 when our table holds every call that the router does and no deletion failed, else 2.
+Exit status: 0 when our table holds every call that they do and no deletion failed, else 2.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from krepis.safe_errors import failure, invalid_fields, start_logging
 from .gateway import DAYS as GATEWAY_DAYS
 from .gateway import copy
 from .settings import Settings
-from .sync import Connection, Result, Unmeasured, clear, logger, sync
+from .sync import Connection, Result, Unmeasured, clear, create_table, logger, sync
 
 CHECK_ID = "router_calls"
 CADENCE_MINUTES = 60
@@ -52,6 +52,10 @@ def router_database(settings: Settings) -> object:
     return connect_dsn(cast(str, settings.source_dsn), application_name=APPLICATION)
 
 
+def our_database(settings: Settings) -> object:
+    return connect_store(settings.dsn_parameter, region=settings.region, application_name=APPLICATION)
+
+
 def verdict(result: Result, now: datetime) -> tuple[str | None, str]:
     """The error, if any, and the summary."""
     closed = [day for day in sorted(result.router) if day < now.date()][-DAYS:]
@@ -66,10 +70,15 @@ def verdict(result: Result, now: datetime) -> tuple[str | None, str]:
 
 def run(settings: Settings, now: datetime, run_id: str) -> tuple[str | None, str]:
     """The error, if any, and the summary."""
+    if settings.gateway_unit and not settings.has_source:
+        with connected(our_database(settings)) as ours:
+            create_table(ours.cursor(), settings.table)
+            calls = copy(ours.cursor(), settings.table, settings.gateway_unit, now, only=True)
+        return None, f"{calls} call(s) of the router in the last {GATEWAY_DAYS} days"
     days = settings.clear_after_days
     limit = now.replace(tzinfo=None) - timedelta(days=days) if days else None
     with connected(router_database(settings)) as router:
-        with connected(connect_store(settings.dsn_parameter, region=settings.region, application_name=APPLICATION)) as ours:
+        with connected(our_database(settings)) as ours:
             result = sync(router, ours, settings.table, run_id, clear_before=limit)
             gateway = copy(ours.cursor(), settings.table, settings.gateway_unit, now) if settings.gateway_unit else None
         error, summary = verdict(result, now)

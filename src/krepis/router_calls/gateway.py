@@ -83,8 +83,11 @@ def store(cursor: Cursor, table: str, rows: list[dict[str, object]]) -> list[str
         return store(cursor, table, rows[:half]) + store(cursor, table, rows[half:]) if half else [failure(exc)]
 
 
-def copy(cursor: Cursor, table: str, unit: str, now: datetime) -> int:
-    """How many calls the journal holds. All of them are in our table afterwards, or it raises once the rest are."""
+def copy(cursor: Cursor, table: str, unit: str, now: datetime, *, only: bool = False) -> int:
+    """How many calls the journal holds. All of them are in our table afterwards, or it raises once the rest are.
+
+    With *only* there is no other router, so a journal without a call is an error too.
+    """
     calls, newest, unkept = 0, now - timedelta(days=DAYS), list[str]()
     journal = entries(unit)
     while batch := [*islice(journal, BATCH)]:
@@ -101,6 +104,8 @@ def copy(cursor: Cursor, table: str, unit: str, now: datetime) -> int:
         unkept += store(cursor, table, rows)
     if unkept:
         raise Unmeasured(f"{len(unkept)} call(s) in the lines of {unit} could not be kept, the first with {unkept[0]}")
+    if only and not calls:
+        raise Unmeasured("no call of the router in the journal; nothing was measured")
     if now - newest > SILENCE:
         raise Unmeasured(f"the journal shows no request to {unit} since {newest:%Y-%m-%d %H:%M} UTC")
     return calls
