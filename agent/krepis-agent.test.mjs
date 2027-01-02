@@ -332,6 +332,21 @@ test("an agent works without the operator's instructions when they can't be read
   }
 });
 
+test("a helper agent works without the operator's instructions", async (t) => {
+  let asked = 0;
+  const { prompt, requests } = await fixture(t, {
+    externalTools: false, instructions: given(t, 'GIVEN'),
+    tool: ({ headers }) => headers['x-claude-code-request-class'] === 'main' && ++asked === 1
+      ? uses({ name: 'Agent', input: { description: 'Look', prompt: 'Task of the subagent', subagent_type: 'general-purpose' } }) : events,
+  });
+  assert.equal((await prompt()).result?.stopReason, 'end_turn');
+  assert.ok(asked > 1, 'the work goes on without the helper');
+  const offered = requests.flatMap(({ body }) => body.tools ?? []).map(({ name }) => name);
+  assert.ok(offered.includes('Bash'));
+  assert.deepEqual(offered.filter((name) => ['Agent', 'Task', 'Workflow'].includes(name)), []);
+  assert.deepEqual(requests.filter(({ headers }) => headers['x-claude-code-request-class'] === 'subagent'), []);
+});
+
 // The router's limit goes by this.
 test('Claude Code tells new work from a helper, a subagent and a shortened conversation', async (t) => {
   const of = ({ headers }) => headers['x-claude-code-request-class'];
