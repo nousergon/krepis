@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import job, lead, lead_run, network, questions, slot, wiki
+from . import job, lead, lead_run, network, questions, slot, traces, wiki
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -235,8 +235,7 @@ WantedBy=timers.target
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
                              registry=unit.failure_registry, limits=unit.health_memory,
-                             evaluate=questions.timer(name) in release.enable,
-                             watch_reports=f"{wiki.unit(name)}.path" in release.enable)
+                             evaluate=questions.timer(name) in release.enable,  watch_reports=f"{wiki.unit(name)}.path" in release.enable)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
 
@@ -246,8 +245,7 @@ WantedBy=timers.target
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
-                failure_page: str, registry: str, limits: Memory, evaluate: bool,
-                watch_reports: bool) -> list[tuple[str, str]]:
+                failure_page: str, registry: str, limits: Memory, evaluate: bool, watch_reports: bool) -> list[tuple[str, str]]:
     """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
     and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
     health = agent.health_publish
@@ -299,8 +297,24 @@ TimeoutStartSec={job.EXEC_TIMEOUT_S + 2 * 60}
 StandardOutput=journal
 StandardError=journal
 """
+    # Started by the live release's own timer as well, once a version of it has named a destination for its traces.
+    traces_service = f"""[Unit]
+Description={traces.label(name)}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.traces {config} --agent {name}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+ExecStopPost=-{failure_page} traces {config} --agent {name}
+TimeoutStartSec={traces.LIMIT_S}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
     units = [(health_service_name, health_service), (f"{health_base}.timer", health_timer),
-             (f"agent-job-{name}@.service", job_service)]
+             (f"agent-job-{name}@.service", job_service), (f"{traces.check_id(name)}.service", traces_service)]
     if evaluate:
         service = f"""[Unit]
 Description={questions.label(name)}

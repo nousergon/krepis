@@ -90,6 +90,13 @@ def swap_lock(root: Path) -> Generator[bool, None, None]:
 
 
 @contextmanager
+def run_lock(root: Path, name: str) -> Generator[None, None, None]:
+    """One run of this name at a time: the next waits for it."""
+    with _lock(root / f"{name}.lock", fcntl.LOCK_EX):
+        yield
+
+
+@contextmanager
 def _lock(path: Path, how: int) -> Generator[bool, None, None]:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)

@@ -16,7 +16,7 @@ from typing import cast
 
 from krepis.strict_config import json_document
 
-from . import context, job, lead_run, network, secret_files, slot, swap
+from . import context, job, lead_run, network, secret_files, slot, swap, traces
 from . import image as signed
 from .image import Release, present
 from .settings import ImagePin, Settings
@@ -260,11 +260,10 @@ class BoxRuntime:
         jobs = cast(dict[str, object], object_file(self.health_path).get("jobs") or {})
         self.failed_before = int(cast(int, jobs.get("failed") or 0))
         try:
-            config = slot.pin_role(config, role)
+            config = slot.pin_role(config, role, traced=manifest.traces)
         except ValueError as error:
             raise swap.Refused(str(error)) from None
         swap.atomic_json(image_dir / "config.json", config)
-        self._stage_timers(image_dir, manifest.jobs)
         # The bind-mounted config has no secrets. The mapped user must be able to read it.
         (image_dir / "config.json").chmod(0o644)
         memory_max, tasks_max = self._limits(first)
@@ -272,6 +271,9 @@ class BoxRuntime:
             identity = pwd.getpwnam(self.deployment.account)
         except KeyError:
             raise swap.Refused("the agent's account does not exist on this host") from None
+        if manifest.traces is not None:
+            traces.prepare(self.deployment, manifest.traces, uid=identity.pw_uid, gid=identity.pw_gid)
+        self._stage_timers(image_dir, manifest.jobs)
         parameter_refs = {**manifest.secrets, **manifest.live_secrets}
         # Names only: the unit's ExecStartPre reads the values from SSM onto a ramfs.
         refs = image_dir / "secrets.json"
@@ -292,7 +294,8 @@ class BoxRuntime:
         self._back_up(image_dir, first)
 
     def _stage_timers(self, image_dir: Path, jobs: dict[str, context.LiveJob]) -> None:
-        """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes."""
+        """Recreate the `jobs` folder and write one timer for each job, checking each calendar before it writes, and the
+        hourly one for the traces once any version has had a destination: what that one left still has to go."""
         timers = image_dir / "jobs"
         if timers.exists():
             shutil.rmtree(timers)
@@ -302,6 +305,13 @@ class BoxRuntime:
             if refusal := job.calendar_refusal(self.run, entry.calendar, daily=entry.rows is None):
                 raise swap.Refused(refusal)
             atomic_text(timers / job.timer_name(self.agent, name), job.timer(self.agent, name, entry))
+        if traces.notes(self.deployment).is_dir():
+            atomic_text(timers / traces.timer_name(self.agent), traces.timer(self.agent))
+
+    def _installed_timers(self) -> list[Path]:
+        """The timers of whichever release is active."""
+        installed = Path(self.deployment.job_timer_dir)
+        return sorted([*installed.glob(job.timer_name(self.agent, "*")), *installed.glob(traces.timer_name(self.agent))])
 
     def _limits(self, first: bool) -> tuple[int, int]:
         """The declared limits, or those read from the running unit; a first install with neither is refused."""
@@ -363,7 +373,7 @@ class BoxRuntime:
         timers = {} if release is None else {
             path.name: path.read_text() for path in (swap.release_dir(self.root, release) / "jobs").glob("*.timer")}
         installed = Path(self.deployment.job_timer_dir)
-        stale = sorted(path for path in installed.glob(job.timer_name(self.agent, "*")) if path.name not in timers)
+        stale = [path for path in self._installed_timers() if path.name not in timers]
         if stale:
             _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in stale)])
         for path in stale:
@@ -390,8 +400,7 @@ class BoxRuntime:
             raise swap.Refused(f"systemctl stop exited {proc.returncode}")
 
     def _remove(self) -> None:
-        installed = Path(self.deployment.job_timer_dir)
-        timers = sorted(installed.glob(job.timer_name(self.agent, "*")))
+        timers = self._installed_timers()
         if timers:
             _checked(self.run, ["systemctl", "disable", "--now", *(path.name for path in timers)])
         for path in timers:
