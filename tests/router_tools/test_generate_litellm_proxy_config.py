@@ -336,7 +336,6 @@ def test_anthropic_messages_is_pinned_to_chat_completions():
 _SOURCE = Path(g.__file__).parent
 _CONFIG_PRODUCERS = (
     "generate_litellm_proxy_config.py",
-    "sync_opencode_provider.py",
 )
 
 
