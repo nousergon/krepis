@@ -249,3 +249,18 @@ def test_systemd_accepts_every_unit_without_a_warning(tmp_path: Path) -> None:
                           capture_output=True, text=True, check=False, env={**os.environ, "SYSTEMD_LOG_LEVEL": "warning"})
     ours = [line for line in done.stderr.splitlines() if "krepis-" in line]
     assert (done.returncode, ours) == (0, []), done.stderr
+
+
+def test_trace_folders_cannot_be_deployed_without_its_host_timer(tmp_path: Path) -> None:
+    doc = only("router_calls")
+    del doc["router_calls"]
+    doc["trace_folders"] = {"bucket": "example-traces", "programs": [
+        {"name": "worker", "folder": "/var/lib/worker", "key_prefix": "traces/worker"}]}
+    doc["systemd"]["jobs"] = {}
+    with pytest.raises(SystemExit):
+        render(tmp_path, doc)
+    doc["systemd"]["jobs"]["trace-folders"] = {"user": "collector", "on_calendar": "hourly", "memory": memory(100)}
+    units = render(tmp_path, doc)
+    assert "OnCalendar=hourly" in units["krepis-trace-folders.timer"]
+    service = units["krepis-trace-folders.service"]
+    assert "Type=oneshot" in service and "User=collector" in service and " -m krepis.trace_folders --config " in service

@@ -2,8 +2,9 @@
 
 ``deploy --render`` takes one configuration file. It holds ``deploy`` (whose owner is
 ``host_deploy``), ``systemd`` (users and schedules) and the sections of the packages it
-schedules: ``llm_usage``, ``router_calls``, ``model_check``, ``model_versions``, ``router_probes`` or ``edge_secrets``. The jobs read the same file
-from the active release. Each job is one oneshot unit ``krepis-<job>`` with a timer; the
+schedules: ``llm_usage``, ``router_calls``, ``model_check``, ``model_versions``,
+``router_probes``, ``trace_folders`` or ``edge_secrets``. The jobs read the same file from the
+active release. Each job is one oneshot unit ``krepis-<job>`` with a timer; the
 product's own deploy unit comes with them.
 
 A missed or failed run shows as the job's own published check turning red or stale. The one
@@ -21,6 +22,7 @@ from pydantic_core import PydanticCustomError
 
 from krepis import host_cli
 from krepis import model_check as gateway_check
+from krepis import trace_folders as collector
 from krepis.agent_slot.settings import StrictModel, UnitPath
 from krepis.edge_secrets import ROUTER_WAIT
 from krepis.edge_secrets import Config as EdgeSettings
@@ -35,7 +37,7 @@ from krepis.strict_config import yaml_document
 from krepis.unit_memory import Memory
 
 JobName = Literal["llm-usage-daily", "router-calls", "router-traces", "model-check", "model-versions", "spend-export",
-                  "edge-secrets"]
+                  "trace-folders", "edge-secrets"]
 #: systemd.time(7), with no line break and no specifier. systemd refuses to start a timer it cannot parse.
 Calendar = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9*][A-Za-z0-9*:/,.~ _+-]*$")]
 #: A directory that systemd can create for a unit.
@@ -69,6 +71,7 @@ class Deployment(StrictModel):
     router_calls: CallsSettings | None = None
     model_check: gateway_check.Settings | None = None
     router_probes: RouterProbeSettings | None = None
+    trace_folders: collector.Settings | None = None
     edge_secrets: EdgeSettings | None = None
 
     @model_validator(mode="after")
@@ -87,6 +90,8 @@ class Deployment(StrictModel):
         if self.router_probes:
             jobs.add("spend-export")
             _ = state_directory(self.router_probes.state_dir)
+        if self.trace_folders:
+            jobs.add(collector.JOB_NAME)
         if self.edge_secrets:
             jobs.add("edge-secrets")
             # Exactly this command: with an option such as --no-block it succeeds before the unit has run.
@@ -133,6 +138,8 @@ def render(deployment: Deployment, directory: Path) -> None:
                   "SuccessExitStatus=3",  # 3: delivered, with something to tell
                   f"StateDirectory={state_directory(deployment.router_probes.state_dir)}/spend", "StateDirectoryMode=0755",
                   limit_s=600)
+    if deployment.trace_folders:
+        units.job(collector.JOB_NAME, "Store each program's traces", collector.__name__, limit_s=600)
     if deployment.edge_secrets:
         # A refused change runs the 60 s commands five times and confirms twice; the rest is for the secret store.
         units.job("edge-secrets", "Edge bearer tokens from the secret store", "krepis.edge_secrets",
