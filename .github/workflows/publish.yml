@@ -1,8 +1,8 @@
 name: Publish to PyPI
 
 # The one release step. A push to main that changed the package since the last release builds it as the next
-# patch version, tags that commit, publishes it and attaches the host locks, the agent package
-# and the router's secret scan. The Git tag is the version's only home
+# patch version, tags that commit, publishes it and makes its GitHub release, which holds the host locks, the agent
+# package and the router's secret scan. The Git tag is the version's only home
 # (setuptools-scm in pyproject.toml), so no pull request edits a version and nothing pushes a commit to main.
 #
 # For a minor or major release, push an annotated tag (git tag -a v1.2.0) on the newest main commit and start this
@@ -82,11 +82,67 @@ jobs:
         with:
           skip-existing: true  # a second attempt after an upload that did succeed
 
-  locks:
-    name: Attach the host locks and agent package to the release
-    needs: [build, tag, publish]
-    # Each recent version in a job of its own, whatever happened to the others or to this run's upload: any earlier run
-    # may have stopped before its locks. A version that has them is done in seconds.
+  files:
+    name: Build the agent package and the router's secret scan
+    needs: [build, tag]
+    # Each recent version in a job of its own, whatever happened to the others: any earlier run may have stopped before
+    # its release. A version that has one is done in seconds.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.build.outputs.recent) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read  # it runs what others wrote, so another job makes the release
+    steps:
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --silent; then
+            echo "missing=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.release.outputs.missing
+        with:
+          ref: refs/tags/v${{ matrix.version }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6.5.0
+        if: steps.release.outputs.missing
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test and pack the agent from its release tag
+        if: steps.release.outputs.missing
+        working-directory: agent
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          npm ci
+          npm test
+          npm version "$VERSION" --allow-same-version --no-git-tag-version
+          archive="$(npm pack --pack-destination "$RUNNER_TEMP" --json | jq -r '.[0].filename')"
+          mkdir "$RUNNER_TEMP/files"
+          mv "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/files/krepis-agent.tgz"
+      - if: steps.release.outputs.missing
+        run: router/build.sh && mv router/krepis-scan.tar.gz "$RUNNER_TEMP/files/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.release.outputs.missing
+        with:
+          name: files-${{ matrix.version }}
+          path: ${{ runner.temp }}/files/
+          if-no-files-found: error
+          overwrite: true  # a second attempt of this run
+          retention-days: 1
+
+  release:
+    name: Release the host locks and these files together
+    needs: [build, tag, publish, files]
+    # Each recent version, as for the files. One whose files weren't built gets no release, and the next run tries again.
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     strategy:
       fail-fast: false
@@ -97,118 +153,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: nousergon/nousergon-lib/.github/actions/host-locks@6440177d6292554e044552c01d6bdd06c0567075
+      # GitHub refuses any change of a published release, so nothing may be added to it afterwards.
+      - uses: nousergon/nousergon-lib/.github/actions/host-locks@d2a026b51a8c944f2a65691988ded22bdf94e211
         with:
           package: krepis
           version: ${{ matrix.version }}
+          artifact: files-${{ matrix.version }}
           verify: router/bin/litellm --version
-      - name: Check for the agent package
-        id: agent
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}  # this job has no checkout for gh to read it from
-          VERSION: ${{ matrix.version }}
-        run: |
-          set -euo pipefail
-          assets="$(gh release view "v$VERSION" --json assets --jq '.assets[].name')"
-          if ! grep -Fxq krepis-agent.tgz <<< "$assets"; then
-            echo "missing=yes" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        if: steps.agent.outputs.missing
-        with:
-          ref: refs/tags/v${{ matrix.version }}
-          path: agent-release
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6.5.0
-        if: steps.agent.outputs.missing && hashFiles('agent-release/agent/package-lock.json') != ''
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Test and pack the agent from its release tag
-        if: steps.agent.outputs.missing && hashFiles('agent-release/agent/package-lock.json') != ''
-        working-directory: agent-release/agent
-        env:
-          VERSION: ${{ matrix.version }}
-        run: |
-          set -euo pipefail
-          npm ci
-          npm test
-          npm version "$VERSION" --allow-same-version --no-git-tag-version
-          archive="$(npm pack --pack-destination "$RUNNER_TEMP" --json | jq -r '.[0].filename')"
-          mv "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/krepis-agent.tgz"
-      - name: Attach the agent package
-        if: steps.agent.outputs.missing && hashFiles('agent-release/agent/package-lock.json') != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}  # this job has no checkout for gh to read it from
-          VERSION: ${{ matrix.version }}
-        run: gh release upload "v$VERSION" "$RUNNER_TEMP/krepis-agent.tgz"
-
-  router:
-    name: Build the router's secret scan
-    needs: [build, tag]
-    # Each recent version, as for the locks.
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        version: ${{ fromJSON(needs.build.outputs.recent) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    permissions:
-      contents: read  # it runs what others wrote, so another job attaches the result
-    steps:
-      - id: router
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ matrix.version }}
-        # A release that isn't there yet has nothing either.
-        run: |
-          if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '.assets[].name' | grep -Fxq krepis-scan.tar.gz; then
-            echo "missing=yes" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        if: steps.router.outputs.missing
-        with:
-          ref: refs/tags/v${{ matrix.version }}
-          persist-credentials: false
-      - if: steps.router.outputs.missing && hashFiles('router/build.sh') != ''
-        run: router/build.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        if: steps.router.outputs.missing && hashFiles('router/build.sh') != ''
-        with:
-          name: router-${{ matrix.version }}
-          path: router/krepis-scan.tar.gz
-          if-no-files-found: error
-          retention-days: 1
-
-  attach-router:
-    name: Attach the router's secret scan to the release
-    needs: [build, locks, router]  # host-locks creates the release
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        version: ${{ fromJSON(needs.build.outputs.recent) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          pattern: router-${{ matrix.version }}  # none if the release has it, or is older than router/
-          merge-multiple: true
-      - if: hashFiles('krepis-scan.tar.gz') != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ matrix.version }}
-        run: gh release upload "v$VERSION" krepis-scan.tar.gz --clobber
 
   notify-main-failure:
-    needs: [build, tag, publish, locks, router, attach-router]
+    needs: [build, tag, publish, files, release]
     if: ${{ failure() && github.ref == 'refs/heads/main' }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@87af40963e8dd4557347b2c1b67517b9dbb1f39c
     secrets: inherit
