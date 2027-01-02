@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tomllib
@@ -177,3 +178,77 @@ def test_the_gateway_does_not_need_the_old_router() -> None:
     modules = ("gateway_keys", "gateway_plans", "model_check", "edge_keys", "edge_secrets", "agent_slot.slot")
     barred = "import sys; sys.modules['krepis.router_host'] = None; import " + ", ".join(f"krepis.{name}" for name in modules)
     subprocess.run([sys.executable, "-c", barred], check=True)
+
+
+@pytest.fixture
+def brought(timer: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The folder as the timer leaves it, where asking for a secret or a token fails the test."""
+    monkeypatch.setattr(gateway_keys, "ssm_secret", MagicMock(side_effect=AssertionError))
+    monkeypatch.setattr(gateway_keys.requests, "post", MagicMock(side_effect=AssertionError))
+    monkeypatch.delenv("RUNTIME_DIRECTORY")
+    runtime = timer.parent / "runtime"
+    for name in (*SETTINGS.keys, "callers.env"):
+        (runtime / name).write_text("sk-private")
+    until = int(NOW.timestamp())
+    (runtime / "plans.json").write_text(json.dumps({"first": {"until": until}, "second": {"until": until - 1800}}))
+    return runtime
+
+
+def checked(timer: Path, folder: Path, capsys: pytest.CaptureFixture[str]) -> tuple[int, list[str]]:
+    code = gateway_keys.main(str(timer), "--check", str(folder))
+    out = capsys.readouterr()
+    assert "sk-private" not in out.out + out.err
+    line = json.loads(out.out)
+    assert line == {"step": "gateway_keys_check", "outcome": "failed" if code else "ok", "problems": line["problems"]}
+    return code, line["problems"]
+
+
+def test_a_current_folder_stops_a_deploy_or_the_check_writes_to_it(
+    brought: Path, timer: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    before = {file.name: file.stat() for file in brought.iterdir()}
+    assert checked(timer, brought, capsys) == (0, [])
+    assert {file.name: file.stat().st_mtime_ns for file in brought.iterdir()} == {
+        name: file.st_mtime_ns for name, file in before.items()}
+
+
+def test_a_key_that_the_timer_no_longer_brings_passes_a_deploy(
+    brought: Path, timer: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = (NOW - timedelta(minutes=10)).timestamp()
+    os.utime(brought / "openai", (old, old))
+    assert checked(timer, brought, capsys) == (1, ["openai: older than 8 minutes"])
+    (brought / "deepinfra").write_text("")
+    (brought / "anthropic").unlink()
+    (brought / "callers.env").unlink()
+    (brought / "callers.env").mkdir()
+    assert checked(timer, brought, capsys) == (1, [
+        "openai: older than 8 minutes", "deepinfra: empty", "anthropic: FileNotFoundError", "callers.env: not a file"])
+
+
+@pytest.mark.parametrize(("plans", "problems"), [
+    (None, ["plans.json: FileNotFoundError"]),
+    ("sk-private", ["plans.json: JSONDecodeError"]),
+    ('["sk-private"]', ["plans.json: not an object"]),
+    ({"first": {"until": int(NOW.timestamp()) - 3600}}, ["plan first: out of date", "plan second: no time until which it holds"]),
+    ({"first": {"until": "sk-private"}, "second": {"until": True}},
+     ["plan first: no time until which it holds", "plan second: no time until which it holds"]),
+], ids=["missing", "unreadable", "a list", "old and absent", "no whole number"])
+def test_a_plan_without_a_current_standing_passes_a_deploy(
+    brought: Path, timer: Path, capsys: pytest.CaptureFixture[str], plans: object, problems: list[str]
+) -> None:
+    (brought / "plans.json").unlink()
+    if plans is not None:
+        (brought / "plans.json").write_text(plans if isinstance(plans, str) else json.dumps(plans))
+    assert checked(timer, brought, capsys) == (1, problems)
+
+
+def test_settings_that_cannot_be_read_pass_a_deploy_or_crash_the_check(
+    brought: Path, timer: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    timer.write_text(json.dumps(SETTINGS.model_dump() | {"plans": {"first": {"record": "sk-private"}}}))
+    code, (problem,) = checked(timer, brought, capsys)
+    assert code == 1 and problem.startswith("plans in the settings: ValidationError")
+    timer.write_text("keys: {openai: sk-private")
+    code, (problem,) = checked(timer, brought, capsys)
+    assert code == 1 and problem.startswith("settings: ")
