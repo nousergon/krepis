@@ -62,8 +62,8 @@ def connection():
         if os.environ.get("CI"):
             pytest.fail("KREPIS_TEST_DSN is unset in CI")
         pytest.skip("set KREPIS_TEST_DSN to a scratch PostgreSQL database")
-    psycopg2 = pytest.importorskip("psycopg2")
-    with closing(psycopg2.connect(dsn)) as conn:
+    psycopg = pytest.importorskip("psycopg")
+    with closing(psycopg.connect(dsn, cursor_factory=psycopg.ClientCursor)) as conn:
         # One database for every pytest worker: a test waits here until the one before it has closed.
         conn.cursor().execute("SELECT pg_advisory_lock(1)")
         conn.cursor().execute("""
@@ -406,7 +406,7 @@ def test_a_run_that_dies_at_any_step_is_repaired_by_the_next(connection, setting
 def test_the_check_says_what_the_table_says_whichever_run_died(
         connection, monkeypatch, tmp_path, dies_at, stops, next_run):
     """No run is needed to pass an outage on: each one reads it from the table, or computes the day it missed."""
-    import psycopg2
+    import psycopg
     steady(connection)
     connection.cursor().execute('DELETE FROM usage.router_calls WHERE started_at BETWEEN %s AND %s',
                                 (START, START + timedelta(hours=16)))
@@ -422,7 +422,7 @@ def test_the_check_says_what_the_table_says_whichever_run_died(
 
     class Store:
         def __init__(self):
-            self.real = psycopg2.connect(os.environ["KREPIS_TEST_DSN"])
+            self.real = psycopg.connect(os.environ["KREPIS_TEST_DSN"], cursor_factory=psycopg.ClientCursor)
             self.cursor, self.close = self.real.cursor, self.real.close
             commits.clear()
 
@@ -797,10 +797,10 @@ def test_a_pattern_postgresql_refuses_fails_the_run(connection, settings, catego
 
 def test_overlapping_runs_cannot_publish_out_of_order(connection, settings, monkeypatch, tmp_path, capsys):
     """The first run holds the lock through its check record; a second run stops before it reads or writes."""
-    import psycopg2
+    import psycopg
 
     def connect(*_args, **_kwargs):
-        return psycopg2.connect(os.environ["KREPIS_TEST_DSN"], options="-c lock_timeout=100ms")
+        return psycopg.connect(os.environ["KREPIS_TEST_DSN"], cursor_factory=psycopg.ClientCursor, options="-c lock_timeout=100ms")
 
     steady(connection)
     router(connection, "a")

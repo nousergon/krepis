@@ -28,9 +28,9 @@ def test_a_login_that_may_not_create_schemas_can_prepare_its_tables(program):
         if os.environ.get("CI"):
             pytest.fail("KREPIS_TEST_DSN is unset in CI")
         pytest.skip("set KREPIS_TEST_DSN to a scratch PostgreSQL database")
-    psycopg2 = pytest.importorskip("psycopg2")
+    psycopg = pytest.importorskip("psycopg")
     schemas, statements = PROGRAMS[program]
-    with closing(psycopg2.connect(dsn)) as conn:  # Nothing is committed, so the server keeps none of this.
+    with closing(psycopg.connect(dsn, cursor_factory=psycopg.ClientCursor)) as conn:  # Nothing is committed, so the server keeps none of this.
         cursor = conn.cursor()
         cursor.execute("SELECT pg_advisory_xact_lock(1)")
         for schema in schemas.split(", "):

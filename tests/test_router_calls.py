@@ -29,10 +29,10 @@ def router(monkeypatch):
         if os.environ.get("CI"):
             pytest.fail("KREPIS_TEST_DSN is unset in CI")
         pytest.skip("set KREPIS_TEST_DSN to a scratch PostgreSQL database")
-    psycopg2 = pytest.importorskip("psycopg2")
-    monkeypatch.setattr(cli, "connect_store", lambda *_, **__: psycopg2.connect(
+    psycopg = pytest.importorskip("psycopg")
+    monkeypatch.setattr(cli, "connect_store", lambda *_, **__: psycopg.connect(
         dsn, options="-c timezone=Asia/Tokyo -c lock_timeout=1s"))
-    with closing(psycopg2.connect(dsn)) as conn:
+    with closing(psycopg.connect(dsn)) as conn:
         conn.autocommit = True
         # One database for every pytest worker: a test waits here until the one before it has closed.
         conn.cursor().execute("SELECT pg_advisory_lock(1)")
