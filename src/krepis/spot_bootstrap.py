@@ -15,12 +15,9 @@ import json
 import re
 import shlex
 import sys
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, TypeVar, cast
-
-if TYPE_CHECKING:
-    from _typeshed import DataclassInstance
+from typing import cast
 
 __all__ = [
     "BOOTSTRAP_SIGNATURES",
@@ -32,7 +29,6 @@ __all__ = [
     "RunLog",
     "SpotBootstrapSpec",
     "SsmSecret",
-    "load_workloads",
     "render_bootstrap",
     "render_install_deps",
     "render_self_starting_user_data",
@@ -1219,119 +1215,6 @@ def scan_for_inline_bootstraps(
     return findings
 
 
-# ── Workload tables ──────────────────────────────────────────────────────────
-#
-# This module holds the procedure and knows no workload names; the consumer
-# holds the table.
-
-_NESTED = {
-    "config_copies": ConfigCopy,
-    "extra_clones": Clone,
-    "secrets": SsmSecret,
-    "run_log": RunLog,
-    "privilege_drop": PrivilegeDrop,
-}
-_TUPLE_FIELDS = {"config_copies", "extra_clones", "secrets"}
-_Built = TypeVar("_Built", bound="DataclassInstance")
-
-
-def _build(cls: type[_Built], value: object) -> _Built:
-    if not isinstance(value, dict):
-        raise ValueError(f"{cls.__name__} expects a mapping, got {type(value).__name__}")
-    mapping = cast("dict[str, object]", value)
-    known = {f.name for f in fields(cls)}
-    unknown = sorted(set(mapping) - known)
-    if unknown:
-        # A misspelled key must not silently drop a guarantee.
-        raise ValueError(
-            f"{cls.__name__}: unknown key(s) {unknown} — known keys are "
-            f"{sorted(known)}"
-        )
-    return cls(**{key: _coerce(cls, key, raw) for key, raw in mapping.items()})
-
-
-def _coerce(cls: type, key: str, raw: object) -> object:
-    nested = _NESTED.get(key) if cls is SpotBootstrapSpec else None
-    if nested is None:
-        if key in ("files", "base_url_envs", "required_binaries", "extra_args", "command", "chown", "secret_env_vars"):
-            return tuple(cast("Iterable[object]", raw))
-        if key == "env":
-            # A mapping preserves insertion order in the file; a list of pairs
-            # is accepted too, for a table that wants a duplicate-free diff.
-            if isinstance(raw, dict):
-                return tuple(cast("dict[str, str]", raw).items())
-            pairs = cast("Iterable[tuple[object, object]]", raw)
-            return tuple((str(k), str(v)) for k, v in pairs)
-        return raw
-    if key in _TUPLE_FIELDS:
-        return tuple(_build(nested, item) for item in cast("Iterable[object]", raw))
-    return _build(nested, raw)
-
-
-def spec_from_mapping(mapping: "dict[str, object]") -> SpotBootstrapSpec:
-    """One :class:`SpotBootstrapSpec` from a plain mapping (JSON/YAML row).
-
-    Raises ``ValueError`` on an unknown key or an invalid value.
-    """
-    return _build(SpotBootstrapSpec, mapping)
-
-
-def _merge(base: dict[str, object], over: dict[str, object]) -> dict[str, object]:
-    out = dict(base)
-    for key, value in over.items():
-        if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = _merge(
-                cast("dict[str, object]", out[key]),
-                cast("dict[str, object]", value),
-            )
-        else:
-            out[key] = value
-    return out
-
-
-def load_workloads(source: "Path | str") -> "dict[str, SpotBootstrapSpec]":
-    """Every workload declared in a JSON or YAML table, by name.
-
-    Shape::
-
-        defaults:
-          region: us-east-1
-          deadman_seconds: 28800
-        workloads:
-          ci-watch:
-                    checkout: /home/ec2-user/my-repo
-            clone: false
-            max_runtime_seconds: 19200
-
-    ``defaults`` is merged under each row, recursively for nested mappings, so
-    a row can override any of it. Raises ``ValueError`` naming the workload
-    whose row is invalid.
-    """
-    path = Path(source)
-    text = path.read_text(encoding="utf-8")
-    doc: object
-    if path.suffix in (".yaml", ".yml"):
-        import yaml  # noqa: PLC0415 — optional at import time, required here
-
-        doc = yaml.safe_load(text)
-    else:
-        doc = json.loads(text)
-    if not isinstance(doc, dict) or "workloads" not in doc:
-        raise ValueError(f"{path}: expected a mapping with a 'workloads' key")
-    table = cast("dict[str, object]", doc)
-    defaults = cast("dict[str, object]", table.get("defaults") or {})
-    out: dict[str, SpotBootstrapSpec] = {}
-    workloads = cast("dict[str, object]", table["workloads"])
-    for name, row in workloads.items():
-        try:
-            out[name] = spec_from_mapping(
-                _merge(defaults, cast("dict[str, object]", row or {}))
-            )
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"workload {name!r}: {exc}") from exc
-    return out
-
-
 def _spec_from_args(args: argparse.Namespace) -> SpotBootstrapSpec:
     copies: list[ConfigCopy] = []
     for raw in cast("list[str] | None", args.config_copy) or []:
@@ -1436,17 +1319,6 @@ def main(argv: list[str] | None = None) -> int:
         ("render-deps", "Emit the dependency-install script on stdout."),
     ):
         p = subparsers.add_parser(name, help=help_text)
-        p.add_argument(
-            "--spec-file",
-            help=(
-                "JSON/YAML table of workloads. With --workload, every other "
-                "flag is ignored: the row IS the spec."
-            ),
-        )
-        p.add_argument(
-            "--workload",
-            help="Name of the row in --spec-file to render.",
-        )
         p.add_argument("--repo-url", default="")
         p.add_argument("--checkout", default="", help="Absolute clone path on the spot.")
         p.add_argument("--branch", default="main")
@@ -1517,18 +1389,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     scan.add_argument("root", help="Repository root to scan.")
 
-    listing = subparsers.add_parser(
-        "workloads",
-        help="List the workloads declared in a spec file.",
-    )
-    listing.add_argument("spec_file", help="JSON/YAML workload table.")
-
     args = parser.parse_args(argv)
-
-    if args.cmd == "workloads":
-        for name in sorted(load_workloads(args.spec_file)):
-            print(name)
-        return 0
 
     if args.cmd == "scan":
         findings = scan_for_inline_bootstraps(args.root)
@@ -1537,18 +1398,7 @@ def main(argv: list[str] | None = None) -> int:
         # The exit code is the verdict, for CI.
         return 1 if findings else 0
 
-    if args.spec_file or args.workload:
-        if not (args.spec_file and args.workload):
-            raise SystemExit("--spec-file and --workload are used together")
-        table = load_workloads(args.spec_file)
-        if args.workload not in table:
-            raise SystemExit(
-                f"unknown workload {args.workload!r} — declared: "
-                + ", ".join(sorted(table))
-            )
-        spec = table[args.workload]
-    else:
-        spec = _spec_from_args(args)
+    spec = _spec_from_args(args)
     script = render_bootstrap(spec) if args.cmd == "render" else render_install_deps(spec)
     # CodeQL taints `script` because the spec has a field called `secrets`.
     # `SsmSecret` carries only a parameter path and an env-var name; the script
