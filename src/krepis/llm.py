@@ -113,6 +113,10 @@ class _Transport(Protocol):
     chat: _Chat
 
 
+class _SdkModel(Protocol):
+    def model_dump(self, *, mode: str, exclude_unset: bool, by_alias: bool) -> dict[str, object]: ...
+
+
 class _ParsedModel(Protocol):
     def model_dump(self) -> dict[str, object]: ...
 
@@ -997,6 +1001,17 @@ def _accumulate_openai_stream(
     )
 
 
+def _wire_block(block: object) -> dict[str, object]:
+    """A content block of an answer as the plain JSON that is sent back.
+
+    The scan reads the request as JSON. In the text of an object a newline is
+    two letters, which can hide a secret that the SDK then sends.
+    """
+    if hasattr(block, "model_dump"):
+        return cast(_SdkModel, block).model_dump(mode="json", exclude_unset=True, by_alias=True)
+    return dict(vars(block))
+
+
 @dataclass
 class _AnthropicEvents:
     """Accumulate Anthropic events until final message assembly."""
@@ -1592,7 +1607,9 @@ class LLMClient:
 
     # ── cost emission ─────────────────────────────────────────────────
 
-    def _dlp_scan_request(self, payload: dict[str, object], *, context: str = "") -> None:
+    def _dlp_scan_request(
+        self, payload: dict[str, object], *, context: str = "", usage: Optional[LLMUsage] = None
+    ) -> None:
         """Scan *payload* (the exact dict about to be sent) for secrets.
 
         Raises :exc:`LLMError` when the scan blocks, fails, or cannot serialize
@@ -1601,7 +1618,11 @@ class LLMClient:
 
         The outcome is recorded on the result in every case, also when disabled.
         When one public call scans several times, the last scan counts.
+
+        *usage* is that of the requests this call already made. The error carries
+        it, because they were billed.
         """
+        billed = usage if usage is not None and usage.attempts else None
         if not dlp_enabled():
             _warn_dlp_disabled_once()
             self._dlp_facts = {
@@ -1619,7 +1640,8 @@ class LLMClient:
                 exc,
             )
             raise LLMError(
-                f"DLP scan could not serialize request payload: {exc}"
+                f"DLP scan could not serialize request payload: {exc}",
+                usage=billed,
             ) from exc
         try:
             verdict = check_request(body)
@@ -1633,7 +1655,8 @@ class LLMClient:
                 "dlp_cache_ratio": None,
             }
             raise LLMError(
-                f"DLP scan failed (fail-closed): {exc}"
+                f"DLP scan failed (fail-closed): {exc}",
+                usage=billed,
             ) from exc
         self._dlp_facts = {
             "dlp_verdict": verdict.verdict,
@@ -1649,7 +1672,8 @@ class LLMClient:
                 verdict.cache_ratio,
             )
             raise LLMError(
-                f"DLP scan blocked outbound request: {verdict.reason}"
+                f"DLP scan blocked outbound request: {verdict.reason}",
+                usage=billed,
             )
         # INFO, because `krepis.logging.setup_logging` hides DEBUG lines.
         logger.info(
@@ -2673,8 +2697,9 @@ class LLMClient:
                 result = _dispatch(escalated)
             except LLMError as exc:
                 # The first attempt was billed even if both failed.
-                if exc.usage is not None:
-                    _absorb_usage(exc.usage, exhausted.usage)
+                if exc.usage is None:
+                    exc.usage = LLMUsage()
+                _absorb_usage(exc.usage, exhausted.usage)
                 raise
             result.usage.budget_escalations += 1
             _absorb_usage(result.usage, exhausted.usage)
@@ -2726,8 +2751,7 @@ class LLMClient:
             payload["messages"] = messages
             if stream:
                 payload["stream"] = True
-            if attempt == 0:
-                self._dlp_scan_request(payload, context=f"structured anthropic model={self.spec.model}")
+            self._dlp_scan_request(payload, context=f"structured anthropic model={self.spec.model}", usage=usage)
             msg = self._anthropic_message(
                 client.messages.create,
                 payload,
@@ -2775,7 +2799,10 @@ class LLMClient:
                     exc,
                 )
                 messages = messages + [
-                    {"role": "assistant", "content": cast(_AnthropicMessage, msg).content},
+                    {
+                        "role": "assistant",
+                        "content": [_wire_block(one) for one in cast(_AnthropicMessage, msg).content],
+                    },
                     {
                         "role": "user",
                         "content": (
@@ -2864,13 +2891,13 @@ class LLMClient:
         attempt = -1
         while attempt + 1 < budget:
             attempt += 1
+            payload: dict[str, object] = {"messages": messages, **kwargs}
+            # Outside the try below: a scan that refuses ends the call.
+            self._dlp_scan_request(payload, context=f"structured openai model={self.spec.model}", usage=usage)
             try:
-                if attempt == 0:
-                    scan_payload: dict[str, object] = {"messages": messages, **kwargs}
-                    self._dlp_scan_request(scan_payload, context=f"structured openai model={self.spec.model}")
                 resp, headers = self._openai_completion(
                     client.chat.completions,
-                    {"messages": messages, **kwargs},
+                    payload,
                     stream=stream,
                     idle_timeout=idle_timeout,
                     total_timeout=total_timeout,
@@ -2953,7 +2980,7 @@ class LLMClient:
                     served_provider=getattr(resp, "provider", None),
                     structured_output_rung=rung,
                     usage=usage,
-                    raw_request={"messages": messages, **kwargs},
+                    raw_request=payload,
                     raw_response=resp,
                     data=cast(_ParsedModel, parsed).model_dump() if is_pydantic else cast(dict[str, object], parsed),
                     parsed=parsed if is_pydantic else None,
