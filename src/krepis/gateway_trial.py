@@ -19,11 +19,11 @@ import sys
 import tempfile
 import time
 from collections.abc import Generator, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from socketserver import BaseServer, ThreadingUnixStreamServer
-from threading import Thread
+from socketserver import BaseServer, ThreadingMixIn, UnixStreamServer
+from threading import Event, Thread, Timer
 from typing import NamedTuple, cast
 from urllib.parse import urlsplit
 
@@ -37,10 +37,17 @@ Json = dict[str, object]
 
 #: Seconds for the program to start, and for an answer.
 PATIENCE = 30
-#: What the stand-in for the providers answers. A 200 without it is no answer of a model.
+#: What the stand-in for the providers answers.
 ANSWER = "Good-evening"
+#: How an answer looks on each route: a field and its value when it is whole, and the type of a stream's last event. None is OpenAI's `[DONE]`.
+FORMS = {"/messages": ("type", "message", "message_stop"), "/responses": ("object", "response", "response.completed"),
+         "/chat/completions": ("object", "chat.completion", None)}
 #: The stand-in for the scan refuses a request that holds it.
 PLANTED = "PLANTED"
+#: The parts of `config` that a trial keeps: what the program writes and reads here, and what it knows of models.
+CONFIG = ("logging", "storage", "standardAttributes", "modelCatalog")
+#: A URL, or a bare host and port.
+ADDRESS = re.compile(r"(?:[a-z][a-z0-9+.-]*://(?P<url>[^/?#]*)|(?P<bare>[\w.-]+:\d{2,5}$))", re.IGNORECASE)
 
 
 class Call(NamedTuple):
@@ -55,7 +62,7 @@ class Result(NamedTuple):
     name: str
     expected: int
     seen: int
-    """0 for a call without an answer."""
+    """0 for a call without an answer, or with a 200 that isn't the provider's whole answer in the form that was asked for."""
     asked: int
     """How often the provider was asked meanwhile."""
 
@@ -76,13 +83,14 @@ def _strings(node: object, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[s
 
 
 def _only_named_providers(settings: Mapping[str, object]) -> None:
-    """The program knows the makers' own addresses. It would call one that the settings leave out."""
+    """The program knows the makers' own addresses. It would call one that the settings leave out or leave empty."""
     llm = cast("dict[str, list[Json]]", settings.get("llm") or {})
     for one in (*llm.get("providers", ()), *llm.get("models", ())):
         named = one.get("provider")
         if isinstance(named, dict) and "reference" in named:
             continue
-        if "baseUrl" not in cast(Json, one.get("params") or {}):
+        address = cast(Json, one.get("params") or {}).get("baseUrl")
+        if not (isinstance(address, str) and re.match(r"https?://[^/]", address)):
             raise ValueError("a provider has no baseUrl")
 
 
@@ -109,8 +117,11 @@ def rewired(settings: Mapping[str, object], *, port: int, provider: str, scan: P
     local = cast(Json, of("", dict(settings)))
     local["gateways"] = {name: {**one, "bindAddress": "127.0.0.1", "port": port}
                          for name, one in cast("dict[str, Json]", local["gateways"]).items()}
+    config = cast(Json, local.get("config") or {})
+    # Its other parts open ports of their own or report to other programs.
+    local["config"] = {name: config[name] for name in CONFIG if name in config} | dict.fromkeys(("adminAddr", "statsAddr", "readinessAddr"), "off")
     for path, text in _strings(local):
-        if re.match(r"[a-z][a-z0-9+.-]*://", text, re.IGNORECASE) and urlsplit(text).netloc != stand_in.netloc:
+        if (found := ADDRESS.match(text)) and (found["url"] or found["bare"]) != stand_in.netloc:
             raise ValueError(f"an address outside this machine is left under {path[-1]}")
     return local
 
@@ -232,23 +243,38 @@ class _Quiet(BaseHTTPRequestHandler):
         _ = self.wfile.write(body)
 
 
-class Provider(ThreadingHTTPServer):
-    """Every provider at once. It keeps what it was asked."""
+class _Silent(ThreadingMixIn):
+    """An error ends its one connection. The usual handler prints it with what was sent."""
 
     daemon_threads: bool = True
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        pass
+
+
+class Provider(_Silent, HTTPServer):
+    """Every provider at once. It keeps what it was asked."""
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _ProviderAnswers)
         self.asked: list[Json] = []
+        """One entry for each request, also for one that it doesn't understand."""
 
 
 class _ProviderAnswers(_Quiet):
+    def parse_request(self) -> bool:
+        self.note: Json = {}
+        cast(Provider, self.server).asked.append(self.note)
+        return super().parse_request()
+
     def do_POST(self) -> None:
-        body = cast(Json, json.loads(self.read()))
         path = urlsplit(self.path).path
-        cast(Provider, self.server).asked.append({
-            "path": path, "model": body.get("model"), "key": self.headers.get("authorization") or self.headers.get("x-api-key")})
-        if not path.endswith(("/messages", "/responses", "/chat/completions")):
+        try:
+            body = cast(Json, json.loads(self.read()))
+        except ValueError:
+            return self.answer(400)
+        self.note |= {"path": path, "model": body.get("model"), "key": self.headers.get("authorization") or self.headers.get("x-api-key")}
+        if not path.endswith(tuple(FORMS)):
             return self.answer(404)
         whole, events = _answer(path, body.get("model"))
         if not body.get("stream"):
@@ -256,6 +282,10 @@ class _ProviderAnswers(_Quiet):
         lines = [(f"event: {event['type']}\n" if "type" in event else "") + f"data: {json.dumps(event)}\n\n" for event in events]
         end = "data: [DONE]\n\n" if path.endswith("/chat/completions") else ""
         self.answer(200, ("".join(lines) + end).encode(), "text/event-stream")
+
+
+class _Scan(_Silent, UnixStreamServer):
+    pass
 
 
 class _ScanAnswers(_Quiet):
@@ -292,14 +322,62 @@ def _started(program: Path, settings: Json, environment: dict[str, str], folder:
         _ = running.wait()
 
 
-def _ask(port: int, method: str, path: str, headers: dict[str, str], body: Json | None = None) -> tuple[int, bytes]:
+class Answer(NamedTuple):
+    status: int
+    kind: str
+    body: bytes
+
+
+def _ask(port: int, method: str, path: str, headers: dict[str, str], body: Json | None = None) -> Answer:
+    """The whole answer, or TimeoutError. The connection's own timeout starts again with each piece that comes."""
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=PATIENCE)
+    over = Event()
     try:
-        connection.request(method, path, json.dumps(body) if body else None, {"content-type": "application/json", **headers})
-        answer = connection.getresponse()
-        return answer.status, answer.read()
+        connection.connect()
+        line = cast(socket.socket, connection.sock)
+
+        def end() -> None:
+            over.set()
+            with suppress(OSError):
+                line.shutdown(socket.SHUT_RDWR)
+
+        timer = Timer(PATIENCE, end)
+        timer.daemon = True
+        timer.start()
+        try:
+            connection.request(method, path, json.dumps(body) if body else None, {"content-type": "application/json", **headers})
+            answer = connection.getresponse()
+            whole = Answer(answer.status, answer.headers.get_content_type(), answer.read())
+        except (OSError, http.client.HTTPException):
+            if over.is_set():
+                raise TimeoutError from None
+            raise
+        finally:
+            timer.cancel()
+        if over.is_set():
+            raise TimeoutError
+        return whole
     finally:
         connection.close()
+
+
+def _holds(answer: Answer, path: str, streamed: bool) -> bool:
+    """Whether a 200 is the provider's answer, in the form that was asked for, and up to its end."""
+    field, whole, last = next(form for route, form in FORMS.items() if path.endswith(route))
+    text = answer.body.decode(errors="replace")
+    if ANSWER not in text:
+        return False
+    try:
+        if not streamed:
+            return cast(Json, json_document(text)).get(field) == whole
+        events = [line.removeprefix("data:").strip() for line in text.splitlines() if line.startswith("data:")]
+        if answer.kind != "text/event-stream":
+            return False
+        if last is None:
+            return events[-1] == "[DONE]"
+        return [cast(Json, json_document(event)).get("type") for event in events if event != "[DONE]"][-1] == last
+    except (ValueError, IndexError, AttributeError):
+        return False
 
 
 def _listed(running: subprocess.Popen[bytes], port: int, key: str) -> list[object]:
@@ -307,7 +385,7 @@ def _listed(running: subprocess.Popen[bytes], port: int, key: str) -> list[objec
     until = time.monotonic() + PATIENCE
     while True:
         try:
-            status, body = _ask(port, "GET", "/v1/models", {"authorization": f"Bearer {key}"})
+            status, _, body = _ask(port, "GET", "/v1/models", {"authorization": f"Bearer {key}"})
             break
         except ConnectionError:
             if running.poll() is not None:
@@ -331,8 +409,8 @@ def _made(port: int, made: Sequence[Call | Result], provider: Provider) -> list[
         before, seen = len(provider.asked), 0
         if not silent:
             try:
-                status, body = _ask(port, "POST", call.path, call.headers, call.body)
-                seen = status if status != http.client.OK or ANSWER.encode() in body else 0
+                answer = _ask(port, "POST", call.path, call.headers, call.body)
+                seen = answer.status if answer.status != http.client.OK or _holds(answer, call.path, bool(call.body["stream"])) else 0
             except TimeoutError:
                 silent = True
             except (OSError, http.client.HTTPException):
@@ -357,7 +435,7 @@ def trial(settings: Mapping[str, object], program: Path) -> list[Result]:
                 key = f"sk-{secrets.token_hex(16)}"
                 environment[text.strip("${}")] = f"sha256:{hashlib.sha256(key.encode()).hexdigest()}"
         free.close()
-        with _serving(provider), _serving(ThreadingUnixStreamServer(str(folder / "scan"), _ScanAnswers)), _started(program, local, environment, folder) as running:
+        with _serving(provider), _serving(_Scan(str(folder / "scan"), _ScanAnswers)), _started(program, local, environment, folder) as running:
             return _made(port, calls(_listed(running, port, key), key), provider)
 
 
