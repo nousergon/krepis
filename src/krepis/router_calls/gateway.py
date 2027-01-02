@@ -5,6 +5,7 @@ Each run reads the last days again, and a call that our table holds stays as it 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Iterator
 from datetime import datetime, timedelta
@@ -19,6 +20,8 @@ DAYS = 3
 BATCH = 1000
 #: The deploy's check asks the router every half hour, so a longer silence means that its lines are missing.
 SILENCE = timedelta(hours=2)
+#: What krepis-scan says of the operator's instructions in a call, and agentgateway where it says nothing.
+INSTRUCTIONS = re.compile(r"none|[0-9a-f]{12}")
 
 
 def request(entry: dict[str, object]) -> dict[str, object] | None:
@@ -45,6 +48,7 @@ def row(cursor: object, line: dict[str, object]) -> dict[str, object] | None:
     asked, status = line.get("agw.ai.original_model"), line.get("http.status")
     # Such as "reviewer example#12": the part of the program, then its task. The costs page sums over the first alone.
     part, _, task = cast(str, line.get("call_site", "unknown")).partition(" ")
+    instructions = line.get("instructions")
     failed = not isinstance(status, int) or status >= 400  # A caller that leaves before the answer gets no status.
     return {
         "request_id": cursor, "started_at": (ended - timedelta(
@@ -58,6 +62,7 @@ def row(cursor: object, line: dict[str, object]) -> dict[str, object] | None:
         "total_tokens": read + out, "cached_tokens": cached, "callsite": None if part == "unknown" else part, "run_id": task or None,
         "trace_id": line.get("trace.id"),
         "failure": " ".join(str(why) for why in (status, line.get("reason")) if why) if failed else None,
+        "instructions": instructions if isinstance(instructions, str) and INSTRUCTIONS.fullmatch(instructions) else None,
     }
 
 
