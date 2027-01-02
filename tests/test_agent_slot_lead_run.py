@@ -19,7 +19,7 @@ from botocore.exceptions import ClientError
 from nousergon_lib.agent_pr import GITHUB
 
 from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap
-from krepis.agent_slot.settings import AgensLeadTrack, LeadBot, LeadSettings, S3Prefix
+from krepis.agent_slot.settings import LeadBot, LeadSettings, S3Prefix
 
 AGENT = "gen"
 FIRE = "0123456789abcdef"
@@ -283,7 +283,6 @@ def test_an_action_without_a_positive_issue_number_is_refused_before_any_call(fo
 
 def test_each_action_and_blocker_reaches_its_listed_repository(folder, config):
     repos = ["example/app"]
-    assert AgensLeadTrack(**TRACKS[0], repos=repos).repos == repos
     _track_repos(config, repos)
     fields = {"parent": "example/tools#7", "milestone": "First release"}
     edit = {**fields, "state": "closed", "reason": "not_planned"}

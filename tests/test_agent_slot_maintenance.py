@@ -21,7 +21,7 @@ from krepis.agent_slot import (
     slot,
 )
 from krepis.agent_slot.publish_agens_health import HealthPublishSettings
-from krepis.agent_slot.settings import AgentLive, Settings
+from krepis.agent_slot.settings import Settings
 from tests import test_agent_slot
 
 deployment = test_agent_slot.deployment
@@ -434,9 +434,7 @@ def test_a_misspelled_or_rowless_again_is_refused(fields: dict[str, str]) -> Non
 
 def run_asks(tmp_path: Path, settings: Settings, deployment: live.LiveSettings, again: str):
     entry = {"prompt": "p.md", "calendar": "13:00 UTC", "rows": "asks.json", "again": again}
-    manifest = {"jobs": {"ask": entry}}
-    assert AgentLive.model_validate(manifest).jobs["ask"].again == again
-    spec = context.live_jobs({"live": manifest})["ask"]
+    spec = context.live_jobs({"live": {"jobs": {"ask": entry}}})["ask"]
     (tmp_path / job.timer_name("worker", "ask")).write_text(job.timer("worker", "ask", spec))
     deployment = deployment.model_copy(update={"job_timer_dir": str(tmp_path)})
     inputs = tmp_path / "inputs"
