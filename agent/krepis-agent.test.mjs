@@ -78,8 +78,12 @@ const codex = {
   },
 };
 
-/** `statuses`: one for each request, and the last one for all that follow. */
-async function fixture(t, { question, plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', slot = false, maxTurns, shared, usage } = {}) {
+const TRACE = '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01';
+/** The one that Claude Code sends itself. */
+const OTHER = '00-fedcba9876543210fedcba9876543210-fedcba9876543210-01';
+
+/** `statuses`: one for each request, and the last one for all that follow. `sent`: the trace that the router gets for `trace`. */
+async function fixture(t, { question, plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', slot = false, maxTurns, shared, usage, trace = TRACE, sent = trace } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
@@ -147,11 +151,12 @@ async function fixture(t, { question, plan, meta, statuses = [200], tool, mode =
     env: {
       PATH: process.env.PATH, TMPDIR: process.env.TMPDIR,
       KREPIS_ROUTER_URL: 'http://127.0.0.1:' + server.address().port,
-      KREPIS_ROUTER_KEY: key, KREPIS_CALL_SITE: 'reviewer example#12\n', CLAUDE_CODE_OAUTH_TOKEN: signIn,
+      KREPIS_ROUTER_KEY: key, KREPIS_CALL_SITE: 'reviewer example#12\n', TRACEPARENT: trace, CLAUDE_CODE_OAUTH_TOKEN: signIn,
       ANTHROPIC_API_KEY: 'unwanted-key', ANTHROPIC_AUTH_TOKEN: 'unwanted-token',
       CODEX_HOME: relative(process.cwd(), codexHome), OPENAI_API_KEY: plan ? 'unwanted-key' : 'its-own', CODEX_ACCESS_TOKEN: plan ? 'unwanted-token' : 'its-own',
-      // The connector lets no CODEX_ variable through. So this one is set in the adapter's own process, as it starts.
-      ...(plan ? { NODE_OPTIONS: '--import=data:text/javascript,' + encodeURIComponent('process.env.CODEX_REFRESH_TOKEN_URL_OVERRIDE = ' + JSON.stringify(renew)) } : {}),
+      // The connector lets no CODEX_ or ANTHROPIC_ variable through. So these are set in the adapter's own process, as it starts.
+      NODE_OPTIONS: '--import=data:text/javascript,' + encodeURIComponent('process.env.CODEX_REFRESH_TOKEN_URL_OVERRIDE = ' + JSON.stringify(renew)
+        + "; process.env.ANTHROPIC_CUSTOM_HEADERS += '\\ntraceparent: " + OTHER + "'"),
       DISABLE_TELEMETRY: '1', CARGO_HOME: '/example/cargo',
       HTTP_PROXY: 'http://127.0.0.1:1', http_proxy: 'http://127.0.0.1:1',
       // Codex shows its sign-in to chatgpt.com as a session starts. An invented one must stay here, where nothing refuses it.
@@ -190,6 +195,7 @@ async function fixture(t, { question, plan, meta, statuses = [200], tool, mode =
     await closed;
     assert.equal(existsSync(join(cwd, 'hooked.txt')), false, "a hook of the project's ran");
     for (const { headers } of requests) assert.equal(headers['krepis-call-site'], 'reviewer example#12?', 'a call without its part');
+    for (const { headers } of requests) assert.equal(headers.traceparent ?? null, sent, "a call with another trace than its caller's");
     for (const folder of [cwd, codexHome]) rmSync(folder, { recursive: true, force: true });
     withoutSecrets(seen.join('\n') + stderr + JSON.stringify(requests.map(({ body }) => body)));
   });
@@ -534,6 +540,17 @@ async function refused(t, options, code, resetsAt) {
   assert.equal(failure.resetsAt, resetsAt);
   return requests;
 }
+
+test("a malformed trace is sent, stops the answer or takes the program's own", async (t) => {
+  for (const trace of ['', 'x', TRACE + '\n', TRACE.toUpperCase(), TRACE.replace(/^00/, '01'), TRACE.slice(0, -1),
+    '00-' + '0'.repeat(32) + TRACE.slice(35), TRACE.slice(0, 36) + '0'.repeat(16) + '-01']) {
+    const { status, requests } = await fixture(t, { question, plan: chat, trace, sent: null });
+    assert.deepEqual([status, requests.length], [0, 1], trace);
+  }
+  const { status, requests } = await fixture(t, { question, trace: 'x', sent: OTHER });
+  assert.equal(status, 0);
+  assert.ok(requests.length);
+});
 
 test('ask reports when a closed plan opens again', async (t) => {
   const until = '2100-01-01T00:00:00.000Z';
