@@ -7,6 +7,7 @@ from typing import Annotated, Literal, cast
 
 from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, StringConstraints, field_validator,
                       model_validator)
+from pydantic_core import PydanticCustomError
 
 from krepis.strict_config import yaml_document
 
@@ -234,17 +235,6 @@ class SlotSettings(StrictModel):
     command_prefixes: tuple[str, ...] = ()
     command_replies: tuple[str, ...] = ()
     metrics_dsn_parameter: Annotated[str, StringConstraints(pattern=r"^/?[A-Za-z0-9_./-]+$")]
-    #: A daily state backup: the validator below keeps it out of the shared `bucket`. An agent's own
-    #: `live` section gives its backup; the slot's (`Settings.load`) is every agent's, checked there too.
-    state_backup: StateBackupSettings | None = None
-
-    @model_validator(mode="after")
-    def _backup_has_its_own_bucket(self) -> SlotSettings:
-        backup = self.state_backup
-        if backup is not None and backup.bucket == self.bucket:
-            raise ValueError("state_backup.bucket must differ from bucket: the backup holds private text, so it "
-                             "needs a bucket of its own, not the bucket the slot shares with other readers")
-        return self
 
 
 class Settings(SlotSettings):
@@ -275,13 +265,7 @@ class Settings(SlotSettings):
         runtime = Runtime.read(path)
         fields = {**runtime.slot.model_dump(), "layout": runtime.layout, "deploy_root": runtime.deploy.root,
                   "config_folder": PurePosixPath(runtime.deploy.source.config).parent.as_posix()}
-        settings = cls.model_validate(fields)
-        # Each agent's backup gets the slot's check too (it is not in the shared bucket), before it runs.
-        for agent in runtime.live.values():
-            backup = agent.state_backup
-            if backup is not None:
-                _ = settings.model_copy(update={"state_backup": backup}).state_backup
-        return settings, runtime.live
+        return cls.model_validate(fields), runtime.live
 
     def check_path(self, check_id: str) -> str:
         return f"{self.check_prefix.rstrip('/')}/{check_id}"
@@ -350,6 +334,15 @@ class LiveSettings(StrictModel):
         return tuple(self.leads.units) if self.leads else ()
 
 
+def check_backup_buckets(slot: SlotSettings, live: dict[str, LiveSettings]) -> None:
+    """Refuse a daily state backup in the bucket the slot shares. Every model of the file calls this."""
+    if any(agent.state_backup is not None and agent.state_backup.bucket == slot.bucket for agent in live.values()):
+        raise PydanticCustomError(  # `config check` prints the type alone
+            "state_backup_in_shared_bucket",
+            "state_backup.bucket must differ from bucket: the backup holds private text, so it "
+            "needs a bucket of its own, not the bucket the slot shares with other readers")
+
+
 def deployment_document(path: Path) -> dict[str, object]:
     """The deployment file, with `live_defaults` (what every agent's `live` block shares) merged into each block."""
     document = mapping(yaml_document(path.read_text(encoding="utf-8")), "the deployment file")
@@ -386,6 +379,11 @@ class Runtime(BaseModel):
     live: dict[str, LiveSettings]
     deploy: DeployRoot
     image: ImagePin
+
+    @model_validator(mode="after")
+    def _backups_have_their_own_bucket(self) -> Runtime:
+        check_backup_buckets(self.slot, self.live)
+        return self
 
     @classmethod
     def read(cls, path: Path) -> Runtime:

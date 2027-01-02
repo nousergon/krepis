@@ -230,14 +230,32 @@ def test_state_backup_bucket_refuses_names_s3_rejects() -> None:
         assert StateBackupSettings.model_validate({**BACKUP.model_dump(), "bucket": bucket}).bucket == bucket
 
 
-def test_slot_settings_refuse_a_backup_in_the_shared_bucket(settings: Settings) -> None:
-    def slot(bucket: str) -> Settings:
-        fields = settings.model_dump()
-        return Settings.model_validate({**fields, "state_backup": {**BACKUP.model_dump(), "bucket": bucket}})
+def test_an_agents_backup_in_the_shared_bucket_is_loaded(
+        tmp_path: Path, settings: Settings, deployment: live.LiveSettings, capsys: pytest.CaptureFixture[str]) -> None:
+    pytest.importorskip("nousergon_lib.host_deploy")
+    from krepis.agent_slot.__main__ import main
 
-    with pytest.raises(ValueError, match=r"state_backup\.bucket"):
-        _ = slot(settings.bucket)
-    assert slot(BACKUP.bucket).state_backup == BACKUP
+    shared = "example-shared-by-all"
+    document = test_agent_slot.config_document(settings, deployment)
+    document["slot"]["bucket"] = shared
+    config = tmp_path / "agent.yaml"
+
+    def write(bucket: str) -> None:
+        document["live"][test_agent_slot.AGENT]["state_backup"] = {**BACKUP.model_dump(), "bucket": bucket}
+        _ = config.write_text(yaml.safe_dump(document))
+
+    write(shared)
+    with pytest.raises(ValueError, match=r"state_backup\.bucket must differ") as refused:
+        _ = Settings.load(config)
+    assert shared not in str(refused.value)
+    with pytest.raises(SystemExit) as stopped:
+        _ = main(["config", "check", "--config", str(config)])
+    said = "".join(capsys.readouterr())
+    assert stopped.value.code == 2 and "state_backup_in_shared_bucket" in said and shared not in said
+
+    write(BACKUP.bucket)
+    _, agents = Settings.load(config)
+    assert agents[test_agent_slot.AGENT].state_backup == BACKUP
 
 
 def test_envelope_cadence_matches_the_daily_timer_so_a_healthy_backup_never_reads_stale() -> None:
