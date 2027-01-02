@@ -1,5 +1,6 @@
 """Tests for ``krepis.llm.LLMClient`` — both transports via fake clients."""
 
+import json
 import logging
 from datetime import date
 from types import SimpleNamespace
@@ -2639,6 +2640,75 @@ class TestFallbackEntryAlert:
         result = self._client(fake).complete(system="s", user_content="u")
         assert result.text == "hello"
         assert result.fallback_alert_error
+
+
+class TestEveryStructuredRequestIsScanned:
+    """A corrective retry and the form without ``response_format`` are new texts, so each is scanned before it is sent."""
+
+    _ANSWERS = {"name": "a", "score": 999}, {"name": "a", "score": 50}
+
+    def _bad_then_good(self, spec):
+        if spec is ANTHROPIC_SPEC:
+            return FakeAnthropic([_anthropic_msg([_tool_use_block("Spec", one)]) for one in self._ANSWERS])
+        return FakeOpenAI([_openai_resp(json.dumps(one)) for one in self._ANSWERS])
+
+    def _scans(self, monkeypatch, *, refuse=0):
+        """The texts that were scanned. The scan with the number *refuse* blocks; 0 blocks none."""
+        seen = []
+
+        def check(body):
+            seen.append(body.decode())
+            if len(seen) == refuse:
+                # Words that look like an endpoint refusing response_format.
+                return DLPVerdict(DLP_BLOCKED, "response_format is not supported", 1.0, 0.0)
+            return DLPVerdict(DLP_OK, "", 1.0, 0.0)
+
+        monkeypatch.delenv("KREPIS_DLP_DISABLED", raising=False)
+        monkeypatch.setattr(_llm, "check_request", check)
+        return seen
+
+    def _ask(self, spec, fake):
+        return _client(spec, fake).structured(system="s", user_content="u", schema=Spec, schema_name="Spec")
+
+    @pytest.mark.parametrize("spec", [ANTHROPIC_SPEC, OPENROUTER_SPEC, OPENROUTER_LOOSE_SPEC], ids=lambda s: s.model)
+    def test_every_request_of_a_structured_call_is_scanned(self, spec, monkeypatch):
+        seen = self._scans(monkeypatch)
+        fake = self._bad_then_good(spec)
+        assert self._ask(spec, fake).parsed.score == 50
+        assert len(fake.payloads if spec is ANTHROPIC_SPEC else fake.kwargs) == len(seen) == 2
+        assert ["failed validation" in one for one in seen] == [False, True]
+
+    def test_the_form_without_response_format_is_scanned(self, monkeypatch):
+        seen = self._scans(monkeypatch)
+        fake = FakeOpenAI([
+            RuntimeError("400 response_format is not supported by this model"),
+            _openai_resp(json.dumps(self._ANSWERS[1])),
+        ])
+        self._ask(OPENROUTER_SPEC, fake)
+        assert ["JSON Schema" in one for one in seen] == [False, True]
+
+    @pytest.mark.parametrize("spec", [ANTHROPIC_SPEC, OPENROUTER_SPEC], ids=lambda s: s.model)
+    def test_a_refused_retry_keeps_the_usage(self, spec, monkeypatch):
+        self._scans(monkeypatch, refuse=2)
+        fake = self._bad_then_good(spec)
+        with pytest.raises(LLMError, match="DLP scan blocked") as refused:
+            self._ask(spec, fake)
+        assert len(fake.payloads if spec is ANTHROPIC_SPEC else fake.kwargs) == 1
+        assert (refused.value.usage.input_tokens, refused.value.usage.attempts) == (100, 1)
+
+    def test_a_refused_second_budget_keeps_the_usage_of_the_first(self, monkeypatch):
+        self._scans(monkeypatch, refuse=2)
+        fake = FakeOpenAI([_openai_resp("", finish_reason="length")])
+        with pytest.raises(LLMError, match="DLP scan blocked") as refused:
+            self._ask(OPENROUTER_SPEC, fake)
+        assert refused.value.usage.attempts == 1
+
+    def test_a_refused_first_request_has_no_usage(self, monkeypatch):
+        self._scans(monkeypatch, refuse=1)
+        fake = self._bad_then_good(OPENROUTER_SPEC)
+        with pytest.raises(LLMError, match="DLP scan blocked") as refused:
+            self._ask(OPENROUTER_SPEC, fake)
+        assert not fake.kwargs and refused.value.usage is None
 
 
 class TestDLPVerdictReachesTheArtifact:

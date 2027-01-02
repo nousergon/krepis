@@ -282,7 +282,7 @@ class TestRouterEdgeAttribution:
     @pytest.mark.parametrize("structured", [False, True])
     def test_a_secret_in_a_run_name_does_not_pass_the_scan_in_a_header(self, structured, monkeypatch):
         scanned: list[dict[str, object]] = []
-        monkeypatch.setattr(LLMClient, "_dlp_scan_request", lambda self, payload, *, context="": scanned.append(payload))
+        monkeypatch.setattr(LLMClient, "_dlp_scan_request", lambda self, payload, **_: scanned.append(payload))
         fake = FakeOpenAI([_resp('{"a": 1}')])
         client = _client(EDGE_SPEC, fake)
         if structured:
