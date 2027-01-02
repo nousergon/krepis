@@ -258,10 +258,10 @@ def test_credential_never_leaves_in_an_error_or_log(headers, kwargs, kind, caplo
     assert "LEAKED" not in text + repr(err) + repr(err.last_exc) + err.label + caplog.text
 
 
-@pytest.mark.parametrize("name", ["api_key=", "apiKey=", "apikey=", "token=", "?token=", "api_key='", 'apiKey="'])
+@pytest.mark.parametrize("name", ["api_key=", "apiKey=", "apikey=", "token=", "?token=", "api_key='", 'apiKey="', "token=b'"])
 def test_a_key_in_the_label_is_never_in_the_error(name, caplog):
-    key = "ab12" * 8
-    s = _session(requests.Timeout(f"no answer for {name}{key}"), _resp(503), requests.Timeout(f"{name}{key}"))
+    key = "ab1:2!,)" * 4
+    s = _session(requests.Timeout(f"no answer for {name}{key}"), _resp(503), requests.Timeout(f"{name}{key},api_key='{key}'"))
     with pytest.raises(HttpRetryError) as ei:
         request_with_retry("https://x", session=s, max_attempts=3, sleep=_NOSLEEP, label=f"prices {name}{key} daily")
     err = ei.value
