@@ -346,6 +346,7 @@ class ChatOptions(TypedDict, total=False):
     """Optional chat arguments to emit_alert_event."""
 
     handed_over: bool
+    parse_mode: str
     disable_notification: Optional[bool]
 
 
@@ -367,6 +368,7 @@ def emit_alert_event(
     send: Optional[str] = None,
     send_rule: Optional[str] = None,
     handed_over: bool = False,
+    parse_mode: Optional[str] = None,
 ) -> bool:
     """Emit one structured alert event to the overseer intake. Never raises.
 
@@ -378,6 +380,7 @@ def emit_alert_event(
     :param handed_over: Ask the sorter to send the full body. Only a bus
         acknowledgement counts. On failure the caller sends locally and
         emits its ordinary event with the usual S3 fallback.
+    :param parse_mode: Telegram markup for a handed-over body, omitted for plain text.
     :param origin: Emitting chokepoint (``alerts.publish`` /
         ``telegram.send_message``).
     :param body: Human-facing alert text, capped at 4000 chars except on handover.
@@ -425,6 +428,8 @@ def emit_alert_event(
 
     if handed_over:
         detail["handed_over"] = True
+        if parse_mode is not None:
+            detail["parse_mode"] = parse_mode
 
     try:
         _put_event(detail)
