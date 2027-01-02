@@ -29,14 +29,14 @@ UPSERT = (
 )
 
 
-def _storable(value: object) -> object:
+def storable(value: object) -> object:
     """PostgreSQL refuses a NUL and half a surrogate pair. A lead's text may hold one, and it would stop every row."""
     if isinstance(value, str):
         return value.replace("\0", "").encode("utf-8", "replace").decode()
     if isinstance(value, list):
-        return [_storable(entry) for entry in cast(list[object], value)]
+        return [storable(entry) for entry in cast(list[object], value)]
     if isinstance(value, dict):
-        return {key: _storable(entry) for key, entry in cast(dict[str, object], value).items()}
+        return {key: storable(entry) for key, entry in cast(dict[str, object], value).items()}
     return value
 
 
@@ -62,7 +62,7 @@ def store(runs: list[dict[str, object]], *, connect: Callable[[], Connection]) -
             cursor = connection.cursor()
             for statement in migration_statements(MIGRATIONS):
                 _ = cursor.execute(statement)
-            _ = cursor.execute(UPSERT, (json.dumps(_storable([_row(run) for run in runs])),))
+            _ = cursor.execute(UPSERT, (json.dumps(storable([_row(run) for run in runs])),))
             connection.commit()
     except Exception:  # noqa: BLE001 - reported by reason code, never with its text
         return reason

@@ -19,7 +19,7 @@ from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import job, lead_rows, lead_run, live, metrics, network, slot
+from . import job, lead_rows, lead_run, live, metrics, network, post_rows, slot
 from .settings import HealthPublishSettings as HealthPublishSettings
 from .settings import Settings
 
@@ -271,6 +271,8 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
     details = cast(dict[str, object], record.get(health.details_key, {}))
     if scopes := details.get("slack_scopes_missing"):
         findings.append({"key": "slack_scopes", "detail": slack_reason(cast(list[str], scopes))})
+    if unkept := details.get("posts_unkept"):
+        findings.append({"key": "posts_unkept", "detail": str(unkept)})
     envelope = build(check_id=health.check_id, label=health.label, status=status,
                      summary=f"{health.label} is healthy" if healthy else reason,
                      cadence_minutes=health.cadence_minutes, findings=findings,
@@ -311,6 +313,11 @@ def main(argv: list[str] | None = None) -> int:
         record = health_record(Path(deployment.health_path), partial(datetime.now, timezone.utc),
                                deployment.health_fresh_seconds, health.stale_after_s, health.details_key,
                                isolation=isolation, tool_failure_limit=health.tool_failure_limit)
+        # Once an hour, when the database is awake for the other rows. The record names why, and its state stays.
+        if metrics.metrics_write_window(datetime.now(timezone.utc)):
+            cast(dict[str, object], record[health.details_key])["posts_unkept"] = post_rows.keep(
+                args.agent, slot.run_command, podman=settings.podman, container=deployment.container_name,
+                config=deployment.config_target, connect=connect)
     now = datetime.now(timezone.utc)
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
             build=load_builder(), write_window=metrics.metrics_write_window,

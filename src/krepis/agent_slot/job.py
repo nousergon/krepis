@@ -67,6 +67,17 @@ def _agens_object(text: str) -> dict[str, object] | None:
     return cast(dict[str, object], row) if isinstance(row, dict) else None
 
 
+def entrypoint(command: Runner, *, podman: str, container: str, timeout: float) -> list[str] | None:
+    """How a running container starts Agens, or None when there is no such container."""
+    inspected = command([podman, "container", "inspect", "--format", "{{json .Config.Entrypoint}}", container], timeout=timeout)
+    try:
+        argv = cast(object, json.loads(inspected.stdout)) if inspected.returncode == 0 else None
+    except ValueError:
+        return None
+    parts = cast(list[object], argv) if isinstance(argv, list) else []
+    return cast(list[str], parts) if parts and all(isinstance(part, str) for part in parts) else None
+
+
 def agens_line(stdout: str) -> dict[str, object] | None:
     """Agens's last structured line (fixed fields, no message text), so a failure is traced without a rerun."""
     lines = stdout.strip().splitlines()
@@ -321,14 +332,8 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
         if not rows.new:
             return done(f"nothing new, {len(rows.known)} known")
 
-    inspected = command([settings.podman, "container", "inspect", "--format", "{{json .Config.Entrypoint}}",
-                         deployment.container_name], timeout=60)
-    try:
-        entrypoint = cast(object, json.loads(inspected.stdout)) if inspected.returncode == 0 else None
-    except ValueError:
-        entrypoint = None
-    argv = cast(list[object], entrypoint) if isinstance(entrypoint, list) else []
-    if not argv or not all(isinstance(part, str) for part in argv):
+    agens = entrypoint(command, podman=settings.podman, container=deployment.container_name, timeout=60)
+    if agens is None:
         return failed("container_not_running")
 
     try:
@@ -337,7 +342,7 @@ def run(*, settings: Settings, agent: str, job: str, deployment: LiveSettings, c
     except OSError as error:
         return failed("rows_failed", error_type=type(error).__name__)
     try:
-        result = command([settings.podman, "exec", deployment.container_name, *cast(list[str], argv),
+        result = command([settings.podman, "exec", deployment.container_name, *agens,
                           "job", "--config", deployment.config_target, "--job", job, "--run-id", run_id],
                          timeout=EXEC_TIMEOUT_S)
     except subprocess.TimeoutExpired:
