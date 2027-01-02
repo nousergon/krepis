@@ -94,6 +94,8 @@ const plans = {
               : append ? { systemPrompt: { type: 'preset', preset: 'claude_code', append } } : {}),
             ...(Number.isInteger(maxTurns) ? { maxTurns } : {}),
             ...(tools ? { tools: [] } : {}),
+            // A helper agent has a system text of its own, without the operator's instructions. So the work has none.
+            ...(given && !tools ? { disallowedTools: ['Agent', 'Workflow'] } : {}),
             // Allowed for as long as the session lasts, so a review asks for these too, and can't follow in this session.
             ...(tools && mode === 'write' ? { allowedTools: (params.mcpServers ?? []).map(({ name }) => 'mcp__' + name + '__*') } : {}),
           },
