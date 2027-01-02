@@ -19,7 +19,7 @@ from typing import Protocol, cast
 
 from krepis.safe_arguments import ArgumentParser
 
-from . import job, lead_rows, lead_run, live, metrics, network, slot
+from . import job, lead_rows, lead_run, live, metrics, network, post_rows, slot
 from .settings import HealthPublishSettings as HealthPublishSettings
 from .settings import Settings
 
@@ -271,10 +271,9 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
     details = cast(dict[str, object], record.get(health.details_key, {}))
     if scopes := details.get("slack_scopes_missing"):
         findings.append({"key": "slack_scopes", "detail": slack_reason(cast(list[str], scopes))})
-    envelope = build(check_id=health.check_id, label=health.label, status=status,
-                     summary=f"{health.label} is healthy" if healthy else reason,
-                     cadence_minutes=health.cadence_minutes, findings=findings,
-                     now=now)
+    if unkept := details.get("posts_unkept"):
+        findings.append({"key": "posts_unkept", "detail": str(unkept)})
+    summary = f"{health.label} is healthy" if healthy else reason
     s3.put_object(Bucket=settings.bucket, Key=settings.check_path(health.record_key),
                   Body=(json.dumps(record, sort_keys=True) + "\n").encode(), ContentType="application/json")
 
@@ -283,9 +282,18 @@ def publish(record: dict[str, object], *, now: datetime, settings: Settings,
     error = metrics.queue_metrics({**record, "run_id": f"{health.check_id}:{now.date().isoformat()}"}, outbox)
     if error:
         raise RuntimeError(error)
-    metrics.flush_metrics(outbox, window_at=write_window, store_row=write_health)
+    unstored: Exception | None = None
+    try:
+        metrics.flush_metrics(outbox, window_at=write_window, store_row=write_health)
+    except Exception as failed:  # noqa: BLE001 - fails the unit below, once the check says why
+        unstored, status, summary = failed, "error", f"{health.label}: the daily rows could not be stored"
+        findings.append({"key": "daily_rows", "detail": "unwritten"})
 
-    publish_envelope(s3, settings, health.check_id, envelope)
+    publish_envelope(s3, settings, health.check_id, build(
+        check_id=health.check_id, label=health.label, status=status, summary=summary,
+        cadence_minutes=health.cadence_minutes, findings=findings, now=now))
+    if unstored:
+        raise unstored
     print(json.dumps({"event": "agens_health", "state": state, "status": status, "reason": reason,
                       "observed_at": record["observed_at"], "published": True}))
 
@@ -311,6 +319,11 @@ def main(argv: list[str] | None = None) -> int:
         record = health_record(Path(deployment.health_path), partial(datetime.now, timezone.utc),
                                deployment.health_fresh_seconds, health.stale_after_s, health.details_key,
                                isolation=isolation, tool_failure_limit=health.tool_failure_limit)
+        # Once an hour, when the database is awake for the other rows. The record names why, and its state stays.
+        if metrics.metrics_write_window(datetime.now(timezone.utc)):
+            cast(dict[str, object], record[health.details_key])["posts_unkept"] = post_rows.keep(
+                args.agent, slot.run_command, podman=settings.podman, container=deployment.container_name,
+                config=deployment.config_target, connect=connect)
     now = datetime.now(timezone.utc)
     publish(record, now=now, settings=settings, health=health, s3=slot.s3_client(settings.region),
             build=load_builder(), write_window=metrics.metrics_write_window,
