@@ -42,10 +42,13 @@ def test_a_trial_calls_out_or_changes_the_settings_it_was_given() -> None:
 
 
 @pytest.mark.parametrize("more, why", [
-    ({"binds": [{"port": 300}]}, "binds"),
-    ({"backends": [{"ai": {"provider": {"openAI": {}}}}]}, "ai, openAI"),
-    ({"routes": [{"backends": [{"ai": {}}]}]}, "ai"),
-    ({"llm": {"policies": {"promptGuard": {"request": []}}}}, "promptGuard, request"),
+    ({"binds": [{"port": 300}]}, "the top"),
+    ({"backends": [{"ai": {"provider": {"openAI": {}}}}]}, "backends"),
+    ({"routes": [{"backends": [{"ai": {}}]}]}, "routes.backends"),
+    ({"llm": {"port": 300}}, "llm"),
+    ({"llm": {"policies": {"promptGuard": {"request": []}}}}, "llm.policies"),
+    ({"llm": {"policies": {"apiKey": {"metadata": {"sk-the-key": {"url": ""}}}}}}, "llm.policies.apiKey.metadata"),
+    ({"gateways": {}}, "no gateway"),
     ({"llm": {"providers": [{"name": "maker", "provider": "openai"}]}}, "baseUrl"),  # the program knows the maker's address itself
     ({"llm": {"models": [{"name": "a", "provider": "anthropic", "params": {"baseUrl": None}}]}}, "baseUrl"),
 ])
@@ -107,7 +110,8 @@ MODELS = [{"id": name, "mode": mode} for name, mode in (("a", "chat"), ("b", "re
 
 @pytest.mark.parametrize("program, failed", [
     (GATEWAY.format(models=MODELS), []),
-    (GATEWAY.format(models=[*MODELS, {"id": "e"}]), [{"call": "e", "expected": 200, "seen": 0}]),
+    (GATEWAY.format(models=[*MODELS, {"id": "e"}, {"id": "", "mode": "claude-plan"}, {"id": None, "mode": "claude-plan"}]),
+     [{"call": name, "expected": 200, "seen": 0} for name in ("e", "model 6 of the list", "model 7 of the list")]),
     (GATEWAY.format(models=[]), [{"call": "the list of models", "why": "it is empty"}]),
     # It answers, but not with what the provider said.
     (GATEWAY.format(models=MODELS[:1]).replace("answer.read()", "b'oh'"), [{"call": f"a {how}", "expected": 200, "seen": 0} for how in ("whole", "streamed")]),
@@ -193,3 +197,20 @@ def test_a_wrong_address_is_made_a_right_one(tmp_path: Path, capsys: pytest.Capt
     (tmp_path / "settings.yaml").write_text(yaml.safe_dump(settings))
     assert gateway_trial.main(str(tmp_path / "settings.yaml"), "--program", str(tmp_path / "gateway")) == 1
     assert json.loads(capsys.readouterr().out)["failed"] == [{"call": "the settings", "why": "the program refuses the settings"}]
+
+
+CHUNK, END = {"object": "chat.completion.chunk", "choices": [{"delta": {"content": gateway_trial.ANSWER}}]}, {"type": "message_stop"}
+
+
+@pytest.mark.parametrize("path, events", [
+    ("/v1/chat/completions", [{"object": "chat.completion", "choices": [{"message": {"content": gateway_trial.ANSWER}}]}]),
+    ("/v1/chat/completions", [CHUNK, {"error": {"message": "over"}}]),
+    ("/anthropic/v1/messages", [CHUNK, END]),
+    ("/anthropic/v1/messages", [{"type": "message", "content": [{"text": gateway_trial.ANSWER}]}, END]),
+    ("/anthropic/v1/messages", [{"type": "content_block_delta", "delta": {"text": gateway_trial.ANSWER}}, {"type": "error"}, END]),
+    ("/v1/responses", [CHUNK, {"type": "response.completed"}]),
+    ("/v1/responses", [{"type": "response.output_text.delta", "delta": gateway_trial.ANSWER}, {"type": "response.failed"}, {"type": "response.completed"}]),
+])
+def test_a_stream_that_no_client_of_the_route_can_read_passes(path: str, events: list[dict[str, object]]) -> None:
+    text = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + ("data: [DONE]\n\n" if path.endswith("completions") else "")
+    assert not gateway_trial._holds(gateway_trial.Answer(200, "text/event-stream", text.encode()), path, streamed=True)

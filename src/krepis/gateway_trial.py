@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import re
 import secrets
 import socket
 import subprocess
@@ -40,15 +41,30 @@ PATIENCE = 30
 #: What the stand-in for the providers answers, in two parts of a stream.
 SAID = ("Good-", "evening")
 ANSWER = "".join(SAID)
-#: How an answer looks on each route: a field and its value when it is whole, and the type of a stream's last event. None is OpenAI's `[DONE]`.
-FORMS = {"/messages": ("type", "message", "message_stop"), "/responses": ("object", "response", "response.completed"),
-         "/chat/completions": ("object", "chat.completion", None)}
+
+
+class Form(NamedTuple):
+    """How an answer looks on a route."""
+    field: str
+    whole: str
+    """The value of ``field`` in a whole answer."""
+    events: re.Pattern[str]
+    """Its value in each event of a stream: a client knows no other, and an error is one."""
+    last: str | None
+    """Its value in the last event. None is OpenAI's `[DONE]`."""
+
+
+FORMS = {
+    "/messages": Form("type", "message", re.compile(r"message_(start|delta|stop)|content_block_(start|delta|stop)|ping"), "message_stop"),
+    "/responses": Form("object", "response", re.compile(r"response\.(created|in_progress|completed|(output_item|content_part|output_text)\.\w+)"), "response.completed"),
+    "/chat/completions": Form("object", "chat.completion", re.compile(r"chat\.completion\.chunk"), None),
+}
 #: The stand-in for the scan refuses a request that holds it.
 PLANTED = "PLANTED"
 #: The names in the settings that a trial understands, apart from `config`, which it leaves out. agentgateway has more, and some of them
 #: open a port or hold an address of their own. Before a name is added here, look at what it does.
 KNOWN = frozenset("""
-    gateways bindAddress port llm policies providers models routes matches backends
+    gateways llm policies providers models routes matches backends
     apiKey mode location expression header prefix keys key keyHash metadata name value file
     extAuthz host protocol http includeRequestHeaders includeRequestBody maxRequestBytes requestTimeout failureMode denyWithStatus
     provider custom providerOverride formats type path params baseUrl model reference passthrough
@@ -57,7 +73,7 @@ KNOWN = frozenset("""
     backendTLS backendAuth directResponse status body transformations response set addRequestHeaders
 """.split())
 #: Under these, the names are the owner's own.
-FREE = frozenset({"gateways", "set", "addRequestHeaders"})
+FREE = frozenset({"metadata", "set", "addRequestHeaders"})
 
 
 class SettingsError(ValueError):
@@ -96,16 +112,19 @@ def _strings(node: object, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[s
         yield path, node
 
 
-def _unknown(node: object, free: bool = False) -> Iterator[str]:
-    """The names in the settings that a trial doesn't understand."""
+def _unknown(node: object, path: tuple[str, ...] = (), free: bool = False) -> Iterator[str]:
+    """Where the settings have a name that a trial doesn't understand. Not the name: under some parts it can be any text."""
     if isinstance(node, dict):
         for name, value in cast("dict[str, object]", node).items():
-            if not free and name not in KNOWN:
-                yield name
-            yield from _unknown(value, name in FREE and isinstance(value, dict))
+            if free:
+                yield from _unknown(value, path)
+            elif name in KNOWN:
+                yield from _unknown(value, (*path, name), name in FREE and isinstance(value, dict))
+            else:
+                yield ".".join(path) or "the top"
     elif isinstance(node, list):
         for value in cast("list[object]", node):
-            yield from _unknown(value)
+            yield from _unknown(value, path)
 
 
 def with_keys(settings: Mapping[str, object], keys: Path) -> Json:
@@ -125,9 +144,12 @@ def rewired(settings: Mapping[str, object], *, port: int, provider: str, scan: P
     """The same settings with every address on this machine: the gateways at ``port``, the providers at the URL ``provider``, the scan
     at the socket ``scan``, and the files with keys in the folder ``keys``. It expects settings that the program accepts."""
     stand_in = urlsplit(provider)
-    local = with_keys({name: part for name, part in settings.items() if name != "config"}, keys)
+    gateways = cast("Json | None", settings.get("gateways"))
+    if not gateways:
+        raise SettingsError("there is no gateway")  # The program opens one of its own then.
+    local = with_keys({name: part for name, part in settings.items() if name not in {"config", "gateways"}}, keys)
     if unknown := sorted(set(_unknown(local))):
-        raise SettingsError(f"a trial doesn't know {', '.join(unknown)}")
+        raise SettingsError(f"a trial doesn't know a part under {', '.join(unknown)}")
     llm = cast("dict[str, list[Json]]", local.get("llm") or {})
     for one in (*llm.get("providers", ()), *llm.get("models", ())):
         named = one.get("provider")
@@ -150,7 +172,7 @@ def rewired(settings: Mapping[str, object], *, port: int, provider: str, scan: P
 
     local = cast(Json, of("", local))
     # Whatever else a gateway has is its own listener, with a port of its own.
-    local["gateways"] = {name: {"bindAddress": "127.0.0.1", "port": port} for name in cast(Json, local["gateways"])}
+    local["gateways"] = {name: {"bindAddress": "127.0.0.1", "port": port} for name in gateways}
     # Its parts open ports of their own, or report to other programs.
     local["config"] = dict.fromkeys(("adminAddr", "statsAddr", "readinessAddr"), "off")
     return local
@@ -186,9 +208,10 @@ def calls(models: Sequence[object], key: str) -> list[Call | Result]:
     for place, listed in enumerate(models, 1):
         model = cast(Json, listed) if isinstance(listed, dict) else {}
         name, mode = model.get("id"), model.get("mode")
+        named = isinstance(name, str) and bool(name)
         name = name if isinstance(name, str) and name else f"model {place} of the list"
         for streamed, how in ((False, "whole"), (True, "streamed")):
-            call = _call(name, mode, key, name=f"{name} {how}", expected=200, streamed=streamed) if "id" in model else None
+            call = _call(name, mode, key, name=f"{name} {how}", expected=200, streamed=streamed) if named else None
             if call is None:
                 made.append(Result(name, 200, 0, 0))
                 break
@@ -423,17 +446,19 @@ def _events(text: str) -> list[str]:
 
 def _holds(answer: Answer, path: str, streamed: bool) -> bool:
     """Whether a 200 is the provider's answer, in the form that was asked for, and up to its end."""
-    field, whole, last = next(form for route, form in FORMS.items() if path.endswith(route))
+    form = next(form for route, form in FORMS.items() if path.endswith(route))
     text = answer.body.decode(errors="replace")
     try:
         if not streamed:
             one = cast(Json, json_document(text))
-            return one.get(field) == whole and _words(one) == ANSWER
+            return one.get(form.field) == form.whole and _words(one) == ANSWER
         events = _events(text)
-        if last is None and events.pop() != "[DONE]":
+        if form.last is None and events.pop() != "[DONE]":
             return False
         said = [cast(Json, json_document(event)) for event in events]
-        return (answer.kind == "text/event-stream" and last in (None, said[-1].get("type")) and "".join(map(_words, said)) == ANSWER)
+        kinds = [str(one.get("type") or one.get("object")) for one in said]
+        return (answer.kind == "text/event-stream" and all(map(form.events.fullmatch, kinds)) and form.last in (None, kinds[-1])
+                and "".join(map(_words, said)) == ANSWER)
     except (ValueError, IndexError, AttributeError):
         return False
 
