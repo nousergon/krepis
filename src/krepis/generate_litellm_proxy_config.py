@@ -98,6 +98,18 @@ _PROXY_SETTINGS = (
     "default_rpm",
 )
 
+# A provider refusing the router's own key (401) must not cool the deployment:
+# otherwise every later call gets 429 "No deployments available" until the
+# cooldown expires. With a policy present LiteLLM takes its allowed-fails branch
+# for errors it does not name, where the router's allowed_fails applies instead
+# of the single-deployment safety net; keep that at zero so a rate-limited or
+# failing multi-model group is still set aside immediately.
+_ALLOWED_FAILS_POLICY = {
+    "AuthenticationErrorAllowedFails": 1_000_000,
+    "NotFoundErrorAllowedFails": 0,
+}
+_ALLOWED_FAILS = 0
+
 
 def proxy_settings_config() -> tuple[dict[str, int], str | None]:
     """Load and fingerprint caller-owned LiteLLM settings."""
@@ -624,6 +636,8 @@ def generate(
             "num_retries": 0,
             "routing_strategy": "usage-based-routing",
             "enable_pre_call_checks": True,
+            "allowed_fails": _ALLOWED_FAILS,
+            "allowed_fails_policy": dict(_ALLOWED_FAILS_POLICY),
         },
         "litellm_settings": {
             **(

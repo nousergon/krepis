@@ -785,6 +785,143 @@ def test_router_uses_caller_timeouts_and_cooldown(tmp_path, proxy_settings):
     )
 
 
+def test_router_keeps_a_refused_key_from_cooling_the_deployment(tmp_path):
+    cfg = g.generate(_write(tmp_path, [_model()], {}))
+    settings = cfg["router_settings"]
+    assert settings["allowed_fails_policy"]["AuthenticationErrorAllowedFails"] >= 1_000
+    assert settings["allowed_fails_policy"]["NotFoundErrorAllowedFails"] == 0
+    assert settings["allowed_fails"] == 0
+
+
+def _router_outcomes(monkeypatch, cfg, status, calls=3, good_deployment=None):
+    import asyncio
+    import litellm
+
+    by_id: dict[str, dict] = {}
+    tried: list[str] = []
+    router = None
+
+    async def fake(*args, **kwargs):
+        model = kwargs["model"]
+        tried.append(model)
+        metadata = kwargs.get("metadata") or {}
+        model_info = kwargs.get("model_info") or metadata.get("model_info") or {}
+        deployment = by_id[model_info["id"]]
+        if good_deployment is not None and deployment["model_name"] == good_deployment:
+            return {
+                "id": "ok",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+        if status == 401:
+            exc = litellm.AuthenticationError(
+                message="bad key", llm_provider="openai", model=model
+            )
+        elif status == 429:
+            exc = litellm.RateLimitError(
+                message="rate limit", llm_provider="openai", model=model
+            )
+        else:
+            exc = litellm.InternalServerError(
+                message="server error", llm_provider="openai", model=model
+            )
+        params = {
+            **deployment["litellm_params"],
+            "model_info": deployment["model_info"],
+            "metadata": metadata,
+        }
+        router.deployment_callback_on_failure(
+            kwargs={
+                "exception": exc,
+                "litellm_params": params,
+                "model": model,
+                "metadata": metadata,
+            },
+            completion_response=None,
+            start_time=None,
+            end_time=None,
+        )
+        raise exc
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+
+    async def drive():
+        nonlocal router, by_id
+        router = litellm.Router(model_list=cfg["model_list"], **cfg["router_settings"])
+        by_id = {m["model_info"]["id"]: m for m in router.model_list}
+        results = []
+        for _ in range(calls):
+            try:
+                await router.acompletion(
+                    model="low", messages=[{"role": "user", "content": "x"}]
+                )
+                results.append("ok")
+            except Exception as exc:
+                results.append(exc)
+        return results
+
+    return asyncio.run(drive()), tried
+
+
+def _two_model_group(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "x")
+    monkeypatch.setenv("XAI_API_KEY", "x")
+    monkeypatch.setenv("EGRESS_PROXY_PLACEHOLDER", "x")
+    models = [_model(), _model(id="beta", provider="xai", model="beta-1")]
+    return g.generate(_write(tmp_path, models, {"low": ["alpha", "beta"]}))
+
+
+def test_the_real_router_answers_every_call_with_the_refused_key_error(
+    tmp_path, monkeypatch
+):
+    import litellm
+
+    cfg = _two_model_group(tmp_path, monkeypatch)
+    outcomes, _ = _router_outcomes(monkeypatch, cfg, 401, calls=3)
+    assert all(isinstance(outcome, litellm.AuthenticationError) for outcome in outcomes)
+    assert [outcome.status_code for outcome in outcomes] == [401, 401, 401]
+
+
+def test_the_real_router_still_goes_on_to_the_next_model_after_a_refused_key(
+    tmp_path, monkeypatch
+):
+    cfg = _two_model_group(tmp_path, monkeypatch)
+    outcomes, tried = _router_outcomes(
+        monkeypatch, cfg, 401, calls=2, good_deployment="beta"
+    )
+    assert outcomes == ["ok", "ok"]
+    assert len(tried) == 4 and tried[0] != tried[1]
+    assert tried[0] == tried[2] and tried[1] == tried[3]
+
+
+def test_the_real_router_still_sets_aside_a_rate_limited_model(tmp_path, monkeypatch):
+    import litellm
+
+    cfg = _two_model_group(tmp_path, monkeypatch)
+    outcomes, _ = _router_outcomes(monkeypatch, cfg, 429, calls=3)
+    assert isinstance(outcomes[0], litellm.RateLimitError)
+    assert all(
+        isinstance(outcome, litellm.RouterRateLimitError)
+        and "No deployments available" in str(outcome)
+        for outcome in outcomes[1:]
+    )
+
+
+def test_the_real_router_still_sets_aside_a_server_error(tmp_path, monkeypatch):
+    import litellm
+
+    cfg = _two_model_group(tmp_path, monkeypatch)
+    outcomes, _ = _router_outcomes(monkeypatch, cfg, 500, calls=2)
+    assert isinstance(outcomes[0], litellm.InternalServerError)
+    assert isinstance(outcomes[1], litellm.RouterRateLimitError)
+    assert "No deployments available" in str(outcomes[1])
+
+
 @pytest.mark.parametrize(
     ("settings", "error"),
     [
