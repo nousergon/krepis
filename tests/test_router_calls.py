@@ -363,6 +363,7 @@ def test_a_local_router_database_is_read_through_the_secret_store(router, run, m
 
 @pytest.mark.parametrize("settings", [
     {"source_dsn_parameter": None}, {"source_dsn": LOCAL},
+    {"source_dsn_parameter": None, "gateway_unit": "gateway.service", "clear_after_days": 7},
     {"source_dsn_parameter": None, "source_dsn": LOCAL.replace("@", ":SECRET@")},
     {"clear_after_days": 0}, {"clear_after_days": -1}])
 def test_a_config_that_names_no_or_two_routers_a_password_or_no_age_is_accepted(router, run, settings):
@@ -447,6 +448,24 @@ def test_a_table_from_before_a_column_stops_the_copy(router, run):
     router.cursor().execute("ALTER TABLE calls.call DROP COLUMN failure")
     serve(router, "b")
     assert run()[0] == 0 and ours(router, "failure") == [(None,), (None,)]
+
+
+def test_the_copy_runs_without_litellm(router, run, journal):
+    router.cursor().execute('DROP TABLE "LiteLLM_SpendLogs"')
+    journal(*map(at, GATEWAY))
+    for _ in range(2):
+        assert run(source_dsn_parameter=None, gateway_unit="gateway.service") == (
+            0, None, "9 call(s) of the router in the last 3 days")
+    assert len(ours(router)) == 9
+
+
+def test_an_empty_journal_is_not_healthy(router, run, journal):
+    for message in "Started The model gateway.", at(GATEWAY[0], **{"http.method": "GET"}):
+        journal(message)
+        code, error, _ = run(source_dsn_parameter=None, gateway_unit="gateway.service")
+        assert (code, error) == (2, "no call of the router in the journal; nothing was measured")
+    journal(at(GATEWAY[0]), code=1)
+    assert run(source_dsn_parameter=None, gateway_unit="gateway.service")[:2] == (2, ANY)
 
 
 def test_a_journal_without_the_requests_of_today_reads_as_healthy(router, run, journal):
