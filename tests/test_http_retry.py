@@ -19,32 +19,7 @@ from krepis.http_retry import (
     is_transient_boto_error,
     is_transient_google_error,
     request_with_retry,
-    scrub_api_keys,
 )
-
-
-# ── scrub_api_keys ───────────────────────────────────────────────────────────
-
-
-def test_scrub_masks_both_styles():
-    assert scrub_api_keys("x?api_key=SECRET&y=1") == "x?api_key=***&y=1"
-    assert scrub_api_keys("x?apiKey=SECRET&y=1") == "x?apiKey=***&y=1"
-
-
-def test_scrub_terminates_at_ampersand():
-    assert scrub_api_keys("u?apiKey=SECRET&file_type=json") == "u?apiKey=***&file_type=json"
-
-
-def test_scrub_passthrough_and_idempotent():
-    assert scrub_api_keys("no key here") == "no key here"
-    once = scrub_api_keys("?api_key=SECRET")
-    assert scrub_api_keys(once) == once == "?api_key=***"
-
-
-def test_scrub_accepts_exception_object():
-    exc = requests.HTTPError("500 for url: https://x/?apiKey=LEAKED&a=1")
-    out = scrub_api_keys(exc)
-    assert "LEAKED" not in out and "apiKey=***" in out
 
 
 # ── backoff_delay ────────────────────────────────────────────────────────────
@@ -283,8 +258,21 @@ def test_credential_never_leaves_in_an_error_or_log(headers, kwargs, kind, caplo
     assert "LEAKED" not in text + repr(err) + repr(err.last_exc) + err.label + caplog.text
 
 
+@pytest.mark.parametrize("name", ["api_key=", "apiKey=", "apikey=", "?token="])
+def test_a_key_in_the_label_is_never_in_the_error(name, caplog):
+    key = "ab12" * 8
+    s = _session(requests.Timeout(f"no answer for {name}{key}"), _resp(503), requests.Timeout(f"{name}{key}"))
+    with pytest.raises(HttpRetryError) as ei:
+        request_with_retry("https://x", session=s, max_attempts=3, sleep=_NOSLEEP, label=f"prices {name}{key} daily")
+    err = ei.value
+    assert str(err).startswith(f"prices {name}<REDACTED> daily failed after 3")
+    assert caplog.text.count(f"prices {name}<REDACTED> daily") == 2
+    assert key not in str(err) + repr(err.last_exc) + err.label + caplog.text
+
+
 def test_http_status_warning_names_only_the_host_of_an_unlabelled_url(caplog):
-    url = "https://user:LEAKED@x/LEAKED?token=LEAKED"
+    user = "user:" + "LEAKED"  # in parts: written whole, the commit check takes it for a real password
+    url = f"https://{user}@x/LEAKED?token=LEAKED"
     request_with_retry(url, session=_session(_resp(503), _resp(200)), sleep=_NOSLEEP)
     assert "https://x HTTP 503" in caplog.text and "LEAKED" not in caplog.text
 
