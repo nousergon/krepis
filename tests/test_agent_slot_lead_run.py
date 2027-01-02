@@ -2,8 +2,6 @@
 only a plan for the listed track's repositories through the bot."""
 from __future__ import annotations
 
-import gzip
-import io
 import json
 import os
 import subprocess
@@ -19,7 +17,8 @@ from botocore.exceptions import ClientError
 from nousergon_lib.agent_pr import GITHUB
 
 from krepis.agent_slot import agent_folder, failure_page, lead, lead_run, network, swap
-from krepis.agent_slot.settings import LeadBot, LeadSettings, S3Prefix
+from krepis.agent_slot.settings import LeadBot, LeadSettings
+from tests.test_trace_store import EXPECTED_UPLOAD, TRACE, TRACE_ID, TRACES
 
 AGENT = "gen"
 FIRE = "0123456789abcdef"
@@ -800,22 +799,6 @@ def _write_plan(**fields):
             "action": plan()[0], **fields}
 
 
-TRACES = S3Prefix(bucket="example-traces", key_prefix="api/runs")
-TRACE_ID = "ab" * 16
-ROOT = {"traceId": TRACE_ID, "spanId": "01" * 8, "name": "invoke_agent", "kind": 1,
-        "startTimeUnixNano": "1767052800000000000", "endTimeUnixNano": "1767052802000000000"}
-CHAT = {**ROOT, "spanId": "02" * 8, "parentSpanId": ROOT["spanId"], "name": "chat", "kind": 3}
-
-
-def trace_line(*spans):
-    """A line of OpenTelemetry's JSON, as Agens writes it."""
-    return json.dumps({"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "agens"}}]},
-                       "scopeSpans": [{"scope": {"name": "agens"}, "spans": list(spans)}]}).encode() + b"\n"
-
-
-TRACE = gzip.compress(trace_line(ROOT) + trace_line(CHAT))
-
-
 @pytest.fixture
 def traced_run(folder, config, monkeypatch):
     mounts = {str(Path(RUNS_TARGET).parent): (folder.parent, []), "/etc/agens.json": (config, [])}
@@ -845,8 +828,7 @@ def test_a_lead_run_uploads_its_trace_under_the_dated_key_even_when_stopped(trac
     status, line = execute(lambda **fields: uploads.append(fields), end)
     assert status == int(reason is not None) and line.get("reason") == reason
     assert "trace_upload_error" not in line
-    assert uploads == [{"Bucket": "example-traces", "Key": f"api/runs/date=2026-12-30/{TRACE_ID}.jsonl.gz",
-                        "Body": TRACE, "ContentType": "application/gzip", "IfNoneMatch": "*"}]
+    assert uploads == [EXPECTED_UPLOAD]
 
 
 @pytest.mark.parametrize("trace, found", [(TRACE, TRACE_ID), (b"no gzip", None), (None, None)])
@@ -857,70 +839,6 @@ def test_a_run_without_a_trace_store_loses_its_trace_s_id_or_reports_an_upload(t
     status, line = execute(None)
     assert status == 0 and "trace_upload_error" not in line
     assert json.loads((path.parent / f"outcome-{FIRE}.json").read_text())["trace_id"] == found
-
-
-@pytest.mark.parametrize("kind", ["symlink", "fifo", "oversize", "missing", "truncated", "partial_span"])
-def test_an_unsafe_or_missing_trace_is_a_finding_and_never_uploaded(traced_run, kind):
-    path, execute = traced_run
-    if kind == "symlink":
-        target = path.parent / "other"
-        target.write_bytes(TRACE)
-        path.symlink_to(target)
-    elif kind == "fifo":
-        os.mkfifo(path)
-    elif kind == "oversize":
-        with path.open("wb") as handle:
-            handle.write(TRACE)
-            handle.truncate(lead_run.MAX_TRACE + 1)
-    elif kind == "truncated":
-        path.write_bytes(TRACE[:-1])
-    elif kind == "partial_span":
-        path.write_bytes(gzip.compress(gzip.decompress(TRACE) + b'{"partial":'))
-    status, line = execute(lambda **fields: pytest.fail("unsafe upload"))
-    assert status == 0 and line["trace_upload_error"] and "private" not in json.dumps(line)
-
-
-OTHER = {**CHAT, "traceId": FIRE * 2}
-
-
-@pytest.mark.parametrize("data, error", [
-    (b"", "empty_trace"),
-    (json.dumps({"trace_id": TRACE_ID}).encode(), "invalid_span"),
-    (b"[]", "invalid_span"),
-    (b'{"scopeSpans":{}}', "invalid_span"),
-    (b'{"scopeSpans":["private"]}', "invalid_span"),
-    (b'{"scopeSpans":[{"spans":"private"}]}', "invalid_span"),
-    (trace_line(), "invalid_span"),
-    (trace_line(ROOT, "private"), "invalid_span"),
-    (trace_line(ROOT) + trace_line({"name": "chat"}), "invalid_trace_id"),
-    (trace_line({**ROOT, "traceId": "../private"}), "invalid_trace_id"),
-    (trace_line({**ROOT, "traceId": "0" * 32}), "invalid_trace_id"),
-    (trace_line(ROOT) + trace_line(OTHER), "mixed_trace_ids"),
-    (trace_line(ROOT, OTHER), "mixed_trace_ids"),
-])
-def test_a_trace_without_one_valid_id_in_every_span_is_never_uploaded(traced_run, data, error):
-    path, execute = traced_run
-    path.write_bytes(gzip.compress(data))
-    status, line = execute(lambda **fields: pytest.fail("unsafe upload"))
-    assert status == 0 and line["trace_upload_error"] == error
-
-
-@pytest.mark.parametrize("same", [True, False])
-def test_a_retry_only_accepts_an_existing_trace_if_the_bytes_match(folder, same):
-    (folder / f"trace-{FIRE}.jsonl.gz").write_bytes(TRACE)
-    existing = io.BytesIO(TRACE if same else TRACE + b"other")
-
-    def put_object(**fields):
-        assert fields["IfNoneMatch"] == "*"
-        raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-
-    store = SimpleNamespace(put_object=put_object, get_object=lambda **fields: {"Body": existing})
-    fd = agent_folder.open_folder(folder)
-    try:
-        error = lead_run.upload_trace(fd, FIRE, store, TRACES, "2026-12-30")
-    finally:
-        os.close(fd)
-    assert existing.closed and error == (TRACE_ID, None if same else "trace_conflict")
 
 
 @pytest.mark.parametrize("end", ["done", "failed"])
