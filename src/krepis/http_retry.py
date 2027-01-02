@@ -3,8 +3,7 @@
 - :func:`request_with_retry`: one HTTP request.
 - :func:`call_with_retry`: any callable, with :func:`is_transient_google_error` and
   :func:`is_transient_boto_error` as ready-made tests.
-- :func:`backoff_delay` and :func:`scrub_api_keys`: the parts, for a caller with its own
-  loop.
+- :func:`backoff_delay`: the delay alone, for a caller with its own loop.
 """
 
 from __future__ import annotations
@@ -18,6 +17,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from krepis.logging import redact_secrets
+
 _DEFAULT_LOGGER = _logging.getLogger(__name__)
 
 _T = TypeVar("_T")
@@ -25,13 +26,9 @@ _T = TypeVar("_T")
 # Other 4xx codes are the caller's error, and a retry cannot help.
 DEFAULT_TRANSIENT_STATUS: "frozenset[int]" = frozenset({429, 500, 502, 503, 504})
 
-# ``requests`` puts the whole URL into its exceptions, and with it these parameters.
-_API_KEY_RE = re.compile(r"(?:api_key|apiKey)=[^&\s]+")
 
-
-def scrub_api_keys(msg: object) -> str:
-    """Replace the values of ``api_key=`` and ``apiKey=`` with ``***``."""
-    return _API_KEY_RE.sub(lambda m: m.group(0).split("=", 1)[0] + "=***", str(msg))
+def _clean(text: object) -> str:
+    return redact_secrets(str(text))
 
 
 class HttpRetryError(RuntimeError):
@@ -48,7 +45,7 @@ class HttpRetryError(RuntimeError):
         self.attempts = attempts
         self.last_exc = last_exc
         super().__init__(
-            scrub_api_keys(
+            _clean(
                 f"{label or 'request'} failed after {attempts} attempt(s): {last_exc}"
             )
         )
@@ -115,7 +112,7 @@ def request_with_retry(
     transient_status: Iterable[int] = DEFAULT_TRANSIENT_STATUS,
     retry_network: bool = True,
     honor_retry_after: bool = True,
-    scrub: Callable[[object], str] = scrub_api_keys,
+    scrub: Callable[[object], str] = _clean,
     logger: "_logging.Logger | None" = None,
     label: str = "",
     sleep: Callable[[float], None] = _time.sleep,
@@ -132,12 +129,13 @@ def request_with_retry(
     for a request that cannot succeed (bad URL, invalid header, too many
     redirects). Raises ``ValueError`` if ``max_attempts`` is below 1.
 
-    ``scrub`` cleans every error text. A warning holds only ``label`` or, without
+    ``scrub`` cleans ``label`` and every error text. A warning holds only ``label`` or, without
     one, the scheme and host of the URL.
     """
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
     log = logger or _DEFAULT_LOGGER
+    label = scrub(label)
     tag = label or _origin(url)
     transient = frozenset(transient_status)
     requester = (session or requests).request
@@ -155,7 +153,7 @@ def request_with_retry(
         if failure is not None:
             # Only a network error is worth a retry.
             if last or not retry_network or not isinstance(failure, _NETWORK_ERRORS):
-                raise HttpRetryError(scrub(label), attempt + 1, failure)
+                raise HttpRetryError(label, attempt + 1, failure)
             delay = backoff_delay(attempt, base=backoff_base, cap=backoff_cap)
             log.warning(
                 "%s transient %s — backing off %.1fs (attempt %d/%d)",

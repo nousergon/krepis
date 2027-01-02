@@ -95,19 +95,29 @@ class JSONFormatter(logging.Formatter):
         return json.dumps(entry, default=str)
 
 
+# Providers spell the parameter differently, for example `apiKey`.
+_CREDENTIAL_NAME = r"(?:api_?key|\b(?:access_|auth_)?token)"
+
 # Patterns that :func:`redact_secrets` and the log filter replace. They prefer a
 # visible false positive to a leaked key.
 _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Credentials in a URL query string. The minimum of 16 characters keeps
-    # short ids readable.
+    # An API key or a token by its name, in a URL or anywhere else, quoted or not. Its value holds any sign,
+    # and ends at a space, `&`, a quote, a tag or the name of the next credential, which then has its own turn.
+    # The minimum of 16 characters keeps short ids readable.
     (
         re.compile(
-            # The separator can arrive HTML-escaped (`&amp;apiKey=`). The value
+            rf"({_CREDENTIAL_NAME}=(?:b?\\?[\"'])?)((?:(?!{_CREDENTIAL_NAME}=|authorization:)[^&\s\"'<>\\]){{16,}})",
+            re.IGNORECASE,
+        ),
+        r"\1<REDACTED>",
+    ),
+    # A `key` only in a URL query string: elsewhere that word names many things.
+    (
+        re.compile(
+            # The separator can arrive HTML-escaped (`&amp;key=`). The value
             # class takes percent escapes and base64 characters, so that a
             # URL-encoded token is matched as a whole.
-            r"((?:[?&]|&amp;)(?:apikey|api_key|key|token|access_token|auth_token)=)"
-            r"([A-Za-z0-9_\-\.~%+/=]{16,})",
-            # Providers spell the parameter differently, for example `apiKey`.
+            r"((?:[?&]|&amp;)key=)([A-Za-z0-9_\-\.~%+/=]{16,})",
             re.IGNORECASE,
         ),
         r"\1<REDACTED>",
