@@ -2200,6 +2200,25 @@ def test_old_release_folders_with_their_database_copies_do_not_fill_the_disk(
     assert line == {"event": "agent_swap_retain_releases", "outcome": "ok", "removed": 2, "failed": 0}
 
 
+def test_a_second_run_never_removes_or_undoes_what_the_first_is_starting(
+        candidate, tmp_path, settings, deployment, monkeypatch, capsys):
+    """While one swap of an agent runs, another neither rolls its pending release back nor cleans up around it."""
+    _ = candidate
+    args, root, _store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
+    names = _release_folders(root)
+    pointer = {"current": "rel:" + "a" * 64, "current_digest": DIGEST, "previous": "sha256:" + "b" * 64,
+               "pending": True, "rejected": []}
+    swap.atomic_json(root / "pointer.json", pointer)
+    monkeypatch.setattr(live.BoxRuntime, "activate", lambda self, release: pytest.fail("a release was started"))
+    for command in "run", "recover":
+        with swap.swap_lock(root) as alone:
+            assert alone
+            assert promote.main([command, *args]) == 0
+        assert json.loads(capsys.readouterr().out)["outcome"] == "swap_in_progress"
+    assert swap.read_pointer(root) == pointer
+    assert all((root / name).is_dir() for name in names.values())
+
+
 @pytest.mark.parametrize(("pointer", "outcome"), [
     ({"current": "rel:" + "a" * 64, "previous": "sha256:" + "b" * 64, "pending": True}, "skipped"),
     ({"current": None, "previous": "sha256:" + "b" * 64, "pending": False}, "skipped"),

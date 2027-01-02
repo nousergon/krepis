@@ -27,6 +27,7 @@ from .swap import (
     read_pointer,
     recover,
     release_dir,
+    swap_lock,
 )
 
 #: How long the newest slot-benched release may stay not live before the swap envelope turns
@@ -359,7 +360,7 @@ def _promote_newest(root: Path, s3: slot.ObjectStore, settings: Settings, agent:
                     runtime: live.BoxRuntime, deployment: live.LiveSettings
                     ) -> tuple[dict[str, object], dict[str, object] | None]:
     """Read the newest slot record and promote it, once the retries are done. Returns the gate read
-    and the promotion's result, or None as the result when the deploy lock was not held; a slot
+    and the promotion's result, or None as the result when a lock was not held; a slot
     record that cannot be read still returns the empty gate so that the lag ages."""
     gate: dict[str, object] = {}
     result: dict[str, object] | None
@@ -405,16 +406,21 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
                       agent=args.agent, queue_metrics=queue)
 
     def transaction(step: Callable[[], dict[str, object] | None]) -> tuple[bool, dict[str, object] | None]:
-        """Run a live change under the deploy lock, shared, so `current` cannot move during it."""
+        """Run a live change under the deploy lock, shared, so `current` cannot move during it, and alone for this
+        agent, so no other run stages or starts a release while this one removes old ones."""
         with image.shared_deploy_lock(Path(settings.deploy_root), wait=wait) as held:
             if not held:
                 print('{"event":"agent_swap","outcome":"deploy_in_progress"}')
                 return False, None
-            result = step()
-            if result is not None and result.get("outcome") in ("kept", "rolled_back", ROLLBACK_FAILED):
-                retain_images(runtime, [Path(agent.root) for agent in agents.values()], release)
-                retain_releases(root)
-            return True, result
+            with swap_lock(root) as alone:
+                if not alone:
+                    print('{"event":"agent_swap","outcome":"swap_in_progress"}')
+                    return False, None
+                result = step()
+                if result is not None and result.get("outcome") in ("kept", "rolled_back", ROLLBACK_FAILED):
+                    retain_images(runtime, [Path(agent.root) for agent in agents.values()], release)
+                    retain_releases(root)
+                return True, result
 
     gate = live.object_file(root / "gate.json")
     try:
@@ -430,7 +436,7 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
     gate, result = _promote_newest(
         root, s3, settings, args.agent, repo, cast(Callable[[], Release], release), transaction,
         runtime, deployment)
-    if result is None:  # the deploy lock was not held, so `_promote_newest` did not promote
+    if result is None:  # a lock was not held, so `_promote_newest` did not promote
         return 0
     now = time.time()
     lag = release_lag(root, gate, result, now)

@@ -68,17 +68,34 @@ class Runtime(Protocol):
 #: health watch and any rollback, and a dispatch holds it shared while it claims and starts runs, so no run can start in
 #: a container that is about to restart (flock(2), advisory, released when its holder exits).
 LEADS_LOCK = "leads.lock"
+#: The lock of one agent's whole swap, from staging the release to removing the folders of old ones. Every later step
+#: reads or removes what an earlier one wrote, so a second run of the same agent must not start in between.
+SWAP_LOCK = "swap.lock"
 
 
 @contextmanager
 def leads_lock(root: Path, *, shared: bool) -> Generator[bool, None, None]:
     """Whether the lock is held. The swap waits for it; a dispatch only tries, and skips its tick when a cutover holds
     it, so the start files stay for the next check."""
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(root / LEADS_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with _lock(root / LEADS_LOCK, fcntl.LOCK_SH | fcntl.LOCK_NB if shared else fcntl.LOCK_EX) as held:
+        yield held
+
+
+@contextmanager
+def swap_lock(root: Path) -> Generator[bool, None, None]:
+    """Whether this run alone may change the agent's releases. It only tries: the run that holds the lock does the work,
+    or undoes it, and the next run starts from what it left."""
+    with _lock(root / SWAP_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as held:
+        yield held
+
+
+@contextmanager
+def _lock(path: Path, how: int) -> Generator[bool, None, None]:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB if shared else fcntl.LOCK_EX)
+            fcntl.flock(fd, how)
         except BlockingIOError:
             yield False
             return
