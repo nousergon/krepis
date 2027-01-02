@@ -20,7 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import Protocol, cast
 
-from krepis.router_host.settings import PLAN_MODEL
+from krepis.plan_meter import PLAN_MODEL
 from krepis.safe_arguments import ArgumentParser
 from krepis.strict_config import json_document
 

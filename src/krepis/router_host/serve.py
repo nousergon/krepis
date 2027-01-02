@@ -50,11 +50,12 @@ import yaml
 from krepis import generate_litellm_proxy_config, model_registry
 from krepis.alert_send import INDEX_ENV
 from krepis.agent_slot.secret_files import ssm_secret
+from krepis.plan_meter import PLAN_MODEL, PLANS
 from krepis.safe_errors import failure
 from krepis.strict_config import json_document, yaml_document
 
 from .render import PROXY_UNIT
-from .settings import PLAN_CALLERS, PLAN_MODEL, PLAN_USAGE, PLANS, UPSTREAM_KEY, Router
+from .settings import PLAN_CALLERS, PLAN_USAGE, UPSTREAM_KEY, Router
 
 RUN_ID = os.environ.get("INVOCATION_ID") or uuid.uuid4().hex
 #: The environment this process runs from. It holds litellm too. Resolved once: a deploy can move

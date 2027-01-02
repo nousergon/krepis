@@ -20,8 +20,7 @@ from krepis import gateway_plans
 from krepis.agent_slot.secret_files import ssm_secret
 from krepis.agent_slot.settings import StrictModel
 from krepis.edge_keys import key_of
-from krepis.router_host.identity import proof
-from krepis.router_host.settings import AWS_PROOF
+from krepis.host_identity import proof
 from krepis.safe_errors import failure
 from krepis.strict_config import yaml_document
 
@@ -43,7 +42,7 @@ class Settings(StrictModel):
 
 def token(sign_in: SignIn) -> str:
     """Anthropic lets it live twice as long as the proof."""
-    grant = {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": proof(AWS_PROOF + sign_in.audience), **sign_in.ids}
+    grant = {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": proof(sign_in.audience), **sign_in.ids}
     answer = requests.post(sign_in.address, json=grant, timeout=20, allow_redirects=False)
     answer.raise_for_status()
     return cast("dict[str, str]", answer.json())["access_token"]

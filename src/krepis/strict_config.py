@@ -7,11 +7,24 @@ No message holds text from the document.
 from __future__ import annotations
 
 import json
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn, TypeVar, cast
 
 import yaml
+from pydantic import BeforeValidator
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, Node, ScalarNode
+
+T = TypeVar("T")
+
+
+def _filled(value: T) -> T:
+    if value is None:
+        raise ValueError("leave this setting out or give it a value")
+    return value
+
+
+#: An optional setting that is present but blank is a cut-off file, not a choice.
+Filled = BeforeValidator(_filled)
 
 
 class _Loader(yaml.SafeLoader):
