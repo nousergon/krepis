@@ -41,6 +41,14 @@ class Traces(StrictModel):
         return self
 
 
+class Instructions(StrictModel):
+    """Which agents must get the operator's instructions."""
+
+    file: Annotated[Path, Field(strict=False, description="The text that they get, with a line `Instructions version: ` and 12 digits of 0-9a-f.")]
+    callsites: dict[Name, Annotated[tuple[Name, ...], Field(min_length=1)]] = Field(
+        min_length=1, description="The `app` of the calls to its parts that must get it, such as `shipru: [writer]`.")
+
+
 class Settings(StrictModel):
     region: Name
     source_dsn_parameter: Name | None = Field(default=None, description="LiteLLM's own database. "
@@ -57,6 +65,8 @@ class Settings(StrictModel):
         "with `logging: {format: json}`. Its calls are read from the journal, which this job's account has to be allowed to read.")
 
     traces: Traces | None = Field(default=None, description="Compare the calls with their stored traces once a day.")
+
+    instructions: Instructions | None = Field(default=None, description="Check that the agents' calls carry the operator's instructions.")
 
     @property
     def trace_days(self) -> str:
