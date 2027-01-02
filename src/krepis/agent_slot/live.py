@@ -16,7 +16,7 @@ from typing import cast
 
 from krepis.strict_config import json_document
 
-from . import context, job, lead_run, network, secret_files, slot, swap
+from . import context, job, lead_run, network, secret_files, slot, swap, traces
 from . import image as signed
 from .image import Release, present
 from .settings import ImagePin, Settings
@@ -260,10 +260,12 @@ class BoxRuntime:
         jobs = cast(dict[str, object], object_file(self.health_path).get("jobs") or {})
         self.failed_before = int(cast(int, jobs.get("failed") or 0))
         try:
-            config = slot.pin_role(config, role)
+            config = slot.pin_role(config, role, traced=manifest.traces is not None)
         except ValueError as error:
             raise swap.Refused(str(error)) from None
         swap.atomic_json(image_dir / "config.json", config)
+        if manifest.traces is not None:
+            swap.atomic_json(image_dir / traces.DESTINATION, manifest.traces.model_dump())
         self._stage_timers(image_dir, manifest.jobs)
         # The bind-mounted config has no secrets. The mapped user must be able to read it.
         (image_dir / "config.json").chmod(0o644)

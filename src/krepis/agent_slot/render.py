@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from krepis.unit_memory import Memory
 
-from . import job, lead, lead_run, network, questions, slot, wiki
+from . import job, lead, lead_run, network, questions, slot, traces, wiki
 
 if TYPE_CHECKING:
     from .deployment import Deployment
@@ -225,17 +225,19 @@ WantedBy=timers.target
         if len(state.parts) < 3 or state == PurePosixPath("/var/lib") or ".." in state.parts:
             raise RenderRefused("an agent needs its own state folder")
         account = agent.account
+        traced = traces.timer(name) in release.enable
         uid = agent.uid if agent.uid is not None else "-"
         _ = (sysusers / f"agent-{name}.conf").write_text(f"u {account} {uid}\n", encoding="utf-8")
         _ = (tmpfiles / f"agent-{name}.conf").write_text(
             f"d {state} 0700 {account} {account} -\n"
             f"d {agent.root} 0700 root root -\n"
-            f"d {deployment.slot.state_root}/{name} 0700 root root -\n", encoding="utf-8")
+            f"d {deployment.slot.state_root}/{name} 0700 root root -\n"
+            + (f"d {state / traces.FOLDER} 0700 {account} {account} -\n" if traced else ""), encoding="utf-8")
 
         units += agent_units(name, agent, python=python, config=config, path=path, calendar=calendar,
                              cadence=deployment.slot.slot_cadence, failure_page=failure_page,
                              registry=unit.failure_registry, limits=unit.health_memory,
-                             evaluate=questions.timer(name) in release.enable,
+                             evaluate=questions.timer(name) in release.enable, traced=traced,
                              watch_reports=f"{wiki.unit(name)}.path" in release.enable)
     for name, body in units:
         _ = (directory / name).write_text(body, encoding="utf-8")
@@ -246,7 +248,7 @@ WantedBy=timers.target
 
 
 def agent_units(name: str, agent: LiveSettings, *, python: str, config: str, path: str, calendar: str, cadence: int,
-                failure_page: str, registry: str, limits: Memory, evaluate: bool,
+                failure_page: str, registry: str, limits: Memory, evaluate: bool, traced: bool,
                 watch_reports: bool) -> list[tuple[str, str]]:
     """One live agent's own units: its health publisher and timer, its job template and, when set, its track leads
     and its daily state backup. The slot, swap, guard and deploy units are shared by every agent."""
@@ -325,6 +327,9 @@ Persistent=true
 WantedBy=timers.target
 """
         units += [(f"{questions.check_id(name)}.service", service), (questions.timer(name), timer)]
+    if traced:
+        units += traces_units(agent=name, python=python, config=config, failure_page=failure_page, registry=registry,
+                              limits=limits)
     if agent.leads is not None:
         units += lead_units(agent.leads.check_minutes, agent=name, python=python, config=config, path=path,
                             failure_page=failure_page, registry=registry, limits=limits)
@@ -339,6 +344,41 @@ WantedBy=timers.target
         units += input_units(agent.inputs, agent=name, python=python, config=config, failure_page=failure_page,
                              registry=registry, limits=limits)
     return units
+
+
+def traces_units(*, agent: str, python: str, config: str, failure_page: str, registry: str,
+                 limits: Memory) -> list[tuple[str, str]]:
+    """`agent-traces-<agent>.service` and its hourly timer (`krepis.agent_slot.traces`)."""
+    base = traces.check_id(agent)
+    service = f"""[Unit]
+Description={traces.label(agent)}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={python} -m krepis.agent_slot.traces {config} --agent {agent}
+Environment=UNIT_FAILURE_ALERT_REGISTRY={registry}
+ExecStopPost=-{failure_page} traces {config} --agent {agent}
+TimeoutStartSec={traces.LIMIT_S}
+{memory(limits)}
+StandardOutput=journal
+StandardError=journal
+"""
+    timer = f"""[Unit]
+Description={traces.label(agent)}, every hour
+X-DeadManStaleness={duration(3 * traces.CADENCE_MINUTES * 60)}
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5min
+Unit={base}.service
+
+[Install]
+WantedBy=timers.target
+"""
+    return [(f"{base}.service", service), (traces.timer(agent), timer)]
 
 
 def input_units(inputs: InputSettings, *, agent: str, python: str, config: str, failure_page: str, registry: str,
