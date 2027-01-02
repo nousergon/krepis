@@ -662,17 +662,38 @@ def test_a_missing_price_is_not_shown_as_free_or_as_a_whole_sum(connection, serv
     assert dict(cursor.fetchall()) == {"alone": alone, "both": with_a_priced_call}
 
 
-def test_served_calls_cover_35_whole_utc_days(connection, served):
+def test_a_failed_call_without_a_reason_is_left_out_or_a_served_one_is_counted(connection, served):
+    cursor, midnight = served
+    second = timedelta(seconds=1)
+    for name, at, failure in (("limit", midnight, "429 rate_limited"), ("limit-again", midnight + second, "429 rate_limited"),
+                              ("no-money", midnight, "402 payment_required"), ("no-reason", midnight, None),
+                              ("day-before", midnight - second, None)):
+        router(connection, name, at=at, status="failure", app="app-a", failure=failure)
+    router(connection, "served", at=midnight, app="app-a")
+    router(connection, "no-outcome", at=midnight, status=None, app="app-a")
+    cursor.execute("SELECT * FROM console.router_failure_day ORDER BY day, failure")
+    assert [column[0] for column in cursor.description] == ["day", "app", "failure", "calls", "first_call", "last_call"]
+    today = midnight.date()
+    assert cursor.fetchall() == [
+        ((midnight - second).date(), "app-a", None, 1, *[midnight - second] * 2),
+        (today, "app-a", "402 payment_required", 1, midnight, midnight),
+        (today, "app-a", "429 rate_limited", 2, midnight, midnight + second),
+        (today, "app-a", None, 1, midnight, midnight)]
+
+
+def test_served_and_failed_calls_cover_35_whole_utc_days(connection, served):
     cursor, midnight = served
     oldest = midnight - timedelta(days=34)
     for name, at in {"too-old": oldest - timedelta(seconds=1), "oldest": oldest,
                      "tomorrow": midnight + timedelta(days=1)}.items():
         router(connection, name, at=at)
-    cursor.execute("SELECT day, calls FROM console.router_usage_day")
-    assert cursor.fetchall() == [(oldest.date(), 1)]
+        router(connection, f"{name}-failed", at=at, status="failure")
+    for view in ("router_usage_day", "router_failure_day"):
+        cursor.execute(f"SELECT day, calls FROM console.{view}")
+        assert cursor.fetchall() == [(oldest.date(), 1)]
 
 
-def test_a_console_login_reads_served_calls_and_no_text_that_a_caller_declared(connection, served):
+def test_a_console_login_reads_calls_and_no_text_that_a_caller_declared(connection, served):
     cursor, midnight = served
     key = "sk-invented-key"
     declared = dict.fromkeys(("callsite", "trace_id", "span_id", "run_id", "group_asked"), key)
@@ -680,7 +701,7 @@ def test_a_console_login_reads_served_calls_and_no_text_that_a_caller_declared(c
     router(connection, "failed", at=midnight, status="failure", **{**declared, "model": key, "provider": key})
     cursor.execute("CREATE ROLE usage_served_read; GRANT USAGE ON SCHEMA console TO usage_served_read;"
                    "GRANT SELECT ON ALL TABLES IN SCHEMA console TO usage_served_read; SET LOCAL ROLE usage_served_read")
-    for view in ("router_usage_day", "router_usage_hour"):
+    for view in ("router_usage_day", "router_usage_hour", "router_failure_day"):
         cursor.execute(f"SELECT calls, to_jsonb(v)::text FROM console.{view} v")
         [(count, text)] = cursor.fetchall()
         assert (count, key in text) == (1, False)

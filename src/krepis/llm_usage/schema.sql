@@ -106,3 +106,14 @@ SELECT (hour AT TIME ZONE 'UTC')::date AS day, provider, model, app, sum(calls):
        min(first_call) AS first_call, max(last_call) AS last_call
 FROM {console_schema}.router_usage_hour
 GROUP BY 1, 2, 3, 4;
+
+-- Why calls failed, by UTC day and program. It names no model and no provider: a caller can write any text into those of a
+-- refused call, while the router writes `failure`, the HTTP status and its reason; NULL where it gave none.
+CREATE OR REPLACE VIEW {console_schema}.router_failure_day AS
+SELECT (started_at AT TIME ZONE 'UTC')::date AS day, nullif(app, '') AS app, nullif(failure, '') AS failure,
+       count(*) AS calls, min(started_at) AS first_call, max(started_at) AS last_call
+FROM {router_calls_table}
+CROSS JOIN LATERAL (SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AS today) t
+WHERE status = 'failure' AND started_at >= (today - interval '34 days') AT TIME ZONE 'UTC'
+  AND started_at < (today + interval '1 day') AT TIME ZONE 'UTC'
+GROUP BY 1, 2, 3;
