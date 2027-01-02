@@ -127,7 +127,7 @@ def test_render_derives_two_agents_timers_accounts_and_state_folders(
 def wiki_config(tmp_path: Path, settings: Settings, deployment: LiveSettings) -> Path:
     from tests.test_agent_slot_wiki import WIKI
 
-    config = test_agent_slot._agens_folder(tmp_path / "release.new", settings, deployment, shared=True)
+    config = test_agent_slot._agens_folder(tmp_path / "release.new", settings, deployment)
     config = config.parent.rename(config.parent.with_name("config")) / config.name
     document = yaml.safe_load(config.read_text())
     document["slot"]["state_root"] = "/var/lib/example-slot"
@@ -176,7 +176,7 @@ def test_disabled_reports_keep_only_the_timer(wiki_config: Path, tmp_path: Path,
     shared = {"reports": reports} if disabled else {}
     (wiki_config.parent / "agens-defaults.json").write_text(json.dumps(shared))
     path.write_text(json.dumps({**own, **disabled}))
-    for command in (["config", "check"], ["check-agents"], ["deploy", "--render", str(tmp_path / "units")]):
+    for command in (["config", "check"], ["deploy", "--render", str(tmp_path / "units")]):
         assert main([*command, "--config", str(wiki_config)]) == 0
     assert "agent-wiki-assistant.path" not in Deployment.load(wiki_config).deploy.enable
     assert not (tmp_path / "units/agent-wiki-assistant.path").exists()

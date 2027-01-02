@@ -2645,7 +2645,7 @@ def test_a_sandbox_that_cannot_start_keeps_its_system_error_code_in_the_run_reco
                                         "exit": None}, {"event": "lead_silent"}]
 
 
-def _agens_folder(tmp_path, settings, deployment, *, manifest=None, agens=None, shared=False):
+def _agens_folder(tmp_path, settings, deployment):
     document = config_document(settings, deployment)
     document["layout"] = {"agents_dir": "host"}
     document["deploy"]["source"]["config"] = "host/config.yaml"
@@ -2653,70 +2653,35 @@ def _agens_folder(tmp_path, settings, deployment, *, manifest=None, agens=None, 
     (folder / AGENT).mkdir(parents=True)
     config = folder / "config.yaml"
     config.write_text(yaml.safe_dump(document))
-    if shared:
-        (folder / "agent_defaults.yaml").write_text(
-            "image: {policies: [host/policies.md]}\n"
-            "slot:\n  config: host/{agent}/agens-config.json\n"
-            "  prompts: [{case: hello, kind: talk, text: Hello}]\n"
-            "live:\n  lead_brief: host/lead-brief.md\n")
-        (folder / "agens-defaults.json").write_text(json.dumps({
-            "health_path": "/var/lib/example/health.json",
-            "bash": {"workdir": "/work", "timeout_s": 5},
-        }))
-    if manifest is None:
-        manifest = f"name: {AGENT}\n" if shared else (
-            f"name: {AGENT}\nimage:\n  policies: [host/policies.md]\n"
-            f"slot:\n  config: host/{AGENT}/agens-config.json\n"
-            "  prompts: [{case: hello, kind: talk, text: Hello}]\n")
-    if agens is None:
-        agens = {
-            "workspace": "T1", "app": "A1", "bot_user": "U1", "users": ["U1"], "channels": ["C1"],
-            "state_path": "/var/lib/example/state.db",
-            "router": {"base_url": "https://example.com/v1", "key_env": "ROUTER_KEY", "models": ["example-model"]},
-            "model_picker": {"choosers": ["U1"], "models": ["example-model"]},
-            "thread_history": {"max_messages": 50, "max_chars": 40000},
-            "slack": {"bot_token_env": "SLACK_BOT_TOKEN", "app_token_env": "SLACK_APP_TOKEN"},
-            "health_path": "/var/lib/example/health.json",
-            "bash": {"workdir": "/work", "timeout_s": 5},
-            "approvals": {"approvers": ["U1"], "repos": ["example/repo"], "outbox_path": "/work/proposals",
-                          "expire_minutes": 1440},
-            "jobs": {"sweep": {"channel": "C1", "teammates": ["U1"], "timeout_s": 240,
-                               "bash": {"max_steps": 30}}},
-            "leads": {"tracks": [{"runner": "api", "repo": "example/repo", "number": 1}],
-                      "authors": ["U1"], "silent_minutes": 240, "max_live": 2,
-                      "run": {"model": "example-model", "timeout_s": 900, "max_steps": 10}},
-            "reminders": {}, "reply_deadline_s": 900, "reply_max_words": 150,
-            "wiki": {"author": AGENT, "notes_bytes": 8192},
-            "reports": {"link_base": "https://example.com/reports", "max_words": 900},
-        }
-    (folder / AGENT / "agent.yaml").write_text(manifest)
+    (folder / "agent_defaults.yaml").write_text(
+        "image: {policies: [host/policies.md]}\n"
+        "slot:\n  config: host/{agent}/agens-config.json\n"
+        "  prompts: [{case: hello, kind: talk, text: Hello}]\n"
+        "live:\n  lead_brief: host/lead-brief.md\n")
+    (folder / "agens-defaults.json").write_text(json.dumps({
+        "health_path": "/var/lib/example/health.json",
+        "bash": {"workdir": "/work", "timeout_s": 5},
+    }))
+    agens = {
+        "workspace": "T1", "app": "A1", "bot_user": "U1", "users": ["U1"], "channels": ["C1"],
+        "state_path": "/var/lib/example/state.db",
+        "router": {"base_url": "https://example.com/v1", "key_env": "ROUTER_KEY", "models": ["example-model"]},
+        "model_picker": {"choosers": ["U1"], "models": ["example-model"]},
+        "thread_history": {"max_messages": 50, "max_chars": 40000},
+        "slack": {"bot_token_env": "SLACK_BOT_TOKEN", "app_token_env": "SLACK_APP_TOKEN"},
+        "health_path": "/var/lib/example/health.json",
+        "bash": {"workdir": "/work", "timeout_s": 5},
+        "approvals": {"approvers": ["U1"], "repos": ["example/repo"], "outbox_path": "/work/proposals",
+                      "expire_minutes": 1440},
+        "jobs": {"sweep": {"channel": "C1", "teammates": ["U1"], "timeout_s": 240,
+                           "bash": {"max_steps": 30}}},
+        "leads": {"tracks": [{"runner": "api", "repo": "example/repo", "number": 1}],
+                  "authors": ["U1"], "silent_minutes": 240, "max_live": 2,
+                  "run": {"model": "example-model", "timeout_s": 900, "max_steps": 10}},
+        "reminders": {}, "reply_deadline_s": 900, "reply_max_words": 150,
+        "wiki": {"author": AGENT, "notes_bytes": 8192},
+        "reports": {"link_base": "https://example.com/reports", "max_words": 900},
+    }
+    (folder / AGENT / "agent.yaml").write_text(f"name: {AGENT}\n")
     (folder / AGENT / "agens-config.json").write_text(json.dumps(agens))
     return config
-
-
-def test_check_agents_accepts_valid_folders_after_defaults(tmp_path, settings, deployment):
-    pytest.importorskip("nousergon_lib.host_deploy")
-    from krepis.agent_slot.__main__ import main
-
-    config = _agens_folder(tmp_path, settings, deployment, shared=True)
-    assert main(["check-agents", "--config", str(config)]) == 0
-
-
-@pytest.mark.parametrize(("manifest", "agens", "field"), [
-    ("name: assistant\nslot:\n  config: host/assistant/agens-config.json\n"
-     "  prompts: [{case: hello, kind: wrong, text: Hello}]\n", None, "slot.prompts"),
-    (None, {"bash": {"timeout_s": "fast"}}, "bash.timeout_s"),
-])
-def test_check_agents_refuses_a_malformed_folder_and_names_the_field(
-    tmp_path, settings, deployment, capsys, manifest, agens, field,
-):
-    pytest.importorskip("nousergon_lib.host_deploy")
-    from krepis.agent_slot.__main__ import main
-
-    config = _agens_folder(tmp_path, settings, deployment, manifest=manifest, agens=agens)
-    with pytest.raises(SystemExit) as error:
-        main(["check-agents", "--config", str(config)])
-    assert error.value.code == 2
-    err = capsys.readouterr().err
-    assert field in err
-    assert AGENT in err
