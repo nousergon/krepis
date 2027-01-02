@@ -617,6 +617,35 @@ def test_served_calls_are_summed_by_utc_day_and_provider(connection, served):
         (today, None, "model-a", None, 2, 2, None, None, None, None, midnight, midnight + second)]
 
 
+def test_an_hour_loses_a_call_at_its_edge_or_the_hours_do_not_add_up_to_their_day(connection, served):
+    cursor, midnight = served
+    hour, second = timedelta(hours=1), timedelta(seconds=1)
+    # In the zone of this session, half an hour off UTC, a row still starts at a full hour UTC.
+    cursor.execute("SET LOCAL timezone = 'Asia/Kolkata'")
+    router(connection, "last-second", at=midnight - 2 * hour - second, app="app-a", cached_tokens=60, spend=0.25)
+    router(connection, "next-second", at=midnight - 2 * hour, app="app-a")
+    router(connection, "same-hour", at=midnight - hour - second, app="app-a", tokens=0, out=0)
+    router(connection, "other-app", at=midnight - hour, app="app-b", spend=0)
+    router(connection, "other-app-priced", at=midnight - 3 * hour, app="app-b")
+    router(connection, "other-day", at=midnight, app="app-a")
+    router(connection, "failed", at=midnight - hour, status="failure", app="app-a")
+    cursor.execute("SELECT * FROM console.router_usage_hour WHERE app = 'app-a' ORDER BY hour")
+    assert [column[0] for column in cursor.description] == [
+        "hour", "provider", "model", "app", "calls", "calls_unreported", "input_tokens", "cached_tokens", "output_tokens",
+        "spend_usd", "first_call", "last_call"]
+    group = ("openai", "model-a", "app-a")
+    assert cursor.fetchall() == [
+        (midnight - 3 * hour, *group, 1, 0, 100, 60, 10, 0.25, *[midnight - 2 * hour - second] * 2),
+        (midnight - 2 * hour, *group, 2, 1, 100, None, 10, 1, midnight - 2 * hour, midnight - hour - second),
+        (midnight, *group, 1, 0, 100, None, 10, 0.5, midnight, midnight)]
+    cursor.execute("SELECT * FROM console.router_usage_day ORDER BY day, app")
+    yesterday = (midnight - hour).date()
+    assert cursor.fetchall() == [
+        (yesterday, *group, 3, 1, 200, 60, 20, 1.25, midnight - 2 * hour - second, midnight - hour - second),
+        (yesterday, "openai", "model-a", "app-b", 2, 0, 200, None, 20, None, midnight - 3 * hour, midnight - hour),
+        (midnight.date(), *group, 1, 0, 100, None, 10, 0.5, midnight, midnight)]
+
+
 @pytest.mark.parametrize(("zero", "alone", "with_a_priced_call"), [
     ({}, None, None),
     ({"cache_hit": "True", "tokens": 0, "out": 0}, None, None),
@@ -651,9 +680,10 @@ def test_a_console_login_reads_served_calls_and_no_text_that_a_caller_declared(c
     router(connection, "failed", at=midnight, status="failure", **{**declared, "model": key, "provider": key})
     cursor.execute("CREATE ROLE usage_served_read; GRANT USAGE ON SCHEMA console TO usage_served_read;"
                    "GRANT SELECT ON ALL TABLES IN SCHEMA console TO usage_served_read; SET LOCAL ROLE usage_served_read")
-    cursor.execute("SELECT calls, to_jsonb(v)::text FROM console.router_usage_day v")
-    [(count, text)] = cursor.fetchall()
-    assert (count, key in text) == (1, False)
+    for view in ("router_usage_day", "router_usage_hour"):
+        cursor.execute(f"SELECT calls, to_jsonb(v)::text FROM console.{view} v")
+        [(count, text)] = cursor.fetchall()
+        assert (count, key in text) == (1, False)
     with pytest.raises(Exception, match="permission denied"):  # Closing the connection takes the role back.
         cursor.execute("SELECT 1 FROM usage.router_calls")
 
