@@ -96,10 +96,13 @@ class LeadBot(StrictModel):
     owner: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,39}$")]
 
 
+#: Relative S3 key prefix: no leading or trailing slash, no empty or dot segment.
+KeyPrefix = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")]
+
+
 class S3Prefix(StrictModel):
     bucket: S3BucketName
-    #: Relative S3 key prefix: no leading or trailing slash, no empty or dot segment.
-    key_prefix: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*$")]
+    key_prefix: KeyPrefix
 
 
 class LeadSettings(StrictModel):
