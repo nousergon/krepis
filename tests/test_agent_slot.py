@@ -2168,6 +2168,68 @@ def test_one_agents_swap_keeps_every_live_agents_images(tmp_path):
     assert removed == [digests["e"]]
 
 
+def _release_folders(root):
+    """Four release folders, each with its database copy; `rel-a…` and `sha256-b…` are the pointer's."""
+    names = {which: f"{kind}-{which * 64}" for which, kind in
+             {"a": "rel", "b": "sha256", "c": "rel", "d": "sha256"}.items()}
+    for name in names.values():
+        (root / name).mkdir(parents=True)
+        (root / name / "before.db").write_text("rows")
+    return names
+
+
+def test_old_release_folders_with_their_database_copies_do_not_fill_the_disk(
+        candidate, tmp_path, settings, deployment, monkeypatch, capsys):
+    """A rolled back swap ends through the CLI: only the two releases of the pointer keep their folder."""
+    _ = candidate
+    args, root, _store = slot_passed(tmp_path, settings, deployment, monkeypatch, capsys)
+    names = _release_folders(root)
+    (root / "before-the-move").mkdir()
+    (root / ("rel-" + "e" * 64)).write_text("a file")
+    (root / ("rel-" + "f" * 64)).symlink_to(tmp_path / "releases")
+    swap.atomic_json(root / "pointer.json", {"current": "rel:" + "a" * 64, "current_digest": DIGEST, "previous": "sha256:" + "b" * 64,
+                                             "pending": True, "rejected": []})
+    before = {path.name for path in root.iterdir()}
+    monkeypatch.setattr(live.BoxRuntime, "activate", lambda self, release: None)
+    monkeypatch.setattr(promote, "retain_images", lambda *args: None)
+    assert promote.main(["recover", *args]) == 0
+    assert before - {path.name for path in root.iterdir()} == {names["c"], names["d"]}
+    assert (tmp_path / "releases").is_dir()
+    line, = [row for row in map(json.loads, capsys.readouterr().out.splitlines())
+             if row.get("event") == "agent_swap_retain_releases"]
+    assert line == {"event": "agent_swap_retain_releases", "outcome": "ok", "removed": 2, "failed": 0}
+
+
+@pytest.mark.parametrize(("pointer", "outcome"), [
+    ({"current": "rel:" + "a" * 64, "previous": "sha256:" + "b" * 64, "pending": True}, "skipped"),
+    ({"current": None, "previous": "sha256:" + "b" * 64, "pending": False}, "skipped"),
+    ({"current": "a", "pending": False}, "error"),
+])
+def test_an_unsettled_pointer_never_costs_the_release_a_rollback_needs(tmp_path, capsys, pointer, outcome):
+    names = _release_folders(tmp_path)
+    swap.atomic_json(tmp_path / "pointer.json", pointer)
+    promote.retain_releases(tmp_path)
+    assert all((tmp_path / name / "before.db").is_file() for name in names.values())
+    assert json.loads(capsys.readouterr().out)["outcome"] == outcome
+
+
+def test_a_folder_that_cannot_be_removed_changes_no_swap_result(tmp_path, capsys, monkeypatch):
+    names = _release_folders(tmp_path)
+    swap.atomic_json(tmp_path / "pointer.json", {"current": "rel:" + "a" * 64, "previous": None, "pending": False})
+    remove = promote.shutil.rmtree
+
+    def rmtree(path):
+        if path.endswith(names["c"]):
+            raise PermissionError(path)
+        remove(path)
+
+    monkeypatch.setattr(promote.shutil, "rmtree", rmtree)
+    promote.retain_releases(tmp_path)
+    assert sorted(path.name for path in tmp_path.iterdir() if path.is_dir()) == sorted([names["a"], names["c"]])
+    assert json.loads(capsys.readouterr().out) == {
+        "event": "agent_swap_retain_releases", "outcome": "error", "removed": 2, "failed": 1}
+
+
 def test_shared_manifest_defaults_reach_the_slot_and_change_the_release_id(candidate, tmp_path, settings):
     """A shared question or mask that changed without a new release id would leave the old verdict standing."""
     repo, sha = candidate

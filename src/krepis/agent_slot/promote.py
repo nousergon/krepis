@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import shutil
 import time
 from functools import partial
 from pathlib import Path
@@ -23,6 +26,7 @@ from .swap import (
     promote,
     read_pointer,
     recover,
+    release_dir,
 )
 
 #: How long the newest slot-benched release may stay not live before the swap envelope turns
@@ -241,6 +245,10 @@ SWAP_LOCK_WAIT_S = 15 * 60
 RECOVER_LOCK_WAIT_S = 150
 
 
+#: The name of a release's folder directly under the agent's root, as `swap.release_dir` makes it.
+RELEASE_FOLDER = re.compile(r"(?:rel|sha256)-[0-9a-f]{64}")
+
+
 def retain_images(runtime: live.BoxRuntime, roots: list[Path], release: Callable[[], Release]) -> None:
     """Keep the pinned image and every live agent's current and previous images (agents share one image
     repository); remove the rest. An unreadable pointer of any agent removes nothing."""
@@ -254,6 +262,33 @@ def retain_images(runtime: live.BoxRuntime, roots: list[Path], release: Callable
                                                 for which in ("current", "previous"))) if d)
     failed = image.retain(runtime.run, podman=runtime.settings.podman, ref=pin.ref, keep=keep)
     print(json.dumps({"event": "agent_swap_retain", "outcome": "error" if failed else "ok", "failed": failed}))
+
+
+def retain_releases(root: Path) -> None:
+    """Keep the folders of this agent's current and previous release, the two that a start or a rollback reads, and
+    remove the folders of older ones, each with its copy of the agent's database. Without a settled pointer nothing is
+    removed; what an error leaves is removed after the next swap."""
+    removed = failed = 0
+    try:
+        state = read_pointer(root)
+        if state["pending"] or not state.get("current"):
+            outcome = "skipped"
+        else:
+            keep = {release_dir(root, release).name for release in (state.get("current"), state.get("previous"))
+                    if isinstance(release, str)}
+            with os.scandir(root) as entries:
+                old = [entry.path for entry in entries if RELEASE_FOLDER.fullmatch(entry.name)
+                       and entry.name not in keep and entry.is_dir(follow_symlinks=False)]
+            for path in old:
+                try:
+                    shutil.rmtree(path)
+                    removed += 1
+                except OSError:
+                    failed += 1
+            outcome = "error" if failed else "ok"
+    except (Refused, OSError):  # retention never changes the promotion's outcome
+        outcome = "error"
+    print(json.dumps({"event": "agent_swap_retain_releases", "outcome": outcome, "removed": removed, "failed": failed}))
 
 
 #: The fixed reason for a slot record that could not be read, followed by the vendor's error code
@@ -378,6 +413,7 @@ def main(argv: list[str] | None = None, *, page: Page = default_page, clear: Cle
             result = step()
             if result is not None and result.get("outcome") in ("kept", "rolled_back", ROLLBACK_FAILED):
                 retain_images(runtime, [Path(agent.root) for agent in agents.values()], release)
+                retain_releases(root)
             return True, result
 
     gate = live.object_file(root / "gate.json")
