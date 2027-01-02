@@ -369,6 +369,14 @@ test('asks before each write in a session that starts as a review', async (t) =>
   }
 });
 
+test('a review ends with a verdict, not with a plan that waits for a yes', async (t) => {
+  const { prompt, requests, asked } = await fixture(t, { externalTools: false, mode: 'review' });
+  assert.equal((await prompt()).result?.stopReason, 'end_turn');
+  assert.deepEqual(asked, []);
+  assert.ok(requests.length);
+  assert.doesNotMatch(JSON.stringify(requests.map(({ body }) => body)), /plan mode/i);
+});
+
 test("uses the product's own tools without a question to write, and with one in a review", async (t) => {
   for (const mode of ['write', 'review']) {
     const { call, prompt, session, asked, cwd } = await fixture(t, { mode, tool: { name: 'mcp__own__make', input: {} } });
