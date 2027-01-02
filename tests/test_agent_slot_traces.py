@@ -253,8 +253,8 @@ def test_a_live_release_does_not_know_where_its_traces_go(committed, deployment,
 
 
 def test_a_host_that_cannot_move_the_traces_still_gets_the_release(agent, monkeypatch):
-    monkeypatch.setattr(traces.os, "fstat", lambda _: SimpleNamespace(st_dev=-1))
-    with pytest.raises(traces.swap.Refused, match="one file system"):
+    with monkeypatch.context() as patch, pytest.raises(traces.swap.Refused, match="one file system"):
+        patch.setattr(traces.os, "fstat", lambda _: SimpleNamespace(st_dev=-1))
         agent.prepare(OTHER)
 
 
