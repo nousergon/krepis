@@ -26,7 +26,8 @@ from .questions import timer as questions_timer
 from .slot import report_settings
 from .wiki import unit as wiki_unit
 from .secret_files import LEAD_ROOT
-from .settings import ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, deployment_document
+from .settings import (ImagePin, LiveSettings, SlotSettings, StrictModel, UnitPath, check_backup_buckets,
+                       deployment_document)
 
 UNIT_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 #: A unit the render derives for one live agent: `enable` names only host-wide units.
@@ -56,6 +57,11 @@ class Deployment(StrictModel):
     deploy: Deploy
     image: ImagePin = Field(description="The signed image the slot benches and the swap promotes.")
     systemd: SystemdSettings
+
+    @model_validator(mode="after")
+    def _backups_have_their_own_bucket(self) -> Deployment:
+        check_backup_buckets(self.slot, self.live)
+        return self
 
     @model_validator(mode="after")
     def check_systemd_inputs(self) -> Deployment:
