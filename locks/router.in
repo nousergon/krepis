@@ -3,7 +3,7 @@
 # version is a migration that someone decides on.
 krepis[router-tools]
 nousergon-lib[github-app]
-litellm[proxy]==1.114.2
+litellm[proxy]==1.115.1
 prisma==0.15.0
 # uvicorn uses it as its parser once it is there. Its other one, h11, takes the whole address of a request that came
 # through a client's proxy for the path (RFC 9112 section 3.2.2), so no route matches.
