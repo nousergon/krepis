@@ -8,7 +8,7 @@ from typing import Protocol
 
 import pytest
 
-from krepis import model_probe, router
+from krepis import router
 
 
 class Install(Protocol):
@@ -64,19 +64,6 @@ def test_cursor_subscription_failures_are_named_without_output(
     assert output not in str(got)
 
 
-def test_cursor_probe_grades_runner_and_keeps_usage(lane: Lane, monkeypatch: pytest.MonkeyPatch) -> None:
-    install, _cwd = lane
-    # The probe owns its arithmetic prompt; this test's binary checks the argv
-    # contract above using a smaller fixed prompt instead.
-    monkeypatch.setattr(model_probe, "PROMPT_SYSTEM", "")
-    monkeypatch.setattr(model_probe, "PROMPT_USER", "prompt")
-    install('{"type":"result","result":"391","usage":{"output_tokens":2}}')
-    got = model_probe.probe_agent("cursor-subscription")
-    assert got.status == "ok"
-    assert got.calls[0]["output_tokens"] == 2
-    assert got.calls[0]["usage_unknown"] is False
-
-
 def test_cursor_missing_usage_is_unknown(lane: Lane) -> None:
     install, cwd = lane
     install('{"type":"result","result":"391"}')
@@ -98,9 +85,9 @@ def test_cursor_subscription_excludes_inherited_credential_override(
     assert "fixture-override" not in str(got)
 
 
-def test_cursor_nonexecutable_cli_is_a_probe_failure(lane: Lane) -> None:
+def test_cursor_nonexecutable_cli_is_a_failure(lane: Lane) -> None:
     install, cwd = lane
     install('{"type":"result","result":"391"}')
     (cwd / "cursor-agent").chmod(0o600)
-    got = model_probe.probe_agent("cursor-subscription")
-    assert got.status == "fail"
+    got = router.run_agent("cursor", "prompt", cwd=cwd)
+    assert (got.status, got.reason) == ("fail", "cli_launch_failed")

@@ -11,32 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from krepis import model_probe as mp
 from krepis import provider_answer as pa
-
-
-class StatusError(Exception):
-    """A failed call as a transport raises it: a status, and the provider's text."""
-
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status_code = status
-
-
-@pytest.mark.parametrize(("status", "message"), [
-    (400, "Your credit balance is too low to access the API"),
-    (429, "insufficient_quota"),
-])
-def test_an_empty_account_is_not_a_bad_request_or_a_rate_limit(status, message):
-    assert mp.error_reason(StatusError(status, message))[0] == "payment_required"
-
-
-@pytest.mark.parametrize(("status", "message", "reason"), [
-    (429, "You exceeded your current quota per minute", "rate_limited"),
-    (400, "messages: too many tokens in the request", "invalid_request"),
-])
-def test_a_rate_limit_is_not_an_empty_account(status, message, reason):
-    assert mp.error_reason(StatusError(status, message))[0] == reason
 
 
 @pytest.mark.parametrize(("status", "body", "verdict"), [
