@@ -37,7 +37,7 @@ WHERE (due OR (held AND EXISTS (SELECT 1 FROM grown WHERE abs(grown.day - closed
   AND (day = newest OR NOT EXISTS (SELECT 1 FROM {table} t WHERE t.day = closed.day AND source = 'trace' AND calls > 0));
 
 -- Every router call in those days or within 24 hours of them (day is then NULL). The router stores zero for missing
--- figures. A zero price is known for a cache hit with reported tokens or a call covered by a subscription.
+-- figures.
 CREATE TEMP TABLE usage_calls ON COMMIT DROP AS
 SELECT day, started_at, coalesce(nullif(model, ''), 'unknown') AS model,
        CASE status WHEN 'success' THEN true WHEN 'failure' THEN false END AS ok, run_id, fallbacks > 0 AS fell_back,
@@ -45,15 +45,14 @@ SELECT day, started_at, coalesce(nullif(model, ''), 'unknown') AS model,
        CASE WHEN reported THEN output_tokens END AS output_tokens,
        CASE WHEN reported THEN cached_tokens END AS cached_tokens,
        extract(epoch FROM ended_at - started_at) * 1000 AS latency_ms,
-       CASE WHEN spend_usd <> 0 OR (lower(cache_hit) = 'true' AND reported) OR provider IN ('chatgpt', 'claude-plan')
-            THEN spend_usd END AS spend_usd,
+       {known_spend} AS spend_usd,
        coalesce(configured, nullif(nullif(coalesce(callsite, app), ''), 'ALL'), 'unattributed') AS category,
        coalesce(nullif(nullif(app, ''), 'ALL'), configured, 'unknown') AS app
 FROM {router_calls_table}
 CROSS JOIN LATERAL (SELECT (
     SELECT rule ->> 0 FROM jsonb_array_elements(%(categories)s::jsonb) WITH ORDINALITY rules (rule, position)
     WHERE coalesce(callsite, app) ~* (rule ->> 1) ORDER BY position LIMIT 1) AS configured) c
-CROSS JOIN LATERAL (SELECT input_tokens + output_tokens > 0 AS reported) r
+CROSS JOIN LATERAL (SELECT {reported} AS reported) r
 LEFT JOIN usage_days ON started_at >= day_start AND started_at < day_end
 WHERE started_at >= (SELECT min(read_from) FROM usage_days) AND started_at < (SELECT max(read_to) FROM usage_days);
 

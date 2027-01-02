@@ -76,3 +76,22 @@ SELECT day, source, 'usd'::text AS unit, used, amount_usd * passed / days AS eve
        CASE WHEN used IS NOT NULL THEN greatest(0, amount_usd - used * days / passed) END AS will_lapse,
        starts + days - 1 AS ends
 FROM running;
+
+-- Served calls by UTC day, to check a provider's bill. Only calls with status success: a caller can write any text into the
+-- model and provider of a refused one. Tokens are NULL where no call reported them; the router stores zero for those.
+-- A read of 90 busy days took more than 5 seconds, so it covers 35, today included.
+CREATE OR REPLACE VIEW {console_schema}.router_usage_day AS
+SELECT (started_at AT TIME ZONE 'UTC')::date AS day, nullif(provider, '') AS provider, nullif(model, '') AS model,
+       nullif(app, '') AS app, count(*) AS calls, count(*) FILTER (WHERE NOT reported) AS calls_unreported,
+       (sum(input_tokens) FILTER (WHERE reported))::bigint AS input_tokens,
+       (sum(cached_tokens) FILTER (WHERE reported))::bigint AS cached_tokens,
+       (sum(output_tokens) FILTER (WHERE reported))::bigint AS output_tokens,
+       CASE WHEN count(known_spend) = count(*) THEN sum(known_spend) END AS spend_usd,  -- NULL: a call's cost is unknown
+       min(started_at) AS first_call, max(started_at) AS last_call
+FROM {router_calls_table}
+CROSS JOIN LATERAL (SELECT {reported} AS reported) r
+CROSS JOIN LATERAL (SELECT {known_spend} AS known_spend) s
+CROSS JOIN LATERAL (SELECT date_trunc('day', now() AT TIME ZONE 'UTC') AS today) t
+WHERE status = 'success' AND started_at >= (today - interval '34 days') AT TIME ZONE 'UTC'
+  AND started_at < (today + interval '1 day') AT TIME ZONE 'UTC'
+GROUP BY 1, 2, 3, 4;

@@ -14,10 +14,10 @@ USAGE = DailySettings(dsn_parameter="example", table="rights_a.usage_day", route
                       timezone="UTC",
                       day_start_hour=0, retention_days=90, categories={"example": "x"},
                       export={"bucket": "example", "key": "table.json"}, console_schema="rights_b")
+CALLS = sync._sql("schema.sql").format(schema="rights_a", table="rights_a.call", name="call")
 PROGRAMS = {
-    "router_calls": ("rights_a",
-                     [sync._sql("schema.sql").format(schema="rights_a", table="rights_a.call", name="call")]),
-    "llm_usage": ("rights_a, rights_b", [daily._sql("schema.sql", USAGE)]),
+    "router_calls": ("rights_a", [CALLS]),
+    "llm_usage": ("rights_a, rights_b", [CALLS, daily._sql("schema.sql", USAGE)]),  # Its view reads the calls.
 }
 
 
@@ -39,4 +39,4 @@ def test_a_login_that_may_not_create_schemas_can_prepare_its_tables(program):
                        "SET LOCAL ROLE rights_test")
         for _ in range(2):  # The first run and every later one.
             for statement in statements:
-                cursor.execute(statement, {"credits": "[]"} if program == "llm_usage" else None)
+                cursor.execute(statement, None if statement is CALLS else {"credits": "[]"})
