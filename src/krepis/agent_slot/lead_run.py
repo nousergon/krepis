@@ -562,6 +562,24 @@ def _request(raw: object, default: str, allowed: dict[str, str], track: str | No
     return request
 
 
+def _trace_ids(line: object) -> list[object]:
+    """The `traceId` of every span in one line of OpenTelemetry's JSON, as Agens writes it (agens src/trace.ts).
+    Empty if the line has no span or a part of another type."""
+    scopes = cast(dict[str, object], line).get("scopeSpans") if isinstance(line, dict) else None
+    if not isinstance(scopes, list):
+        return []
+    ids: list[object] = []
+    for scope in cast(list[object], scopes):
+        spans = cast(dict[str, object], scope).get("spans") if isinstance(scope, dict) else None
+        if not isinstance(spans, list):
+            return []
+        for span in cast(list[object], spans):
+            if not isinstance(span, dict):
+                return []
+            ids.append(cast(dict[str, object], span).get("traceId"))
+    return ids
+
+
 def upload_trace(folder: int, fire: str, s3: ObjectStore, traces: S3Prefix, date: str) -> str | None:
     """Put the exact bytes read from the sandbox once. Return only a safe finding on failure."""
     try:
@@ -569,22 +587,21 @@ def upload_trace(folder: int, fire: str, s3: ObjectStore, traces: S3Prefix, date
         trace_id: str | None = None
         size = 0
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
-            # Read through the gzip trailer, bounding both a single span and the whole expansion.
+            # Read through the gzip trailer, bounding both a single line and the whole expansion.
             while line := stream.readline(MAX_TRACE + 1):
                 size += len(line)
                 if len(line) > MAX_TRACE or size > MAX_TRACE_EXPANDED:
                     return "trace_too_large"
-                span = json_document(line.decode())
-                if not isinstance(span, dict):
+                ids = _trace_ids(json_document(line.decode()))
+                if not ids:
                     return "invalid_span"
-                current = cast(dict[str, object], span).get("trace_id", trace_id)
-                if trace_id is None:
+                for current in ids:
                     # W3C Trace Context: a nonzero 16-byte id, never an arbitrary S3 key component.
                     if not isinstance(current, str) or not re.fullmatch(r"[0-9a-f]{32}", current) or current == "0" * 32:
                         return "invalid_trace_id"
+                    if trace_id is not None and current != trace_id:
+                        return "mixed_trace_ids"
                     trace_id = current
-                elif current != trace_id:
-                    return "mixed_trace_ids"
         if trace_id is None:
             return "empty_trace"
         key = f"{traces.key_prefix}/date={date}/{trace_id}.jsonl.gz"
