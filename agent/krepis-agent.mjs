@@ -23,6 +23,9 @@ const signIn = process.env.CLAUDE_CODE_OAUTH_TOKEN;
 // Which part of the product asks and for which task, such as "reviewer example#12", for the router's record of calls.
 // The router keeps the value only if it holds nothing else, and a header can't hold every character.
 const callSite = (process.env.KREPIS_CALL_SITE || 'unknown').replace(/[^\x20-\x7e]/g, '?');
+// The caller's trace, in the variable and the form of W3C Trace Context, so that the router's record can be joined to it.
+const trace = /^00-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0-9a-f]{2}$/.test(process.env.TRACEPARENT ?? '') && { traceparent: process.env.TRACEPARENT };
+const origin = { 'krepis-call-site': callSite, ...trace };
 // The program's tools can read its variables, so it gets this in place of the router's key. Only the relay takes it.
 const pass = randomBytes(24).toString('hex');
 const INSTRUCTIONS = 'Before you start, read the instructions of the project in CLAUDE.md or AGENTS.md, if there are any.';
@@ -320,7 +323,7 @@ function relay(router, version, terminal) {
       return;
     }
     const target = new URL(router + path);
-    const headers = { ...incoming.headers, host: target.host, 'x-litellm-api-key': 'sk-' + key, 'krepis-call-site': callSite };
+    const headers = { ...incoming.headers, host: target.host, 'x-litellm-api-key': 'sk-' + key, ...origin };
     const prompt = [...pending].find(([, method]) => method === 'session/prompt')?.[0];
     const work = incoming.method === 'POST' && plan.work.test(path);
     // The program hangs up when a prompt is cancelled. Then nothing has failed.
@@ -653,7 +656,7 @@ async function ask(router, question) {
   reportedModel = redact(model);
   if (byPlan) return askPlan(question);
   const target = new URL(router + (chat ? '/v1/chat/completions' : '/v1/responses'));
-  const headers = { authorization: 'Bearer sk-' + key, 'content-type': 'application/json', 'krepis-call-site': callSite };
+  const headers = { authorization: 'Bearer sk-' + key, 'content-type': 'application/json', ...origin };
   const body = JSON.stringify(chat
     ? { model, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] }
     : { model, instructions: system, input: prompt });
