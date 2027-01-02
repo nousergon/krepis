@@ -83,7 +83,7 @@ const TRACE = '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01';
 const OTHER = '00-fedcba9876543210fedcba9876543210-fedcba9876543210-01';
 
 /** `statuses`: one for each request, and the last one for all that follow. `sent`: the trace that the router gets for `trace`. */
-async function fixture(t, { question, plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', slot = false, maxTurns, shared, usage, trace = TRACE, sent = trace } = {}) {
+async function fixture(t, { question, plan, meta, statuses = [200], tool, mode = 'write', externalTools = true, runs = version, renewed = 200, signedIn = 'first', slot = false, maxTurns, shared, usage, trace = TRACE, sent = trace, instructions } = {}) {
   const requests = [];
   const asked = [];
   const cwd = mkdtempSync(join(tmpdir(), 'krepis-agent-test-'));
@@ -151,6 +151,7 @@ async function fixture(t, { question, plan, meta, statuses = [200], tool, mode =
     env: {
       PATH: process.env.PATH, TMPDIR: process.env.TMPDIR,
       KREPIS_ROUTER_URL: 'http://127.0.0.1:' + server.address().port,
+      ...(instructions === undefined ? {} : { KREPIS_INSTRUCTIONS_FILE: instructions }),
       KREPIS_ROUTER_KEY: key, KREPIS_CALL_SITE: 'reviewer example#12\n', TRACEPARENT: trace, CLAUDE_CODE_OAUTH_TOKEN: signIn,
       ANTHROPIC_API_KEY: 'unwanted-key', ANTHROPIC_AUTH_TOKEN: 'unwanted-token',
       CODEX_HOME: relative(process.cwd(), codexHome), OPENAI_API_KEY: plan ? 'unwanted-key' : 'its-own', CODEX_ACCESS_TOKEN: plan ? 'unwanted-token' : 'its-own',
@@ -216,7 +217,7 @@ async function fixture(t, { question, plan, meta, statuses = [200], tool, mode =
     cwd, _meta: { krepis: { mode, externalTools, maxTurns }, ...meta },
     mcpServers: externalTools ? [{ name: 'own', command: process.execPath, args: ['-e', OWN_TOOL, join(cwd, 'made.txt')], env: [] }] : [],
   });
-  if (session.error) return { session, requests };
+  if (session.error) return { session, requests, said: async () => { child.stdin.end(); await closed; return stderr; } };
   const sessionId = session.result.sessionId;
   const prompt = () => call('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Say hello' }] });
   return { child, closed, call, prompt, seen, requests, session, asked, cwd, codexHome };
@@ -281,6 +282,54 @@ test('runs a shell command in write mode without a question, and with the variab
   // The judge of auto mode is another Claude model, which has no tools.
   assert.ok(requests.some(({ body }) => body.model !== version), 'the judge was asked');
   assert.ok(requests.every(({ body }) => body.model === version || !body.tools?.length));
+});
+
+/** A file of the operator's instructions. */
+function given(t, text) {
+  const folder = mkdtempSync(join(tmpdir(), 'krepis-agent-given-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  writeFileSync(join(folder, 'given.md'), text);
+  return join(folder, 'given.md');
+}
+
+test("an agent that writes starts without the operator's instructions, or reads them after the product's", async (t) => {
+  const instructions = given(t, '\nGIVEN\n');
+  const product = { krepis: { mode: 'write', externalTools: true, systemPrompt: 'PRODUCT' } };
+  const texts = (plan, { body }) => JSON.stringify(plan ? body.input.filter(({ role }) => role === 'developer') : body.system);
+  for (const [plan, meta, externalTools, then] of [
+    [undefined, product, true, 'PRODUCT'], [undefined, undefined, false, 'CLAUDE.md or AGENTS.md'], [undefined, undefined, true, ''],
+    [codex, product, true, 'PRODUCT'], [codex, undefined, true, ''],
+  ]) {
+    const { prompt, requests } = await fixture(t, { plan, meta, externalTools, instructions });
+    assert.equal((await prompt()).result?.stopReason, 'end_turn');
+    const main = requests.filter(({ headers }) => plan || headers['x-claude-code-request-class'] === 'main');
+    assert.ok(main.length);
+    for (const request of main) assert.match(texts(plan, request), new RegExp('GIVEN.*' + then));
+  }
+});
+
+test("a review or a question gets the operator's instructions to an agent", async (t) => {
+  const instructions = given(t, 'GIVEN');
+  const review = await fixture(t, { mode: 'review', externalTools: false, instructions });
+  assert.equal((await review.prompt()).result?.stopReason, 'end_turn');
+  const asked = await fixture(t, { question, instructions });
+  assert.equal(asked.status, 0);
+  for (const { requests } of [review, asked]) {
+    assert.ok(requests.length);
+    assert.doesNotMatch(JSON.stringify(requests.map(({ body }) => body)), /GIVEN/);
+  }
+});
+
+test("an agent works without the operator's instructions when they can't be read", async (t) => {
+  for (const [instructions, reason] of [[given(t, ' \n'), 'empty'], ['/example/no-such-file', 'ENOENT'], ['', 'ENOENT'], [tmpdir(), 'EISDIR']]) {
+    const { session, requests, said } = await fixture(t, { externalTools: false, instructions });
+    assert.equal(session.error?.code, -32000);
+    assert.deepEqual(requests, []);
+    const stderr = await said();
+    const steps = stderr.trim().split('\n').map((line) => JSON.parse(line)).map(({ step, reason }) => [step, reason]);
+    assert.deepEqual(steps, [['instructions', reason], ['failed', undefined]]);
+    if (instructions) assert.equal(stderr.includes(instructions), false);
+  }
 });
 
 // The router's limit goes by this.

@@ -81,7 +81,8 @@ const plans = {
         CLAUDE_CODE_GATEWAY_HINT_HEADERS: '1',
       };
     },
-    session(params, { version, tools, mode, systemPrompt, maxTurns }) {
+    session(params, { version, tools, mode, given, systemPrompt, maxTurns }) {
+      const append = joined(given, tools ? '' : INSTRUCTIONS);
       params._meta = {
         claudeCode: {
           options: {
@@ -90,8 +91,8 @@ const plans = {
             model: version, settingSources: [], persistSession: false,
             // A review asks for each command. Auto mode's judge would let some of them write.
             settings: { useAutoModeDuringPlan: false },
-            ...(systemPrompt ? { systemPrompt: tools ? systemPrompt : systemPrompt + '\n\n' + INSTRUCTIONS }
-              : tools ? {} : { systemPrompt: { type: 'preset', preset: 'claude_code', append: INSTRUCTIONS } }),
+            ...(systemPrompt ? { systemPrompt: joined(given, systemPrompt, tools ? '' : INSTRUCTIONS) }
+              : append ? { systemPrompt: { type: 'preset', preset: 'claude_code', append } } : {}),
             ...(Number.isInteger(maxTurns) ? { maxTurns } : {}),
             ...(tools ? { tools: [] } : {}),
             // Allowed for as long as the session lasts, so a review asks for these too, and can't follow in this session.
@@ -153,7 +154,7 @@ const plans = {
         }),
       };
     },
-    session(params, { home, systemPrompt, maxTurns }) {
+    session(params, { home, given, systemPrompt, maxTurns }) {
       if (params._meta?.krepis?.externalTools !== true || opened) throw -32602;
       opened = true;
       if (Number.isInteger(maxTurns)) turnsLeft = maxTurns;
@@ -162,10 +163,28 @@ const plans = {
       writeFileSync(join(home, 'config.toml'), ['web_search = "disabled"', '[features]', 'shell_tool = false', 'image_generation = false', 'view_image = false', 'goals = false', 'sleep_tool = false', '[agents]', 'enabled = false', '[skills]', 'include_instructions = false',
         '[projects.' + JSON.stringify(resolve(params.cwd)) + ']', 'trust_level = "untrusted"', ''].join('\n'));
       params._meta = { codex: { ephemeral: true } };
-      if (systemPrompt) params.systemPrompt = { mode: 'append', content: [{ type: 'text', text: systemPrompt }] };
+      const text = joined(given, systemPrompt);
+      if (text) params.systemPrompt = { mode: 'append', content: [{ type: 'text', text }] };
     },
   },
 };
+const joined = (...texts) => texts.filter(Boolean).join('\n\n');
+
+/** What the operator tells every agent that writes. Read for each session, so that a new text needs no restart. */
+function operatorInstructions() {
+  const file = process.env.KREPIS_INSTRUCTIONS_FILE;
+  if (file === undefined) return '';
+  let reason = 'empty';
+  try {
+    const text = readFileSync(file, 'utf8').trim();
+    if (text) return text;
+  } catch (error) {
+    reason = error.code;
+  }
+  note('instructions', { reason });
+  throw -32000;
+}
+
 const codexSignIn = () => resolve(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
 let plan = plans['claude-plan']; // Until the router's list says which.
 const pending = new Map();
@@ -546,7 +565,8 @@ async function connect(router, version) {
         const tools = meta?.externalTools === true || params._meta?.claudeCode?.options?.tools?.length === 0;
         const mode = meta?.mode ?? 'write';
         try {
-          plan.session(params, { home, version, tools, mode, systemPrompt: meta?.systemPrompt, maxTurns: meta?.maxTurns });
+          const given = mode === 'write' ? operatorInstructions() : '';
+          plan.session(params, { home, version, tools, mode, given, systemPrompt: meta?.systemPrompt, maxTurns: meta?.maxTurns });
         } catch (error) {
           fail(id, typeof error === 'number' ? error : -32000);
           continue;
@@ -582,7 +602,9 @@ async function connect(router, version) {
 }
 
 async function askPlan({ system, prompt }) {
-  const child = spawn(process.execPath, [process.argv[1], model], { stdio: ['pipe', 'pipe', 'ignore'] });
+  // One question is no agent at work, so it gets no instructions of the operator's.
+  const { KREPIS_INSTRUCTIONS_FILE: _, ...env } = process.env;
+  const child = spawn(process.execPath, [process.argv[1], model], { env, stdio: ['pipe', 'pipe', 'ignore'] });
   await once(child, 'spawn');
   const closed = once(child, 'close');
   const stop = () => child.kill(); // The connector reaps the whole adapter group.
