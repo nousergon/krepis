@@ -70,9 +70,14 @@ fails, and its failure alarm is the signal. The log line holds fixed codes and c
 names, never exception, library or command output. ``also_refused`` lists the further
 unusable secrets, so one run names all of them, or all up to one that cannot be read.
 
-``router_keys`` gives each consumer its own litellm key (``krepis.edge_keys``), limited by
-its ``key``. A consumer's parameter that is missing is created with 32 random bytes first,
-without replacing an existing one, and logged as ``consumer_key_created``. Each run makes,
+Each consumer's own key goes upstream when ``upstream_parameter`` is not set: the router knows
+each consumer by its key, ``sk-<token>``, and the edge needs no key of its own. Nothing asks the
+router then. With ``upstream_parameter`` alone, that one key goes upstream for everyone. In both
+ways a consumer's parameter that is missing is created with 32 random bytes, without replacing an
+existing one, and logged as ``consumer_key_created``.
+
+``router_keys``, which needs ``upstream_parameter``, gives each consumer its own litellm key
+(``krepis.edge_keys``), limited by its ``key``. Each run makes,
 corrects and tries every key before it renders the file, so an edge never sends a key that
 litellm refuses. With ``upstream: consumer`` that key replaces
 the consumer's token, and with ``master`` the file is the same as without this section. Only
@@ -155,7 +160,8 @@ class Config(StrictModel):
 
     region: str
     consumers: tuple[Consumer, ...] = Field(min_length=1)
-    upstream_parameter: ParameterName
+    upstream_parameter: Annotated[ParameterName | None, Filled] = Field(
+        default=None, description="The key sent for every consumer; without it each consumer's own key is sent.")
     directory: UnitPath = Field(description="Used by nothing else; created 0700 in an existing directory.")
     status_url: Annotated[str, StringConstraints(pattern=r"^http://127\.0\.0\.1:[0-9]{1,5}/[A-Za-z0-9_./-]*$"),
                           AfterValidator(port_named)]
@@ -189,6 +195,17 @@ class Config(StrictModel):
         return value
 
     @model_validator(mode="after")
+    def _keys_are_made_with_the_upstream_key(self) -> Config:
+        if self.router_keys and self.upstream_parameter is None:
+            raise ValueError("router_keys needs upstream_parameter, the key that makes them")
+        return self
+
+    @property
+    def own_keys(self) -> bool:
+        """Whether each consumer's own key goes upstream."""
+        return self.router_keys.upstream == "consumer" if self.router_keys else self.upstream_parameter is None
+
+    @model_validator(mode="after")
     def _a_limit_is_enforced(self) -> Config:
         if self.router_keys is None and any(consumer.key for consumer in self.consumers):
             raise ValueError("a consumer's key needs router_keys")
@@ -220,17 +237,19 @@ def _secret(config: Config, owner: str, parameter: str, *, create: bool) -> str:
 
 
 def resolve(config: Config, *, create: bool = True) -> dict[str, str]:
-    """Consumer name by token, with the upstream key last."""
+    """Consumer name by token, and ``UPSTREAM`` by the upstream key if there is one."""
     owners: dict[str, str] = {}
     refusals: list[Refused] = []
     sources = [(consumer.name, consumer.parameter) for consumer in config.consumers]
-    for owner, parameter in [*sources, (UPSTREAM, config.upstream_parameter)]:
+    if config.upstream_parameter:
+        sources.append((UPSTREAM, config.upstream_parameter))
+    for owner, parameter in sources:
         try:
             # A stored line often ends in a newline. HTTP drops space around a header's value, so none belongs to a token.
             value = _secret(config, owner, parameter, create=create)
             if not TOKEN.fullmatch(value):
                 raise Refused("secret_not_a_token", owner)
-            if config.router_keys and owner != UPSTREAM and len(key_of(value)) < SHORTEST_KEY:
+            if (config.router_keys or config.own_keys) and owner != UPSTREAM and len(key_of(value)) < SHORTEST_KEY:
                 raise Refused("secret_too_short", owner)
             # Both forms of a token name its consumer, and one whose own key is the upstream key would have all its rights.
             if not owners.keys().isdisjoint((value, key_of(value))) or value in map(key_of, owners):
@@ -270,8 +289,8 @@ def _keep_keys(config: Config, owners: dict[str, str]) -> Keys | None:
     """Give every consumer its key, and return them once litellm lists each as configured and admits it."""
     if config.router_keys is None:
         return None
-    *tokens, upstream = owners
-    keys = Keys(config.router_keys.url, upstream)
+    named = {owner: token for token, owner in owners.items()}
+    keys = Keys(config.router_keys.url, named[UPSTREAM])
     deadline = time.monotonic() + ROUTER_WAIT
     while True:
         try:
@@ -286,8 +305,7 @@ def _keep_keys(config: Config, owners: dict[str, str]) -> Keys | None:
             if left <= 0:
                 raise
             time.sleep(min(left, INTERVAL))
-    wanted = [(token, consumer.name, consumer.key or Limits())
-              for token, consumer in zip(tokens, config.consumers, strict=True)]
+    wanted = [(named[consumer.name], consumer.name, consumer.key or Limits()) for consumer in config.consumers]
     for token, name, _ in wanted:
         if key_id(token) in keys.records and keys.owner(key_id(token)) is None:
             raise Refused("router_key_not_ours", name)  # a limit that someone else set would go
@@ -318,13 +336,13 @@ def _block_replaced(keys: Keys | None, owners: dict[str, str]) -> None:
 
 
 def render(owners: dict[str, str], generation: str, site: str = "", *, own_keys: bool = False) -> bytes:
-    *tokens, upstream = owners
+    tokens = [token for token, owner in owners.items() if owner != UPSTREAM]
     # A regex because nginx compares plain map strings without regard to case; only the scheme may vary.
     # A caller of litellm knows its key as sk-<token>, so either form names it.
     rows = "".join(f'    "~^(?i:Bearer)\\s+(?:sk-)?{re.escape(token)}$" "{owners[token]}";\n' for token in tokens)
     # A regex here too: a plain "default" or "include" would be nginx's own word, not a consumer.
-    sent = "".join(f'    "~^{owners[token]}$" "Bearer {key_of(token)}";\n' for token in tokens) if own_keys else (
-        f'    default "Bearer {upstream}";\n')
+    sent = "".join(f'    "~^{owners[token]}$" "Bearer {key_of(token)}";\n' for token in tokens) if own_keys else "".join(
+        f'    default "Bearer {token}";\n' for token in owners if token not in tokens)
     return f"""# Generated by krepis.edge_secrets. Do not edit.
 {site}map "" $router_generation {{ default "{generation}"; }}
 map $http_x_litellm_api_key $router_credential {{
@@ -444,8 +462,7 @@ def _attempt(config: Config, live: Path, journal: Path) -> tuple[bool, dict[str,
         _remove(journal)  # nginx confirms the file, so a killed run missed only this commit
     owners, site = resolve(config), _site(config)
     keys = _guard("router_keys_unreadable", partial(_keep_keys, config, owners))
-    own_keys = config.router_keys is not None and config.router_keys.upstream == "consumer"
-    draw = partial(render, owners, site=site, own_keys=own_keys)
+    draw = partial(render, owners, site=site, own_keys=config.own_keys)
     if serving and found == draw(generation=_generation(found) or ""):
         _block_replaced(keys, owners)
         return False, owners
